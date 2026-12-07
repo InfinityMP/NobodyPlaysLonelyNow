@@ -1,0 +1,273 @@
+// nn.npln.gamesync.v1: the document store behind a game session.
+// Wire contract for NPLN services.
+//
+// The model follows Google Firestore (documents, writes, field transforms,
+// listen targets), renumbered.
+//
+// Only the five RPCs below have call sites in the game.
+syntax = "proto3";
+
+package nn.npln.gamesync.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/timestamp.proto";
+import "nn/npln/gamesync/v1/values.proto";
+
+service Gamesync {
+  rpc IssueToken(IssueTokenRequest) returns (IssueTokenResponse);
+  // Shape only; same messages as IssueToken.
+  rpc RefreshToken(RefreshTokenRequest) returns (RefreshTokenResponse);
+  // The response is the Document itself. A document that does not
+  // exist is answered with an empty message by the reference server.
+  rpc GetDocument(GetDocumentRequest) returns (Document);
+  rpc WriteDocuments(WriteDocumentsRequest) returns (WriteDocumentsResponse);
+  rpc KeepUserSession(stream KeepUserSessionRequest) returns (stream KeepUserSessionResponse);
+}
+
+// ---------------------------------------------------------------- tokens
+
+// Both fields are UTF-8 strings.
+message IssueTokenRequest {
+  string name = 1;
+  string user_session_id = 2;
+}
+
+message IssueTokenResponse {
+  Token token = 1;
+}
+
+message RefreshTokenRequest {
+  string name = 1;
+  string refresh_token = 2;
+}
+
+message RefreshTokenResponse {
+  Token token = 1;
+}
+
+message Token {
+  string name = 1;
+  string access_token = 2;
+  string refresh_token = 3;
+  google.protobuf.Duration expires_in = 4;
+}
+
+// -------------------------------------------------------------- documents
+
+message Document {
+  // "docs/<collection>/<id>[/<collection>/<id>...]".
+  string name = 1;
+  MapValue fields = 2;
+  google.protobuf.Timestamp create_time = 3;
+  google.protobuf.Timestamp update_time = 4;
+}
+
+message GetDocumentRequest {
+  string name = 1;
+  google.protobuf.FieldMask mask = 2;
+  bytes transaction = 3;
+}
+
+// ----------------------------------------------------------------- writes
+
+message WriteDocumentsRequest {
+  repeated Write writes = 1;
+  // Writes the server must apply when this user session ends.
+  repeated DefermentOp deferment_ops = 2;
+}
+
+message WriteDocumentsResponse {
+  // One per request write, same order.
+  repeated WriteResult write_results = 1;
+  google.protobuf.Timestamp commit_time = 2;
+}
+
+message Write {
+  oneof operation {
+    // Every game write.
+    Update update = 1;
+    DocumentWrite set = 2;
+    Transform transform = 3;
+    Delete delete = 4;
+  }
+}
+
+message Update {
+  Document document = 1;
+  google.protobuf.FieldMask update_mask = 2;
+  Precondition precondition = 3;
+}
+
+message DocumentWrite {
+  Document document = 1;
+}
+
+message Transform {
+  // Document name.
+  string document = 1;
+  repeated FieldTransform field_transforms = 2;
+}
+
+message FieldTransform {
+  // Backtick-quoted field path.
+  string field_path = 1;
+  oneof transform_type {
+    int32 set_to_server_value = 2;
+    Value increment = 3;
+    Value maximum = 4;
+    Value minimum = 5;
+    string counter_load = 6;
+    string counter_store = 7;
+    string unknown_8 = 8;
+  }
+}
+
+message Delete {
+  // Document name.
+  string document = 1;
+  Precondition precondition = 2;
+}
+
+message Precondition {
+  oneof condition_type {
+    bool exists = 1;
+    google.protobuf.Timestamp update_time = 2;
+  }
+}
+
+message WriteResult {
+  oneof result {
+    // The ack of an update write.
+    UpdateResult update = 1;
+    // One Value per request FieldTransform.
+    TransformResult transform = 2;
+    DeleteResult delete = 3;
+  }
+}
+
+message UpdateResult {}
+
+message TransformResult {
+  repeated Value values = 1;
+}
+
+message DeleteResult {}
+
+// ------------------------------------------------------------- deferments
+
+message DefermentOp {
+  oneof operation {
+    SetDeferment set = 1;
+    RemoveDeferment remove = 2;
+  }
+}
+
+message SetDeferment {
+  Deferment deferment = 1;
+}
+
+message RemoveDeferment {
+  // Deferment name.
+  string name = 1;
+}
+
+// "Do these writes when my user session ends" (stream closed or expired).
+// The client re-registers the same names every session; registration must
+// be idempotent.
+message Deferment {
+  // "userSessions/current/deferments/<document path without docs/>".
+  string name = 1;
+  repeated Write writes = 2;
+}
+
+// -------------------------------------------------------- KeepUserSession
+
+message KeepUserSessionRequest {
+  string name = 1;
+  oneof operation {
+    string unknown_2 = 2;
+    AddTarget add_target = 3;
+    RemoveTarget remove_target = 4;
+  }
+}
+
+message AddTarget {
+  Target target = 1;
+}
+
+message RemoveTarget {
+  string name = 1;
+}
+
+message Target {
+  string name = 1;
+  oneof target_type {
+    // "docs/__us/<user id>".
+    DocumentsTarget documents = 2;
+    // "docs/__us" (no trailing slash): the direct children of that
+    // path.
+    CollectionTarget collection = 3;
+  }
+}
+
+message DocumentsTarget {
+  repeated string documents = 1;
+}
+
+message CollectionTarget {
+  string parent = 1;
+}
+
+// The reference server sends field 1 (the session name) together with
+// field 2 or 3 in one message. All three are members of one oneof, so the
+// client keeps only the last one; sending the change or the op alone is
+// equivalent.
+message KeepUserSessionResponse {
+  oneof event {
+    // UTF-8 string; not read by the client.
+    string unknown_1 = 1;
+    Change change = 2;
+    Op op = 3;
+  }
+}
+
+message Change {
+  // The decimal target number ("5" for ".../targets/5"); the client
+  // strtoul()s it to find the listener.
+  string target = 1;
+  ChangeKind kind = 2;
+  // REMOVED needs only `name`.
+  Document document = 3;
+}
+
+enum ChangeKind {
+  CHANGE_KIND_UNSPECIFIED = 0;
+  // Snapshot with data.
+  CHANGE_KIND_ADDED = 1;
+  // Same client path as ADDED.
+  CHANGE_KIND_MODIFIED = 2;
+  // Delivers a not-exists snapshot for Change.document.name.
+  CHANGE_KIND_REMOVED = 3;
+}
+
+message Op {
+  // The decimal target number, as in Change.target.
+  string target = 1;
+  OpKind kind = 2;
+  // Read for FAILED.
+  Status status = 3;
+}
+
+// Value 3 is not handled by the client.
+enum OpKind {
+  OP_KIND_UNSPECIFIED = 0;
+  // Completes the client's pending add-target future.
+  OP_KIND_SUCCEEDED = 1;
+  // The target is in sync: the listener's "current" callback runs. The
+  // reference server sends CURRENT, then SUCCEEDED, after the initial
+  // ADDED changes.
+  OP_KIND_CURRENT = 2;
+  // Fails the target with Op.status.
+  OP_KIND_FAILED = 4;
+}

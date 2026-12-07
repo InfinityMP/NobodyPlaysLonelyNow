@@ -1,0 +1,59 @@
+// Value types shared by every NPLN service.
+// Wire contract for NPLN services.
+//
+// Their real package name is stripped. They are declared in package
+// nn.npln.gamesync.v1 because Gamesync documents are their main user; the
+// other services import this file.
+syntax = "proto3";
+
+package nn.npln.gamesync.v1;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/timestamp.proto";
+
+// Game-side builders: int32/uint32 -> 3, bool -> 2, float -> 4, C string ->
+// 7, list -> 9, map -> 10.
+message Value {
+  oneof kind {
+    int32 null_value = 1;
+    // Seen on the wire: `rating_enabled`, `retired`.
+    bool boolean_value = 2;
+    // Seen: `ussid`, `p2p_sid`, `status`.
+    int64 integer_value = 3;
+    // What the client writes for its own floats
+    // (`rating_point_raw_value`).
+    float float_value = 4;
+    // Accepted by the client for `Rating` (ugcstore) and for `ratings` in
+    // @@RefereeResult.
+    double double_value = 5;
+    // NOT a struct: nested maps are field 10.
+    google.protobuf.Timestamp timestamp_value = 6;
+    // UTF-8 checked.
+    string string_value = 7;
+    // Not UTF-8 checked. Seen: `play_history_key`, `rs`, `pl`.
+    bytes bytes_value = 8;
+    // Seen: `users`, `result`.
+    ArrayValue array_value = 9;
+    // Seen: `ussid_map`, `option`, `ratings`.
+    MapValue map_value = 10;
+    string reference_value = 11;
+  }
+}
+
+message ArrayValue {
+  repeated Value values = 1;
+}
+
+// Also the type of Document.fields and of the matchmaking / leaderboard /
+// presence attribute maps.
+message MapValue {
+  map<string, Value> fields = 1;
+}
+
+// google.rpc.Status. Local copy because protoc does not ship
+// google/rpc/status.proto.
+message Status {
+  int32 code = 1;
+  string message = 2;
+  repeated google.protobuf.Any details = 3;
+}

@@ -1,0 +1,32 @@
+// Wire contract for NPLN services.
+syntax = "proto3";
+
+package nn.npln.auth.v1;
+
+import "google/protobuf/duration.proto";
+
+service Auth {
+  rpc IssuePrearrangedUserToken(IssuePrearrangedUserTokenRequest) returns (IssuePrearrangedUserTokenResponse);
+}
+
+message IssuePrearrangedUserTokenRequest {
+  string tenant = 1;              // "tenants/<tenant>"
+  Assertion assertion = 3;
+}
+
+message Assertion {
+  string jwt = 1;
+}
+
+message IssuePrearrangedUserTokenResponse {
+  reserved 1;                     // User; omitted, accepted without it
+  Token token = 2;
+}
+
+// Also used by Gamesync IssueToken.
+message Token {
+  string user = 1;                // "tenants/<tenant>/users/<uuid>"
+  string access_token = 2;
+  string refresh_token = 3;
+  google.protobuf.Duration expires_in = 4;
+}

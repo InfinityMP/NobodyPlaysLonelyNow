@@ -1,0 +1,49 @@
+// nn.npln.maintenance.v1: maintenance announcements, subscribed at sign-in.
+// Wire contract for NPLN services.
+//
+// The response consumer was not analysed: everything below the request
+// is shape only.
+syntax = "proto3";
+
+package nn.npln.maintenance.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service MaintenanceScheduleService {
+  // The reference server sends one empty message and keeps the stream open;
+  // the game signs in normally.
+  rpc SubscribeMaintenanceSchedules(SubscribeMaintenanceSchedulesRequest) returns (stream SubscribeMaintenanceSchedulesResponse);
+}
+
+message SubscribeMaintenanceSchedulesRequest {
+  string parent = 1;
+}
+
+message SubscribeMaintenanceSchedulesResponse {
+  oneof response {
+    MaintenanceScheduleSnapshot snapshot = 1;
+    MaintenanceScheduleNotice unknown_2 = 2;
+  }
+}
+
+message MaintenanceScheduleNotice {}
+
+message MaintenanceScheduleSnapshot {
+  google.protobuf.Timestamp unknown_1 = 1;
+  repeated MaintenanceSchedule schedules = 2;
+}
+
+message MaintenanceSchedule {
+  string unknown_1 = 1;
+  string unknown_2 = 2;
+  google.protobuf.Timestamp unknown_3 = 3;
+  google.protobuf.Timestamp unknown_4 = 4;
+  google.protobuf.Timestamp unknown_5 = 5;
+  // Four alternative UTF-8 strings.
+  oneof unknown_oneof {
+    string unknown_6 = 6;
+    string unknown_7 = 7;
+    string unknown_8 = 8;
+    string unknown_9 = 9;
+  }
+}

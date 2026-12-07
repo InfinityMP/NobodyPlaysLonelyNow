@@ -1,0 +1,33 @@
+// nn.npln.leaderboard.v1: only what the game calls during sign-in. The binary keeps 11 leaderboard message
+// Wire contract for NPLN services.
+// classes; only the two used by UpdateHolder are declared here.
+syntax = "proto3";
+
+package nn.npln.leaderboard.v1;
+
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/timestamp.proto";
+import "nn/npln/gamesync/v1/values.proto";
+
+service LeaderboardService {
+  rpc UpdateHolder(UpdateHolderRequest) returns (Holder);
+}
+
+message UpdateHolderRequest {
+  Holder holder = 1;
+  google.protobuf.FieldMask update_mask = 2;
+}
+
+// Names of fields 3 and 4 are the real ones (the client sends them as
+// field-mask paths).
+message Holder {
+  string name = 1;
+  // 64-bit varint.
+  uint64 unknown_2 = 2;
+  string display_name = 3;
+  nn.npln.gamesync.v1.MapValue fields = 4;
+  string unknown_5 = 5;
+  string unknown_6 = 6;
+  google.protobuf.Timestamp unknown_7 = 7;
+  google.protobuf.Timestamp unknown_8 = 8;
+}

@@ -1,0 +1,38 @@
+// nn.npln.ugcstore.v1: the player profile read at sign-in.
+// Wire contract for NPLN services.
+syntax = "proto3";
+
+package nn.npln.ugcstore.v1;
+
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/timestamp.proto";
+import "nn/npln/gamesync/v1/values.proto";
+
+service Ugcstore {
+  // One result per requested name.
+  rpc BulkGetDocuments(BulkGetDocumentsRequest) returns (stream BulkGetDocumentsResult);
+}
+
+message BulkGetDocumentsRequest {
+  string parent = 1;
+  repeated string names = 2;
+  google.protobuf.FieldMask mask = 3;
+  nn.npln.gamesync.v1.MapValue unknown_4 = 4;
+}
+
+message BulkGetDocumentsResult {
+  oneof result {
+    Document document = 1;
+    // Never sent by the reference server.
+    string missing = 2;
+  }
+  google.protobuf.Timestamp unknown_4 = 4;
+}
+
+// The game reads the double "Rating" (default 1500).
+message Document {
+  string name = 1;
+  nn.npln.gamesync.v1.MapValue fields = 2;
+  google.protobuf.Timestamp unknown_3 = 3;
+  google.protobuf.Timestamp unknown_4 = 4;
+}

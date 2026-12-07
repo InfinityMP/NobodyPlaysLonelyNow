@@ -1,0 +1,197 @@
+// How the game uses this:
+// Wire contract for NPLN services.
+//   1. The friend list itself comes from the console (nn::friends). A user
+//      that is not a console friend can never appear.
+//   2. SubscribeFriendUsers maps console account ids to NPLN users.
+//   3. SubscribePresences delivers each friend's state and attributes; the
+//      attribute `SessionId` names the room the friend is in.
+//   4. The game then calls matchmaking BatchGetGameSessions with those ids
+//      and joins with JoinGameSession.
+//   5. The game publishes its own `SessionId` (plus `DriverId`, `StickerId`)
+//      over KeepAlive.
+syntax = "proto3";
+
+package nn.npln.friends.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/timestamp.proto";
+import "nn/npln/gamesync/v1/values.proto";
+
+service Friends {
+  // Once at sign-in.
+  rpc ActivateUser(ActivateUserRequest) returns (ActivateUserResponse);
+  // Shape only: the reference server sends one empty message and keeps
+  // the stream open.
+  rpc SubscribeFriendUsers(SubscribeFriendUsersRequest) returns (stream SubscribeFriendUsersResponse);
+}
+
+service PresenceService {
+  // Bidi. The client sends `open` first and then WAITS for an `ack` before
+  // it sends anything else; an empty reply is not an ack.
+  rpc KeepAlive(stream KeepAliveRequest) returns (stream KeepAliveResponse);
+  // Shape only: the reference server sends one empty message and keeps
+  // the stream open.
+  rpc SubscribePresences(SubscribePresencesRequest) returns (stream SubscribePresencesResponse);
+}
+
+// ---------------------------------------------------------------- friends
+
+message ActivateUserRequest {
+  string name = 1;
+}
+
+message ActivateUserResponse {}
+
+message SubscribeFriendUsersRequest {
+  string parent = 1;
+}
+
+message SubscribeFriendUsersResponse {
+  repeated FriendUserGroup friend_user_groups = 1;
+  repeated BlockingUserGroup blocking_user_groups = 2;
+  // Arms the client's stream watchdog.
+  google.protobuf.Duration unknown_3 = 3;
+}
+
+message FriendUserGroup {
+  // The console account id in hexadecimal: the client runs
+  // strtoull(value, NULL, 16) and matches it against
+  // nn::friends::Friend::GetAccountId().
+  string account_id = 1;
+  // The NPLN users of that account.
+  repeated FriendUser friend_users = 2;
+}
+
+message BlockingUserGroup {
+  string account_id = 1;
+  repeated BlockingUser blocking_users = 2;
+}
+
+message FriendUser {
+  string unknown_1 = 1;
+  // "tenants/<t>/users/<id>": the only field the client reads. Must be the
+  // same user string as the Presence name and the auth token's user.
+  string user = 2;
+  string unknown_3 = 3;
+  FriendUserFlags flags = 4;
+}
+
+message FriendUserFlags {
+  bool unknown_1 = 1;
+  bool unknown_2 = 2;
+  bool unknown_3 = 3;
+}
+
+message BlockingUser {
+  string unknown_1 = 1;
+  string unknown_2 = 2;
+  string unknown_3 = 3;
+}
+
+// --------------------------------------------------------------- presence
+
+// Names of fields 1, 2, 3 and 5 are the real ones: the client sends
+// them as field-mask paths (`name`, `state`, `unsubscribed`,
+// `attributes`).
+message Presence {
+  // "tenants/<t>/users/<u>/presence".
+  string name = 1;
+  PresenceState state = 2;
+  // Keys the game publishes and reads: "SessionId" (string: the game session
+  // id, "" when not in a room), "DriverId" (int), "StickerId" (int). The
+  // client keeps attributes only for state ONLINE.
+  map<string, nn.npln.gamesync.v1.Value> attributes = 3;
+  google.protobuf.Timestamp unknown_4 = 4;
+  // true removes the user from the client's presence cache.
+  bool unsubscribed = 5;
+  PresenceFlag unknown_6 = 6;
+}
+
+enum PresenceState {
+  // A presence with state 0 is ignored by the client.
+  PRESENCE_STATE_UNSPECIFIED = 0;
+  // Game state 1: online; the only state whose attributes are kept, and the
+  // only one for which the game looks up the friend's room.
+  PRESENCE_STATE_ONLINE = 1;
+  // Game state 0. Send this when a friend goes offline.
+  PRESENCE_STATE_OFFLINE = 2;
+  // Game state 2; meaning unknown.
+  PRESENCE_STATE_3 = 3;
+}
+
+message PresenceFlag {
+  bool unknown_1 = 1;
+}
+
+message KeepAliveRequest {
+  oneof request {
+    // Publish own presence: presence.name = own presence resource,
+    // presence.attributes, and a mask of "attributes.<key>" paths.
+    // Sent only after an ack.
+    UpdatePresence update = 1;
+    // Periodic heartbeat. Sent only after an ack.
+    Heartbeat heartbeat = 2;
+    OpenPresence open = 3;
+  }
+}
+
+message UpdatePresence {
+  Presence presence = 1;
+  // google.protobuf.FieldMask.
+  google.protobuf.FieldMask update_mask = 2;
+}
+
+message Heartbeat {
+  string name = 1;
+}
+
+message OpenPresence {
+  string parent = 1;
+}
+
+message KeepAliveResponse {
+  oneof response {
+    // Sets the client's "acked" flag, which lets its writer continue, and
+    // re-arms its timer from ack.unknown_2. Answer every client frame with
+    // this.
+    KeepAliveTiming ack = 1;
+    // Ends the client's read loop. Send only when closing.
+    KeepAliveClose close = 2;
+  }
+}
+
+message KeepAliveClose {}
+
+message KeepAliveTiming {
+  google.protobuf.Duration unknown_1 = 1;
+  // The client reads this one, as seconds, for its timer / watchdog.
+  google.protobuf.Duration unknown_2 = 2;
+}
+
+message SubscribePresencesRequest {
+  string parent = 1;
+  repeated string unknown_2 = 2;
+  google.protobuf.FieldMask read_mask = 3;
+  int32 unknown_4 = 4;
+  string unknown_5 = 5;
+}
+
+message SubscribePresencesResponse {
+  oneof response {
+    // Push the full presence of a user again on every change.
+    PresenceBatch presences = 1;
+    // Sets a flag on the client; meaning unknown.
+    SubscribePresencesNotice unknown_2 = 2;
+    // Re-arms the stream watchdog with timing.unknown_2 seconds.
+    KeepAliveTiming timing = 3;
+  }
+}
+
+message SubscribePresencesNotice {}
+
+message PresenceBatch {
+  repeated Presence presences = 1;
+  // Saved by the client.
+  string unknown_2 = 2;
+}

@@ -1,0 +1,438 @@
+// There is no Leave or Update RPC: a player leaves by ending the Gamesync
+// Wire contract for NPLN services.
+// KeepUserSession stream.
+syntax = "proto3";
+
+package nn.npln.matchmaking.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+import "nn/npln/gamesync/v1/values.proto";
+
+// Resource names:
+//   tenants/current                                   parent
+//   tenants/current/users/current                     the calling user
+//   tenants/<t>/matchmakingConfigs/<config>           Normal24, Battle24,
+//       Survival24, World96, Attraction6, Streamer, Private24 (rooms)
+//   tenants/<t>/matchmakingTickets/<id>
+//   tenants/<t>/gameSessionCreationTickets/<id>
+//   tenants/<t>/gameSessions/<id>
+//   tenants/<t>/gameSessions/<g>/userSessions/<u>
+//   tenants/<t>/GameSessionShortAliases/<room id>     (capital G, plural)
+//   tenants/<t>/gameSessionSearchConfigs/<name>
+
+service Matchmaker {
+  // The reply needs only `name`.
+  rpc CreateMatchmakingTicket(CreateMatchmakingTicketRequest) returns (MatchmakingTicket);
+  // Every message replaces the client's copy of the ticket; only the last
+  // state counts once the stream ends. End every stream with a final state
+  // (MATCHED, TIMED_OUT, FAILED, CANCELLED or DECLINED) and OK trailers:
+  // OK without a final state is "Unknown error" (2321-0384). The client
+  // gives up after 150 s without a message.
+  rpc TrackMatchmakingTicket(TrackMatchmakingTicketRequest) returns (stream MatchmakingTicket);
+  // Sent when the player backs out of a search. Answer, then finish the
+  // Track stream with CANCELLED.
+  rpc CancelMatchmakingTicket(CancelMatchmakingTicketRequest) returns (google.protobuf.Empty);
+  // Sent only in reaction to state ACCEPTANCE_REQUIRED.
+  rpc CreateAcceptance(CreateAcceptanceRequest) returns (google.protobuf.Empty);
+}
+
+service GameSessionService {
+  // Private room, step 1. The reply needs only `name`.
+  rpc CreateGameSessionCreationTicket(CreateGameSessionCreationTicketRequest) returns (GameSessionCreationTicket);
+  // Private room, step 2. Finish with state CREATED carrying game_session
+  // and one MatchedPlayer per local user, then OK trailers. The client
+  // gives up after 120 s without a message.
+  rpc TrackGameSessionCreationTicket(TrackGameSessionCreationTicketRequest) returns (stream GameSessionCreationTicket);
+  // 120 s deadline or user cancel.
+  rpc CancelGameSessionCreationTicket(CancelGameSessionCreationTicketRequest) returns (google.protobuf.Empty);
+  // Join by Room ID, after GetGameSessionShortAlias.
+  rpc GetGameSession(GetGameSessionRequest) returns (GameSession);
+  // Friend list: the sessions named by friends' presence attribute
+  // `SessionId`, at most every 10 s.
+  rpc BatchGetGameSessions(BatchGetGameSessionsRequest) returns (BatchGetGameSessionsResponse);
+  rpc QueryGameSessions(QueryGameSessionsRequest) returns (QueryGameSessionsResponse);
+  // Errors are gRPC statuses; there is no in-band "wrong password".
+  rpc JoinGameSession(JoinGameSessionRequest) returns (JoinGameSessionResponse);
+  // Join through a reservation (companion flow).
+  rpc IssueMatchmakingIdToken(IssueMatchmakingIdTokenRequest) returns (IssueMatchmakingIdTokenResponse);
+  rpc IssueUserDelegationToken(IssueUserDelegationTokenRequest) returns (IssueUserDelegationTokenResponse);
+  // Room ID: the server invents the id and returns it in `name`.
+  rpc CreateGameSessionShortAlias(CreateGameSessionShortAliasRequest) returns (GameSessionShortAlias);
+  // Called twice per join by id (check, then join). NOT_FOUND when unknown.
+  rpc GetGameSessionShortAlias(GetGameSessionShortAliasRequest) returns (GameSessionShortAlias);
+  // After a session is obtained, before Gamesync.
+  rpc AllocateIceServerSet(AllocateIceServerSetRequest) returns (IceServerSet);
+  // Before automatch / create / join.
+  rpc ListLatencyMeasurementServers(ListLatencyMeasurementServersRequest) returns (ListLatencyMeasurementServersResponse);
+}
+
+// ------------------------------------------------------------- matchmaker
+
+message CreateMatchmakingTicketRequest {
+  string parent = 1;
+  MatchmakingTicket ticket = 2;
+  repeated string unknown_3 = 3;
+}
+
+message TrackMatchmakingTicketRequest {
+  string name = 1;
+  repeated string users = 2;
+  repeated string unknown_3 = 3;
+  repeated string unknown_4 = 4;
+}
+
+message CancelMatchmakingTicketRequest {
+  // "tenants/current/matchmakingTickets/<id>".
+  string name = 1;
+}
+
+message CreateAcceptanceRequest {
+  // Ticket name.
+  string parent = 1;
+  Acceptance acceptance = 2;
+}
+
+message Acceptance {
+  string name = 1;
+  repeated string unknown_2 = 2;
+  // The client sends true when it has no acceptance handler.
+  bool accepted = 3;
+  repeated string unknown_4 = 4;
+}
+
+message MatchmakingTicket {
+  string name = 1;
+  // "tenants/<t>/matchmakingConfigs/<config>".
+  string config = 2;
+  // Read only when state == FAILED.
+  FailureCause failure = 3;
+  repeated Player players = 4;
+  MatchmakingTicketState state = 5;
+  // Read when state == MATCHED. Every local user must be listed with a
+  // parseable user_session, or the client reports FAILED_PRECONDITION.
+  repeated MatchedPlayer matched_players = 6;
+  // Read when state == MATCHED.
+  GameSession game_session = 7;
+  // google.rpc.Status; not read by the client.
+  nn.npln.gamesync.v1.Status unknown_8 = 8;
+  // Varint; not read by the client.
+  int32 unknown_9 = 9;
+}
+
+enum MatchmakingTicketState {
+  MATCHMAKING_TICKET_STATE_UNSPECIFIED = 0;
+  // 1 and 2 have no client code: "not final yet". Names unknown.
+  MATCHMAKING_TICKET_STATE_PENDING_1 = 1;
+  MATCHMAKING_TICKET_STATE_PENDING_2 = 2;
+  // Success: game_session and matched_players are converted.
+  MATCHMAKING_TICKET_STATE_MATCHED = 3;
+  // "The request has been timed out." Result code 4.
+  MATCHMAKING_TICKET_STATE_TIMED_OUT = 4;
+  // "The request has failed. cause message: <failure.message>". Result code
+  // = failure.code.
+  MATCHMAKING_TICKET_STATE_FAILED = 5;
+  // "The request has been cancelled." Result code 1; treated as a user cancel.
+  MATCHMAKING_TICKET_STATE_CANCELLED = 6;
+  // Not final. The client answers with CreateAcceptance (accepted = true
+  // when the game installed no handler). Do not send unless CreateAcceptance
+  // is implemented.
+  MATCHMAKING_TICKET_STATE_ACCEPTANCE_REQUIRED = 7;
+  // "The match has been declined." Result code 10.
+  MATCHMAKING_TICKET_STATE_DECLINED = 8;
+}
+
+message FailureCause {
+  string unknown_1 = 1;
+  // Shown in the client's failure text.
+  string message = 2;
+  // gRPC-style status code the client reports.
+  int32 code = 3;
+}
+
+message Player {
+  // Peers need the resolved "tenants/<t>/users/<id>".
+  string user = 1;
+  nn.npln.gamesync.v1.MapValue attributes = 2;
+  Latencies latencies = 3;
+  string unknown_4 = 4;
+}
+
+// The entry value is written as {1: int64 varint, 2: int32 varint} with the
+// layout of a protobuf well-known time type; Duration and Timestamp are
+// identical on the wire.
+message Latencies {
+  map<string, google.protobuf.Duration> values = 1;
+}
+
+message MatchedPlayer {
+  Player player = 1;
+  // "tenants/<t>/gameSessions/<g>/userSessions/<u>". Must parse.
+  string user_session = 2;
+  // The id the client then passes to Gamesync IssueToken (field 2) and
+  // listens on as "docs/__us/<id>".
+  string user_session_id = 3;
+}
+
+// ----------------------------------------------------------- game session
+
+message GameSession {
+  // "tenants/<t>/gameSessions/<id>". Must parse.
+  string name = 1;
+  // int32, copied to the client's session info.
+  int32 unknown_2 = 2;
+  // int32, copied.
+  int32 unknown_3 = 3;
+  // bool, copied.
+  bool unknown_4 = 4;
+  // bool, copied.
+  bool unknown_5 = 5;
+  // The creator sends the room password here. Reading, the client only
+  // tests == "*" ("has a password"). Never echo the real password: send
+  // "*" or "".
+  string password = 6;
+  // Varint; not copied by the client.
+  int32 unknown_7 = 7;
+  // Gamesync channel host.
+  string gamesync_host = 8;
+  // Gamesync channel port (read as u16).
+  uint32 gamesync_port = 9;
+  // Copied; never compared with the clock. The reference server sends
+  // now + 600 s.
+  google.protobuf.Timestamp unknown_10 = 10;
+  // Creator's attributes: rom_id, course_id, user_name.
+  nn.npln.gamesync.v1.MapValue attributes = 11;
+  repeated Member members = 12;
+}
+
+message Member {
+  string user_session = 1;
+  string user = 2;
+  Latencies latencies = 3;
+  google.protobuf.Timestamp unknown_4 = 4;
+  // Varint enum; values 1 and 2 are converted.
+  int32 unknown_5 = 5;
+  string unknown_6 = 6;
+  nn.npln.gamesync.v1.MapValue attributes = 7;
+}
+
+message CreateGameSessionCreationTicketRequest {
+  // "tenants/current".
+  string parent = 1;
+  // config = ".../matchmakingConfigs/Private24", players, and game_session
+  // {6: password or "", 11: attributes rom_id / course_id / user_name}.
+  GameSessionCreationTicket ticket = 2;
+  repeated string unknown_3 = 3;
+  bool unknown_4 = 4;
+  string unknown_5 = 5;
+}
+
+message TrackGameSessionCreationTicketRequest {
+  // "tenants/current/gameSessionCreationTickets/<id>".
+  string name = 1;
+  repeated string unknown_2 = 2;
+  // ["tenants/current/users/current"].
+  repeated string users = 3;
+  repeated string unknown_4 = 4;
+}
+
+message CancelGameSessionCreationTicketRequest {
+  string name = 1;
+}
+
+message GameSessionCreationTicket {
+  // "tenants/<t>/gameSessionCreationTickets/<id>".
+  string name = 1;
+  string config = 2;
+  repeated Player players = 3;
+  GameSessionCreationTicketState state = 4;
+  // Read when state == CREATED; one per local user.
+  repeated MatchedPlayer matched_players = 5;
+  // Read when state == CREATED.
+  GameSession game_session = 6;
+}
+
+// Numbering differs from MatchmakingTicketState (done is 2 here, 3 there).
+enum GameSessionCreationTicketState {
+  GAME_SESSION_CREATION_TICKET_STATE_UNSPECIFIED = 0;
+  // No client code: "not final yet". Name unknown.
+  GAME_SESSION_CREATION_TICKET_STATE_PENDING_1 = 1;
+  // Success.
+  GAME_SESSION_CREATION_TICKET_STATE_CREATED = 2;
+  // "The request has been cancelled." Result code 1.
+  GAME_SESSION_CREATION_TICKET_STATE_CANCELLED = 3;
+  // "The request has been timed out." Result code 4.
+  GAME_SESSION_CREATION_TICKET_STATE_TIMED_OUT = 4;
+  // "The request has failed." Result code 13.
+  GAME_SESSION_CREATION_TICKET_STATE_FAILED = 5;
+}
+
+message GetGameSessionRequest {
+  // "tenants/current/gameSessions/<id>".
+  string name = 1;
+  // Varint enum, values 1..3.
+  int32 view = 2;
+}
+
+message BatchGetGameSessionsRequest {
+  string parent = 1;
+  repeated string names = 2;
+  // Varint enum, as in GetGameSessionRequest.
+  int32 view = 3;
+}
+
+// Leave unknown sessions out.
+message BatchGetGameSessionsResponse {
+  repeated GameSession game_sessions = 1;
+}
+
+message QueryGameSessionsRequest {
+  string parent = 1;
+  int32 unknown_2 = 2;
+  // "tenants/current/gameSessionSearchConfigs/<name>".
+  string search_config = 3;
+  int32 unknown_4 = 4;
+  // Never set by the client.
+  int32 unknown_5 = 5;
+  nn.npln.gamesync.v1.MapValue attributes = 6;
+  repeated string users = 7;
+  int32 page_size = 8;
+  string page_token = 9;
+}
+
+message QueryGameSessionsResponse {
+  repeated GameSession game_sessions = 1;
+  string next_page_token = 2;
+}
+
+message JoinGameSessionRequest {
+  // "tenants/current/gameSessions/<id>".
+  string name = 1;
+  // The string typed by the player.
+  string password = 2;
+  // Own player, then extra local users.
+  repeated Player players = 3;
+  repeated string unknown_4 = 4;
+  // ["tenants/current/users/current"].
+  repeated string users = 5;
+}
+
+message JoinGameSessionResponse {
+  // One per joining local user (same check as the automatch reply).
+  repeated MatchedPlayer matched_players = 1;
+  GameSession game_session = 2;
+}
+
+message IssueMatchmakingIdTokenRequest {
+  // "tenants/current/gameSessions/<reservation>".
+  string name = 1;
+  repeated string users = 2;
+  repeated string unknown_3 = 3;
+  repeated string unknown_4 = 4;
+}
+
+// Same layout as JoinGameSessionResponse.
+message IssueMatchmakingIdTokenResponse {
+  repeated MatchedPlayer matched_players = 1;
+  GameSession game_session = 2;
+}
+
+message IssueUserDelegationTokenRequest {
+  string parent = 1;
+  string unknown_2 = 2;   // a user resource
+  string unknown_3 = 3;   // a user resource
+  nn.npln.gamesync.v1.MapValue attributes = 4;
+  // Packed varint enum, values 1..3.
+  repeated int32 unknown_5 = 5;
+}
+
+message IssueUserDelegationTokenResponse {
+  UserDelegationToken token = 1;
+}
+
+message UserDelegationToken {
+  string unknown_1 = 1;
+  string unknown_2 = 2;
+  nn.npln.gamesync.v1.MapValue attributes = 3;
+  // Packed varint enum.
+  repeated int32 unknown_4 = 4;
+  string unknown_5 = 5;
+  google.protobuf.Duration unknown_6 = 6;
+}
+
+// ---------------------------------------------------------------- room id
+
+message CreateGameSessionShortAliasRequest {
+  // "tenants/current".
+  string parent = 1;
+  // The client fills game_session only.
+  GameSessionShortAlias alias = 2;
+}
+
+message GetGameSessionShortAliasRequest {
+  // "tenants/current/GameSessionShortAliases/<typed id>".
+  string name = 1;
+}
+
+message GameSessionShortAlias {
+  // "tenants/<t>/GameSessionShortAliases/<room id>": the last component is
+  // the Room ID shown to players. It is an opaque string to the client.
+  string name = 1;
+  // "tenants/<t>/gameSessions/<id>".
+  string game_session = 2;
+  google.protobuf.Timestamp expire_time = 3;
+}
+
+// -------------------------------------------------------------------- ICE
+
+message AllocateIceServerSetRequest {
+  string parent = 1;
+  string unknown_2 = 2;
+}
+
+message IceServerSet {
+  // "tenants/current/iceServerSets/local".
+  string name = 1;
+  // The TURN host and port again.
+  IceEndpoint unknown_2 = 2;
+  repeated IceServer ice_servers = 3;
+  google.protobuf.Duration unknown_4 = 4;
+  // Now + 3600 s.
+  google.protobuf.Timestamp expire_time = 5;
+  google.protobuf.Duration unknown_6 = 6;
+}
+
+message IceEndpoint {
+  string host = 1;
+  uint32 port = 2;
+  int32 unknown_3 = 3;
+}
+
+message IceServer {
+  string host = 1;
+  uint32 port = 2;
+  // 1 = TURN.
+  int32 type = 3;
+  string username = 4;
+  string credential = 5;
+}
+
+message ListLatencyMeasurementServersRequest {
+  string parent = 1;
+  int32 page_size = 2;
+  string page_token = 3;
+}
+
+message ListLatencyMeasurementServersResponse {
+  repeated LatencyMeasurementServer servers = 1;
+  string next_page_token = 2;
+}
+
+message LatencyMeasurementServer {
+  string unknown_1 = 1;
+  string unknown_2 = 2;
+  string unknown_3 = 3;
+  int32 unknown_4 = 4;
+  int32 unknown_5 = 5;
+}
