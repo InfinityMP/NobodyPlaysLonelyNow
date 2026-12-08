@@ -5,24 +5,63 @@ games built on the NPLN online protocol.
 
 Several games ship the same platform client for their online play: sign-in, matchmaking, game sessions, Gamesync
 documents, friends, messaging and app config, over gRPC and TLS. This repository holds what those games share, so each
-game's mod only adds what is its own:
+game's mod only adds what is its own. A game's mod takes it as a git submodule.
 
 | Layer | Here | In each game's mod |
 | --- | --- | --- |
-| Protocol | `contracts/`: the wire contracts (field numbers verified on a game), `docs/INVENTORY.md` | — |
-| Server | (to come) the lobby, seat, directory and TURN servers | the game's rules (session attributes, documents) |
-| Mod core | (to come) redirect, seats and tickets, server browser, updater, bug report, debug trace | hooks into the game, product identity |
+| Protocol | `contracts/`: the wire contracts | - |
+| Server | `rust/`: the crates of the seat server, the lobby, its transport (TLS, HTTP/2, TURN, NAT probes, the voice relay), the server directory and the server program | its server binary: the product's identity and the game's rules |
+| Mod core | `mod-core/`: the platform layer, the seat API client, the server list, updates and the updater program, the bug report | hooks into the game, its UI, the product's names |
 
-Games: Mario Kart World ([MKWMP](https://github.com/InfinityMP/mkwmp)), Star Fox (StarFoxMP). `games/<game>/` holds
-each game's list of methods found in its binary; `python -I tools/inventory.py --markdown docs/INVENTORY.md` builds the
-table of which game needs which method.
+Nothing here names a game or a product.
+
+## The server crates (`rust/`)
+
+| Crate | What it is |
+| --- | --- |
+| `product` | the product identity (`Product`: name, id, ticket prefix, environment prefix, version), installed once per process |
+| `config` | the server's config files (`config/server.toml`, `config/beholder.toml` are examples) |
+| `contracts` | the protocol's messages, generated from `contracts/` |
+| `ticket` | seat tickets (Ed25519) |
+| `seat` | the seat server: gamertags and PINs, seats and the queue, friends, reports, bans (HTTP) |
+| `lobby` | the game-facing lobby as a transport-free state machine (`Core`), and `GameRules`, what a game adds to it |
+| `gateway` | the lobby's transport: TLS, HTTP/2 and gRPC framing, TURN, the NAT probe responder, the voice and video relay |
+| `beholder` | the public directory of a product's servers |
+| `server` | the server program as a library (`npln_server::run(product, rules)`), and a reference binary with no game's rules |
+
+A game's server is a small binary:
+
+```rust
+#[tokio::main]
+async fn main() {
+    let product = product::Product { name: "ExampleMP", id: "examplemp", ticket_prefix: "exmp1", env_prefix: "EXAMPLEMP", version: env!("CARGO_PKG_VERSION") };
+    npln_server::run(product, std::sync::Arc::new(MyRules)).await
+}
+```
+
+`MyRules` implements `lobby::GameRules`: the game's tenant and user ids, its builds, lobby sizes, the sessions it holds
+at once, the documents its members may write, the name it shows, its groups, and what the server keeps for a session
+(`SessionRules`). Every method has a default, which is "the game adds nothing". `lobby::testkit` (feature `testkit`)
+is a game-like client for tests of a game's rules.
+
+    cd rust
+    cargo test
+    cargo run -p npln-server -- host --help     # the reference server
+
+## The mod core (`mod-core/`)
+
+C11, built with `zig cc` for Windows and Linux. `mod-core/modcore.py` lists the sources a mod links and builds the
+updater program; `src/product.h` says which names a mod gives the compiler (`modcore.product_defines`).
+
+    python mod-core/modcore.py --test
+
+The tests reach no real server: fakes on 127.0.0.1 and files in a temporary folder.
 
 ## Rules
 
-- No game data, decompiler output or symbol tables in this repository: only contracts written from observed behavior,
-  and tools.
+- No game data, decompiler output, symbol tables or reverse-engineering notes in this repository: code only.
 - Nothing here contacts the official servers of a platform or a game studio.
 - Not affiliated with, endorsed by or connected to Nintendo or any game's publisher or developer. The names of games
   and services are used only to say what this software works with.
 
-License: GPL-3.0 (see LICENSE).
+License: GPL-3.0-or-later (see `LICENSE`); `NOTICE.md` says where the code comes from.
