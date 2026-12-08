@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""The mod core: what a game's mod builds from it, and its tests.
+
+    python mod-core/modcore.py --test [--zig PATH]
+
+As a module (a game's build script puts this folder on sys.path): SOURCES, PLAT, UPDATER and the *_LIBS lists are
+paths under SRC; product_defines() turns a product's names into the compiler's -D flags (src/product.h says what each
+is); updater_command() is zig's command for the updater program; test_modules() and test_updater() build and run the
+tests, which never reach a real server: fakes on 127.0.0.1 and files in a temporary folder.
+
+Needs Zig 0.15 (--zig PATH, else zig on PATH, else ~/tools/zig-x86_64-windows-0.15.2/zig.exe).
+"""
+import argparse
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+SRC = HERE / "src"
+TESTS = HERE / "tests"
+UPDATER_SH = HERE / "package" / "updater.sh"   # ships as <id>-updater.sh beside <id>-updater on Linux
+DEFAULT_ZIG = pathlib.Path.home() / "tools" / "zig-x86_64-windows-0.15.2" / "zig.exe"
+WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
+
+# The modules a mod links: the online core, the server list, updates, the bug report, a JSON reader, the seat API, the
+# zip writer and the updater's checks. The mod gives them npln_tr (src/online/update.c).
+SOURCES = ["online/core.c", "online/servers.c", "online/update.c", "online/bugreport.c", "online/nx_json.c", "seatapi.c",
+           "zipw.c", "updater/upd_crypto.c", "updater/upd_semver.c", "updater/upd_zip.c"]
+# their platform layer per target, with what it links (Windows: WinHTTP, Schannel, DPAPI; Linux loads libcurl and
+# OpenSSL at run time)
+PLAT = {
+    "windows": (["plat_win.c", "plat_net_win.c", "plat_http_win.c", "plat_tls_win.c", "plat_tls_name.c", "plat_files_win.c",
+                 "plat_secret_win.c"], ["-lws2_32", "-lwinhttp", "-lsecur32", "-lcrypt32"]),
+    "linux": (["plat_posix.c", "plat_net_posix.c", "plat_http_posix.c", "plat_tls_posix.c", "plat_files_posix.c",
+               "plat_secret_posix.c"], ["-lpthread", "-ldl"]),
+}
+# the updater, a program of its own in the mod's folder (src/updater/updater.c). Windows: of the window subsystem (no
+# console flashes when the mod starts it). Linux: static, started by <id>-updater.sh.
+UPDATER = ["updater/updater.c", "updater/upd_crypto.c", "updater/upd_zip.c", "updater/upd_semver.c"]
+UPDATER_LIBS_WIN = ["-lwinhttp", "-lshell32", "-luser32", "-lgdi32", "-lntdll"]
+UPDATER_TARGETS = {"windows": ("x86_64-windows-gnu", ".exe", ["-Wl,--subsystem,windows"] + UPDATER_LIBS_WIN),
+                   "linux": ("x86_64-linux-musl", "", ["-static"])}
+UPDATER_WARN = ["-Wall", "-Wextra", "-Werror"]   # GNU C
+
+# the names the tests build under: src/product.h's defaults, and a network the bug form names
+TEST_PRODUCT = {"id": "npln", "form_network": "Example Network"}
+
+
+def zig_path(arg=None):
+    z = arg or shutil.which("zig") or str(DEFAULT_ZIG)
+    if not pathlib.Path(z).exists() and not shutil.which(z):
+        sys.exit(f"zig not found ({z}); pass --zig")
+    return z
+
+
+def host():
+    return "windows" if sys.platform == "win32" else "linux"
+
+
+def product_defines(id=None, name=None, repo=None, env=None, runtime=None, runtime_key_prefix=None, form_network=None,
+                    default_server=None, retired_server=None):
+    """The -D flags of a product (src/product.h); what is None keeps the header's default."""
+    names = {"NPLN_PRODUCT_ID": id, "NPLN_PRODUCT_NAME": name, "NPLN_PRODUCT_REPO": repo, "NPLN_PRODUCT_ENV": env,
+             "NPLN_RUNTIME_NAME": runtime, "NPLN_RUNTIME_KEY_PREFIX": runtime_key_prefix, "NPLN_FORM_NETWORK": form_network,
+             "NPLN_DEFAULT_SERVER": default_server, "NPLN_RETIRED_SERVER": retired_server}
+    out = []
+    for macro, value in names.items():
+        if value is not None:
+            if '"' in value or "\\" in value:
+                sys.exit(f"{macro}: {value!r} cannot be a C string here")
+            out.append(f'-D{macro}="{value}"')
+    return out
+
+
+def updater_command(zig, out, triple, extra, defines, release_key, test_key=None):
+    """zig's command for the updater: release_key is the key it accepts (None: none), test_key a second one (a test
+    or a dev build: UPDATER_TEST_KEY, which also lets a test fail a step and hide the window)."""
+    cmd = [zig, "cc", *(["-target", triple] if triple else []), "-O2", "-s", *UPDATER_WARN, *defines]
+    if release_key:
+        cmd.append(f'-DUPDATER_RELEASE_KEY="{release_key}"')
+    if test_key:
+        cmd.append(f'-DUPDATER_TEST_KEY="{test_key}"')
+    return cmd + ["-o", str(out), *[str(SRC / s) for s in UPDATER], *extra]
+
+
+def wait_portfile(path, proc, what):
+    import time
+    for _ in range(400):
+        if path.exists() and path.read_text():
+            return
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    raise RuntimeError(f"{what} did not start")
+
+
+def test_modules(zig, build):
+    """The modules' tests (tests/test_*.c), built for the host into build/ and run. Returns the failures."""
+    h = host()
+    libs = PLAT[h][1]
+    defines = product_defines(**TEST_PRODUCT)
+    out_dir = pathlib.Path(build) / "test-modules"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ext = ".exe" if h == "windows" else ""
+    sfx = "win" if h == "windows" else "posix"
+    # name: the modules it tests, with the platform files they call
+    suites = {
+        "test_zipw": ["zipw.c", "updater/upd_zip.c"],
+        "test_update": ["updater/upd_semver.c"],
+        "test_bugreport": ["online/bugreport.c", "zipw.c", "updater/upd_zip.c", f"plat_{sfx}.c", f"plat_files_{sfx}.c",
+                           f"plat_secret_{sfx}.c"],
+        "test_servers": ["online/core.c", "online/servers.c", f"plat_{sfx}.c", f"plat_http_{sfx}.c"],
+    }
+    passed, failed = [], []
+    for name, srcs in suites.items():
+        exe = out_dir / (name + ext)
+        cmd = [zig, "cc", "-O1", "-g", *WARN, *defines, *(["-D_GNU_SOURCE="] if h == "linux" else []), "-o", str(exe),
+               str(TESTS / (name + ".c")), *[str(SRC / s) for s in srcs], *(libs if any("plat" in s for s in srcs) else [])]
+        print("+", " ".join(cmd), flush=True)
+        if subprocess.run(cmd).returncode:
+            failed.append(name + " (build)")
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", TEMP=tmp, TMP=tmp, TMPDIR=tmp,
+                       NPLN_DATA_DIR=str(pathlib.Path(tmp) / "env-data"))
+            fakes = []
+            try:
+                args = [tmp]
+                if name == "test_bugreport":
+                    args = []   # it makes its own folder under TEMP
+                if name == "test_servers":   # two fake beholders with their servers: 7 servers 60 ms apart, 60 at once
+                    files = []
+                    for tag, n, gap in (("a", 7, 60), ("b", 60, 0)):
+                        pf = pathlib.Path(tmp) / f"ports-{tag}"
+                        fakes.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fake_beholder.py"), str(pf), str(n),
+                                                       str(gap)]))
+                        files.append(pf)
+                    for pf, proc in zip(files, fakes):
+                        wait_portfile(pf, proc, "tests/fake_beholder.py")
+                    work = pathlib.Path(tmp) / "work"
+                    work.mkdir()
+                    args = [str(files[0]), str(files[1]), str(work)]
+                print("+", exe, *args, flush=True)
+                code = subprocess.run([str(exe), *args], env=env).returncode
+            except RuntimeError as e:
+                print(f"{name}: {e}", flush=True)
+                code = 1
+            finally:
+                for f in fakes:
+                    f.kill()
+                    f.wait()
+        (passed if code == 0 else failed).append(name)
+    print(f"test-modules: {len(passed)} passed ({', '.join(passed)}), {len(failed)} failed"
+          f"{' (' + ', '.join(failed) + ')' if failed else ''}", flush=True)
+    return len(failed)
+
+
+def test_updater(zig, build):
+    """An update from end to end, never GitHub (tests/test_updater.py): a fake release on 127.0.0.1 signed with the
+    tests' key, a fake game that runs online/update.c (tests/test_update_game.c), and the updater as a test build
+    (the tests' key added) and as it ships (a release key only). Returns the script's exit code."""
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(TESTS))
+    import test_updater as tu
+    h = host()
+    ext = ".exe" if h == "windows" else ""
+    sfx = "win" if h == "windows" else "posix"
+    defines = product_defines(**TEST_PRODUCT)
+    out_dir = pathlib.Path(build) / "test-updater"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extra = UPDATER_LIBS_WIN if h == "windows" else []
+    built = {"updater": out_dir / ("updater-test" + ext), "shipped": out_dir / ("updater-shipped" + ext),
+             "game": out_dir / ("update-game" + ext)}
+    cmds = [updater_command(zig, built["updater"], None, extra, defines, tu.key_entry("release"), tu.key_entry("test")),
+            updater_command(zig, built["shipped"], None, extra, defines, tu.key_entry("release")),
+            [zig, "cc", "-O1", "-g", *WARN, *defines, *(["-D_GNU_SOURCE="] if h == "linux" else []), "-o", str(built["game"]),
+             str(TESTS / "test_update_game.c"),
+             *[str(SRC / s) for s in ["online/update.c", "online/core.c", "online/nx_json.c", "updater/upd_semver.c",
+                                      f"plat_{sfx}.c", f"plat_http_{sfx}.c", f"plat_files_{sfx}.c", f"plat_secret_{sfx}.c"]],
+             *PLAT[h][1]]]
+    for cmd in cmds:
+        print("+", " ".join(cmd), flush=True)
+        if subprocess.run(cmd).returncode:
+            return 1
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+        cmd = [sys.executable, "-I", str(TESTS / "test_updater.py"), "--updater", str(built["updater"]),
+               "--shipped", str(built["shipped"]), "--game", str(built["game"]), "--work", tmp]
+        if h == "linux":
+            cmd += ["--sh", str(UPDATER_SH)]
+        print("+", " ".join(cmd), flush=True)
+        return subprocess.run(cmd, env=env).returncode
+
+
+def run_tests(zig, build):
+    """Both: the failures."""
+    failures = test_modules(zig, build)
+    code = test_updater(zig, build)
+    print(f"test_updater: {'OK' if code == 0 else f'failed ({code})'}", flush=True)
+    return failures + (code != 0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--zig")
+    ap.add_argument("--test", action="store_true", help="build and run the tests (into mod-core/build/)")
+    args = ap.parse_args()
+    if not args.test:
+        ap.error("nothing to do: --test")
+    sys.exit(1 if run_tests(zig_path(args.zig), HERE / "build") else 0)
+
+
+if __name__ == "__main__":
+    main()

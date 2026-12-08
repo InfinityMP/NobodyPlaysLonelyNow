@@ -1,0 +1,180 @@
+// Adapted from MKWMP 7d3682a (native/probe/src/seatapi.h).
+// The seat server's API, called directly by the plugin: what a launcher does for
+// the probe when it runs, done here when it does not (the game started without the launcher, with the account
+// the launcher wrote into the mod's settings). Users: seatd.c (the game: seat, heartbeat, friends) and, in the native
+// UI, online/account.c (register, sign-in, delete, the consent).
+// Blocking calls (plat_http); any thread.
+#ifndef NPLN_SEATAPI_H
+#define NPLN_SEATAPI_H
+
+#include "product.h"
+#include <stddef.h>
+#include <stdint.h>
+
+// The product's own server, when it has one (product.h NPLN_DEFAULT_SERVER; "": none, and seatapi_base answers 0
+// without a server set).
+#define SEATAPI_DEFAULT_SERVER NPLN_DEFAULT_SERVER
+// An address that server once had and whose name no longer resolves (NPLN_RETIRED_SERVER, lowercase; "": none):
+// seatapi_base reads it as SEATAPI_DEFAULT_SERVER, and a mod may rewrite the settings that still hold it.
+#define SEATAPI_RETIRED_SERVER NPLN_RETIRED_SERVER
+// 1 when a setting names the retired official address (trimmed, any case, with or without a trailing '/').
+int seatapi_retired(const char *setting);
+
+enum { SEATAPI_NAME_MAX = 16, SEATAPI_PIN_LEN = 6 };
+
+// The answer of a call, and when it failed, why: the server's error code (NAME_REGISTERED, PIN_WRONG, ...) and its
+// message, the Retry-After of a 429, or status 0 with what the transport said.
+typedef struct {
+    int status;
+    int retry_after;
+    char code[48];
+    char message[200];
+} SeatApiResult;
+
+// Every call's timeout from now on (default 10 s); the game's exit uses a short one for its goodbyes.
+void seatapi_set_timeout_ms(int ms);
+
+// A player's name by the server's rules: 3-16 of [A-Za-z0-9_-]. 1 when valid.
+int seatapi_name_ok(const char *name);
+int seatapi_pin_ok(const char *pin);    // six digits
+// The server's base URL from a setting: trimmed, a missing scheme gets https://, no trailing '/'. 0 when unusable.
+int seatapi_base(const char *setting, char *out, size_t cap);
+
+// ---- flat JSON readers for the server's answers (no escapes in its keys; string values are unescaped)
+int seatapi_json_str(const char *body, const char *key, char *out, size_t cap);
+int seatapi_json_int(const char *body, const char *key, long long *out);
+int seatapi_json_bool(const char *body, const char *key, int *out);   // true / false; 0 for anything else
+// The value of key when it is an array or object: its first and one-past-last byte (brackets included). 0 if none.
+int seatapi_json_span(const char *body, const char *key, const char **begin, const char **end);
+
+// ---- profiles
+// POST /seat/v1/profiles {name}: registers name; its PIN (shown once) into pin. 201 on success.
+SeatApiResult seatapi_register(const char *base, const char *name, char pin[SEATAPI_PIN_LEN + 1]);
+// POST /seat/v1/profiles {name, pin}: the profile again, with the PIN the player already has, after the server purged
+// it (unused for 30 days: a call with name and PIN answers 404 PROFILE_NOT_FOUND). 201 restored; 409 NAME_REGISTERED:
+// someone else took the name meanwhile.
+SeatApiResult seatapi_restore(const char *base, const char *name, const char *pin);
+// The same call with the PIN the server registered into got: pin NULL registers (seatapi_register); with a PIN a
+// server older than 1.2.0 ignores it and picks its own, which is then the only copy. 201 on success.
+SeatApiResult seatapi_register_with(const char *base, const char *name, const char *pin, char got[SEATAPI_PIN_LEN + 1]);
+// GET /seat/v1/profiles/{name}: is the name someone's? (Names are public.) 200 on success.
+typedef struct {
+    int registered;   // a profile has it
+    int reserved;     // the server keeps it for someone (it registers with 403 NAME_RESERVED)
+} SeatApiProfile;
+SeatApiResult seatapi_profile_get(const char *base, const char *name, SeatApiProfile *out);
+
+enum { SEATAPI_PRIVACY_VERSION_MAX = 64 };   // lower-case hex SHA-256 of the policy's text
+
+// ---- status: the lobby the seats lead to
+typedef struct {
+    char lobby[128];       // NPLN host:port
+    int voice_port;        // 0: the server has voice off
+    char *lobby_ca;        // PEM, malloc'd (free it), NULL when the server has none
+    int seats_total, seated, queued;
+    int report_kinds;      // SEATAPI_KIND_* bits: the kinds of report the server takes a `kind` for (0: an older server)
+    char name[64];         // the server's own name
+    // `privacy: {version, enforced}` (servers from 1.3.1; "" and 0 before): the policy's version, and whether seats,
+    // friends and reports are refused without the consent to it
+    char privacy_version[SEATAPI_PRIVACY_VERSION_MAX + 1];
+    int privacy_enforced;
+} SeatApiStatus;
+SeatApiResult seatapi_status(const char *base, SeatApiStatus *out);
+// The kinds a status body lists in `reportKinds` (["voice","camera"]), as SEATAPI_KIND_* bits; 0 without the field.
+// Pure (tests/test_seatapi.c).
+enum { SEATAPI_KIND_VOICE = 1, SEATAPI_KIND_CAMERA = 2 };
+int seatapi_report_kinds(const char *status_body);
+
+// ---- sessions (a seat). The view of a session after a join or a poll.
+typedef struct {
+    char session_id[80], session_key[160];   // the key only after a join
+    char state[16];                          // "seated" or "queued"
+    int position, seats_total;
+    int next_poll_ms;
+    char ticket[520], ticket_lobby[128];     // seated
+    char room[400];                          // the view's "room" object as the server wrote it; "" for null or none
+} SeatApiView;
+SeatApiResult seatapi_join(const char *base, const char *name, const char *pin, SeatApiView *out);
+SeatApiResult seatapi_poll(const char *base, const char *session_id, const char *session_key, SeatApiView *out);
+SeatApiResult seatapi_leave(const char *base, const char *session_id, const char *session_key);
+
+// ---- presence and friends
+// POST /seat/v1/presence {name, pin}: a token for the friends routes. Also how a PIN is checked: 401 PIN_WRONG.
+SeatApiResult seatapi_presence(const char *base, const char *name, const char *pin, char *token, size_t cap);
+SeatApiResult seatapi_presence_end(const char *base, const char *token);
+// The same sign-in with everything its answer says: the name as the server spells it, and what the server holds of
+// the player's consent to its privacy policy (privacy_known 0: a server before 1.3.1, which keeps none).
+typedef struct {
+    char token[160];
+    char name[SEATAPI_NAME_MAX + 1];
+    int privacy_known, privacy_accepted, privacy_enforced;
+    char privacy_version[SEATAPI_PRIVACY_VERSION_MAX + 1];   // the policy's current version
+} SeatApiPresence;
+SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pin, SeatApiPresence *out);
+
+// ---- the privacy policy and the consent to it (servers from 1.3.1)
+typedef struct {
+    char version[SEATAPI_PRIVACY_VERSION_MAX + 1];   // what a consent names; "" when the server's status has none
+    int enforced;
+    int truncated;   // the text did not fit: text holds its first cap - 1 bytes
+} SeatApiPrivacy;
+// GET {base}/privacy: the policy as Markdown into text, then the status's privacy.version and enforced (the version is
+// the text's SHA-256 and the answer's ETag; the mod reads neither headers nor hashes, and a policy that changed
+// between the two calls is caught by the PUT's 409). 200 on success; 404: a server without a policy of its own.
+SeatApiResult seatapi_privacy_get(const char *base, char *text, size_t cap, SeatApiPrivacy *out);
+// PUT /seat/v1/privacy (presence bearer) {accepted: true, version} or {accepted: false}: 204 stored. 409
+// PRIVACY_VERSION: the policy changed, show it again; 404: the server keeps no consent; 401 PRESENCE_NOT_FOUND.
+SeatApiResult seatapi_privacy_put(const char *base, const char *token, int accepted, const char *version);
+// GET {base}/ping (servers from 1.4.0: 204, empty, no limit) within timeout_ms: *ms gets the round trip, connection
+// included (the latency measure times a second call). 204 on success; 404: the server has none.
+SeatApiResult seatapi_ping(const char *base, int timeout_ms, int *ms);
+
+enum { SEATAPI_FRIENDS_MAX = 100, SEATAPI_REQUESTS_MAX = 50 };
+typedef struct {
+    char name[SEATAPI_NAME_MAX + 1];
+    char state[12];   // friends: "playing", "online", "offline"; requests: ""
+} SeatApiFriend;
+typedef struct {
+    int nfriends, nincoming, noutgoing;
+    SeatApiFriend friends[SEATAPI_FRIENDS_MAX], incoming[SEATAPI_REQUESTS_MAX], outgoing[SEATAPI_REQUESTS_MAX];
+} SeatApiFriends;
+SeatApiResult seatapi_friends(const char *base, const char *token, SeatApiFriends *out);
+// The long poll: with since (the last answer's cursor) the server answers at the next change or after about 25 s.
+// cursor gets this answer's cursor (for the next call). since NULL or "": answers at once.
+SeatApiResult seatapi_friends_wait(const char *base, const char *token, const char *since, char *cursor,
+                                   size_t cursor_cap, SeatApiFriends *out);
+SeatApiResult seatapi_friend_request(const char *base, const char *token, const char *name);   // POST: ask / accept theirs
+SeatApiResult seatapi_friend_accept(const char *base, const char *token, const char *name);
+SeatApiResult seatapi_friend_remove(const char *base, const char *token, const char *name);  // reject, cancel or end
+
+// ---- the account and voice-chat reports (seat server 1.2.0)
+// DELETE /seat/v1/profiles/{name} {pin}: the profile, its PIN, friendships, presences and seats, and the reports it
+// filed, gone; the name is free again. 204 deleted; 404 PROFILE_NOT_FOUND is as good (nothing left); 403/401 wrong PIN.
+SeatApiResult seatapi_profile_delete(const char *base, const char *name, const char *pin);
+
+enum { SEATAPI_REPORT_DETAILS_MAX = 500 };
+// The reasons the server takes, in the order the page lists them.
+#define SEATAPI_REPORT_REASONS "harassment", "hate", "sexual", "threats", "disruption", "other"
+typedef struct {
+    char reported[SEATAPI_NAME_MAX + 1];
+    char reason[16];
+    char status[8];   // "open" or "closed"
+    char kind[8];     // "voice" or "camera" ("voice" when the server does not say: its default)
+    long long created;
+} SeatApiReport;
+// GET /seat/v1/reports (presence bearer): the caller's open report; *has 0 when none. 200 on success.
+SeatApiResult seatapi_report_get(const char *base, const char *token, SeatApiReport *out, int *has);
+// POST /seat/v1/reports {name, reason, details, kind?}: 201 filed. 409 REPORT_ACTIVE (one open at a time), 404
+// REPORT_UNKNOWN (no such player), 400 REPORT_SELF / REPORT_INVALID, 429 (5 tries a day). details may be "" (cut at 500
+// characters).
+// kind: "voice" or "camera", sent as the body's optional `kind`; NULL or "": the field is left out, which is what a
+// server that does not list the kind in its status must get (seatapi_report_kinds; it files a voice report).
+SeatApiResult seatapi_report_file(const char *base, const char *token, const char *name, const char *reason,
+                                  const char *details, const char *kind, SeatApiReport *out);
+// The body of that call into json. 0 when the name, the reason or the kind is not one the server takes, or it does
+// not fit. Pure (tests/test_seatapi.c).
+int seatapi_report_body(char *json, size_t cap, const char *name, const char *reason, const char *details, const char *kind);
+// DELETE /seat/v1/reports: the open report withdrawn. 204; 404 REPORT_NOT_FOUND.
+SeatApiResult seatapi_report_withdraw(const char *base, const char *token);
+
+#endif

@@ -1,0 +1,44 @@
+// The product a mod is released as: the names this core writes into files, addresses and what players read. A game's
+// mod gives them to the compiler (-DNPLN_PRODUCT_ID="\"examplemp\"" ...); without them the core builds under its own
+// neutral names, as its tests do. Every one is a string literal: the sources join them to their own text.
+#ifndef NPLN_PRODUCT_H
+#define NPLN_PRODUCT_H
+
+// Lowercase id: <id>.log, <id>.toml, mods/<id>, <id>-updater, <id>-mod-<version>.zip, .<id>-update, the directory's
+// /v2/<id>/listings, the HTTP user agent, the first line of SHA256SUMS.
+#ifndef NPLN_PRODUCT_ID
+#define NPLN_PRODUCT_ID "npln"
+#endif
+// The name players read.
+#ifndef NPLN_PRODUCT_NAME
+#define NPLN_PRODUCT_NAME "NPLN"
+#endif
+// The GitHub repository of its releases and its issues, "owner/name".
+#ifndef NPLN_PRODUCT_REPO
+#define NPLN_PRODUCT_REPO "example/npln"
+#endif
+// Prefix of its environment variables, without the underscore: <ENV>_UPDATE_API, <ENV>_DATA_DIR, <ENV>_REPORT_DIR...
+#ifndef NPLN_PRODUCT_ENV
+#define NPLN_PRODUCT_ENV "NPLN"
+#endif
+// The program that loads the mod (a recompiled game's runtime), as players know it; no spaces.
+#ifndef NPLN_RUNTIME_NAME
+#define NPLN_RUNTIME_NAME "Runtime"
+#endif
+// What that runtime may put before a key of its settings file ("": nothing), any case.
+#ifndef NPLN_RUNTIME_KEY_PREFIX
+#define NPLN_RUNTIME_KEY_PREFIX ""
+#endif
+// A network the bug form has a field for ("": none): named there when the report's network is exactly this.
+#ifndef NPLN_FORM_NETWORK
+#define NPLN_FORM_NETWORK ""
+#endif
+// The product's own seat server ("": none) and an address it once had, lowercase ("": none). seatapi.h.
+#ifndef NPLN_DEFAULT_SERVER
+#define NPLN_DEFAULT_SERVER ""
+#endif
+#ifndef NPLN_RETIRED_SERVER
+#define NPLN_RETIRED_SERVER ""
+#endif
+
+#endif
