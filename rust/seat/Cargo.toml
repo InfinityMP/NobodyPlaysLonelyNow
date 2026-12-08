@@ -8,15 +8,13 @@ license.workspace = true
 product.workspace = true
 config.workspace = true
 ticket = { path = "../ticket" }
+identity = { path = "../identity" }
 tokio = { workspace = true, features = ["net", "signal", "time"] }
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.8"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-argon2 = "0.5"
-rusqlite = { version = "0.32", features = ["bundled"] }
-sha2 = "0.10"
 base64 = "0.22"
 beholder = { path = "../beholder" }
 # Announces to a beholder (usually https behind Cloudflare).
@@ -26,3 +24,4 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio = { workspace = true, features = ["net", "time", "macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+rusqlite = { version = "0.32", features = ["bundled"] }

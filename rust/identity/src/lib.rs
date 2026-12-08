@@ -1,0 +1,12 @@
+//! The player's identity: gamertags and their PINs, consent to the privacy policy, friends, reports and bans
+//! (`registry`), the launcher's sign-ins (`presence`), the policy itself (`privacy`), what a name may be (`names`) and
+//! the rate limits that guard all of it (`limits`).
+//!
+//! A seat server with its own accounts embeds this crate; an Identity Provider serves it to the game servers that
+//! trust it (docs/identity-provider.md).
+
+pub mod limits;
+pub mod names;
+pub mod presence;
+pub mod privacy;
+pub mod registry;

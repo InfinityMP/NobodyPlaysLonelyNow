@@ -4,12 +4,10 @@
 
 pub mod announce;
 pub mod http;
-pub mod limits;
-pub mod names;
-pub mod presence;
-pub mod privacy;
-pub mod registry;
 pub mod roster;
 pub mod serve;
+
+// The accounts are the identity crate's; a seat server with its own accounts embeds them.
+pub use identity::{limits, names, presence, privacy, registry};
 
 pub use serve::{keygen, serve};
