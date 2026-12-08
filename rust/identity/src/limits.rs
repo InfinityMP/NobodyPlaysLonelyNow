@@ -18,6 +18,8 @@
 //! | status, profile    | ip         | 120 per minute |
 //! | privacy answers    | presence   | 10 per minute  |
 //! | privacy text       | ip         | (status bucket)|
+//! | activity updates   | presence   | 30 per minute  |
+//! | identity tokens    | presence   | 30 per minute  |
 //!
 //! Every refusal is a 429 with Retry-After.
 //!
@@ -49,6 +51,8 @@ pub const REPORT_PER_IP: Limit = Limit { max: 10, window_ms: DAY_MS };
 pub const REPORT_WITHDRAW_PER_NAME: Limit = Limit { max: 5, window_ms: DAY_MS };
 pub const PRIVACY_PER_TOKEN: Limit = Limit { max: 10, window_ms: 60_000 };
 pub const REPORT_GET_PER_TOKEN: Limit = Limit { max: 60, window_ms: 60_000 };
+pub const ACTIVITY_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
+pub const ID_TOKENS_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
 
 #[derive(Default)]
 pub struct Limiter {

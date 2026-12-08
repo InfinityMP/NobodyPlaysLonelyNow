@@ -1,6 +1,6 @@
 # The Identity Provider
 
-Status: design, 2026-12-08. Nothing here is built yet.
+Status, 2026-12-08: steps 1 and 2 below are built (the `identity` crate, `server identity`); steps 3 to 5 are not.
 
 ## Goal
 
@@ -103,11 +103,19 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 
 ## Building it, in order
 
-1. **Split the code, nothing visible changes.** A new crate `identity` takes `registry`, `names`, `presence`,
+1. **Split the code, nothing visible changes.** *Done.* A new crate `identity` takes `registry`, `names`, `presence`,
    `privacy`, friends, invitations and reports out of `seat`. The `seat` server embeds it for local identity, serving
    the same routes. Every existing test passes unchanged.
-2. **The Identity Provider program:** `server identity [config]` serves `/identity/v1/...`: sign-up, sign-in, consent,
-   friends, presence (with game and server), invitations, tokens, keys.
+2. **The Identity Provider program:** *Done.* `server identity [config/identity.toml]` serves under `/identity/v1`:
+   - the accounts, as a seat server serves them under `/seat/v1`: `profiles`, `presence`, `privacy`, `friends`,
+     `invites`, `reports` and their admin calls (`server admin ... --config identity.toml`);
+   - `PUT|DELETE presence/activity` `{"game", "server", "joinable"}`: what the player plays and where; friends see
+     `"state": "playing"` with those three fields (a seat server serves it too);
+   - `POST tokens {"aud"}` (bearer: the launcher's presence token): an identity token for that server
+     (`identity::token`, prefix `nplnid1`);
+   - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}]}`, what servers check tokens with;
+   - `GET friends/names` (bearer: an identity token): `{"name", "friends": [...]}`;
+   - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.
 3. **Remote identity in `seat`:** `[identity] url`; token-based sessions; friend names by token; reports and bans
    forwarded; the old account routes forwarded for released mods; `identity` in `/seat/v1/status` and in the
    announcement.

@@ -1,0 +1,64 @@
+//! `server identity`: load the key, open the registry, serve the Identity Provider until Ctrl-C.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::http::{system_clock, Accounts, NoSeats};
+use crate::provider::{router, Provider};
+use crate::registry::Registry;
+use crate::token::Issuer;
+
+pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let t = &cfg.token;
+    let seed = std::fs::read_to_string(&t.private_key_file)
+        .map_err(|e| format!("reading {}: {e} (create one with `server keygen`)", t.private_key_file.display()))?;
+    let issuer = Issuer::from_seed_b64(&cfg.identity.public_url, &t.kid, &seed, t.ttl_secs)
+        .map_err(|e| format!("{}: {e}", t.private_key_file.display()))?;
+    let reg = &cfg.registry;
+    let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days).map_err(|e| e.to_string())?;
+    let (profiles, db) = (registry.count(), registry.path().map(|p| p.display().to_string()));
+    let admin_token = match &reg.admin_token_file {
+        Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()))?.trim().to_string()),
+        None => None,
+    };
+    let policy = crate::privacy::Policy::load(&cfg.privacy)?;
+    let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats)).with_privacy(policy);
+    let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
+    let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone());
+
+    // Sweep lapsed sign-ins, rate limits and unused profiles even when no request arrives.
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let now = accounts.now();
+            accounts.limiter().lock().unwrap().sweep(now);
+            accounts.presence().lock().unwrap().sweep(now);
+            let reg = accounts.registry().clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                reg.sweep(now / 1000);
+                reg.sweep_reports(now / 1000);
+                reg.sweep_bans(now / 1000);
+            })
+            .await;
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind(&cfg.identity.bind).await?;
+    println!("Identity Provider '{}' on http://{}, issuer {}", cfg.identity.name, cfg.identity.bind, cfg.identity.public_url);
+    println!("token key {key}; tokens last {} s", cfg.token.ttl_secs);
+    println!("registry: {profiles} profiles in {}", db.unwrap_or_else(|| "memory (no [registry] file!)".to_string()));
+    let p = provider.accounts().privacy();
+    println!(
+        "privacy policy {} ({}), consent {}",
+        &p.version[..12],
+        cfg.privacy.file.as_ref().map_or("built-in".to_string(), |f| f.display().to_string()),
+        if p.enforce { "enforced" } else { "not enforced" }
+    );
+    axum::serve(listener, router(provider).into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

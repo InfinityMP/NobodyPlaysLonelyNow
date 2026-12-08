@@ -24,6 +24,26 @@ struct Entry {
     name: String,
     pin_hash: String,
     last_seen: u64,
+    activity: Option<Activity>,
+}
+
+/// What a signed-in launcher says its player is doing: the game (its product id, e.g. `starfoxmp`), the server it
+/// plays on (its public seat endpoint), and whether friends may join. Friends see it as "playing".
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Activity {
+    pub game: String,
+    pub server: String,
+    #[serde(default)]
+    pub joinable: bool,
+}
+
+impl Activity {
+    /// A game id is 1-24 of `[a-z0-9-]`; a server, a URL `crate::token::valid_audience` takes.
+    pub fn is_valid(&self) -> bool {
+        (1..=24).contains(&self.game.len())
+            && self.game.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && crate::token::valid_audience(&self.server)
+    }
 }
 
 #[derive(Default)]
@@ -55,7 +75,10 @@ impl Presence {
         let mut b = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut b);
         let token: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        self.tokens.insert(token.clone(), Entry { key, name: name.to_string(), pin_hash: pin_hash.into(), last_seen: now });
+        self.tokens.insert(
+            token.clone(),
+            Entry { key, name: name.to_string(), pin_hash: pin_hash.into(), last_seen: now, activity: None },
+        );
         if !was_online {
             self.changes += 1;
         }
@@ -93,6 +116,26 @@ impl Presence {
         }
     }
 
+    /// What the presence behind `token` is doing now (`None`: nothing, at the menu). Friends are told when it
+    /// changes. False when there is no such presence.
+    pub fn set_activity(&mut self, token: &str, activity: Option<Activity>) -> bool {
+        let Some(e) = self.tokens.get_mut(token) else { return false };
+        if e.activity != activity {
+            e.activity = activity;
+            self.changes += 1;
+        }
+        true
+    }
+
+    /// The activity of the profile `key`: its most recently seen live presence that has one.
+    pub fn activity(&self, key: &str, now: u64) -> Option<&Activity> {
+        self.tokens
+            .values()
+            .filter(|e| e.key == key && now.saturating_sub(e.last_seen) <= TTL_MS && e.activity.is_some())
+            .max_by_key(|e| e.last_seen)
+            .and_then(|e| e.activity.as_ref())
+    }
+
     pub fn online(&self, key: &str, now: u64) -> bool {
         self.tokens.values().any(|e| e.key == key && now.saturating_sub(e.last_seen) <= TTL_MS)
     }
@@ -127,6 +170,28 @@ mod tests {
         assert!(p.online("ana", 50_000 + TTL_MS));
         assert!(p.touch(&t, 50_001 + TTL_MS).is_none());
         assert!(!p.online("ana", 50_001 + TTL_MS));
+    }
+
+    #[test]
+    fn activity_is_the_latest_presence_s_and_tells_friends() {
+        let mut p = Presence::default();
+        let (pc, deck) = (p.sign_in("Ana", "h", 0), p.sign_in("Ana", "h", 1));
+        let sf = Activity { game: "starfoxmp".into(), server: "https://play.example.net:8001".into(), joinable: true };
+        let c = p.changes();
+        assert!(p.set_activity(&pc, Some(sf.clone())));
+        assert_eq!((p.activity("ana", 2), p.changes()), (Some(&sf), c + 1));
+        assert!(p.set_activity(&pc, Some(sf.clone())));
+        assert_eq!(p.changes(), c + 1, "the same activity again is no change");
+        let mk = Activity { game: "mkwmp".into(), server: "https://play.example.net:8000".into(), joinable: false };
+        p.set_activity(&deck, Some(mk.clone()));
+        p.touch(&deck, 10);
+        assert_eq!(p.activity("ana", 10), Some(&mk), "the most recently seen presence's");
+        p.set_activity(&deck, None);
+        assert_eq!(p.activity("ana", 10), Some(&sf));
+        assert!(!p.set_activity("nobody", None));
+        assert!(sf.is_valid() && mk.is_valid());
+        assert!(!Activity { game: "Star Fox".into(), ..sf.clone() }.is_valid());
+        assert!(!Activity { server: "play.example.net".into(), ..sf }.is_valid());
     }
 
     #[test]

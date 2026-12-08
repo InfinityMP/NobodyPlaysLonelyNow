@@ -10,4 +10,7 @@ pub mod limits;
 pub mod names;
 pub mod presence;
 pub mod privacy;
+pub mod provider;
 pub mod registry;
+pub mod serve;
+pub mod token;

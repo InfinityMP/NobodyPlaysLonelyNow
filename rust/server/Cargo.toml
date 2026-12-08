@@ -16,6 +16,7 @@ path = "src/main.rs"
 product.workspace = true
 config.workspace = true
 seat = { path = "../seat" }
+identity = { path = "../identity" }
 beholder = { path = "../beholder" }
 lobby = { path = "../lobby" }
 gateway = { path = "../gateway" }

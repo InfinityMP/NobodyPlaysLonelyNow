@@ -7,7 +7,10 @@
 //!   server host [--public-ip IP] ...    both parts in one process, set up
 //!                                       on first run (also: no arguments)
 //!   server beholder [config/beholder.toml] the public server directory
-//!   server keygen [kid]                 print a new ticket signing key
+//!   server identity [config/identity.toml] the Identity Provider: the gamertags,
+//!                                       PINs and friends game servers trust
+//!   server keygen [kid]                 print a new ticket (or identity token)
+//!                                       signing key
 //!   server admin <list|register|reset-pin|release> [name] [--config config.toml]
 //!   server admin reports [open|closed|all] | close-report <id> [outcome...] | delete-report <id>
 //!   server admin bans | unban <name|ip> | ban <name|ip> [reason...]
@@ -17,7 +20,7 @@
 mod host;
 mod lobby;
 
-const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby> [config.toml] | server beholder [beholder.toml] | server keygen [kid] | server admin <list|register|reset-pin|release> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
+const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
 
 /// Run the server program for `product`, with the game's `rules`, on the process's arguments. Returns when the
 /// command is done; exits the process on a usage error or a failure.
@@ -37,6 +40,10 @@ pub async fn run(product: product::Product, rules: std::sync::Arc<dyn ::lobby::G
         Some("admin") => admin(&args[1..]).await,
         Some("beholder") => match config::BeholderConfig::load(arg.unwrap_or("config/beholder.toml")) {
             Ok(b) => beholder::http::serve(&b.bind, b.trust_cf_connecting_ip).await,
+            Err(e) => Err(e.into()),
+        },
+        Some("identity") => match config::IdentityConfig::load(arg.unwrap_or("config/identity.toml")) {
+            Ok(cfg) => identity::serve::serve(&cfg).await,
             Err(e) => Err(e.into()),
         },
         Some("seat") | Some("server") | Some("lobby") => match config::ServerConfig::load(arg.unwrap_or("config/server.toml")) {
@@ -75,18 +82,25 @@ async fn admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             rest.push(a.as_str());
         }
     }
-    let cfg = config::ServerConfig::load(&cfg_path)?;
-    let token_file = cfg.registry.admin_token_file.as_ref().ok_or("set [registry] admin_token_file in the config")?;
+    // A seat server's config, or an Identity Provider's: the same admin calls under its own prefix.
+    let (registry, bind, prefix) = match config::ServerConfig::load(&cfg_path) {
+        Ok(cfg) => (cfg.registry, cfg.seats.bind, "/seat/v1"),
+        Err(seat_err) => match config::IdentityConfig::load(&cfg_path) {
+            Ok(cfg) => (cfg.registry, cfg.identity.bind, identity::provider::PREFIX),
+            Err(_) => return Err(seat_err.into()),
+        },
+    };
+    let token_file = registry.admin_token_file.as_ref().ok_or("set [registry] admin_token_file in the config")?;
     let token = std::fs::read_to_string(token_file)?.trim().to_string();
     // The admin API answers loopback only; a 0.0.0.0 bind is reached on
     // 127.0.0.1 (Windows can't connect to 0.0.0.0).
-    let mut addr: std::net::SocketAddr = cfg.seats.bind.parse().map_err(|_| "bad [seats] bind")?;
+    let mut addr: std::net::SocketAddr = bind.parse().map_err(|_| "bad bind address in the config")?;
     if addr.ip().is_unspecified() {
         addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
     }
-    let base = format!("http://{addr}/seat/v1/admin/profiles");
-    let reports = format!("http://{addr}/seat/v1/admin/reports");
-    let bans = format!("http://{addr}/seat/v1/admin/bans");
+    let base = format!("http://{addr}{prefix}/admin/profiles");
+    let reports = format!("http://{addr}{prefix}/admin/reports");
+    let bans = format!("http://{addr}{prefix}/admin/bans");
     let http = reqwest::Client::new();
     let id = |s: &str| s.parse::<i64>().map_err(|_| format!("not a report id: {s}"));
     let res = match rest.as_slice() {

@@ -23,7 +23,7 @@ Nothing here names a game or a product.
 | `config` | the server's config files (`config/server.toml`, `config/beholder.toml` are examples) |
 | `contracts` | the protocol's messages, generated from `contracts/` |
 | `ticket` | seat tickets (Ed25519) |
-| `identity` | the player's identity: gamertags and PINs, consent, friends, reports, bans, the launcher's sign-ins and their rate limits (`docs/identity-provider.md`) |
+| `identity` | the player's identity: gamertags and PINs, consent, friends, reports, bans, the launcher's sign-ins and their rate limits; identity tokens; the Identity Provider (`server identity`, `config/identity.toml`, `docs/identity-provider.md`) |
 | `seat` | the seat server: seats and the queue, seat tickets, and the accounts of `identity` over HTTP |
 | `lobby` | the game-facing lobby as a transport-free state machine (`Core`), and `GameRules`, what a game adds to it |
 | `gateway` | the lobby's transport: TLS, HTTP/2 and gRPC framing, TURN, the NAT probe responder, the voice and video relay |
@@ -48,6 +48,7 @@ is a game-like client for tests of a game's rules.
     cd rust
     cargo test
     cargo run -p npln-server -- host --help     # the reference server
+    cargo run -p npln-server -- identity ../config/identity.toml   # an Identity Provider (key: `server keygen`)
 
 ## The mod core (`mod-core/`)
 

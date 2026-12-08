@@ -1,0 +1,27 @@
+## Example Identity Provider config (`server identity config/identity.toml`).
+## The one home of a network's gamertags, PINs, consent and friends. Game servers that trust it
+## (their [identity] url) take seats with the identity tokens it signs, addressed to them alone.
+## See docs/identity-provider.md.
+
+[identity]
+name = "npln"                         # the name players read, e.g. "Infinity Official"
+bind = "127.0.0.1:7999"               # HTTP (point the Cloudflare tunnel or the reverse proxy here)
+public_url = "http://127.0.0.1:7999"  # what players and game servers reach it at; the tokens' issuer
+
+[token]
+kid = "id1"
+private_key_file = "../scratch/keys/identity-ed25519.key"   # `server keygen`; never share it
+ttl_secs = 600                        # a token's life; the launcher asks for another as needed
+
+[registry]
+# Gamertags, PINs (hashed), consent, friends, reports and bans: SQLite. A seat server's
+# registry file opens here unchanged (the same tables).
+file = "../scratch/identity.db"
+reserved_names = []                   # names only `server admin register <name>` can take
+expire_days = 30                      # unused gamertags (and their friends) are deleted after this (0 = never)
+# admin_token_file = "../scratch/keys/identity-admin-token.txt"  # enables `server admin --config identity.toml`
+
+[privacy]
+# The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.
+# file = "privacy.md"                 # absent: the built-in policy
+enforce = false                       # true: friends, reports and tokens need consent to the current version

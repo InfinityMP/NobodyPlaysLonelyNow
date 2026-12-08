@@ -95,6 +95,69 @@ impl BeholderConfig {
     }
 }
 
+/// `server identity [config/identity.toml]`: the Identity Provider, the home of a network's gamertags, PINs and
+/// friends that its game servers trust (docs/identity-provider.md).
+#[derive(Debug, Deserialize)]
+pub struct IdentityConfig {
+    pub identity: Identity,
+    pub token: IdentityToken,
+    #[serde(default)]
+    pub registry: RegistryCfg,
+    #[serde(default)]
+    pub privacy: PrivacyCfg,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Identity {
+    /// The name players read, e.g. "Infinity Official".
+    pub name: String,
+    /// HTTP bind (what the Cloudflare tunnel or the reverse proxy points at).
+    #[serde(default = "d_identity_bind")]
+    pub bind: String,
+    /// The public URL players and game servers reach this Identity Provider at (http(s)://host[:port], no path).
+    /// Every token names it as its issuer; game servers trust that URL.
+    pub public_url: String,
+}
+
+fn d_identity_bind() -> String { "127.0.0.1:7999".into() }
+
+#[derive(Debug, Deserialize)]
+pub struct IdentityToken {
+    /// Key id stamped in the identity tokens.
+    pub kid: String,
+    /// File holding the base64url Ed25519 seed (`server keygen`).
+    pub private_key_file: PathBuf,
+    /// How long a token lasts; the launcher asks for a new one as needed.
+    #[serde(default = "d_identity_ttl")]
+    pub ttl_secs: u64,
+}
+
+fn d_identity_ttl() -> u64 { 600 }
+
+impl IdentityConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let mut cfg: IdentityConfig = parse(path)?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        cfg.token.private_key_file = resolve(base, &cfg.token.private_key_file);
+        cfg.registry.file = cfg.registry.file.map(|p| resolve(base, &p));
+        cfg.registry.admin_token_file = cfg.registry.admin_token_file.map(|p| resolve(base, &p));
+        cfg.privacy.file = cfg.privacy.file.map(|p| resolve(base, &p));
+        let url = &cfg.identity.public_url;
+        let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
+        if rest.is_empty() || rest.contains('/') || rest.contains('@') {
+            return Err(ConfigError::Invalid("identity.public_url must be http(s)://host[:port], no path"));
+        }
+        if cfg.token.kid.is_empty() {
+            return Err(ConfigError::Invalid("token.kid must be set"));
+        }
+        if !(60..=86_400).contains(&cfg.token.ttl_secs) {
+            return Err(ConfigError::Invalid("token.ttl_secs must be 60..86400"));
+        }
+        Ok(cfg)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Server {
     pub name: String,
@@ -377,6 +440,19 @@ mod tests {
         assert!(cfg.announce.beholder_url.is_empty());
         let b = BeholderConfig::load(format!("{REPO}/config/beholder.toml")).unwrap();
         assert_eq!((b.bind.as_str(), b.trust_cf_connecting_ip), ("127.0.0.1:7100", false));
+    }
+
+    #[test]
+    fn identity_config_loads_and_resolves_paths() {
+        let cfg = IdentityConfig::load(format!("{REPO}/config/identity.toml")).unwrap();
+        assert_eq!(cfg.identity.bind, "127.0.0.1:7999");
+        assert_eq!(cfg.identity.public_url, "http://127.0.0.1:7999");
+        assert_eq!((cfg.token.kid.as_str(), cfg.token.ttl_secs), ("id1", 600));
+        assert!(cfg.token.private_key_file.ends_with("identity-ed25519.key"));
+        assert!(cfg.registry.file.unwrap().ends_with("identity.db"));
+        let p = std::env::temp_dir().join("npln_bad_identity.toml");
+        std::fs::write(&p, "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net/v1\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n").unwrap();
+        assert!(matches!(IdentityConfig::load(&p), Err(ConfigError::Invalid(_))));
     }
 
     #[test]

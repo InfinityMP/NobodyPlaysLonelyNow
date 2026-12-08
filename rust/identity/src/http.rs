@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::limits::{self, Limiter};
-use crate::presence::{Presence, Who};
+use crate::presence::{Activity, Presence, Who};
 use crate::privacy::Policy;
 use crate::registry::{Registry, RegistryError};
 
@@ -235,6 +235,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&p("/profiles/:name"), get(profile).delete(delete_profile))
         .route(&p("/admin/profiles"), get(admin_list).post(admin_action))
         .route(&p("/presence"), post(presence_sign_in).delete(presence_end))
+        .route(&p("/presence/activity"), put(activity_set).delete(activity_clear))
         .route(&p("/friends"), get(friends_list).post(friend_request))
         .route(&p("/invites"), get(invites_take).post(invite_send))
         .route(&p("/friends/:name/accept"), post(friend_accept))
@@ -681,10 +682,36 @@ async fn presence_end(State(s): State<Accounts>, h: HeaderMap) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+/// What the player is doing: the game, the server and whether friends may join. Friends see "playing".
+async fn activity_set(State(s): State<Accounts>, h: HeaderMap, Json(a): Json<Activity>) -> Response {
+    let (token, _) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("activity:{token}"), limits::ACTIVITY_PER_TOKEN, s.now()) {
+        return too_many(w);
+    }
+    if !a.is_valid() {
+        return error(StatusCode::BAD_REQUEST, "ACTIVITY_INVALID", "game: 1-24 of a-z 0-9 -; server: http(s)://host[:port]");
+    }
+    s.presence.lock().unwrap().set_activity(&token, Some(a));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Back at the menu: friends see "online".
+async fn activity_clear(State(s): State<Accounts>, h: HeaderMap) -> Response {
+    let (token, _) = match me(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    s.presence.lock().unwrap().set_activity(&token, None);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// The presence behind the bearer token, still bound to the profile's
 /// current PIN; else 401 (sign in again).
 #[allow(clippy::result_large_err)]
-fn me(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
+pub(crate) fn me(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
     let unauthorized = || error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again");
     let token = bearer(h).ok_or_else(unauthorized)?.to_string();
     let who = s.presence.lock().unwrap().touch(&token, s.now()).ok_or_else(unauthorized)?;
@@ -701,7 +728,7 @@ fn me(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
 
 /// [`me`], and consent to the current privacy policy when it is enforced (friends, reports).
 #[allow(clippy::result_large_err)]
-fn member(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
+pub(crate) fn member(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
     let (token, who) = me(s, h)?;
     s.privacy_gate(&who.name)?;
     Ok((token, who))
@@ -742,19 +769,29 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
     // The seats' states first, then the presences: no two locks held at once.
     let seat_states: Vec<Option<&'static str>> = lists.friends.iter().map(|name| s.seats.state_of(name)).collect();
     let p = s.presence.lock().unwrap();
-    let mut friends: Vec<(u8, String, &str)> = lists
+    let mut friends: Vec<(u8, String, serde_json::Value)> = lists
         .friends
         .into_iter()
         .zip(seat_states)
         .map(|(name, seat)| {
-            let state = match seat {
-                Some("seated") => "playing",
-                Some(_) => "online",
-                None if p.online(&crate::names::key(&name), now) => "online",
-                None => "offline",
+            let key = crate::names::key(&name);
+            // A seat on this server first; else what the friend's launcher says it plays; else whether it runs.
+            let activity = p.activity(&key, now);
+            let state = match (seat, activity) {
+                (Some("seated"), _) => "playing",
+                (_, Some(_)) => "playing",
+                (Some(_), None) => "online",
+                (None, None) if p.online(&key, now) => "online",
+                (None, None) => "offline",
             };
+            let mut v = json!({"name": name, "state": state});
+            if let (Some(a), true) = (activity, seat != Some("seated")) {
+                v["game"] = json!(a.game);
+                v["server"] = json!(a.server);
+                v["joinable"] = json!(a.joinable);
+            }
             let rank = match state { "playing" => 0, "online" => 1, _ => 2 };
-            (rank, name, state)
+            (rank, name, v)
         })
         .collect();
     drop(p);
@@ -762,7 +799,7 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
     let list = |v: Vec<(String, u64)>| v.into_iter().map(|(name, since)| json!({"name": name, "since": since})).collect::<Vec<_>>();
     no_store(json!({
         "cursor": cursor,
-        "friends": friends.into_iter().map(|(_, name, state)| json!({"name": name, "state": state})).collect::<Vec<_>>(),
+        "friends": friends.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>(),
         "incoming": list(lists.incoming),
         "outgoing": list(lists.outgoing),
     }))
