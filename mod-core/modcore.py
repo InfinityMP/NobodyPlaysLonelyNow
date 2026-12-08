@@ -26,7 +26,8 @@ DEFAULT_ZIG = pathlib.Path.home() / "tools" / "zig-x86_64-windows-0.15.2" / "zig
 WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
 
 # The modules a mod links: the online core, the server list, the providers, the account, updates, the bug report, a
-# JSON reader, the seat API, the zip writer and the updater's checks. The mod gives them npln_tr (src/online/update.c).
+# JSON reader, the seat API, the zip writer and the updater's checks. The mod gives them npln_tr (src/online/update.c,
+# src/online/bugreport.c): the text of a key in its catalogs, or the English one.
 SOURCES = ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/update.c",
            "online/bugreport.c", "online/nx_json.c", "seatapi.c", "zipw.c", "updater/upd_crypto.c", "updater/upd_semver.c",
            "updater/upd_zip.c"]

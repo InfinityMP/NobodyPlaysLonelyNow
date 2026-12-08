@@ -2,6 +2,9 @@
 // bugreport.h: the bug report's zip and the performance log's lines in the runtime's settings file.
 #include "../product.h"
 #include "bugreport.h"
+// TR(key, English) is the mod's (its catalogs, or the English text): npln_tr, as in update.c.
+const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2)));
+#define TR(key, en) npln_tr(key, en)
 
 #include "../plat.h"
 #include "../plat_files.h"
@@ -298,7 +301,8 @@ void bugreport_make(const BugReportIn *in, const char *game_dir, BugReportOut *o
     if (!f || !p) {
         if (f) fclose(f);
         free(p);
-        snprintf(out->why, sizeof out->why, "no folder to save the zip in (the Desktop, %s/logs)", game[0] ? game : NPLN_RUNTIME_NAME "'s");
+        snprintf(out->why, sizeof out->why, TR("bugreport.no_folder", "no folder to save the zip in (the Desktop, %s/logs)"),
+                 game[0] ? game : NPLN_RUNTIME_NAME "'s");
         bugreport_url(in, NULL, when, out->url, sizeof out->url);
         out->zip[0] = 0;
         return;
@@ -371,7 +375,7 @@ void bugreport_make(const BugReportIn *in, const char *game_dir, BugReportOut *o
     out->bytes = zipw_size(p->z);
     out->ok = zipw_close(p->z);
     if (!out->ok) {
-        snprintf(out->why, sizeof out->why, "the zip could not be written (%s): is the disk full?", out->zip);
+        snprintf(out->why, sizeof out->why, TR("bugreport.not_written", "the zip could not be written (%s): is the disk full?"), out->zip);
         plat_remove(out->zip);
     }
     bugreport_url(in, out->ok ? zip_name : NULL, when, out->url, sizeof out->url);

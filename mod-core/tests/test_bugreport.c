@@ -23,6 +23,12 @@
 #include <string.h>
 
 void npln_log(const char *fmt, ...) { (void)fmt; }   // plat_win.c's
+// what the mod gives online/bugreport.c in the plugin: its catalogs' text, here the English one
+const char *npln_tr(const char *key, const char *en);
+const char *npln_tr(const char *key, const char *en) {
+    (void)key;
+    return en;
+}
 
 static char g_root[512];
 
