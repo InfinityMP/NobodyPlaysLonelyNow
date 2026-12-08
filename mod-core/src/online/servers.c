@@ -734,10 +734,18 @@ static int quick_pending(void) {
     return q || !online_core_running();
 }
 
+static char g_default_beholder[256];   // servers_set_default_beholder; under g_lock. Not S's: a reset keeps it
+
+void servers_set_default_beholder(const char *address) {
+    plat_lock(&g_lock);
+    snprintf(g_default_beholder, sizeof g_default_beholder, "%s", address ? address : "");
+    plat_unlock(&g_lock);
+}
+
 static int beholder_base(char *out, size_t cap) {
     char typed[256];
     plat_lock_shared(&g_lock);
-    snprintf(typed, sizeof typed, "%s", S.beholder);
+    snprintf(typed, sizeof typed, "%s", S.beholder[0] ? S.beholder : g_default_beholder);
     plat_unlock_shared(&g_lock);
     return servers_beholder_base(typed[0] ? typed : SERVERS_DEFAULT_BEHOLDER, out, cap);
 }

@@ -1,0 +1,699 @@
+// Adapted from MKWMP 33f39f3 (native/probe/src/online/account.c).
+// The player's account: see account.h. Everything that asks a server or the settings runs in run(), on the
+// core's worker; the functions the pages call only claim the one action slot (OnlineSnapshot.acct.busy, under the
+// core's lock), leave their arguments in g_req and queue run(). The arguments are static and not the job's own
+// memory: a job a stop drops is never called (core.h), and the claim it leaves goes with the next start, which zeroes
+// the snapshot's account part.
+#include "account.h"
+
+#include "core.h"
+#include "servers.h"
+#include "../plat.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct Request {
+    int op, accepted;
+    char name[SEATAPI_NAME_MAX + 4], pin[SEATAPI_PIN_LEN + 2], server[256], version[SEATAPI_PRIVACY_VERSION_MAX + 1];
+} Request;
+
+static PlatLock g_alock = PLAT_LOCK_INIT;   // g_req and g_shown
+static Request g_req;                       // the queued action's arguments
+static char g_shown[SEATAPI_PIN_LEN + 1];   // the PIN while OnlineSnapshot.acct.pin_shown
+
+// ---- pure parts
+AccountResult account_result_of(AccountOp op, const SeatApiResult *r) {
+    const char *c = r->code;
+    if (!r->status) return !strcmp(c, "OFFLINE") ? ACCOUNT_E_UNREACHABLE : ACCOUNT_E_BAD_ANSWER;
+    if (!strcmp(c, "NAME_INVALID")) return ACCOUNT_E_NAME_INVALID;
+    // someone has the name: at a registration that may be the player (ask for the PIN); after PROFILE_NOT_FOUND it is
+    // someone who took it since
+    if (!strcmp(c, "NAME_REGISTERED")) return op == ACCOUNT_OP_REGISTER ? ACCOUNT_E_NAME_TAKEN : ACCOUNT_E_EXPIRED_TAKEN;
+    if (!strcmp(c, "NAME_RESERVED")) return ACCOUNT_E_NAME_RESERVED;
+    if (!strcmp(c, "PIN_WRONG")) return ACCOUNT_E_PIN_WRONG;
+    if (!strcmp(c, "PROFILE_NOT_FOUND")) return ACCOUNT_E_NOT_REGISTERED;
+    if (!strcmp(c, "BANNED")) return ACCOUNT_E_BANNED;
+    if (!strcmp(c, "RATE_LIMITED") || r->status == 429) return ACCOUNT_E_RATE_LIMITED;
+    if (!strcmp(c, "NAME_TAKEN")) return ACCOUNT_E_NAME_IN_USE;
+    if (!strcmp(c, "PRIVACY_REQUIRED")) return ACCOUNT_E_PRIVACY_REQUIRED;
+    if (!strcmp(c, "PRIVACY_VERSION")) return ACCOUNT_E_PRIVACY_VERSION;
+    if (!strcmp(c, "PRESENCE_NOT_FOUND")) return ACCOUNT_E_SIGNED_OUT;
+    if (!strcmp(c, "QUEUE_FULL") || !strcmp(c, "REGISTRY_ERROR") || r->status >= 500) return ACCOUNT_E_SERVER;
+    // a gateway in front of the server that answers 401 / 403 to a delete without the server's code: the PIN
+    if (op == ACCOUNT_OP_DELETE && (r->status == 401 || r->status == 403)) return ACCOUNT_E_PIN_WRONG;
+    if (r->status >= 400) return ACCOUNT_E_REFUSED;
+    return ACCOUNT_E_BAD_ANSWER;   // a redirect, or a 2xx that is not the one the call ends with
+}
+
+int account_server_key(const char *server, char out[17]) {
+    char base[300];
+    out[0] = 0;
+    if (!server || !*server || !seatapi_base(server, base, sizeof base)) return 0;
+    // the official server keeps the key of its retired address, so the gamertags and PINs kept for it stay found
+    char official[300];
+    if (seatapi_base(SEATAPI_DEFAULT_SERVER, official, sizeof official) && !strcmp(base, official))
+        snprintf(base, sizeof base, "%s", SEATAPI_RETIRED_SERVER);
+    uint64_t h = 1469598103934665603ull;   // FNV-1a
+    for (const char *p = base; *p; p++) h = (h ^ (uint64_t)(unsigned char)tolower((unsigned char)*p)) * 1099511628211ull;
+    snprintf(out, 17, "%016llx", (unsigned long long)h);
+    return 1;
+}
+
+void account_server_host(const char *server, char *out, size_t cap) {
+    char base[300];
+    if (!cap) return;
+    out[0] = 0;
+    if (!seatapi_base(server, base, sizeof base)) return;
+    const char *at = strstr(base, "://");
+    snprintf(out, cap, "%s", at ? at + 3 : base);
+}
+
+static int same_name(const char *a, const char *b) {
+    for (; *a && *b; a++, b++)
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    return *a == *b;
+}
+
+// ---- the settings (the worker's thread)
+static void get(const char *key, char *out, size_t cap) {
+    if (!online_core_setting_get(key, out, cap)) out[0] = 0;
+}
+static int put(const char *key, const char *value) { return online_core_setting_set(key, value && *value ? value : NULL); }
+
+// The key the profile of a server is kept under. An account without a server in the settings is on the default one, as
+// the game's own sign-in reads it (seatapi_base).
+static int slot_of(const char *server, char key[17]) {
+    return account_server_key(server && *server ? server : SEATAPI_DEFAULT_SERVER, key);
+}
+static void slot_key(const char *slot, const char *field, char *out, size_t cap) {
+    snprintf(out, cap, "acct.%s.%s", slot, field);
+}
+static void slot_get(const char *slot, const char *field, char *out, size_t cap) {
+    char key[48];
+    slot_key(slot, field, key, sizeof key);
+    get(key, out, cap);
+}
+static void slot_put(const char *slot, const char *field, const char *value) {
+    char key[48];
+    slot_key(slot, field, key, sizeof key);
+    put(key, value);
+}
+
+// The settings cannot be listed, so the keys of the kept profiles are: acct.list = "key,key,...", at most
+// ACCOUNT_SERVERS_MAX (a profile past that is still kept, only not listed).
+static void list_set(const char *slot, int on) {
+    char list[ACCOUNT_SERVERS_MAX * 17 + 1], next[sizeof list] = "";
+    size_t n = 0;
+    int count = 0;
+    get("acct.list", list, sizeof list);
+    for (char *t = list, *end; t && *t; t = end) {
+        end = strchr(t, ',');
+        if (end) *end++ = 0;
+        if (strlen(t) != 16 || !strcmp(t, slot) || count == ACCOUNT_SERVERS_MAX) continue;
+        n += (size_t)snprintf(next + n, sizeof next - n, "%s%s", n ? "," : "", t);
+        count++;
+    }
+    if (on && count < ACCOUNT_SERVERS_MAX) snprintf(next + n, sizeof next - n, "%s%s", n ? "," : "", slot);
+    put("acct.list", next);
+}
+
+// The official server moved to SEATAPI_DEFAULT_SERVER: the settings that still name SEATAPI_RETIRED_SERVER (the
+// player's server, and each kept profile's) are rewritten once. Their keys stay (account_server_key). The worker's.
+static void migrate_retired(void *arg) {
+    (void)arg;
+    char v[256];
+    int moved = 0;
+    get(online_core_server_key(), v, sizeof v);
+    if (seatapi_retired(v)) put(online_core_server_key(), SEATAPI_DEFAULT_SERVER), moved++;
+    char list[ACCOUNT_SERVERS_MAX * 17 + 1];
+    get("acct.list", list, sizeof list);
+    for (char *t = list, *end; t && *t; t = end) {
+        end = strchr(t, ',');
+        if (end) *end++ = 0;
+        if (strlen(t) != 16) continue;
+        slot_get(t, "server", v, sizeof v);
+        if (seatapi_retired(v)) slot_put(t, "server", SEATAPI_DEFAULT_SERVER), moved++;
+    }
+    if (moved)
+        online_core_log("account: the official server moved: %d setting(s) changed from %s to %s", moved, SEATAPI_RETIRED_SERVER,
+                        SEATAPI_DEFAULT_SERVER);
+}
+
+int account_migrate_retired(void) { return online_core_post(migrate_retired, NULL); }
+
+int account_servers(char (*out)[256], int max) {
+    char list[ACCOUNT_SERVERS_MAX * 17 + 1];
+    int n = 0;
+    get("acct.list", list, sizeof list);
+    for (char *t = list, *end; t && *t && n < max; t = end) {
+        end = strchr(t, ',');
+        if (end) *end++ = 0;
+        if (strlen(t) != 16) continue;
+        slot_get(t, "server", out[n], sizeof out[n]);
+        if (out[n][0]) n++;
+    }
+    return n;
+}
+
+// The servers page measures the servers the player has a profile on wherever they are in a long list.
+static void tell_servers(void) {
+    static char list[ACCOUNT_SERVERS_MAX][256];   // the worker's thread only
+    const char *addresses[ACCOUNT_SERVERS_MAX];
+    int n = account_servers(list, ACCOUNT_SERVERS_MAX);
+    for (int i = 0; i < n; i++) addresses[i] = list[i];
+    servers_set_used(addresses, n);
+}
+
+// The profile kept for server from now on.
+static void remember(const char *server, const char *name, const char *pin, int consent) {
+    char slot[17], base[300];
+    if (!slot_of(server, slot) || !seatapi_base(server, base, sizeof base)) return;
+    list_set(slot, 1);
+    slot_put(slot, "server", base);
+    slot_put(slot, "name", name);
+    slot_put(slot, "pin", pin);
+    slot_put(slot, "consent", consent ? "1" : "0");
+}
+
+// Nothing is kept for server any more.
+static void forget_slot(const char *server) {
+    static const char *const fields[] = {"server", "name", "pin", "consent", "privacy"};
+    char slot[17];
+    if (!slot_of(server, slot)) return;
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) slot_put(slot, fields[i], NULL);
+    list_set(slot, 0);
+}
+
+typedef struct Saved {
+    char server[256], base[300], name[64], pin[16];
+    int consent;
+    int has;   // a name and a PIN the server could take
+} Saved;
+
+static void saved_read(Saved *a) {
+    char consent[8];
+    memset(a, 0, sizeof *a);
+    get(online_core_server_key(), a->server, sizeof a->server);
+    get("pin_name", a->name, sizeof a->name);
+    get("pin", a->pin, sizeof a->pin);
+    get("consent18", consent, sizeof consent);
+    a->consent = !strcmp(consent, "1");
+    a->has = seatapi_name_ok(a->name) && seatapi_pin_ok(a->pin);
+    if (!seatapi_base(a->server, a->base, sizeof a->base)) a->base[0] = 0;
+}
+
+// ---- how an action ends: one change of the snapshot
+typedef struct Finish {
+    int op, result, retry_after;
+    char about[20], detail[200];
+    Saved now;            // the settings after the action
+    int quiet;            // not an action of the account's own: its slot, its result and its count stay
+    int reset;            // the account is another one (or none): what was known of it goes
+    int checked;          // -1: as it was
+    int pin_shown, pin_new;   // -1: as they were
+    int privacy;          // 1: the four below are the sign-in's
+    int privacy_known, privacy_accepted, privacy_enforced;
+    char privacy_version[SEATAPI_PRIVACY_VERSION_MAX + 1];
+} Finish;
+
+static void account_part(OnlineSnapshot *s, const Saved *a) {
+    s->account_read = 1;
+    s->consent = a->consent, s->has_pin = a->pin[0] != 0;
+    snprintf(s->server, sizeof s->server, "%s", a->server);
+    snprintf(s->name, sizeof s->name, "%s", a->name);
+}
+
+static void finish_apply(OnlineSnapshot *s, void *arg) {
+    const Finish *f = arg;
+    OnlineAccount *a = &s->acct;
+    account_part(s, &f->now);
+    if (!f->quiet) {
+        a->busy = 0;
+        a->op = f->op, a->result = f->result, a->retry_after = f->retry_after;
+        a->seq++;
+        snprintf(a->about, sizeof a->about, "%s", f->about);
+        snprintf(a->detail, sizeof a->detail, "%s", f->detail);
+    }
+    if (f->reset) {
+        a->checked = a->pin_shown = a->pin_new = 0;
+        a->privacy_known = a->privacy_accepted = a->privacy_enforced = 0;
+        a->privacy_version[0] = 0;
+    }
+    if (f->checked >= 0) a->checked = f->checked;
+    if (f->pin_shown >= 0) a->pin_shown = f->pin_shown;
+    if (f->pin_new >= 0) a->pin_new = f->pin_new;
+    if (f->privacy) {
+        a->privacy_known = f->privacy_known, a->privacy_accepted = f->privacy_accepted;
+        a->privacy_enforced = f->privacy_enforced;
+        snprintf(a->privacy_version, sizeof a->privacy_version, "%s", f->privacy_version);
+    }
+}
+
+static void fail(Finish *f, const SeatApiResult *r) {
+    f->result = account_result_of((AccountOp)f->op, r);
+    f->retry_after = r->retry_after;
+    snprintf(f->detail, sizeof f->detail, "%s", r->message);
+}
+
+static int transient(const SeatApiResult *r) { return !r->status || r->status == 429 || r->status >= 500; }
+
+static void shown_set(const char *pin) {
+    plat_lock(&g_alock);
+    snprintf(g_shown, sizeof g_shown, "%s", pin ? pin : "");
+    plat_unlock(&g_alock);
+}
+
+// What a sign-in said of the consent: the settings follow what the server holds; a server that holds nothing leaves
+// them alone.
+static void consent_from(const char *server, const SeatApiPresence *p, Finish *f) {
+    f->privacy = 1;
+    f->privacy_known = p->privacy_known, f->privacy_accepted = p->privacy_accepted;
+    f->privacy_enforced = p->privacy_enforced;
+    snprintf(f->privacy_version, sizeof f->privacy_version, "%s", p->privacy_version);
+    if (!p->privacy_known) return;
+    char slot[17];
+    put("consent18", p->privacy_accepted ? "1" : "0");
+    if (slot_of(server, slot)) {
+        slot_put(slot, "consent", p->privacy_accepted ? "1" : "0");
+        if (!p->privacy_accepted) slot_put(slot, "privacy", NULL);
+    }
+}
+
+// name and pin are the account in use from now on. The consent is the profile's: with another name it starts
+// without (fresh: so does a profile registered just now), until a sign-in says what the server holds. 1 when both
+// were written.
+static int adopt(const char *server, const char *name, const char *pin, int fresh) {
+    char was[64], consent[8];
+    get("pin_name", was, sizeof was);
+    get("consent18", consent, sizeof consent);
+    int keep = !fresh && same_name(was, name) && !strcmp(consent, "1");
+    int ok = put("pin_name", name) && put("pin", pin);
+    if (!keep) put("consent18", "0");
+    remember(server, name, pin, keep);
+    return ok;
+}
+
+// The account is no longer in this player's settings, nor what is kept of it for its server.
+static void forget(const char *server) {
+    put("pin_name", NULL);
+    put("pin", NULL);
+    put("consent18", "0");
+    forget_slot(server);
+    shown_set(NULL);
+}
+
+// ---- the actions (the worker's thread)
+static void run_register(const Request *q, Finish *f) {
+    Saved a;
+    saved_read(&a);
+    if (!seatapi_name_ok(q->name)) {
+        f->result = ACCOUNT_E_NAME_INVALID;
+        return;
+    }
+    if (!a.server[0] || !a.base[0]) {   // never a server the player did not choose
+        f->result = ACCOUNT_E_NO_SERVER;
+        return;
+    }
+    char pin[SEATAPI_PIN_LEN + 1];
+    SeatApiResult r = seatapi_register(a.base, q->name, pin);
+    if (r.status != 201) {
+        fail(f, &r);
+        return;
+    }
+    // saved before anything else: the server shows this PIN once, and keeps only its hash
+    forget_slot(a.server);
+    int saved = adopt(a.server, q->name, pin, 1);
+    shown_set(pin);
+    f->reset = 1, f->checked = 1, f->pin_shown = 1, f->pin_new = 1;
+    f->result = saved ? ACCOUNT_REGISTERED : ACCOUNT_E_NOT_SAVED;
+    online_core_log("account: registered %s on %s%s", q->name, a.base, saved ? "" : " (the settings could not be written)");
+    // what the server keeps of the consent, for the page that asks for it next; not being told changes nothing
+    SeatApiPresence p;
+    if (online_core_running()) {   // (a host that is closing does not wait for it)
+        r = seatapi_sign_in(a.base, q->name, pin, &p);
+        if (r.status == 200 || r.status == 201) {
+            consent_from(a.server, &p, f);
+            seatapi_presence_end(a.base, p.token);
+        }
+    }
+    memset(pin, 0, sizeof pin);
+}
+
+// A sign-in with name and pin: the PIN the player typed (typed: saved when the server takes it or cannot be asked) or
+// the saved one (a check). A profile the server purged is registered again with the PIN first.
+static void run_sign_in(const Request *q, Finish *f, int typed) {
+    Saved a;
+    saved_read(&a);
+    const char *name = typed ? q->name : a.name;
+    char pin[SEATAPI_PIN_LEN + 2];
+    snprintf(pin, sizeof pin, "%s", typed ? q->pin : a.pin);
+    snprintf(f->about, sizeof f->about, "%s", name);
+    if (!typed && !a.has) {
+        f->result = ACCOUNT_E_NO_ACCOUNT;
+        return;
+    }
+    if (!seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
+        f->result = seatapi_name_ok(name) ? ACCOUNT_E_PIN_INVALID : ACCOUNT_E_NAME_INVALID;
+        return;
+    }
+    if ((typed && !a.server[0]) || !a.base[0]) {
+        f->result = ACCOUNT_E_NO_SERVER;
+        return;
+    }
+    SeatApiPresence p;
+    SeatApiResult r = seatapi_sign_in(a.base, name, pin, &p);
+    int restored = 0, new_pin = 0;
+    if (r.status == 404 && !strcmp(r.code, "PROFILE_NOT_FOUND") && online_core_running()) {
+        char got[SEATAPI_PIN_LEN + 1];
+        SeatApiResult g = seatapi_register_with(a.base, name, pin, got);
+        if (g.status != 201) {
+            if (g.status == 404) g = r;   // a server without the route: the sign-in's own answer says it
+            fail(f, &g);
+            return;
+        }
+        restored = 1;
+        new_pin = strcmp(got, pin) != 0;   // a server before 1.2.0 picked its own: that one, or nobody has it
+        snprintf(pin, sizeof pin, "%s", got);
+        online_core_log("account: %s had lapsed on %s: registered again%s", name, a.base, new_pin ? " (new PIN)" : " with the PIN");
+        r = seatapi_sign_in(a.base, name, pin, &p);
+    }
+    int in = r.status == 200 || r.status == 201;
+    if (in || restored) {
+        const char *as = in && p.name[0] ? p.name : name;   // the server's spelling
+        int other = !same_name(a.name, as) || strcmp(a.pin, pin);
+        int saved = !other || adopt(a.server, as, pin, 0);
+        if (!other) remember(a.server, as, pin, a.consent);
+        if (in) {
+            consent_from(a.server, &p, f);
+            seatapi_presence_end(a.base, p.token);
+        }
+        f->reset = other, f->checked = 1;
+        if (new_pin) {
+            shown_set(pin);
+            f->pin_shown = f->pin_new = 1;
+        }
+        f->result = !saved ? ACCOUNT_E_NOT_SAVED : restored ? ACCOUNT_RESTORED : ACCOUNT_SIGNED_IN;
+        snprintf(f->about, sizeof f->about, "%s", as);
+        online_core_log("account: signed in as %s on %s%s", as, a.base, restored ? " (restored)" : "");
+    } else if (typed && transient(&r)) {
+        // the server cannot say now: the PIN stays, to be tried at the next sign-in
+        int saved = adopt(a.server, name, pin, 0);
+        f->reset = 1, f->checked = 0;
+        f->result = saved ? ACCOUNT_PIN_KEPT : ACCOUNT_E_NOT_SAVED;
+        f->retry_after = r.retry_after;
+        snprintf(f->detail, sizeof f->detail, "%s", r.message);
+        online_core_log("account: the PIN of %s could not be tried now (%d %s): kept", name, r.status, r.code);
+    } else {
+        fail(f, &r);
+        if (!typed && !transient(&r)) f->checked = 0;
+    }
+    memset(pin, 0, sizeof pin);
+}
+
+static void run_delete(Finish *f) {
+    Saved a;
+    saved_read(&a);
+    snprintf(f->about, sizeof f->about, "%s", a.name);
+    if (!a.has) {
+        f->result = ACCOUNT_E_NO_ACCOUNT;
+        return;
+    }
+    if (!a.base[0]) {
+        f->result = ACCOUNT_E_NO_SERVER;
+        return;
+    }
+    SeatApiResult r = seatapi_profile_delete(a.base, a.name, a.pin);
+    int absent = r.status == 404;   // the server has no such profile: as good as deleted
+    if (r.status != 204 && !absent) {
+        fail(f, &r);
+        return;
+    }
+    forget(a.server);
+    f->reset = 1;
+    f->result = ACCOUNT_DELETED;
+    if (absent) online_core_log("account: %s has no profile %s: forgotten", a.base, a.name);
+    else online_core_log("account: deleted the profile %s on %s", a.name, a.base);
+}
+
+static void run_sign_out(Finish *f) {
+    Saved a;
+    saved_read(&a);
+    snprintf(f->about, sizeof f->about, "%s", a.name);
+    forget(a.server);
+    f->reset = 1;
+    f->result = ACCOUNT_SIGNED_OUT;
+    online_core_log("account: signed out on this device");
+}
+
+// A PIN belongs to one name on one server, and so does the consent.
+static void run_server(const char *to, Finish *f) {
+    Saved a;
+    saved_read(&a);
+    snprintf(f->about, sizeof f->about, "%s", a.name);
+    char server[256], base[300], was[17] = "", now[17] = "";
+    const char *s = to ? to : "";
+    while (*s == ' ' || *s == '\t') s++;
+    snprintf(server, sizeof server, "%s", s);
+    for (size_t n = strlen(server); n && (server[n - 1] == ' ' || server[n - 1] == '\t'); n--) server[n - 1] = 0;
+    if (server[0] && !seatapi_base(server, base, sizeof base)) {
+        f->result = ACCOUNT_E_NO_SERVER;
+        return;
+    }
+    if (a.has) remember(a.server, a.name, a.pin, a.consent);   // (settings written by hand have no such entry)
+    if (a.server[0] || a.has) slot_of(a.server, was);
+    if (server[0]) account_server_key(server, now);
+    put(online_core_server_key(), server);
+    f->result = ACCOUNT_SERVER_SET;
+    if (!strcmp(was, now)) return;   // the same server, spelt another way
+    char name[64] = "", pin[16] = "", consent[8] = "";
+    if (now[0]) {
+        slot_get(now, "name", name, sizeof name);
+        slot_get(now, "pin", pin, sizeof pin);
+        slot_get(now, "consent", consent, sizeof consent);
+    }
+    int kept = seatapi_name_ok(name) && seatapi_pin_ok(pin) && (!a.name[0] || same_name(a.name, name));
+    if (kept && !a.name[0]) put("pin_name", name);
+    put("pin", kept ? pin : NULL);
+    put("consent18", kept && !strcmp(consent, "1") ? "1" : "0");
+    shown_set(NULL);
+    f->reset = 1;
+    online_core_log("account: server %s%s", server[0] ? server : "none", kept ? ": the profile kept for it is back" : "");
+}
+
+// The consent, on the server first when it keeps one.
+static void run_consent(const Request *q, Finish *f, int enforced_before) {
+    Saved a;
+    saved_read(&a);
+    snprintf(f->about, sizeof f->about, "%s", a.name);
+    int stored = 0;
+    char version[SEATAPI_PRIVACY_VERSION_MAX + 1] = "";
+    if (a.has && a.base[0]) {
+        SeatApiPresence p;
+        SeatApiResult r = seatapi_sign_in(a.base, a.name, a.pin, &p);
+        int in = r.status == 200 || r.status == 201;
+        int enforced = in ? p.privacy_enforced : enforced_before;
+        if (in && p.privacy_known) {
+            snprintf(version, sizeof version, "%s", q->version[0] ? q->version : p.privacy_version);
+            r = seatapi_privacy_put(a.base, p.token, q->accepted, version);
+            stored = r.status == 204;
+        }
+        if (in) seatapi_presence_end(a.base, p.token);
+        if (in && !p.privacy_known) {
+            online_core_log("account: this server keeps no consent: kept here");
+        } else if (!stored) {
+            // A server that only records the consent does not get to block it: kept here, stored there at a later
+            // try. One that enforces it, or whose policy changed under the player, leaves everything as it was.
+            int changed = !strcmp(r.code, "PRIVACY_VERSION");
+            online_core_log("account: consent: %d %s %s", r.status, r.code, r.message);
+            if (!q->accepted || enforced || changed) {
+                fail(f, &r);
+                if (transient(&r)) f->result = ACCOUNT_E_CONSENT_NOT_STORED;
+                return;
+            }
+        }
+        if (in) {
+            f->privacy = 1;
+            f->privacy_known = p.privacy_known, f->privacy_enforced = p.privacy_enforced;
+            f->privacy_accepted = stored ? q->accepted : p.privacy_accepted;
+            snprintf(f->privacy_version, sizeof f->privacy_version, "%s", p.privacy_version);
+        }
+    }
+    int saved = put("consent18", q->accepted ? "1" : "0");
+    char slot[17];
+    if (a.has && slot_of(a.server, slot)) {
+        slot_put(slot, "consent", q->accepted ? "1" : "0");
+        slot_put(slot, "privacy", q->accepted && stored ? version : NULL);
+    }
+    f->result = !saved ? ACCOUNT_E_NOT_SAVED
+                : !q->accepted ? ACCOUNT_CONSENT_WITHDRAWN
+                : stored ? ACCOUNT_CONSENT_STORED : ACCOUNT_CONSENT_HERE;
+    if (saved) online_core_log("account: consent %s%s", q->accepted ? "given" : "withdrawn", stored ? ", stored on the server" : "");
+}
+
+static void run(void *arg) {
+    (void)arg;
+    Request q;
+    plat_lock(&g_alock);
+    q = g_req;
+    memset(&g_req, 0, sizeof g_req);
+    plat_unlock(&g_alock);
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    Finish f = {.op = q.op, .checked = -1, .pin_shown = -1, .pin_new = -1};
+    snprintf(f.about, sizeof f.about, "%s", q.name);
+    switch (q.op) {
+    case ACCOUNT_OP_REGISTER: run_register(&q, &f); break;
+    case ACCOUNT_OP_USE_PIN: run_sign_in(&q, &f, 1); break;
+    case ACCOUNT_OP_CHECK: run_sign_in(&q, &f, 0); break;
+    case ACCOUNT_OP_DELETE: run_delete(&f); break;
+    case ACCOUNT_OP_SIGN_OUT: run_sign_out(&f); break;
+    case ACCOUNT_OP_SERVER: run_server(q.server, &f); break;
+    case ACCOUNT_OP_CONSENT: run_consent(&q, &f, s.acct.privacy_enforced); break;
+    default: break;
+    }
+    memset(&q, 0, sizeof q);
+    if (account_failed(f.result))
+        online_core_log("account: action %d ended with %d (%s)", f.op, f.result, f.detail[0] ? f.detail : "-");
+    saved_read(&f.now);
+    memset(f.now.pin + 1, 0, sizeof f.now.pin - 1);   // only whether there is one leaves this thread
+    tell_servers();
+    online_core_edit(finish_apply, &f);
+}
+
+// online/servers.c's seam (servers_on_selected): the servers page is about to write `server`. On the worker, inside
+// its job, so before any account action that follows.
+void account_server_selected(const char *base) {
+    Finish f = {.op = ACCOUNT_OP_SERVER, .quiet = 1, .checked = -1, .pin_shown = -1, .pin_new = -1};
+    run_server(base, &f);
+    saved_read(&f.now);
+    memset(f.now.pin + 1, 0, sizeof f.now.pin - 1);
+    tell_servers();
+    online_core_edit(finish_apply, &f);
+}
+
+static void run_sync(void *arg) {
+    (void)arg;
+    tell_servers();
+}
+int account_sync(void) { return online_core_post(run_sync, NULL); }
+
+// ---- the calls of the pages (any thread)
+typedef struct Claim { int op, got; } Claim;
+static void claim_apply(OnlineSnapshot *s, void *arg) {
+    Claim *c = arg;
+    if (!s->acct.busy) s->acct.busy = c->op, c->got = 1;
+}
+static void unclaim_apply(OnlineSnapshot *s, void *arg) {
+    (void)arg;
+    s->acct.busy = 0;
+}
+
+typedef struct Refusal { int op, result; const char *about; } Refusal;
+static void refusal_apply(OnlineSnapshot *s, void *arg) {
+    const Refusal *r = arg;
+    OnlineAccount *a = &s->acct;
+    if (a->busy) return;
+    a->op = r->op, a->result = r->result, a->retry_after = 0, a->detail[0] = 0;
+    a->seq++;
+    snprintf(a->about, sizeof a->about, "%s", r->about ? r->about : "");
+}
+
+// in_game: 1 when the action is one the game's process may run too, even once it went online.
+static int begin(const Request *q, int in_game) {
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    if (!s.running) return 0;
+    if (online_core_setup_locked() && !in_game) {   // the game went online with the account (core.h): fixed this run
+        Refusal r = {q->op, ACCOUNT_E_IN_GAME, q->name};
+        if (s.acct.busy) return 0;
+        online_core_edit(refusal_apply, &r);
+        return 1;
+    }
+    Claim c = {.op = q->op};
+    online_core_edit(claim_apply, &c);
+    if (!c.got) return 0;
+    plat_lock(&g_alock);
+    g_req = *q;
+    plat_unlock(&g_alock);
+    if (online_core_post(run, NULL)) return 1;
+    plat_lock(&g_alock);
+    memset(&g_req, 0, sizeof g_req);
+    plat_unlock(&g_alock);
+    online_core_edit(unclaim_apply, NULL);   // 32 jobs wait, or the core stopped meanwhile
+    return 0;
+}
+
+int account_register(const char *name) {
+    Request q = {.op = ACCOUNT_OP_REGISTER};
+    snprintf(q.name, sizeof q.name, "%s", name ? name : "");
+    return begin(&q, 0);
+}
+
+int account_use_pin(const char *name, const char *pin) {
+    Request q = {.op = ACCOUNT_OP_USE_PIN};
+    snprintf(q.name, sizeof q.name, "%s", name ? name : "");
+    snprintf(q.pin, sizeof q.pin, "%s", pin ? pin : "");
+    int queued = begin(&q, 0);
+    memset(&q, 0, sizeof q);
+    return queued;
+}
+
+int account_check(void) { return begin(&(Request){.op = ACCOUNT_OP_CHECK}, 1); }
+int account_delete(void) { return begin(&(Request){.op = ACCOUNT_OP_DELETE}, 0); }
+int account_sign_out(void) { return begin(&(Request){.op = ACCOUNT_OP_SIGN_OUT}, 0); }
+
+int account_set_server(const char *server) {
+    Request q = {.op = ACCOUNT_OP_SERVER};
+    if (server && strlen(server) >= sizeof q.server) return 0;
+    snprintf(q.server, sizeof q.server, "%s", server ? server : "");
+    return begin(&q, 0);
+}
+
+int account_set_consent(int accepted, const char *version) {
+    Request q = {.op = ACCOUNT_OP_CONSENT, .accepted = accepted != 0};
+    if (version && strlen(version) >= sizeof q.version) return 0;
+    snprintf(q.version, sizeof q.version, "%s", version ? version : "");
+    return begin(&q, 1);
+}
+
+// ---- the PIN on screen
+static void pin_flags(OnlineSnapshot *s, void *arg) {
+    int on = *(const int *)arg;
+    s->acct.pin_shown = on && s->has_pin;
+    if (!on) s->acct.pin_new = 0;
+}
+
+static void run_show_pin(void *arg) {
+    (void)arg;
+    char pin[16];
+    get("pin", pin, sizeof pin);
+    int on = seatapi_pin_ok(pin);
+    shown_set(on ? pin : NULL);
+    memset(pin, 0, sizeof pin);
+    online_core_edit(pin_flags, &on);
+}
+
+int account_show_pin(int on) {
+    if (on) return online_core_post(run_show_pin, NULL);
+    account_pin_seen();
+    return 1;
+}
+
+void account_pin_seen(void) {
+    int off = 0;
+    shown_set(NULL);
+    online_core_edit(pin_flags, &off);
+}
+
+int account_pin(char out[SEATAPI_PIN_LEN + 1]) {
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    out[0] = 0;
+    if (!s.running || !s.acct.pin_shown) return 0;
+    plat_lock_shared(&g_alock);
+    snprintf(out, SEATAPI_PIN_LEN + 1, "%s", g_shown);
+    plat_unlock_shared(&g_alock);
+    return out[0] != 0;
+}

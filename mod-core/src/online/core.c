@@ -128,7 +128,12 @@ int online_core_post(OnlineJob job, void *arg) {
     return queued;
 }
 
-// ---- the account as the settings have it (<id>.ini: consent18, server, pin_name, pin)
+static const char *g_server_key = "server";   // written before the core starts, read by its worker
+
+void online_core_set_server_key(const char *key) { g_server_key = key && *key ? key : "server"; }
+const char *online_core_server_key(void) { return g_server_key; }
+
+// ---- the account as the settings have it (<id>.ini: consent18, the server's key, pin_name, pin)
 typedef struct { int consent, has_pin; char server[256], name[64]; } Account;
 
 static void account_apply(OnlineSnapshot *s, void *arg) {
@@ -145,7 +150,7 @@ static void job_reload(void *arg) {
     Account a = {0};
     char consent[8] = "", pin[16] = "";
     online_core_setting_get("consent18", consent, sizeof consent);
-    online_core_setting_get("server", a.server, sizeof a.server);
+    online_core_setting_get(g_server_key, a.server, sizeof a.server);
     online_core_setting_get("pin_name", a.name, sizeof a.name);
     online_core_setting_get("pin", pin, sizeof pin);
     a.consent = !strcmp(consent, "1");

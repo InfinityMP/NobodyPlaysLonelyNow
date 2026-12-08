@@ -1,0 +1,387 @@
+// The account and the providers: src/online/account.c and src/online/providers.c. Never a real server:
+// tests/fake_seat.py listens on 127.0.0.1.
+//
+//   test_account PORTFILE TMPDIR
+//
+// Parts:
+//   - pure: every error code of the seat server to its result, the key a server's profile is kept under, the
+//     providers' list;
+//   - the account against the fake: a name that is no name, one that is someone's, a registration (the PIN shown once,
+//     never in the snapshot and never in the log), the check, a PIN typed (wrong, right, a purged profile restored,
+//     one someone else took), each refusal of the server, a server that does not answer (the PIN kept), the PIN per
+//     server, the consent, signing out, deleting, and a game that went online (nothing changes);
+//   - the providers: the setting read and written, and the announcer the server list asks by default.
+// The server's setting is `seat` here, as a mod sets it whose `server` is something else.
+#undef NDEBUG
+#include "../src/online/account.h"
+#include "../src/online/core.h"
+#include "../src/online/providers.h"
+#include "../src/online/servers.h"
+#include "../src/plat.h"
+#include "../src/plat_http.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define DEAD "http://127.0.0.1:9"   // nothing listens there: a server that does not answer
+
+static char g_server[64];   // the fake seat server: http://127.0.0.1:port
+static char g_dir[400];
+
+// ---- a host of the core: the settings in memory (a NULL value removes the key), the log kept
+static struct {
+    PlatLock lock;
+    char key[64][40], value[64][300];
+    int n;
+    char log[1 << 16];
+} G = {.lock = PLAT_LOCK_INIT};
+
+static int h_get(void *ctx, const char *key, char *out, size_t cap) {
+    (void)ctx;
+    plat_lock_shared(&G.lock);
+    int found = 0;
+    for (int i = 0; i < G.n && !found; i++)
+        if (!strcmp(G.key[i], key)) snprintf(out, cap, "%s", G.value[i]), found = 1;
+    plat_unlock_shared(&G.lock);
+    return found;
+}
+static int h_set(void *ctx, const char *key, const char *value) {
+    (void)ctx;
+    plat_lock(&G.lock);
+    int i = 0;
+    while (i < G.n && strcmp(G.key[i], key)) i++;
+    if (!value) {
+        if (i < G.n) {
+            G.n--;
+            memcpy(G.key[i], G.key[G.n], sizeof G.key[i]);
+            memcpy(G.value[i], G.value[G.n], sizeof G.value[i]);
+        }
+    } else {
+        assert(i < 64);
+        if (i == G.n) G.n++, snprintf(G.key[i], sizeof G.key[i], "%s", key);
+        snprintf(G.value[i], sizeof G.value[i], "%s", value);
+    }
+    plat_unlock(&G.lock);
+    return 1;
+}
+static void h_log(void *ctx, const char *line) {
+    (void)ctx;
+    plat_lock(&G.lock);
+    size_t at = strlen(G.log);
+    snprintf(G.log + at, sizeof G.log - at, "%s\n", line);
+    plat_unlock(&G.lock);
+}
+static int setting_is(const char *key, const char *want) {
+    char v[300] = "";
+    h_get(NULL, key, v, sizeof v);
+    return !strcmp(v, want);
+}
+static int setting_none(const char *key) {
+    char v[8];
+    return !h_get(NULL, key, v, sizeof v);
+}
+static int logged(const char *text) {
+    plat_lock_shared(&G.lock);
+    int found = strstr(G.log, text) != NULL;
+    plat_unlock_shared(&G.lock);
+    return found;
+}
+static OnlineHost host_of(int where) {
+    return (OnlineHost){.where = where, .log = h_log, .setting_get = h_get, .setting_set = h_set};
+}
+
+static OnlineSnapshot snap(void) {
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    return s;
+}
+static void wait_read(void) {
+    for (uint64_t until = plat_ms() + 10000; plat_ms() < until; plat_sleep_ms(1))
+        if (snap().account_read) return;
+    assert(!"the account was not read");
+}
+// An action a test asks for: waited for, and how it ended.
+static int done(int queued) {
+    assert(queued);
+    for (uint64_t until = plat_ms() + 60000; plat_ms() < until; plat_sleep_ms(1))
+        if (!snap().acct.busy) return snap().acct.result;
+    assert(!"the action did not end");
+    return 0;
+}
+// Something that is the worker's to do, done there, and waited for.
+static PlatEvent *g_ran;
+static char g_listed[ACCOUNT_SERVERS_MAX][256];
+static int g_nlisted;
+static void job_select(void *arg) {
+    account_server_selected(arg);
+    plat_event_set(g_ran);
+}
+static void job_list(void *arg) {
+    (void)arg;
+    g_nlisted = account_servers(g_listed, ACCOUNT_SERVERS_MAX);
+    plat_event_set(g_ran);
+}
+static void job_nothing(void *arg) {
+    (void)arg;
+    plat_event_set(g_ran);
+}
+static void on_worker(void (*job)(void *), const char *arg) {
+    if (!g_ran) g_ran = plat_event_new(0);
+    assert(g_ran && online_core_post(job, (void *)(uintptr_t)arg) && plat_event_wait(g_ran, 60000));
+}
+static int listed(const char *server) {
+    for (int i = 0; i < g_nlisted; i++)
+        if (!strcmp(g_listed[i], server)) return 1;
+    return 0;
+}
+
+static char g_answer[4096];
+static const char *fake(const char *method, const char *path, const char *json) {
+    char url[160];
+    snprintf(url, sizeof url, "%s%s", g_server, path);
+    PlatHttpResult r = plat_http(method, url, NULL, json, g_answer, sizeof g_answer, 5000);
+    assert(r.status == 200 || r.status == 204);
+    return g_answer;
+}
+
+// ---- pure
+static AccountResult of(AccountOp op, int status, const char *code) {
+    SeatApiResult r = {.status = status};
+    snprintf(r.code, sizeof r.code, "%s", code);
+    return account_result_of(op, &r);
+}
+
+static void test_pure(void) {
+    assert(of(ACCOUNT_OP_REGISTER, 0, "OFFLINE") == ACCOUNT_E_UNREACHABLE);
+    assert(of(ACCOUNT_OP_REGISTER, 0, "") == ACCOUNT_E_BAD_ANSWER);
+    assert(of(ACCOUNT_OP_REGISTER, 400, "NAME_INVALID") == ACCOUNT_E_NAME_INVALID);
+    assert(of(ACCOUNT_OP_REGISTER, 409, "NAME_REGISTERED") == ACCOUNT_E_NAME_TAKEN);
+    assert(of(ACCOUNT_OP_USE_PIN, 409, "NAME_REGISTERED") == ACCOUNT_E_EXPIRED_TAKEN);
+    assert(of(ACCOUNT_OP_REGISTER, 403, "NAME_RESERVED") == ACCOUNT_E_NAME_RESERVED);
+    assert(of(ACCOUNT_OP_USE_PIN, 401, "PIN_WRONG") == ACCOUNT_E_PIN_WRONG);
+    assert(of(ACCOUNT_OP_CHECK, 404, "PROFILE_NOT_FOUND") == ACCOUNT_E_NOT_REGISTERED);
+    assert(of(ACCOUNT_OP_CHECK, 403, "BANNED") == ACCOUNT_E_BANNED);
+    assert(of(ACCOUNT_OP_CHECK, 429, "RATE_LIMITED") == ACCOUNT_E_RATE_LIMITED && of(ACCOUNT_OP_CHECK, 429, "") == ACCOUNT_E_RATE_LIMITED);
+    assert(of(ACCOUNT_OP_CHECK, 409, "NAME_TAKEN") == ACCOUNT_E_NAME_IN_USE);
+    assert(of(ACCOUNT_OP_CHECK, 403, "PRIVACY_REQUIRED") == ACCOUNT_E_PRIVACY_REQUIRED);
+    assert(of(ACCOUNT_OP_CONSENT, 409, "PRIVACY_VERSION") == ACCOUNT_E_PRIVACY_VERSION);
+    assert(of(ACCOUNT_OP_CONSENT, 401, "PRESENCE_NOT_FOUND") == ACCOUNT_E_SIGNED_OUT);
+    assert(of(ACCOUNT_OP_CHECK, 503, "QUEUE_FULL") == ACCOUNT_E_SERVER && of(ACCOUNT_OP_CHECK, 500, "REGISTRY_ERROR") == ACCOUNT_E_SERVER);
+    assert(of(ACCOUNT_OP_CHECK, 502, "") == ACCOUNT_E_SERVER);
+    assert(of(ACCOUNT_OP_DELETE, 403, "") == ACCOUNT_E_PIN_WRONG && of(ACCOUNT_OP_CHECK, 403, "") == ACCOUNT_E_REFUSED);
+    assert(of(ACCOUNT_OP_CHECK, 400, "REQUEST_INVALID") == ACCOUNT_E_REFUSED);
+    assert(of(ACCOUNT_OP_REGISTER, 200, "") == ACCOUNT_E_BAD_ANSWER && of(ACCOUNT_OP_REGISTER, 302, "") == ACCOUNT_E_BAD_ANSWER);
+    assert(account_failed(ACCOUNT_E_NAME_INVALID) && !account_failed(ACCOUNT_CONSENT_WITHDRAWN));
+
+    char a[17], b[17], c[17], host[64];
+    assert(account_server_key("play.example", a) && account_server_key("https://PLAY.example/", b) && !strcmp(a, b));
+    assert(account_server_key("https://other.example", c) && strcmp(a, c) && strlen(a) == 16);
+    assert(!account_server_key("", a) && !a[0] && !account_server_key(NULL, a));
+    account_server_host("https://play.example:8905/", host, sizeof host);
+    assert(!strcmp(host, "play.example:8905"));
+    account_server_host("", host, sizeof host);
+    assert(!host[0]);
+
+    static const OnlineProvider two[] = {{"alpha", "Alpha", "The first.", ""}, {"beta", "Beta", NULL, "http://127.0.0.1:1"},
+                                         {NULL, "ends the list", NULL, NULL}, {"gamma", "Gamma", NULL, NULL}};
+    assert(providers_count() == 0 && providers_current() == -1 && !providers_chosen() && !providers_at(0));
+    assert(providers_choose(0) == PROVIDERS_NO_SUCH);
+    providers_set(two, 4);
+    assert(providers_count() == 2 && providers_current() == 0 && providers_chosen() == &two[0]);
+    assert(providers_find("beta") == 1 && providers_find("BETA") == 1 && providers_find("bet") == -1 && providers_find("") == -1 &&
+           providers_find(NULL) == -1 && providers_find("gamma") == -1);
+    assert(providers_at(1) == &two[1] && !providers_at(2) && !providers_at(-1));
+    assert(providers_choose(1) == PROVIDERS_LOCKED && providers_current() == 0);   // no core runs
+}
+
+// ---- the providers with a core: the setting, and the announcer the list asks by default
+static ServersView V;
+static void view_loaded(void) {
+    for (uint64_t until = plat_ms() + 30000; plat_ms() < until; plat_sleep_ms(2)) {
+        on_worker(job_nothing, NULL);
+        servers_view(&V, 1);
+        if (V.loaded) return;
+    }
+    assert(!"the server list was not loaded");
+}
+
+static void test_providers(void) {
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    h_set(NULL, "provider", "Beta");
+    servers_reset();
+    servers_set_dir(g_dir);
+    assert(online_core_start(&host));
+    assert(providers_load());
+    on_worker(job_nothing, NULL);
+    assert(providers_current() == 1 && !strcmp(providers_chosen()->name, "Beta"));
+    assert(servers_load());
+    view_loaded();
+    assert(V.beholder_ok && !V.beholder[0] && V.state != SERVERS_OFF);   // Beta's announcer: none typed, one to ask
+
+    assert(providers_choose(7) == PROVIDERS_NO_SUCH);
+    assert(providers_choose(0) == PROVIDERS_OK && providers_current() == 0);
+    on_worker(job_nothing, NULL);
+    assert(setting_is("provider", "alpha") && logged("providers: alpha"));
+    servers_view(&V, 1);
+    assert(!V.beholder_ok);                                             // Alpha has none: the player names one
+    assert(servers_set_beholder("http://127.0.0.1:1") == SERVERS_OK);
+    on_worker(job_nothing, NULL);
+    servers_view(&V, 1);
+    assert(V.beholder_ok && !strcmp(V.beholder, "http://127.0.0.1:1"));  // the player's own wins over any provider's
+    assert(servers_set_beholder("") == SERVERS_OK);
+    on_worker(job_nothing, NULL);
+
+    assert(providers_choose(1) == PROVIDERS_OK);
+    on_worker(job_nothing, NULL);
+    assert(setting_is("provider", "beta"));
+    h_set(NULL, "provider", "nobody");   // a provider this build does not know: the first
+    assert(providers_load());
+    on_worker(job_nothing, NULL);
+    assert(providers_current() == 0);
+
+    online_core_mark_online();           // the game went online: the provider is fixed
+    assert(providers_choose(1) == PROVIDERS_LOCKED && providers_current() == 0);
+    online_core_stop();
+    servers_set_default_beholder("");
+    servers_reset();
+}
+
+// ---- the account against the fake seat server
+static void pin_is_secret(const char *pin) {
+    OnlineSnapshot s = snap();
+    const unsigned char *bytes = (const unsigned char *)&s;
+    for (size_t i = 0; i + SEATAPI_PIN_LEN <= sizeof s; i++) assert(memcmp(bytes + i, pin, SEATAPI_PIN_LEN) != 0);
+    assert(!logged(pin));
+}
+
+static void test_account(void) {
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    char pin[SEATAPI_PIN_LEN + 1], first[SEATAPI_PIN_LEN + 1];
+    plat_lock(&G.lock);
+    G.n = 0, G.log[0] = 0;
+    plat_unlock(&G.lock);
+    h_set(NULL, "server", "lobby.example:8905");   // the mod's own: not the account's, and never touched
+    online_core_set_server_key("seat");
+    assert(!strcmp(online_core_server_key(), "seat"));
+    assert(!account_register("Fox"));              // no core: nothing queued
+    assert(online_core_start(&host));
+    wait_read();
+    assert(!snap().server[0] && !snap().name[0] && !snap().has_pin);
+
+    // no server chosen yet: never a server the player did not choose
+    assert(done(account_register("Fox")) == ACCOUNT_E_NO_SERVER);
+    assert(done(account_use_pin("Rafa", "222222")) == ACCOUNT_E_NO_SERVER);
+    assert(done(account_check()) == ACCOUNT_E_NO_ACCOUNT);
+    assert(done(account_set_server(g_server)) == ACCOUNT_SERVER_SET);
+    assert(setting_is("seat", g_server) && setting_is("server", "lobby.example:8905") && !strcmp(snap().server, g_server));
+
+    // names the server does not give
+    assert(done(account_register("ab")) == ACCOUNT_E_NAME_INVALID);
+    assert(done(account_register("Rafa")) == ACCOUNT_E_NAME_TAKEN && !strcmp(snap().acct.about, "Rafa"));
+    assert(done(account_register("admin")) == ACCOUNT_E_NAME_RESERVED);
+    assert(done(account_register("t_banned")) == ACCOUNT_E_BANNED);
+    assert(done(account_register("t_limited")) == ACCOUNT_E_RATE_LIMITED && snap().acct.retry_after == 120);
+    assert(done(account_register("t_broken")) == ACCOUNT_E_SERVER);
+    assert(done(account_register("t_refused")) == ACCOUNT_E_REFUSED && snap().acct.detail[0]);
+    assert(done(account_register("t_garbage")) == ACCOUNT_E_BAD_ANSWER);
+    assert(setting_none("pin_name") && setting_none("pin") && !snap().has_pin);
+
+    // a registration: the name and its PIN saved, the PIN shown until the player has it, and nowhere else
+    uint32_t seq = snap().acct.seq;
+    assert(done(account_register("Fox")) == ACCOUNT_REGISTERED);
+    OnlineSnapshot s = snap();
+    assert(s.acct.seq == seq + 1 && s.acct.op == ACCOUNT_OP_REGISTER && !strcmp(s.name, "Fox") && s.has_pin);
+    assert(s.acct.pin_new && s.acct.pin_shown && s.acct.checked);
+    assert(account_pin(pin) && seatapi_pin_ok(pin) && setting_is("pin", pin) && setting_is("pin_name", "Fox"));
+    snprintf(first, sizeof first, "%s", pin);
+    pin_is_secret(first);
+    assert(logged("account: registered Fox"));
+    account_pin_seen();
+    assert(!account_pin(pin) && !pin[0] && !snap().acct.pin_new && !snap().acct.pin_shown);
+    assert(account_show_pin(1));
+    on_worker(job_nothing, NULL);
+    assert(account_pin(pin) && !strcmp(pin, first) && !snap().acct.pin_new);
+    assert(account_show_pin(0) && !account_pin(pin));
+    assert(done(account_check()) == ACCOUNT_SIGNED_IN && snap().acct.checked);
+    assert(!strstr(fake("GET", "/test/v1/state", NULL), "\"presences\": [\"Fox\"]"));   // the check's sign-in was ended
+
+    // a gamertag the player has the PIN of
+    assert(done(account_use_pin("Rafa", "12345")) == ACCOUNT_E_PIN_INVALID);
+    assert(done(account_use_pin("Rafa", "000000")) == ACCOUNT_E_PIN_WRONG);
+    assert(setting_is("pin_name", "Fox") && setting_is("pin", first));   // a wrong PIN saves nothing
+    assert(done(account_use_pin("rafa", "222222")) == ACCOUNT_SIGNED_IN);
+    assert(setting_is("pin_name", "Rafa") && setting_is("pin", "222222") && !snap().acct.pin_new && !account_pin(pin));
+    assert(done(account_use_pin("Nobody", "000000")) == ACCOUNT_RESTORED);   // the server had no such profile: registered
+    assert(setting_is("pin_name", "Nobody") && setting_is("pin", "000000"));  // again with the PIN the player has
+    assert(done(account_use_pin("t_lapsed", "555555")) == ACCOUNT_E_EXPIRED_TAKEN && setting_is("pin_name", "Nobody"));
+    assert(done(account_use_pin("t_inuse", "555555")) == ACCOUNT_E_NAME_IN_USE);
+
+    // the consent: on the server, then here
+    assert(done(account_set_consent(1, NULL)) == ACCOUNT_CONSENT_STORED && setting_is("consent18", "1") && snap().consent);
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"accepted\": [\"Nobody\"]"));
+    assert(done(account_set_consent(1, "00000000000000000000000000000000000000000000000000000000000000aa")) == ACCOUNT_E_PRIVACY_VERSION && setting_is("consent18", "1"));
+    assert(done(account_set_consent(0, NULL)) == ACCOUNT_CONSENT_WITHDRAWN && setting_is("consent18", "0"));
+
+    // the PIN per server: another server gets none of it, and it is back with the server
+    on_worker(job_select, DEAD);
+    s = snap();
+    assert(setting_is("seat", DEAD) && !strcmp(s.server, DEAD) && !strcmp(s.name, "Nobody") && !s.has_pin && setting_none("pin"));
+    assert(s.acct.result == ACCOUNT_CONSENT_WITHDRAWN);   // the seam is no action of the account's
+    assert(done(account_register("Fox2")) == ACCOUNT_E_UNREACHABLE && setting_none("pin"));
+    assert(done(account_use_pin("Nobody", "777777")) == ACCOUNT_PIN_KEPT);   // it cannot say now: tried at the next sign-in
+    assert(setting_is("pin", "777777") && !snap().acct.checked);
+    assert(done(account_check()) == ACCOUNT_E_UNREACHABLE);
+    assert(done(account_set_server(g_server)) == ACCOUNT_SERVER_SET);
+    assert(setting_is("seat", g_server) && setting_is("pin", "000000") && snap().has_pin);
+    on_worker(job_list, NULL);
+    assert(g_nlisted == 2 && listed(g_server) && listed(DEAD));
+    assert(done(account_set_server("not an address")) == ACCOUNT_E_NO_SERVER && setting_is("seat", g_server));
+
+    // signing out forgets the account here; the profile stays on the server
+    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT);
+    assert(setting_none("pin_name") && setting_none("pin") && !snap().has_pin && !snap().name[0]);
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"Nobody\""));
+    assert(done(account_delete()) == ACCOUNT_E_NO_ACCOUNT);
+    // deleting takes it from the server too
+    assert(done(account_use_pin("Luz", "333333")) == ACCOUNT_SIGNED_IN);
+    h_set(NULL, "pin", "111111");   // (the settings edited by hand: a PIN the server does not take)
+    assert(done(account_delete()) == ACCOUNT_E_PIN_WRONG && setting_is("pin_name", "Luz"));
+    h_set(NULL, "pin", "333333");
+    assert(done(account_delete()) == ACCOUNT_DELETED && setting_none("pin_name") && setting_none("pin"));
+    assert(!strstr(fake("GET", "/test/v1/state", NULL), "\"Luz\""));
+
+    // the game went online with the account: fixed for this run (a check still asks)
+    assert(done(account_use_pin("Rafa", "222222")) == ACCOUNT_SIGNED_IN);
+    online_core_mark_online();
+    assert(done(account_register("Late")) == ACCOUNT_E_IN_GAME && done(account_sign_out()) == ACCOUNT_E_IN_GAME);
+    assert(done(account_set_server(DEAD)) == ACCOUNT_E_IN_GAME && setting_is("seat", g_server) && setting_is("pin_name", "Rafa"));
+    assert(done(account_check()) == ACCOUNT_SIGNED_IN);
+
+    // no PIN was ever logged or put in the snapshot
+    pin_is_secret(first);
+    pin_is_secret("222222");
+    pin_is_secret("333333");
+    pin_is_secret("777777");
+    assert(setting_is("server", "lobby.example:8905"));
+    online_core_stop();
+    assert(!account_pin(pin) && !account_check());
+    online_core_set_server_key(NULL);
+    assert(!strcmp(online_core_server_key(), "server"));
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    char text[32];
+    long len = plat_read_file(argv[1], text, sizeof text - 1);
+    assert(len > 0);
+    text[len] = 0;
+    snprintf(g_server, sizeof g_server, "http://127.0.0.1:%d", atoi(text));
+    snprintf(g_dir, sizeof g_dir, "%s", argv[2]);
+    test_pure();
+    test_providers();
+    test_account();
+    printf("test_account: ok\n");
+    return 0;
+}

@@ -106,6 +106,12 @@ void online_core_mark_online(void);
 // 1 while the setup cannot change here: in the game's process once it went online. The start screen: never.
 int online_core_setup_locked(void);
 
+// The setting that holds the address of the account's server: `server`, unless the mod keeps something else under
+// that key (a game whose `server` names its lobby). The core's reload and online/account.c read and write it. key is
+// kept, not copied (a string literal); NULL or "": `server` again. Before online_core_start.
+void online_core_set_server_key(const char *key);
+const char *online_core_server_key(void);
+
 // The host's settings and log, for the core's jobs and the pages. 0 / nothing when the core is not running.
 int online_core_setting_get(const char *key, char *out, size_t cap);
 int online_core_setting_set(const char *key, const char *value);

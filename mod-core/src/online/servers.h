@@ -156,6 +156,10 @@ int servers_show(const char *hidden_id);     // "Show again" by HiddenEntry.id
 int servers_set_closest(int on);
 // The announcer's address: "" restores the release's. SERVERS_BAD_ADDRESS when it may not be asked.
 int servers_set_beholder(const char *address);
+// The announcer asked while the setting `beholder` is empty: the one of the provider the player chose
+// (online/providers.h). "" or NULL: SERVERS_DEFAULT_BEHOLDER again. The same rules as a typed one (it is not asked
+// when servers_beholder_base refuses it). No I/O: the next servers_refresh reads it.
+void servers_set_default_beholder(const char *address);
 // Asks the server at address who it is: GET /seat/v1/status. The answer is servers_view's typed_*.
 int servers_check(const char *address);
 // The addresses of the servers the player has a profile on: they are measured wherever they are in a long list (the
