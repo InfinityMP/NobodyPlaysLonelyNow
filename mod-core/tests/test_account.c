@@ -215,7 +215,7 @@ static void test_providers(void) {
     assert(online_core_start(&host));
     assert(providers_load());
     on_worker(job_nothing, NULL);
-    assert(providers_current() == 1 && !strcmp(providers_chosen()->name, "Beta"));
+    assert(providers_current() == 1 && !strcmp(providers_chosen()->name, "Beta") && providers_picked());
     assert(servers_load());
     view_loaded();
     assert(V.beholder_ok && !V.beholder[0] && V.state != SERVERS_OFF);   // Beta's announcer: none typed, one to ask
@@ -239,7 +239,10 @@ static void test_providers(void) {
     h_set(NULL, "provider", "nobody");   // a provider this build does not know: the first
     assert(providers_load());
     on_worker(job_nothing, NULL);
-    assert(providers_current() == 0);
+    assert(providers_current() == 0 && !providers_picked());
+    assert(providers_choose(0) == PROVIDERS_OK && providers_picked());   // the first, chosen: the setting says so now
+    on_worker(job_nothing, NULL);
+    assert(setting_is("provider", "alpha"));
 
     online_core_mark_online();           // the game went online: the provider is fixed
     assert(providers_choose(1) == PROVIDERS_LOCKED && providers_current() == 0);

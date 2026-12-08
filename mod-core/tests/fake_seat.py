@@ -1,13 +1,14 @@
 """Adapted from MKWMP 33f39f3 (native/probe/tests/fake_seat.py).
 A fake seat server for the account's tests (tests/test_account.c) and a mod's own: profiles with PINs, sign-ins
-(presence tokens), seats with a ticket, the privacy policy and the consent to it, in memory, over plain HTTP on
+(presence tokens), seats with a ticket, friends and friend requests, the privacy policy and the consent to it, in memory, over plain HTTP on
 127.0.0.1.
 
     python fake_seat.py PORTFILE      prints nothing; writes the port it listens on into PORTFILE, serves until killed
 
 Only what src/online/account.c calls through src/seatapi.c, with the seat API's answers and error codes. Names that
 make the server answer what a test cannot provoke otherwise are in TRAPS. POST /test/v1/config {enforce?, text?,
-legacy?} changes the policy (legacy: a server that says nothing of privacy); it is the fake's own, no server has it.
+legacy?} changes the policy (legacy: a server that says nothing of privacy) and POST /test/v1/friends {a, b, kind} makes two names friends or one
+ask the other; they are the fake's own, no server has them.
 """
 import hashlib
 import json
@@ -25,6 +26,9 @@ PRESENCE = {}    # token -> name
 SESSIONS = {}    # id -> {key, name}: the seats
 POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a PIN.\n", "enforce": False, "legacy": False}
 ACCEPTED = {}    # name -> the policy version it accepted
+FRIENDS = set()  # frozenset({a, b}): two names that are friends
+REQUESTS = set() # (from, to): a friend request waiting
+CHANGES = [0]    # counts the changes of the two above: the friends list's cursor
 RESERVED = {"admin"}
 # name (lower case) -> what every profile and sign-in call about it answers: (status, code, headers)
 TRAPS = {
@@ -46,6 +50,24 @@ def version():
 
 def accepted(name):
     return ACCEPTED.get(name) == version()
+
+
+def touch():
+    CHANGES[0] += 1
+
+
+def friend_state(name):
+    if any(s["name"] == name for s in SESSIONS.values()):
+        return "playing"
+    return "online" if name in PRESENCE.values() else "offline"
+
+
+def forget_friends(name):
+    for pair in [p for p in FRIENDS if name in p]:
+        FRIENDS.discard(pair)
+    for req in [r for r in REQUESTS if name in r]:
+        REQUESTS.discard(req)
+    touch()
 
 
 def canon(name):
@@ -104,6 +126,17 @@ class Handler(BaseHTTPRequestHandler):
         a = self.headers.get("Authorization") or ""
         return a[7:] if a.startswith("Bearer ") else ""
 
+    def friend_caller(self):
+        """The signed-in name of a friends route, or None with the refusal sent."""
+        me = PRESENCE.get(self.bearer())
+        if not me:
+            self.error(401, "PRESENCE_NOT_FOUND")
+            return None
+        if POLICY["enforce"] and not POLICY["legacy"] and not accepted(me):
+            self.error(403, "PRIVACY_REQUIRED")
+            return None
+        return me
+
     def view(self, sid):
         s = SESSIONS[sid]
         return {"bootId": "boot", "sessionId": sid, "name": s["name"], "state": "seated", "seatsTotal": 24,
@@ -127,6 +160,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, status)
             if p == "/ping":
                 return self.send(204)
+            if p == "/privacy" and not POLICY["legacy"]:
+                return self.text(200, POLICY["text"], "text/markdown; charset=utf-8")
+            if p.split("?")[0] == "/seat/v1/friends":   # answered at once, whatever `since` says: no long poll here
+                me = self.friend_caller()
+                if not me:
+                    return
+                friends = sorted(n for pair in FRIENDS if me in pair for n in pair if n != me)
+                return self.send(200, {"cursor": str(CHANGES[0]),
+                                       "friends": [{"name": n, "state": friend_state(n)} for n in friends],
+                                       "incoming": [{"name": a} for a, b in sorted(REQUESTS) if b == me],
+                                       "outgoing": [{"name": b} for a, b in sorted(REQUESTS) if a == me]})
             if p == "/test/v1/state":   # the fake's own: what the tests look at
                 return self.send(200, {"profiles": sorted(PROFILES), "presences": sorted(PRESENCE.values()),
                                        "accepted": sorted(n for n in ACCEPTED if accepted(n))})
@@ -145,6 +189,53 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ("text", "enforce", "legacy"):
                     if k in b:
                         POLICY[k] = b[k]
+                return self.send(204)
+            if p == "/test/v1/friends":   # the fake's own: {a, b, kind: "friends" | "request" (a asks b) | "none"}
+                a, c = canon(b.get("a", "")), canon(b.get("b", ""))
+                if not a or not c:
+                    return self.error(404, "FRIEND_UNKNOWN")
+                FRIENDS.discard(frozenset((a, c)))
+                REQUESTS.discard((a, c))
+                REQUESTS.discard((c, a))
+                if b.get("kind") == "friends":
+                    FRIENDS.add(frozenset((a, c)))
+                elif b.get("kind") == "request":
+                    REQUESTS.add((a, c))
+                touch()
+                return self.send(204)
+            if p == "/seat/v1/friends":
+                me = self.friend_caller()
+                if not me:
+                    return
+                if self.trapped(b.get("name", "")):
+                    return
+                other = canon(b.get("name", ""))
+                if not other:
+                    return self.error(404, "FRIEND_UNKNOWN")
+                if other == me:
+                    return self.error(400, "FRIEND_SELF")
+                if frozenset((me, other)) in FRIENDS:
+                    return self.error(409, "FRIEND_EXISTS")
+                if (me, other) in REQUESTS:
+                    return self.error(409, "FRIEND_PENDING")
+                touch()
+                if (other, me) in REQUESTS:   # they asked first: friends now
+                    REQUESTS.discard((other, me))
+                    FRIENDS.add(frozenset((me, other)))
+                    return self.send(200, {"name": other, "state": "friends"})
+                REQUESTS.add((me, other))
+                return self.send(201, {"name": other, "state": "pending"})
+            m = re.match(r"^/seat/v1/friends/([^/]+)/accept$", p)
+            if m:
+                me = self.friend_caller()
+                if not me:
+                    return
+                other = canon(m.group(1))
+                if not other or (other, me) not in REQUESTS:
+                    return self.error(404, "REQUEST_NOT_FOUND")
+                REQUESTS.discard((other, me))
+                FRIENDS.add(frozenset((me, other)))
+                touch()
                 return self.send(204)
             if p == "/seat/v1/profiles":
                 name = b.get("name", "")
@@ -181,6 +272,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(201, dict(self.view(sid), sessionKey=SESSIONS[sid]["key"]))
                 token = uuid.uuid4().hex
                 PRESENCE[token] = name
+                touch()
                 answer = {"token": token, "name": name, "ttlMs": 90000}
                 if not POLICY["legacy"]:
                     answer.update(privacyAccepted=accepted(name), privacyVersion=version(),
@@ -222,6 +314,7 @@ class Handler(BaseHTTPRequestHandler):
                 if PROFILES[name] != b.get("pin"):
                     return self.error(403, "PIN_WRONG")
                 del PROFILES[name]
+                forget_friends(name)
                 ACCEPTED.pop(name, None)
                 for t in [t for t, n in PRESENCE.items() if n == name]:
                     del PRESENCE[t]
@@ -232,6 +325,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(204)
             if p == "/seat/v1/presence":
                 PRESENCE.pop(self.bearer(), None)
+                touch()
+                return self.send(204)
+            m = re.match(r"^/seat/v1/friends/([^/]+)$", p)
+            if m:   # a friendship ended, a request declined or cancelled
+                me = self.friend_caller()
+                if not me:
+                    return
+                other = canon(m.group(1))
+                had = other and (frozenset((me, other)) in FRIENDS or (me, other) in REQUESTS or (other, me) in REQUESTS)
+                if not had:
+                    return self.error(404, "REQUEST_NOT_FOUND")
+                FRIENDS.discard(frozenset((me, other)))
+                REQUESTS.discard((me, other))
+                REQUESTS.discard((other, me))
+                touch()
                 return self.send(204)
             return self.error(404, "NOT_FOUND")
 

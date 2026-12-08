@@ -126,6 +126,12 @@ typedef struct ServersView {
     char typed[256];      // the address checked, as a base URL
     char typed_name[97];  // what the server called itself
     int typed_seats, typed_seated, typed_queued;
+    int typed_latency_ms; // the round trip to it (as a row's); -1 when it was not measured
+    char typed_version[49];   // the server's version, when its status says one; "" else
+    // the server in use, as servers_probe last found it (current_state NONE: not asked since it was selected)
+    int current_state;    // SERVERS_TYPED_*: NONE, CHECKING, OK, UNREACHABLE, NOT_OURS, TOO_OLD
+    char current_name[97], current_version[49];   // the version: the status's, else the listing's; "" when neither
+    int current_seats, current_seated, current_queued, current_latency_ms;   // latency -1: not measured
     uint32_t rev;         // changes whenever the list or the view's state does
     ServerRow rows[SERVERS_MAX_VIEW];
 } ServersView;
@@ -162,6 +168,9 @@ int servers_set_beholder(const char *address);
 void servers_set_default_beholder(const char *address);
 // Asks the server at address who it is: GET /seat/v1/status. The answer is servers_view's typed_*.
 int servers_check(const char *address);
+// Asks the server in use who it is and how far (its status, then the timed pings): servers_view's current_*. For a
+// page about the connection; 1 queued, 0 without a server in use or a running core.
+int servers_probe(void);
 // The addresses of the servers the player has a profile on: they are measured wherever they are in a long list (the
 // one in use always is). Copied; at most 16.
 void servers_set_used(const char *const *addresses, int n);

@@ -12,7 +12,7 @@
 #define SETTING_PROVIDER "provider"
 
 static const OnlineProvider *g_list;   // providers_set: before any other thread looks
-static volatile int32_t g_count, g_current;
+static volatile int32_t g_count, g_current, g_picked;
 
 void providers_set(const OnlineProvider *list, int n) {
     int count = 0;
@@ -20,8 +20,11 @@ void providers_set(const OnlineProvider *list, int n) {
     plat_store(&g_count, 0);
     g_list = list;
     plat_store(&g_current, 0);
+    plat_store(&g_picked, 0);
     plat_store(&g_count, count);
 }
+
+int providers_picked(void) { return providers_count() > 0 && plat_load(&g_picked) != 0; }
 
 int providers_count(void) { return (int)plat_load(&g_count); }
 
@@ -57,6 +60,7 @@ static void job_load(void *arg) {
     online_core_setting_get(SETTING_PROVIDER, id, sizeof id);
     int at = providers_find(id);
     plat_store(&g_current, at < 0 ? 0 : at);
+    plat_store(&g_picked, at >= 0);
     announce();
     online_core_edit(nothing, NULL);   // a page that shows the choice is built again
 }
@@ -75,8 +79,9 @@ static void job_save(void *arg) {
 int providers_choose(int index) {
     if (!providers_at(index)) return PROVIDERS_NO_SUCH;
     if (online_core_setup_locked() || !online_core_running()) return PROVIDERS_LOCKED;
-    if (index == providers_current()) return PROVIDERS_OK;
+    if (index == providers_current() && plat_load(&g_picked)) return PROVIDERS_OK;
     plat_store(&g_current, index);
+    plat_store(&g_picked, 1);
     announce();
     return online_core_post(job_save, NULL) ? PROVIDERS_OK : PROVIDERS_LOCKED;
 }

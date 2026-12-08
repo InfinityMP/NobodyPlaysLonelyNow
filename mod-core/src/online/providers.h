@@ -29,6 +29,9 @@ int providers_find(const char *id);
 // The provider in use: its index (0 when the setting names none of the list), -1 while there is no list. No I/O.
 int providers_current(void);
 const OnlineProvider *providers_chosen(void);    // providers_at(providers_current())
+// 1 once the player chose: the setting names a provider of the list (read by providers_load, or written by
+// providers_choose). 0: the provider in use is only the list's first, and a setup may still ask.
+int providers_picked(void);
 
 // Reads the setting on the core's worker and gives the server list the provider's announcer. 1 queued; 0 when the
 // core does not run.
@@ -36,6 +39,7 @@ int providers_load(void);
 // The player's choice: in use at once (providers_current, the announcer), written to the setting on the worker.
 enum { PROVIDERS_OK, PROVIDERS_NO_SUCH, PROVIDERS_LOCKED };
 // PROVIDERS_LOCKED: the game went online with the setup (online_core_setup_locked), or the core does not run.
+// Choosing the provider in use writes the setting when it was not there yet (providers_picked).
 int providers_choose(int index);
 
 #endif

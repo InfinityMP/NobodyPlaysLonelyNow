@@ -25,11 +25,12 @@ UPDATER_SH = HERE / "package" / "updater.sh"   # ships as <id>-updater.sh beside
 DEFAULT_ZIG = pathlib.Path.home() / "tools" / "zig-x86_64-windows-0.15.2" / "zig.exe"
 WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
 
-# The modules a mod links: the online core, the server list, the providers, the account, updates, the bug report, a
+# The modules a mod links: the online core, the server list, the providers, the account, friends, a server's privacy
+# policy, updates, the bug report, a
 # JSON reader, the seat API, the zip writer and the updater's checks. The mod gives them npln_tr (src/online/update.c,
 # src/online/bugreport.c): the text of a key in its catalogs, or the English one.
-SOURCES = ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/update.c",
-           "online/bugreport.c", "online/nx_json.c", "seatapi.c", "zipw.c", "updater/upd_crypto.c", "updater/upd_semver.c",
+SOURCES = ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/friends.c",
+           "online/policy.c", "online/update.c", "online/bugreport.c", "online/nx_json.c", "seatapi.c", "zipw.c", "updater/upd_crypto.c", "updater/upd_semver.c",
            "updater/upd_zip.c"]
 # their platform layer per target, with what it links (Windows: WinHTTP, Schannel, DPAPI; Linux loads libcurl and
 # OpenSSL at run time)
@@ -117,6 +118,8 @@ def test_modules(zig, build):
         "test_servers": ["online/core.c", "online/servers.c", f"plat_{sfx}.c", f"plat_http_{sfx}.c"],
         "test_account": ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "seatapi.c",
                          f"plat_{sfx}.c", f"plat_http_{sfx}.c"],
+        "test_friends": ["online/core.c", "online/friends.c", "online/policy.c", "seatapi.c", f"plat_{sfx}.c",
+                         f"plat_http_{sfx}.c"],
     }
     passed, failed = [], []
     for name, srcs in suites.items():
@@ -154,6 +157,11 @@ def test_modules(zig, build):
                     work = pathlib.Path(tmp) / "work"
                     work.mkdir()
                     args = [str(pf), str(work)]
+                if name == "test_friends":   # a fake seat server of its own
+                    pf = pathlib.Path(tmp) / "port-seat"
+                    fakes.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fake_seat.py"), str(pf)]))
+                    wait_portfile(pf, fakes[0], "tests/fake_seat.py")
+                    args = [str(pf)]
                 print("+", exe, *args, flush=True)
                 code = subprocess.run([str(exe), *args], env=env).returncode
             except RuntimeError as e:

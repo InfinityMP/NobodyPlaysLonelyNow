@@ -469,6 +469,13 @@ static void test_module(const Ports *a) {
     char base3[64];
     snprintf(base3, sizeof base3, "http://127.0.0.1:%d", a->servers[3]);
     WAIT(setting_is("server", base3));
+    // the server in use, asked who it is: its own name and seats, and the round trip
+    WAIT((servers_view(&V, 0), !strcmp(V.selected, base3)));
+    assert(V.current_state == SERVERS_TYPED_NONE && V.current_latency_ms == -1);
+    assert(servers_probe());
+    WAIT((servers_view(&V, 0), V.current_state != SERVERS_TYPED_CHECKING && V.current_state != SERVERS_TYPED_NONE));
+    assert(V.current_state == SERVERS_TYPED_OK && !strcmp(V.current_name, "fake-3") && V.current_seats == 32 && V.current_seated == 3);
+    assert(V.current_latency_ms >= 0 && V.current_latency_ms < 3000);
     WAIT((servers_view(&V, SERVERS_MAX_VIEW), !strcmp(V.selected, base3)));
     assert(g_selected_calls == 1 && !strcmp(g_selected_base, "set"));
     assert(V.rows[row_of("S3")].in_use && !V.rows[row_of("S4")].in_use);
@@ -566,12 +573,13 @@ static void test_module(const Ports *a) {
     assert(servers_check(typed) == SERVERS_OK);
     WAIT(typed_done());
     assert(V.typed_state == SERVERS_TYPED_OK && !strcmp(V.typed_name, "fake-1") && V.typed_seats == 32 && V.typed_seated == 1);
+    assert(V.typed_latency_ms >= 0 && V.typed_latency_ms < 3000);   // and how far it is, as a row says it
     snprintf(base3, sizeof base3, "http://127.0.0.1:%d", a->servers[1]);
     assert(!strcmp(V.typed, base3));
     snprintf(typed, sizeof typed, "127.0.0.1:%d", a->plain);
     assert(servers_check(typed) == SERVERS_OK);
     WAIT(typed_done());
-    assert(V.typed_state == SERVERS_TYPED_NOT_OURS);
+    assert(V.typed_state == SERVERS_TYPED_NOT_OURS && V.typed_latency_ms == -1);
     assert(servers_use_address(typed) == SERVERS_NO_SUCH);   // only one that was found to be a server
     snprintf(typed, sizeof typed, "127.0.0.1:%d", a->old);
     assert(servers_check(typed) == SERVERS_OK);

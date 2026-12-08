@@ -583,7 +583,7 @@ void servers_row_id(const char *entry_id, char out[16]) {
 #define MAX_USED 16
 
 enum { W_LOAD = 1, W_USE = 2, W_SAVE_HIDDEN = 4, W_SAVE_SETTINGS = 8, W_CHECK = 16, W_REFRESH = 32, W_MEASURE = 64,
-       W_MEASURE_NEW = 128, W_QUICK = W_USE | W_SAVE_HIDDEN | W_SAVE_SETTINGS | W_CHECK | W_LOAD };
+       W_MEASURE_NEW = 128, W_PROBE = 256, W_QUICK = W_USE | W_SAVE_HIDDEN | W_SAVE_SETTINGS | W_CHECK | W_LOAD | W_PROBE };
 
 static struct {
     ServerEntry list[SERVERS_MAX_LIST];
@@ -600,7 +600,11 @@ static struct {
     int nused;
     int typed_state;
     char typed[256], typed_name[97], want_check[256];
-    int typed_seats, typed_seated, typed_queued;
+    int typed_seats, typed_seated, typed_queued, typed_latency;
+    char typed_version[49];
+    // the server in use, as the last probe found it: cur is the address it was asked at
+    int cur_state, cur_seats, cur_seated, cur_queued, cur_latency;
+    char cur[256], cur_name[97], cur_version[49];
     char want_server[256];
     unsigned want;                // W_* asked and not taken yet by job_run
     uint64_t last_measure_ms;
@@ -860,6 +864,7 @@ static int ok_status(int s) { return s >= 200 && s < 300; }
 typedef struct {
     int valid, has_lobby, seats, seated, queued;
     char name[97];
+    char version[49];   // "" when the status says none
 } Status;
 
 static Status status_parse(const char *body, size_t len) {
@@ -873,6 +878,7 @@ static Status status_parse(const char *body, size_t len) {
     if (!js_member(body, end, "queued", &vb, &ve) || !js_int(vb, ve, &queued)) return s;
     s.valid = 1, s.seats = clamp100k(total), s.seated = clamp100k(seated), s.queued = clamp100k(queued);
     s.has_lobby = js_member(body, end, "lobbyEndpoint", &vb, &ve) && *vb == '"';
+    if (js_member(body, end, "version", &vb, &ve) && *vb == '"' && js_str(vb, ve, s.version, sizeof s.version, 1, 32) < 0) s.version[0] = 0;
     return s;
 }
 
@@ -1092,6 +1098,23 @@ static void do_refresh(void) {
     changed();
 }
 
+// Who answers at base, for a page that asks about one server: its status (5 s), and for a server of the product the
+// round trip as a row's (the timed pings). SERVERS_TYPED_OK, TOO_OLD, NOT_OURS or UNREACHABLE.
+static int who_is(const char *base, Status *st, int *latency) {
+    *latency = -1;
+    switch (status_get(base, 5000, st)) {
+    case STATUS_OK: break;
+    case STATUS_NOT_OURS: return SERVERS_TYPED_NOT_OURS;
+    default: return SERVERS_TYPED_UNREACHABLE;
+    }
+    if (!st->has_lobby) return SERVERS_TYPED_TOO_OLD;
+    Status again;
+    memset(&again, 0, sizeof again);
+    int ms = -1;
+    if (ping_one(base, &ms, &again)) *latency = ms;   // a server that stops answering now keeps what it said
+    return SERVERS_TYPED_OK;
+}
+
 // ---- a typed address
 static void do_check(void) {
     char typed[256], base[256];
@@ -1099,21 +1122,41 @@ static void do_check(void) {
     snprintf(typed, sizeof typed, "%s", S.want_check);
     plat_unlock_shared(&g_lock);
     Url u;
-    int state = SERVERS_TYPED_INVALID;
+    int state = SERVERS_TYPED_INVALID, latency = -1;
     Status st;
     memset(&st, 0, sizeof st);
-    if (servers_base(typed, base, sizeof base) && base[0] && url_split(base, &u)) {
-        switch (status_get(base, 5000, &st)) {
-        case STATUS_OK: state = st.has_lobby ? SERVERS_TYPED_OK : SERVERS_TYPED_TOO_OLD; break;
-        case STATUS_NOT_OURS: state = SERVERS_TYPED_NOT_OURS; break;
-        default: state = SERVERS_TYPED_UNREACHABLE; break;
-        }
-    }
+    if (servers_base(typed, base, sizeof base) && base[0] && url_split(base, &u)) state = who_is(base, &st, &latency);
     plat_lock(&g_lock);
     if (!strcmp(S.want_check, typed)) {   // not an older answer to a newer question
         S.typed_state = state;
         snprintf(S.typed_name, sizeof S.typed_name, "%s", st.name);
+        snprintf(S.typed_version, sizeof S.typed_version, "%s", st.version);
         S.typed_seats = st.seats, S.typed_seated = st.seated, S.typed_queued = st.queued;
+        S.typed_latency = latency;
+        S.rev++;
+    }
+    plat_unlock(&g_lock);
+    changed();
+}
+
+// ---- the server in use
+static void do_probe(void) {
+    char base[256];
+    plat_lock_shared(&g_lock);
+    snprintf(base, sizeof base, "%s", S.cur);
+    plat_unlock_shared(&g_lock);
+    if (!base[0]) return;
+    int latency = -1;
+    Status st;
+    memset(&st, 0, sizeof st);
+    int state = who_is(base, &st, &latency);
+    plat_lock(&g_lock);
+    if (!strcmp(S.cur, base)) {   // still the one asked about
+        S.cur_state = state;
+        snprintf(S.cur_name, sizeof S.cur_name, "%s", st.name);
+        snprintf(S.cur_version, sizeof S.cur_version, "%s", st.version);
+        S.cur_seats = st.seats, S.cur_seated = st.seated, S.cur_queued = st.queued;
+        S.cur_latency = latency;
         S.rev++;
     }
     plat_unlock(&g_lock);
@@ -1133,6 +1176,7 @@ static void job_run(void *arg) {
         if (w & W_SAVE_HIDDEN) do_save_hidden();
         if (w & W_SAVE_SETTINGS) do_save_settings();
         if (w & W_CHECK) do_check();
+        if (w & W_PROBE) do_probe();
         if (w & W_REFRESH) {
             do_load();
             do_refresh();
@@ -1194,6 +1238,23 @@ void servers_view(ServersView *out, int limit) {
     snprintf(out->typed, sizeof out->typed, "%s", S.typed);
     snprintf(out->typed_name, sizeof out->typed_name, "%s", S.typed_name);
     out->typed_seats = S.typed_seats, out->typed_seated = S.typed_seated, out->typed_queued = S.typed_queued;
+    out->typed_latency_ms = S.typed_state == SERVERS_TYPED_OK ? S.typed_latency : -1;
+    snprintf(out->typed_version, sizeof out->typed_version, "%s", S.typed_version);
+    out->current_latency_ms = -1;
+    if (core.server[0] && S.cur[0] && servers_same(core.server, S.cur)) {
+        out->current_state = S.cur_state;
+        snprintf(out->current_name, sizeof out->current_name, "%s", S.cur_name);
+        snprintf(out->current_version, sizeof out->current_version, "%s", S.cur_version);
+        out->current_seats = S.cur_seats, out->current_seated = S.cur_seated, out->current_queued = S.cur_queued;
+        if (S.cur_state == SERVERS_TYPED_OK) out->current_latency_ms = S.cur_latency;
+    }
+    for (int i = 0; core.server[0] && i < S.nlist; i++) {   // listed: what the listing says where the server said nothing
+        const ServerEntry *e = &S.list[i];
+        if (!servers_same(core.server, e->address)) continue;
+        if (!out->current_name[0]) snprintf(out->current_name, sizeof out->current_name, "%s", e->name);
+        if (!out->current_version[0]) snprintf(out->current_version, sizeof out->current_version, "%s", e->version);
+        break;
+    }
     out->rev = S.rev;
     int n = S.norder < limit ? S.norder : limit;
     for (int i = 0; i < n; i++) {
@@ -1349,8 +1410,9 @@ int servers_check(const char *address) {
     int valid = servers_base(address, base, sizeof base) && base[0] && url_split(base, &u);
     for (const char *c = base; valid && *c; c++) valid = (unsigned char)*c > 0x20 && (unsigned char)*c < 0x7f;
     snprintf(S.typed, sizeof S.typed, "%s", valid ? base : "");
-    S.typed_name[0] = 0;
+    S.typed_name[0] = S.typed_version[0] = 0;
     S.typed_seats = S.typed_seated = S.typed_queued = 0;
+    S.typed_latency = -1;
     S.typed_state = !address || !address[0] ? SERVERS_TYPED_NONE : valid ? SERVERS_TYPED_CHECKING : SERVERS_TYPED_INVALID;
     snprintf(S.want_check, sizeof S.want_check, "%s", valid ? base : "");
     int state = S.typed_state;
@@ -1359,4 +1421,24 @@ int servers_check(const char *address) {
     changed();
     if (state != SERVERS_TYPED_CHECKING) return state == SERVERS_TYPED_NONE ? SERVERS_OK : SERVERS_BAD_ADDRESS;
     return ask(W_CHECK) ? SERVERS_OK : SERVERS_LOCKED;
+}
+
+int servers_probe(void) {
+    OnlineSnapshot core;
+    char base[256];
+    online_core_snapshot(&core);
+    if (!core.server[0] || !servers_base(core.server, base, sizeof base) || !base[0]) return 0;
+    plat_lock(&g_lock);
+    if (strcmp(S.cur, base)) {   // another server than the last one asked: nothing is known of it
+        snprintf(S.cur, sizeof S.cur, "%s", base);
+        S.cur_name[0] = S.cur_version[0] = 0;
+        S.cur_seats = S.cur_seated = S.cur_queued = 0;
+        S.cur_latency = -1;
+        S.cur_state = SERVERS_TYPED_NONE;
+    }
+    if (S.cur_state == SERVERS_TYPED_NONE) S.cur_state = SERVERS_TYPED_CHECKING;
+    S.rev++;
+    plat_unlock(&g_lock);
+    changed();
+    return ask(W_PROBE);
 }
