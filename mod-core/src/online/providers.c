@@ -13,6 +13,7 @@
 
 static const OnlineProvider *g_list;   // providers_set: before any other thread looks
 static volatile int32_t g_count, g_current, g_picked;
+static volatile int32_t g_saving;   // a choice waits to be written: the setting is not what the player chose yet
 
 void providers_set(const OnlineProvider *list, int n) {
     int count = 0;
@@ -21,6 +22,7 @@ void providers_set(const OnlineProvider *list, int n) {
     g_list = list;
     plat_store(&g_current, 0);
     plat_store(&g_picked, 0);
+    plat_store(&g_saving, 0);
     plat_store(&g_count, count);
 }
 
@@ -59,8 +61,10 @@ static void job_load(void *arg) {
     char id[64] = "";
     online_core_setting_get(SETTING_PROVIDER, id, sizeof id);
     int at = providers_find(id);
-    plat_store(&g_current, at < 0 ? 0 : at);
-    plat_store(&g_picked, at >= 0);
+    if (!plat_load(&g_saving)) {   // (a choice made before this read ran stands: its save is queued behind)
+        plat_store(&g_current, at < 0 ? 0 : at);
+        plat_store(&g_picked, at >= 0);
+    }
     announce();
     online_core_edit(nothing, NULL);   // a page that shows the choice is built again
 }
@@ -70,6 +74,7 @@ int providers_load(void) { return online_core_post(job_load, NULL); }
 static void job_save(void *arg) {
     (void)arg;
     const OnlineProvider *p = providers_chosen();
+    plat_store(&g_saving, 0);
     if (!p) return;
     online_core_setting_set(SETTING_PROVIDER, p->id);
     online_core_log("providers: %s", p->id);
@@ -83,5 +88,8 @@ int providers_choose(int index) {
     plat_store(&g_current, index);
     plat_store(&g_picked, 1);
     announce();
-    return online_core_post(job_save, NULL) ? PROVIDERS_OK : PROVIDERS_LOCKED;
+    plat_store(&g_saving, 1);
+    if (online_core_post(job_save, NULL)) return PROVIDERS_OK;
+    plat_store(&g_saving, 0);
+    return PROVIDERS_LOCKED;
 }
