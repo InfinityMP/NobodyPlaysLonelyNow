@@ -1,0 +1,10 @@
+[package]
+name = "product"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Who the server is: the product a game's mod and its servers are released as. Every other crate asks here for the
+# names it shows, signs with or reads, so none of them names a game or a mod.
+
+[dependencies]

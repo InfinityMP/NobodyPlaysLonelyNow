@@ -1,0 +1,185 @@
+//! What a game adds to the lobby: its rules.
+//!
+//! The lobby speaks the protocol every game on these services shares. Where games differ (how many players a session
+//! holds, which sessions a player keeps at once, what its documents mean, which builds may meet), the [`Core`] asks
+//! the [`GameRules`] the game's server program gave it ([`Core::with_rules`]). Every method has the answer of a game
+//! with no rules of its own, so a game implements only what it needs; [`NoRules`] is that game.
+//!
+//! [`Core`]: crate::Core
+//! [`Core::with_rules`]: crate::Core::with_rules
+
+use crate::value::{Document, Fields};
+
+/// A game's rules. One value serves every lobby; what one session keeps (a match in progress) lives in the
+/// [`SessionRules`] made for it.
+pub trait GameRules: Send + Sync + 'static {
+    // ---- players ----------------------------------------------------------------------------
+
+    /// The tenant of a sign-in that names none.
+    fn default_tenant(&self) -> &str {
+        "tenants/current"
+    }
+
+    /// The user id a player of `tenant` signs in under. `id` is the id of its seat ticket's name
+    /// ([`crate::users::ticket_user_id`], a UUID string). A game that keeps fewer characters of a user id than that
+    /// answers the start of `id` it keeps whole (at least [`crate::users::SHORT_ID_MIN`] characters): the lobby knows
+    /// both forms as one player.
+    fn user_id(&self, tenant: &str, id: &str) -> String {
+        let _ = tenant;
+        id.to_owned()
+    }
+
+    /// The build of the game a Player message (as sent in a ticket, a room or a join) comes from, when builds must
+    /// not meet: a lobby takes only the build of its first player. `None`: unknown, meets anyone.
+    fn build_of(&self, player: &[u8]) -> Option<&'static str> {
+        let _ = player;
+        None
+    }
+
+    // ---- sessions ---------------------------------------------------------------------------
+
+    /// Players a session of `mode` holds, when the server's policy does not say. `None`: the policy's default.
+    fn capacity(&self, mode: &str) -> Option<usize> {
+        let _ = mode;
+        None
+    }
+
+    /// Whether this server runs sessions of `mode` (a search or a room of another is refused).
+    fn supports_mode(&self, mode: &str) -> bool {
+        let _ = mode;
+        true
+    }
+
+    /// The mode of a room created without a matchmaking config.
+    fn default_room_mode(&self) -> &str {
+        "default"
+    }
+
+    /// Whether a player of `mode` holds two sessions at once: a main one and a side one ([`Self::side_session`]).
+    /// Then a new session replaces only the player's session of its own kind; otherwise it replaces whatever the
+    /// player was in.
+    fn dual_sessions(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
+    /// Whether `mode` is a side session: one a player holds beside its main session, which stays.
+    fn side_session(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
+    /// The id a member's `docs/__us/<id>` document is listed under in the member collection.
+    fn member_document_id(&self, mode: &str, ussid: u32) -> String {
+        let _ = mode;
+        ussid.to_string()
+    }
+
+    /// The attributes a room of `mode` shows its joiners, from the ones its creator sent (encoded `Attributes`).
+    fn room_attributes(&self, mode: &str, attributes: Vec<u8>) -> Vec<u8> {
+        let _ = mode;
+        attributes
+    }
+
+    /// Whether a match assignment for a player of `build` carries the session's size (GameSession fields 2 and 3).
+    fn sized_assignment(&self, build: Option<&str>) -> bool {
+        let _ = build;
+        false
+    }
+
+    /// The rules of one new session of `mode` (`lobby` is its id).
+    fn session(&self, lobby: &str, mode: &str, build: Option<&'static str>) -> Box<dyn SessionRules> {
+        let _ = (lobby, mode, build);
+        Box::new(NoSessionRules)
+    }
+
+    // ---- documents --------------------------------------------------------------------------
+
+    /// May the member `writer` (its user id; `ussid` its number) write or delete the document `name`? The member
+    /// documents (`docs/__us/*`) are the server's whatever the answer.
+    fn may_write(&self, name: &str, writer: &str, ussid: u32) -> bool {
+        let _ = (name, writer, ussid);
+        true
+    }
+
+    /// The field of the document `name` that holds its writer's own display name, when `name` is the writer's own
+    /// such document. The lobby then shows the others the name of the writer's seat ticket in it, and takes any other
+    /// name written there as a claim to a name that is not the player's (a ban, when the server enforces them).
+    fn name_field(&self, name: &str, writer: &str, ussid: u32) -> Option<&'static str> {
+        let _ = (name, writer, ussid);
+        None
+    }
+
+    /// What a write of the document `name` says about its writer's group, when the game keeps groups in a document.
+    fn group_write(&self, name: &str, fields: &Fields) -> Option<GroupWrite> {
+        let _ = (name, fields);
+        None
+    }
+
+    /// The fields of the stored document `name` (Ugcstore `BulkGetDocuments`) for a player of `build`.
+    fn stored_document(&self, name: &str, build: Option<&str>) -> Fields {
+        let _ = (name, build);
+        Fields::new()
+    }
+
+    /// Whether the documents of a session of `mode` are logged whole (a game whose flow is still being learned).
+    fn traces_documents(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+}
+
+/// What a document says about its writer's group ([`GameRules::group_write`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupWrite {
+    /// The writer follows this user (its id): matchmaking keeps them together.
+    Follow(String),
+    /// The writer follows nobody (any more).
+    Leave,
+}
+
+/// What a game keeps for one session: its matches, whatever the server judges. The documents a method returns are stored
+/// in the session and sent to its listeners as the server's.
+pub trait SessionRules: Send + std::fmt::Debug {
+    /// A member wrote the document `name` (`fields` as stored). `members`: the session's member numbers in join
+    /// order. `now`: seconds since 1970.
+    fn on_write(&mut self, name: &str, fields: &Fields, members: &[u32], now: f64) -> Vec<Document> {
+        let _ = (name, fields, members, now);
+        Vec::new()
+    }
+
+    /// The member `ussid` left.
+    fn on_leave(&mut self, ussid: u32, now: f64) -> Vec<Document> {
+        let _ = (ussid, now);
+        Vec::new()
+    }
+
+    /// Twice a second.
+    fn tick(&mut self, now: f64) -> Vec<Document> {
+        let _ = now;
+        Vec::new()
+    }
+
+    /// A match is being played: the session takes no player until it is over.
+    fn in_event(&self) -> bool {
+        false
+    }
+
+    /// Whether the document `name` stays when the member that last wrote it leaves.
+    fn keeps(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
+}
+
+/// A game with no rules of its own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoRules;
+
+impl GameRules for NoRules {}
+
+/// A session with no rules of its own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSessionRules;
+
+impl SessionRules for NoSessionRules {}

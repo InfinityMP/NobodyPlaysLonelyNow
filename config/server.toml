@@ -1,0 +1,85 @@
+## Example server config (a game's server program reads the same file). Loaded by the seat server and the lobby.
+## Flow: the mod joins the seat server -> a free seat gets a signed ticket
+## (else the player queues) -> the game presents the ticket to the lobby,
+## which checks the signature and, over the roster call, that the seat is live.
+## Gamertags, PINs (hashed) and friends persist in [registry] file (SQLite);
+## seats and the queue are in memory. `server host` (and Docker) write their
+## own copy of this file in the data folder.
+
+[server]
+name = "npln"                  # instance name shown to players; the ticket's `iss`
+bind = "127.0.0.1:8905"        # NPLN endpoint the game connects to (TLS)
+
+[seats]
+capacity = 50                  # players seated at once; the rest queue
+bind = "127.0.0.1:7000"        # seat HTTP API (point the Cloudflare tunnel here)
+max_queue = 500                # joins past this are refused
+heartbeat_secs = 20            # the mod's heartbeat while seated
+seat_timeout_secs = 60         # no heartbeat for this long frees the seat
+queue_poll_secs = 5            # the mod's poll while queued
+queue_timeout_secs = 30        # a queued player silent this long drops out
+lobby_endpoint = "127.0.0.1:8905"   # NPLN host:port handed to seated players
+# lobby_tokens_file = "../scratch/keys/lobby-tokens.txt"  # enables POST /seat/v1/lobby/roster
+
+[registry]
+# Registered profiles: a name + its 6-digit PIN. The only state kept across
+# restarts; PINs are stored hashed. Players register in the mod.
+file = "../scratch/registry.db"
+reserved_names = []            # names only `server admin register <name>` can take
+expire_days = 30               # unused gamertags (and their friends) are deleted after this (0 = never)
+# admin_token_file = "../scratch/keys/admin-token.txt"  # enables `server admin` (loopback only)
+
+[ticket]
+kid = "dev1"
+private_key_file = "../scratch/keys/seat-ed25519.key"     # `seat keygen`; seat server only
+public_keys = []               # "kid:base64url" entries a lobby trusts
+ttl_secs = 43200               # 12 h; liveness is the roster's job
+
+[lobby]
+# `server lobby`: NPLN + Gamesync + TURN + Pia NAT. Lobbies are unlimited:
+# they open as players arrive and close when empty.
+host = "127.0.0.1"             # 0.0.0.0 on a server
+public_host = "127.0.0.1"      # IPv4 players reach this server at
+npln_port = 8905               # TLS + h2 (the [tls] pair)
+gamesync_port = 8906           # TLS or h2c, sniffed (0 = none)
+turn_port = 3478               # UDP TURN relay (0 = off)
+voice_port = 8907              # UDP voice chat relay (0 = off)
+# video = true                 # room camera pictures on the voice relay
+# video_budget = 8388608       # video bytes/s before senders are told to lower their frame rate
+nat_port = 10025               # UDP Pia NAT responder (0 = off)
+# relay_ports = "49152:49407"  # TURN relay sockets (firewall range); default ephemeral
+require_ticket = false         # true: sign-in needs a seat ticket
+# roster_url = "http://127.0.0.1:7000"                  # seat server, for seat liveness
+# roster_token_file = "../scratch/keys/lobby-token.txt"  # one line of its lobby_tokens_file
+gamesync_host = "gamesync.npln.nintendo.net"  # advertised; the patch redirects it, the cert covers it
+# token_secret_file = "../scratch/keys/lobby-token-secret"  # 32 random bytes: restarts keep running games
+# ban_queue_file = "../scratch/lobby-bans-pending.json"     # bans the seat server has not confirmed yet survive a restart
+# ban_enforce = true    # ban a game that claims another name (default false: only logs "name spoofing (would ban)")
+
+[lobby.policy]
+# Unset = the defaults: the game's own lobby sizes (else 24 players), start at 2, gather 10 s.
+# capacity = { race = 12, versus = 8 }   # by matchmaking config name
+# min_start = 2
+# gather_secs = 10
+# maxu = 2                     # __gs/f maxu; default = capacity 
+# friend_join_public = false   # friends may join a matchmade lobby between events
+# rejoin = true                # a lobby between events takes new searchers (false = never)
+# join_window_secs = 0         # an assigned lobby still takes players this long (0 = never)
+
+[privacy]
+# The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.
+# file = "privacy.md"          # absent: the built-in policy for self-hosted servers
+enforce = false                # true: seats, friends and reports need consent to the current version
+
+[announce]
+# List this server in a beholder (a public server directory). Empty URL: not listed.
+beholder_url = ""
+# endpoint = "https://play.example.net"   # public seat API base URL (required to announce)
+# name = ""                    # empty: [server] name
+# region = "sa-east"
+# key_file = "../scratch/keys/beholder-ed25519.key"  # made on first start; default: next to the ticket key
+
+[tls]
+# Shared by both endpoints. Paths relative to this file.
+cert = "../scratch/certs/capture-cert.pem"
+key = "../scratch/certs/capture-key.pem"

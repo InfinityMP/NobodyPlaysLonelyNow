@@ -1,0 +1,698 @@
+//! The seat HTTP API end to end, on a fake clock: join, queue, heartbeat,
+//! promotion, friends and the lobby roster.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{Request, StatusCode};
+use ed25519_dalek::SigningKey;
+use http_body_util::BodyExt;
+use seat::http::{router, AppState};
+use seat::registry::Registry;
+use seat::roster::{Roster, Rules};
+use serde_json::{json, Value};
+use ticket::{Issuer, TicketVerifier};
+use tower::ServiceExt;
+
+struct Harness {
+    app: axum::Router,
+    clock: Arc<AtomicU64>,
+    pins: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl Harness {
+    fn new(capacity: usize) -> Self {
+        let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let c = clock.clone();
+        let rules = Rules { capacity, lobby_endpoint: "203.0.113.5:8905".into(), ..Rules::default() };
+        let roster = Roster::new(rules, Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
+        Self::with(roster, "203.0.113.9:5000", clock, c)
+    }
+
+    /// `peer` is the TCP peer the server sees (loopback = through the tunnel or local).
+    fn with(roster: Roster, peer: &str, clock: Arc<AtomicU64>, c: Arc<AtomicU64>) -> Self {
+        let registry = Registry::open(None, &["peppy".into()], 180).unwrap();
+        let state = AppState::new(
+            roster,
+            registry,
+            vec!["lobby-secret".into()],
+            Some("admin-secret".into()),
+            Arc::new(move || c.load(Ordering::SeqCst)),
+        );
+        let peer: SocketAddr = peer.parse().unwrap();
+        Self { app: router(state).layer(MockConnectInfo(peer)), clock, pins: Default::default() }
+    }
+
+    fn advance(&self, ms: u64) {
+        self.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    async fn call(&self, method: &str, uri: &str, bearer: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+        self.call_h(method, uri, bearer, body, &[]).await
+    }
+
+    async fn call_h(
+        &self,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if let Some(b) = bearer {
+            req = req.header("authorization", format!("Bearer {b}"));
+        }
+        let req = match body {
+            Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let v = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+        (status, v)
+    }
+
+    /// Register (once) then join with the PIN.
+    async fn join(&self, name: &str, friends: &[&str]) -> (StatusCode, Value) {
+        let key = name.to_ascii_lowercase();
+        let known = self.pins.lock().unwrap().get(&key).cloned();
+        let pin = match known {
+            Some(p) => p,
+            None => {
+                let (st, v) = self.call("POST", "/seat/v1/profiles", None, Some(json!({"name": name}))).await;
+                if st != StatusCode::CREATED {
+                    return (st, v);
+                }
+                let p = v["pin"].as_str().unwrap().to_string();
+                self.pins.lock().unwrap().insert(key, p.clone());
+                p
+            }
+        };
+        let _ = friends;
+        self.call("POST", "/seat/v1/sessions", None, Some(json!({"name": name, "pin": pin}))).await
+    }
+
+    /// Register `name` if needed and sign its launcher in; the presence token.
+    async fn presence(&self, name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        if !self.pins.lock().unwrap().contains_key(&key) {
+            let (_, v) = self.call("POST", "/seat/v1/profiles", None, Some(json!({"name": name}))).await;
+            self.pins.lock().unwrap().insert(key.clone(), v["pin"].as_str().expect("registered").to_string());
+        }
+        let pin = self.pins.lock().unwrap()[&key].clone();
+        let (st, v) = self.call("POST", "/seat/v1/presence", None, Some(json!({"name": name, "pin": pin}))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v["token"].as_str().unwrap().to_string()
+    }
+}
+
+fn sid_key(v: &Value) -> (String, String) {
+    (v["sessionId"].as_str().unwrap().into(), v["sessionKey"].as_str().unwrap().into())
+}
+
+#[tokio::test]
+async fn join_queue_heartbeat_promote() {
+    let h = Harness::new(1);
+    let (st, a) = h.join("Ana", &["bia"]).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(a["state"], "seated");
+    assert_eq!(a["ticket"]["lobby"], "203.0.113.5:8905");
+    assert!(a["bootId"].as_str().unwrap().len() == 16);
+
+    // The ticket verifies with the published key.
+    let (_, keys) = h.call("GET", "/seat/v1/keys", None, None).await;
+    let entry = format!("{}:{}", keys["keys"][0]["kid"].as_str().unwrap(), keys["keys"][0]["publicKey"].as_str().unwrap());
+    let claims = TicketVerifier::from_entries(&[entry])
+        .unwrap()
+        .verify(a["ticket"]["token"].as_str().unwrap(), 1_700_000_001)
+        .unwrap();
+    assert_eq!(claims.name, "Ana");
+
+    let (_, b) = h.join("bia", &["ANA"]).await;
+    assert_eq!((b["state"].as_str(), b["position"].as_u64()), (Some("queued"), Some(1)));
+    assert!(b.get("ticket").is_none());
+
+    let (st, e) = h.join("ana", &[]).await; // same profile, already online
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NAME_TAKEN")));
+    let (st, e) = h.join("no spaces", &[]).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("NAME_INVALID")));
+
+    // Ana heartbeats; Bia polls; both stay.
+    let (a_sid, a_key) = sid_key(&a);
+    let (b_sid, b_key) = sid_key(&b);
+    h.advance(20_000);
+    let (st, _) = h.call("GET", &format!("/seat/v1/sessions/{a_sid}"), Some(&a_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h.call("GET", &format!("/seat/v1/sessions/{a_sid}"), Some("wrong"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Ana leaves; Bia is seated on her next poll.
+    let (st, _) = h.call("DELETE", &format!("/seat/v1/sessions/{a_sid}"), Some(&a_key), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, b2) = h.call("GET", &format!("/seat/v1/sessions/{b_sid}"), Some(&b_key), None).await;
+    assert_eq!(b2["state"], "seated");
+    assert!(b2["ticket"]["token"].as_str().unwrap().starts_with("npln1."));
+}
+
+#[tokio::test]
+async fn lobby_reported_rooms_reach_only_their_own_seat() {
+    let h = Harness::new(5);
+    let (_, a) = h.join("ana", &[]).await;
+    let (_, b) = h.join("bia", &[]).await;
+    let ((a_sid, a_key), (b_sid, b_key)) = (sid_key(&a), sid_key(&b));
+    assert_eq!(a["room"], Value::Null, "no room until the lobby says");
+
+    let poll = |sid: String, key: String| {
+        let h = &h;
+        async move { h.call("GET", &format!("/seat/v1/sessions/{sid}"), Some(&key), None).await.1 }
+    };
+    let lobby = "80379bc5-c904-43af-b02d-cfd4f1452697";
+    let body = json!({
+        "sessionIds": [a_sid, b_sid],
+        "rooms": {a_sid.clone(): {"lobby": lobby, "ussid": 12, "ussids": [16, 3, 12, 3]}},
+    });
+    let (st, _) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body)).await;
+    assert_eq!(st, StatusCode::OK);
+    let room = &poll(a_sid.clone(), a_key.clone()).await["room"];
+    assert_eq!((room["lobby"].as_str(), room["ussid"].as_u64()), (Some(lobby), Some(12)));
+    assert_eq!(room["ussids"], json!([3, 12, 16]), "sorted, deduplicated");
+    assert_eq!(poll(b_sid.clone(), b_key.clone()).await["room"], Value::Null, "Bia is in no room");
+
+    // Ana leaves the room: listed without a room.
+    let body = json!({"sessionIds": [a_sid], "rooms": {}});
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body)).await;
+    assert_eq!(poll(a_sid.clone(), a_key.clone()).await["room"], Value::Null);
+
+    // A lobby that stops reporting: the room goes stale after 60 s. An old lobby (no `rooms`)
+    // changes nothing.
+    let body = json!({"sessionIds": [a_sid], "rooms": {a_sid.clone(): {"lobby": lobby, "ussid": 12, "ussids": [12]}}});
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body)).await;
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(json!({"sessionIds": [a_sid]}))).await;
+    assert_eq!(poll(a_sid.clone(), a_key.clone()).await["room"]["ussid"], 12);
+    h.advance(30_000);
+    assert_eq!(poll(a_sid.clone(), a_key.clone()).await["room"]["ussid"], 12);
+    h.advance(31_000);
+    assert_eq!(poll(a_sid, a_key).await["room"], Value::Null);
+}
+
+#[tokio::test]
+async fn lobby_roster_reports_liveness_and_mutual_friends() {
+    let h = Harness::new(5);
+    let (_, a) = h.join("ana", &[]).await;
+    let (_, b) = h.join("bia", &[]).await;
+    let (a_sid, _) = sid_key(&a);
+    let (b_sid, _) = sid_key(&b);
+
+    let body = json!({"sessionIds": [a_sid, "gone"]});
+    let (st, _) = h.call("POST", "/seat/v1/lobby/roster", Some("nope"), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, r) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r["sessions"][0]["alive"], true);
+    assert_eq!(r["sessions"][0]["friends"], json!([]));
+    assert_eq!(r["sessions"][1]["alive"], false);
+
+    // Launcher presences (no seat), a request, then Bia accepts: friends.
+    let ta = h.presence("ana").await;
+    let tb = h.presence("bia").await;
+    let (st, v) = h.call("POST", "/seat/v1/friends", Some(&ta), Some(json!({"name": "BIA"}))).await;
+    assert_eq!((st, v["state"].as_str()), (StatusCode::OK, Some("pending")));
+    let (_, r) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body.clone())).await;
+    assert_eq!(r["sessions"][0]["friends"], json!([]), "pending is not friends");
+    let (_, f) = h.call("GET", "/seat/v1/friends", Some(&tb), None).await;
+    assert_eq!(f["incoming"][0]["name"], "ana");
+    let (st, _) = h.call("POST", "/seat/v1/friends/ana/accept", Some(&tb), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, r) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body.clone())).await;
+    assert_eq!(r["sessions"][0]["friends"], json!([{"sessionId": b_sid, "name": "bia", "seated": true}]));
+    let (_, f) = h.call("GET", "/seat/v1/friends", Some(&ta), None).await;
+    assert_eq!(f["friends"], json!([{"name": "bia", "state": "playing"}]));
+
+    // Bia goes silent past the seat timeout while Ana keeps her seat: Bia
+    // stays in Ana's friends, without a session (the game reads the list once).
+    h.advance(40_000);
+    let a_key = sid_key(&a).1;
+    let (st, _) = h.call("GET", &format!("/seat/v1/sessions/{a_sid}"), Some(&a_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+    h.advance(21_000);
+    let (_, r) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body.clone())).await;
+    assert_eq!(r["sessions"][0]["alive"], true);
+    assert_eq!(r["sessions"][0]["friends"], json!([{"name": "bia", "seated": false}]));
+
+    // Ana goes silent past the seat timeout: the lobby sees her gone.
+    h.advance(61_000);
+    let (_, r) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body)).await;
+    assert_eq!(r["sessions"][0]["alive"], false);
+}
+
+#[tokio::test]
+async fn friends_states_presence_and_profile_delete() {
+    let h = Harness::new(1);
+    let ta = h.presence("ana").await;
+    let tb = h.presence("bia").await;
+    let tc = h.presence("cid").await;
+    for (t, other) in [(&tb, "ana"), (&tc, "ana")] {
+        h.call("POST", "/seat/v1/friends", Some(t), Some(json!({"name": other}))).await;
+    }
+    h.call("POST", "/seat/v1/friends/bia/accept", Some(&ta), None).await;
+    // Asking back accepts.
+    let (_, v) = h.call("POST", "/seat/v1/friends", Some(&ta), Some(json!({"name": "cid"}))).await;
+    assert_eq!(v["state"], "accepted");
+    // Presence holds no seat: the pool is untouched.
+    let (_, st) = h.call("GET", "/seat/v1/status", None, None).await;
+    assert_eq!(st["seated"], 0);
+    let (_, f) = h.call("GET", "/seat/v1/friends", Some(&ta), None).await;
+    assert_eq!(f["friends"], json!([{"name": "bia", "state": "online"}, {"name": "cid", "state": "online"}]));
+    // Cid's launcher quits: offline.
+    h.call("DELETE", "/seat/v1/presence", Some(&tc), None).await;
+    let (_, f) = h.call("GET", "/seat/v1/friends", Some(&ta), None).await;
+    assert_eq!(f["friends"][1], json!({"name": "cid", "state": "offline"}));
+    // A stale cursor answers at once.
+    let (st, _) = h.call("GET", "/seat/v1/friends?since=0", Some(&ta), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Errors are plain.
+    let (st, e) = h.call("POST", "/seat/v1/friends", Some(&ta), Some(json!({"name": "zed"}))).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("FRIEND_UNKNOWN")));
+    let (st, _) = h.call("GET", "/seat/v1/friends", Some("bogus"), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    // Bia deletes her profile: gone from Ana's list, her presence ends.
+    let pin = h.pins.lock().unwrap()["bia"].clone();
+    let (st, _) = h.call("DELETE", "/seat/v1/profiles/bia", None, Some(json!({"pin": pin}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, f) = h.call("GET", "/seat/v1/friends", Some(&ta), None).await;
+    assert_eq!(f["friends"], json!([{"name": "cid", "state": "offline"}]));
+    let (st, _) = h.call("GET", "/seat/v1/friends", Some(&tb), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn status_is_public() {
+    let h = Harness::new(2);
+    h.join("ana", &[]).await;
+    let res = h
+        .app
+        .clone()
+        .oneshot(Request::builder().uri("/seat/v1/status").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["access-control-allow-origin"], "*");
+    let (st, s) = h.call("GET", "/seat/v1/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!((s["seatsTotal"].as_u64(), s["seated"].as_u64(), s["queued"].as_u64()), (Some(2), Some(1), Some(0)));
+    assert_eq!(s["lobbyEndpoint"], "203.0.113.5:8905");
+    assert_eq!(s["reportKinds"], json!(["voice", "camera"]));
+}
+
+fn harness_at(peer: &str) -> Harness {
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let c = clock.clone();
+    let roster = Roster::new(Rules::default(), Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
+    Harness::with(roster, peer, clock, c)
+}
+
+#[tokio::test]
+async fn profiles_register_once_and_need_the_pin() {
+    let h = Harness::new(5);
+    let (st, p) = h.call("GET", "/seat/v1/profiles/Ana", None, None).await;
+    assert_eq!((st, p["registered"].as_bool()), (StatusCode::OK, Some(false)));
+    let (st, r) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": "Ana"}))).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pin = r["pin"].as_str().unwrap().to_string();
+    assert_eq!(pin.len(), 6);
+    let (_, p) = h.call("GET", "/seat/v1/profiles/ana", None, None).await;
+    assert_eq!(p["registered"], true);
+
+    // Someone else tries the name.
+    let (st, e) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": "ANA"}))).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NAME_REGISTERED")));
+    let wrong = if pin == "000000" { "111111" } else { "000000" };
+    let (st, e) = h.call("POST", "/seat/v1/sessions", None, Some(json!({"name": "ana", "pin": wrong}))).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("PIN_WRONG")));
+    let (st, e) = h.call("POST", "/seat/v1/sessions", None, Some(json!({"name": "Zed", "pin": "123456"}))).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("PROFILE_NOT_FOUND")));
+
+    // The owner, with any capitalisation, plays under the registered spelling.
+    let (st, v) = h.call("POST", "/seat/v1/sessions", None, Some(json!({"name": "ANA", "pin": pin}))).await;
+    assert_eq!((st, v["name"].as_str()), (StatusCode::CREATED, Some("Ana")));
+
+    let (st, e) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": "peppy"}))).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("NAME_RESERVED")));
+}
+
+#[tokio::test]
+async fn pin_guessing_is_rate_limited_per_name() {
+    let h = Harness::new(5);
+    let (_, r) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": "Ana"}))).await;
+    let pin = r["pin"].as_str().unwrap().to_string();
+    let wrong = if pin == "000000" { "111111" } else { "000000" };
+    for _ in 0..10 {
+        let (st, _) = h.call("POST", "/seat/v1/sessions", None, Some(json!({"name": "ana", "pin": wrong}))).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    // Locked for this name, even with the right PIN, until the window passes.
+    let (st, e) = h.call("POST", "/seat/v1/sessions", None, Some(json!({"name": "ana", "pin": pin}))).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("RATE_LIMITED")));
+    h.advance(3_600_000);
+    let (st, _) = h.call("POST", "/seat/v1/sessions", None, Some(json!({"name": "ana", "pin": pin}))).await;
+    assert_eq!(st, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn registrations_are_limited_per_client_ip_behind_the_tunnel() {
+    let h = harness_at("127.0.0.1:40000"); // cloudflared on the same machine
+    let max = seat::limits::REGISTER_PER_IP.max;
+    let ips: Vec<&str> = std::iter::repeat_n("198.51.100.1", max + 1).chain(["198.51.100.2"]).collect();
+    for (i, ip) in ips.iter().enumerate() {
+        let name = format!("player{i}");
+        let (st, _) = h
+            .call_h("POST", "/seat/v1/profiles", None, Some(json!({"name": name})), &[("cf-connecting-ip", ip)])
+            .await;
+        let want = if i == max { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::CREATED };
+        assert_eq!(st, want, "{name} from {ip}");
+    }
+}
+
+#[tokio::test]
+async fn admin_only_from_this_machine_with_the_token() {
+    let remote = harness_at("203.0.113.9:5000");
+    let body = json!({"action": "register", "name": "peppy"});
+    let (st, _) = remote.call("POST", "/seat/v1/admin/profiles", Some("admin-secret"), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let local = harness_at("127.0.0.1:40000");
+    let (st, _) = local
+        .call_h("POST", "/seat/v1/admin/profiles", Some("admin-secret"), Some(body.clone()), &[("cf-connecting-ip", "198.51.100.1")])
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "through the tunnel");
+    let (st, _) = local.call("POST", "/seat/v1/admin/profiles", Some("wrong"), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = local.call("POST", "/seat/v1/admin/profiles", Some("admin-secret"), Some(body)).await;
+    assert_eq!(st, StatusCode::OK);
+    let pin = v["pin"].as_str().unwrap();
+    let (st, _) = local.call("POST", "/seat/v1/sessions", None, Some(json!({"name": "peppy", "pin": pin}))).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (_, l) = local.call("GET", "/seat/v1/admin/profiles", Some("admin-secret"), None).await;
+    assert_eq!(l["profiles"][0]["reserved"], true);
+}
+
+#[tokio::test]
+async fn owner_deletes_profile_with_pin_and_its_session_ends() {
+    let h = Harness::new(5);
+    let (st, _) = h.join("Ana", &[]).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pin = h.pins.lock().unwrap()["ana"].clone();
+    let wrong = if pin == "000000" { "111111" } else { "000000" };
+    let (st, _) = h.call("DELETE", "/seat/v1/profiles/ana", None, Some(json!({"pin": wrong}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = h.call("DELETE", "/seat/v1/profiles/ANA", None, Some(json!({"pin": pin}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, s) = h.call("GET", "/seat/v1/status", None, None).await;
+    assert_eq!(s["seated"], 0);
+    let (st, _) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": "ana"}))).await;
+    assert_eq!(st, StatusCode::CREATED, "the name is free again");
+}
+
+#[tokio::test]
+async fn voice_reports_one_open_per_player_rate_limited_and_admin_reviewed() {
+    let h = harness_at("127.0.0.1:40000"); // local: the admin calls work too
+    let ta = h.presence("ana").await;
+    let _ = h.presence("bia").await;
+    let _ = h.presence("cid").await;
+    let file = |name: &str| json!({"name": name, "reason": "harassment", "details": "shouting slurs"});
+
+    let (st, _) = h.call("POST", "/seat/v1/reports", None, Some(file("bia"))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "needs the launcher's sign-in");
+    let (st, v) = h.call("GET", "/seat/v1/reports", Some(&ta), None).await;
+    assert_eq!((st, &v["report"]), (StatusCode::OK, &Value::Null));
+
+    let (st, v) = h.call("POST", "/seat/v1/reports", Some(&ta), Some(file("BIA"))).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["report"]["reported"], "bia");
+    let (st, v) = h.call("POST", "/seat/v1/reports", Some(&ta), Some(file("cid"))).await;
+    assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("REPORT_ACTIVE")));
+    let (_, v) = h.call("GET", "/seat/v1/reports", Some(&ta), None).await;
+    assert_eq!(v["report"]["reported"], "bia");
+
+    // The host sees it, then closes it; Ana may report again.
+    let (st, v) = h.call("GET", "/seat/v1/admin/reports", Some("admin-secret"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let id = v["reports"][0]["id"].as_i64().unwrap();
+    assert_eq!(v["reports"][0]["details"], "shouting slurs");
+    let (st, _) = h.call("GET", "/seat/v1/admin/reports", Some("wrong"), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .call("POST", "/seat/v1/admin/reports", Some("admin-secret"), Some(json!({"action": "close", "id": id, "outcome": "warned"})))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, v) = h.call("GET", "/seat/v1/reports", Some(&ta), None).await;
+    assert_eq!(v["report"], Value::Null);
+
+    // Withdraw and refile: 5 tries per profile per day (2 so far, the refused
+    // one included), then 429.
+    let (st, _) = h.call("DELETE", "/seat/v1/reports", Some(&ta), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "nothing open");
+    for i in 0..3 {
+        let (st, v) = h.call("POST", "/seat/v1/reports", Some(&ta), Some(file("cid"))).await;
+        assert_eq!(st, StatusCode::CREATED, "{i} {v}");
+        let (st, _) = h.call("DELETE", "/seat/v1/reports", Some(&ta), None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+    let (st, _) = h.call("POST", "/seat/v1/reports", Some(&ta), Some(file("cid"))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    h.advance(86_400_000 + 1);
+    let ta = h.presence("ana").await;
+    let (st, v) = h.call("POST", "/seat/v1/reports", Some(&ta), Some(file("cid"))).await;
+    assert_eq!(st, StatusCode::CREATED, "a day later: {v}");
+}
+
+#[tokio::test]
+async fn an_expired_profile_comes_back_with_its_old_pin() {
+    let h = Harness::new(5);
+    let (st, v) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": "Ana", "pin": "482913"}))).await;
+    assert_eq!((st, v["pin"].as_str()), (StatusCode::CREATED, Some("482913")));
+    let (st, _) = h.call("POST", "/seat/v1/presence", None, Some(json!({"name": "ana", "pin": "482913"}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": "Bia", "pin": "12"}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn reports_take_a_kind() {
+    let h = harness_at("127.0.0.1:40000");
+    let ta = h.presence("ana").await;
+    let tb = h.presence("bia").await;
+    // Reports: kind defaults to voice, takes camera, refuses anything else.
+    let (st, v) = h
+        .call("POST", "/seat/v1/reports", Some(&ta), Some(json!({"name": "bia", "reason": "sexual", "kind": "camera"})))
+        .await;
+    assert_eq!((st, v["report"]["kind"].as_str()), (StatusCode::CREATED, Some("camera")), "{v}");
+    let (st, v) =
+        h.call("POST", "/seat/v1/reports", Some(&tb), Some(json!({"name": "ana", "reason": "other", "kind": "smell"}))).await;
+    assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("REPORT_INVALID")));
+    let (st, v) = h.call("POST", "/seat/v1/reports", Some(&tb), Some(json!({"name": "ana", "reason": "other"}))).await;
+    assert_eq!((st, v["report"]["kind"].as_str()), (StatusCode::CREATED, Some("voice")));
+    let (_, v) = h.call("GET", "/seat/v1/admin/reports", Some("admin-secret"), None).await;
+    assert_eq!(v["reports"].as_array().unwrap().len(), 2);
+}
+
+// ---- bans -----------------------------------------------------------------
+
+const DAY_MS: u64 = 86_400_000;
+
+/// A launcher behind the tunnel at `ip`: register `name` and take a seat. (status, answer, pin)
+async fn tunnel_join(h: &Harness, name: &str, ip: &str) -> (StatusCode, Value, String) {
+    let cf = [("cf-connecting-ip", ip)];
+    let (st, v) = h.call_h("POST", "/seat/v1/profiles", None, Some(json!({"name": name})), &cf).await;
+    if st != StatusCode::CREATED {
+        return (st, v, String::new());
+    }
+    let pin = v["pin"].as_str().unwrap().to_string();
+    let (st, v) = h.call_h("POST", "/seat/v1/sessions", None, Some(json!({"name": name, "pin": pin})), &cf).await;
+    (st, v, pin)
+}
+
+fn is_banned(st: StatusCode, v: &Value) -> bool {
+    st == StatusCode::FORBIDDEN && v["error"]["code"] == "BANNED" && v["error"]["message"] == "This profile is banned from NPLN servers."
+}
+
+#[tokio::test]
+async fn a_lobby_ban_revokes_the_seat_and_refuses_the_name_and_the_address() {
+    let h = harness_at("127.0.0.1:40000"); // everything arrives through the tunnel; the admin is local
+    let (st, ana, pin) = tunnel_join(&h, "Ana", "198.51.100.1").await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (sid, key) = sid_key(&ana);
+    let cf = [("cf-connecting-ip", "198.51.100.1")];
+    let (_, p) = h.call_h("POST", "/seat/v1/presence", None, Some(json!({"name": "Ana", "pin": pin})), &cf).await;
+    let presence = p["token"].as_str().unwrap().to_string();
+
+    // Only a lobby reports bans.
+    let report = json!({"bans": [{"name": "ana", "ip": "203.0.113.50", "reason": "name spoofing", "detail": "claimed \"Bia\""}]});
+    let (st, _) = h.call("POST", "/seat/v1/lobby/bans", Some("nope"), Some(report.clone())).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, v) = h.call("POST", "/seat/v1/lobby/bans", Some("lobby-secret"), Some(report.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["names"], json!(["ana"]));
+    let now = h.clock.load(Ordering::SeqCst) / 1000;
+    let mut ips: Vec<(String, u64)> = v["ips"].as_array().unwrap().iter().map(|i| (i["ip"].as_str().unwrap().into(), i["expires"].as_u64().unwrap())).collect();
+    ips.sort();
+    // the address the lobby saw the game at, and the one the seat was taken from: 14 days each
+    assert_eq!(ips, vec![("198.51.100.1".to_string(), now + 14 * 86_400), ("203.0.113.50".to_string(), now + 14 * 86_400)]);
+    let rev = v["rev"].as_str().unwrap().to_string();
+
+    // The seat and the ticket are gone, the launcher is signed out, the lobby sees the seat dead.
+    let (st, _) = h.call("GET", &format!("/seat/v1/sessions/{sid}"), Some(&key), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, v) = h.call("GET", "/seat/v1/friends", Some(&presence), None).await;
+    assert_ne!(st, StatusCode::OK, "{v}");
+    let (_, r) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(json!({"sessionIds": [sid]}))).await;
+    assert_eq!(r["sessions"][0]["alive"], false);
+    let (_, s) = h.call("GET", "/seat/v1/status", None, None).await;
+    assert_eq!(s["seated"], 0);
+
+    // The name is refused everywhere, from any address, whatever the PIN.
+    let other = [("cf-connecting-ip", "192.0.2.77")];
+    for (path, body) in [
+        ("/seat/v1/sessions", json!({"name": "ANA", "pin": pin})),
+        ("/seat/v1/presence", json!({"name": "Ana", "pin": pin})),
+        ("/seat/v1/profiles", json!({"name": "ana"})),
+    ] {
+        let (st, v) = h.call_h("POST", path, None, Some(body), &other).await;
+        assert!(is_banned(st, &v), "{path}: {st} {v}");
+    }
+    // Both addresses are refused under any name; another address is not.
+    for ip in ["198.51.100.1", "203.0.113.50"] {
+        let (st, v, _) = tunnel_join(&h, "Newname", ip).await;
+        assert!(is_banned(st, &v), "{ip}: {st} {v}");
+    }
+    let (st, _, _) = tunnel_join(&h, "Bia", "192.0.2.77").await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // The same report again changes nothing; a lobby that is up to date gets only the revision.
+    let mut again = report.clone();
+    again["rev"] = json!(rev);
+    let (st, v) = h.call("POST", "/seat/v1/lobby/bans", Some("lobby-secret"), Some(again)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(v.get("names").is_some(), "the addresses' 14 days moved: a new revision");
+    let (_, v) = h.call("POST", "/seat/v1/lobby/bans", Some("lobby-secret"), Some(json!({"rev": v["rev"]}))).await;
+    assert!(v.get("names").is_none() && v.get("ips").is_none(), "{v}");
+    // A name no profile can have is skipped, not an error.
+    let (st, _) = h.call("POST", "/seat/v1/lobby/bans", Some("lobby-secret"), Some(json!({"bans": [{"name": "not a name"}]}))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 14 days later the addresses are free again; the name never is.
+    h.advance(14 * DAY_MS - 60_000);
+    let (st, v, _) = tunnel_join(&h, "Newname", "203.0.113.50").await;
+    assert!(is_banned(st, &v), "day 13: {st} {v}");
+    h.advance(120_000);
+    let (st, _, _) = tunnel_join(&h, "Newname", "203.0.113.50").await;
+    assert_eq!(st, StatusCode::CREATED, "the address ban ended");
+    let (st, v) = h.call_h("POST", "/seat/v1/sessions", None, Some(json!({"name": "Ana", "pin": pin})), &other).await;
+    assert!(is_banned(st, &v), "the name ban is permanent: {st} {v}");
+    let (_, v) = h.call("POST", "/seat/v1/lobby/bans", Some("lobby-secret"), Some(json!({}))).await;
+    assert_eq!((v["names"].clone(), v["ips"].clone()), (json!(["ana"]), json!([])));
+}
+
+#[tokio::test]
+async fn the_admin_lists_and_lifts_bans() {
+    let h = harness_at("127.0.0.1:40000");
+    let (_, _, pin) = tunnel_join(&h, "Ana", "198.51.100.1").await;
+    let report = json!({"bans": [{"name": "Ana", "ip": "203.0.113.50", "reason": "name spoofing", "detail": "claimed \"Bia\" in lobby x (ussid 3)"}]});
+    h.call("POST", "/seat/v1/lobby/bans", Some("lobby-secret"), Some(report)).await;
+    let now = h.clock.load(Ordering::SeqCst) / 1000;
+
+    // Admin only: this machine, not through the tunnel, with the token.
+    let (st, _) = h.call_h("GET", "/seat/v1/admin/bans", Some("admin-secret"), None, &[("cf-connecting-ip", "198.51.100.1")]).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h.call("GET", "/seat/v1/admin/bans", Some("wrong"), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = h.call("GET", "/seat/v1/admin/bans", Some("admin-secret"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list = v["bans"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!((list[0]["kind"].as_str(), list[0]["name"].as_str(), list[0]["expires"].is_null()), (Some("name"), Some("Ana"), true));
+    assert_eq!(list[0]["reason"], "name spoofing");
+    assert!(list[1..].iter().all(|b| b["kind"] == "ip" && b["name"] == "Ana" && b["expires"] == now + 14 * 86_400), "{v}");
+
+    // Lifting one address leaves the rest; lifting the name lifts its addresses too.
+    let act = |action: &'static str, target: &'static str| json!({"action": action, "target": target});
+    let (st, _) = h.call("POST", "/seat/v1/admin/bans", Some("admin-secret"), Some(act("unban", "203.0.113.50"))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = tunnel_join(&h, "Cid", "203.0.113.50").await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, v, _) = tunnel_join(&h, "Dan", "198.51.100.1").await;
+    assert!(is_banned(st, &v));
+    let (st, _) = h.call("POST", "/seat/v1/admin/bans", Some("admin-secret"), Some(act("unban", "ana"))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v) = h.call("POST", "/seat/v1/admin/bans", Some("admin-secret"), Some(act("unban", "ana"))).await;
+    assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("BAN_NOT_FOUND")));
+    let (_, v) = h.call("GET", "/seat/v1/admin/bans", Some("admin-secret"), None).await;
+    assert_eq!(v["bans"], json!([]));
+    let (st, _) = h.call_h("POST", "/seat/v1/sessions", None, Some(json!({"name": "Ana", "pin": pin})), &[("cf-connecting-ip", "198.51.100.1")]).await;
+    assert_eq!(st, StatusCode::CREATED, "the profile and its PIN are as they were");
+
+    // The admin can ban by hand: a name (its seat ends), or an address.
+    let (st, _) = h.call("POST", "/seat/v1/admin/bans", Some("admin-secret"), Some(act("ban", "Ana"))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, s) = h.call("GET", "/seat/v1/status", None, None).await;
+    assert_eq!(s["seated"], 1, "Cid stays, Ana is out");
+    let (st, _) = h.call("POST", "/seat/v1/admin/bans", Some("admin-secret"), Some(act("ban", "192.0.2.9"))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v, _) = tunnel_join(&h, "Eve", "192.0.2.9").await;
+    assert!(is_banned(st, &v));
+    let (st, _) = h.call("POST", "/seat/v1/admin/bans", Some("admin-secret"), Some(act("ban", "127.0.0.1"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "this machine is never banned");
+}
+
+#[tokio::test]
+async fn bans_survive_a_restart() {
+    let file = std::env::temp_dir().join(format!("npln-bans-{}-{}.db", std::process::id(), rand_suffix()));
+    let _ = std::fs::remove_file(&file);
+    let open = || {
+        let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let c = clock.clone();
+        let roster = Roster::new(Rules::default(), Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
+        let state = AppState::new(
+            roster,
+            Registry::open(Some(&file), &[], 30).unwrap(),
+            vec!["lobby-secret".into()],
+            Some("admin-secret".into()),
+            Arc::new(move || c.load(Ordering::SeqCst)),
+        );
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        Harness { app: router(state).layer(MockConnectInfo(peer)), clock, pins: Default::default() }
+    };
+    let pin = {
+        let h = open();
+        let (st, _, pin) = tunnel_join(&h, "Ana", "198.51.100.1").await;
+        assert_eq!(st, StatusCode::CREATED);
+        h.call("POST", "/seat/v1/lobby/bans", Some("lobby-secret"), Some(json!({"bans": [{"name": "Ana", "ip": "203.0.113.50"}]}))).await;
+        pin
+    };
+    let h = open(); // the seat server restarted: seats are gone, bans are not
+    let (st, v) = h.call_h("POST", "/seat/v1/sessions", None, Some(json!({"name": "Ana", "pin": pin})), &[("cf-connecting-ip", "192.0.2.1")]).await;
+    assert!(is_banned(st, &v), "{st} {v}");
+    let (st, v, _) = tunnel_join(&h, "Bia", "203.0.113.50").await;
+    assert!(is_banned(st, &v), "{st} {v}");
+    let (_, v) = h.call("POST", "/seat/v1/lobby/bans", Some("lobby-secret"), Some(json!({}))).await;
+    assert_eq!(v["names"], json!(["ana"]), "a restarted lobby learns them again");
+    assert_eq!(v["ips"].as_array().unwrap().len(), 2);
+    drop(h);
+    for ext in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(file.with_extension(ext));
+    }
+}
+
+fn rand_suffix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64
+}

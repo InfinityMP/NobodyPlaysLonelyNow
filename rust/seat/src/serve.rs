@@ -1,0 +1,123 @@
+//! `server seat`: load the key, build the roster, serve the seat API.
+
+use std::time::Duration;
+
+use crate::http::{router, system_clock, AppState};
+use crate::registry::Registry;
+use crate::roster::{Roster, Rules};
+use ticket::Issuer;
+
+/// Print a new Ed25519 signing key: the private seed and the public entry.
+pub fn keygen(kid: &str) {
+    let key = Issuer::generate();
+    let issuer = Issuer::new(kid, key.clone());
+    println!("# private seed: save to the file named by [ticket] private_key_file; never share it");
+    println!("{}", ticket::seed_b64(&key));
+    println!("# public key: give lobbies this [ticket] public_keys entry");
+    println!("{kid}:{}", issuer.public_key_b64());
+}
+
+/// Serve the seat API until Ctrl-C.
+pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let key_file = cfg
+        .ticket
+        .private_key_file
+        .as_ref()
+        .ok_or("[ticket] private_key_file is required to run the seat server")?;
+    let seed = std::fs::read_to_string(key_file)
+        .map_err(|e| format!("reading {}: {e} (create one with `seat keygen`)", key_file.display()))?;
+    if cfg.ticket.kid.is_empty() {
+        return Err("[ticket] kid must be set".into());
+    }
+    let issuer = Issuer::from_seed_b64(cfg.ticket.kid.clone(), &seed)
+        .map_err(|e| format!("{}: {e}", key_file.display()))?;
+    let lobby_tokens: Vec<String> = match &cfg.seats.lobby_tokens_file {
+        Some(p) => std::fs::read_to_string(p)
+            .map_err(|e| format!("reading {}: {e}", p.display()))?
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect(),
+        None => vec![],
+    };
+    let s = &cfg.seats;
+    let rules = Rules {
+        capacity: s.capacity,
+        max_queue: s.max_queue,
+        seat_timeout_ms: s.seat_timeout_secs * 1000,
+        queue_timeout_ms: s.queue_timeout_secs * 1000,
+        heartbeat_ms: s.heartbeat_secs * 1000,
+        queue_poll_ms: s.queue_poll_secs * 1000,
+        ticket_ttl_secs: cfg.ticket.ttl_secs,
+        server_name: cfg.server.name.clone(),
+        lobby_endpoint: s.lobby_endpoint.clone(),
+        // The lobby's certificate, if this machine has it: players' patches
+        // trust it for this server. Unreadable or not a certificate: none.
+        voice_port: cfg.lobby.voice_port,
+        lobby_ca: std::fs::read_to_string(&cfg.tls.cert).ok().and_then(|p| crate::roster::lobby_ca_from_pem(&p)),
+    };
+    let public = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
+    let roster = Roster::new(rules, issuer);
+    let boot = roster.boot_id().to_string();
+    let reg = &cfg.registry;
+    let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days).map_err(|e| e.to_string())?;
+    let profiles = registry.count();
+    let db = registry.path().map(|p| p.display().to_string());
+    let admin_token = match &reg.admin_token_file {
+        Some(p) => Some(
+            std::fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()))?.trim().to_string(),
+        ),
+        None => None,
+    };
+    let policy = crate::privacy::Policy::load(&cfg.privacy)?;
+    let announce = crate::announce::Settings::from_config(cfg)?;
+    let state = AppState::new(roster, registry, lobby_tokens.clone(), admin_token, system_clock()).with_privacy(policy);
+
+    // Sweep silent sessions even when no request arrives.
+    let sweeper = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let now = sweeper.now();
+            sweeper.roster().lock().unwrap().sweep(now);
+            sweeper.limiter().lock().unwrap().sweep(now);
+            sweeper.presence().lock().unwrap().sweep(now);
+            let reg = sweeper.registry().clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                reg.sweep(now / 1000);
+                reg.sweep_reports(now / 1000);
+                reg.sweep_bans(now / 1000);
+            })
+            .await;
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind(&s.bind).await?;
+    println!(
+        "seat server '{}' on http://{} — {} seats, queue {}, boot {boot}",
+        cfg.server.name, s.bind, s.capacity, s.max_queue
+    );
+    println!("ticket key {public}; lobby roster {}", if lobby_tokens.is_empty() { "disabled" } else { "enabled" });
+    println!(
+        "registry: {profiles} profiles in {}",
+        db.unwrap_or_else(|| "memory (no [registry] file!)".to_string())
+    );
+    let p = state.privacy();
+    println!(
+        "privacy policy {} ({}), consent {}",
+        &p.version[..12],
+        cfg.privacy.file.as_ref().map_or("built-in".to_string(), |f| f.display().to_string()),
+        if p.enforce { "enforced" } else { "not enforced" }
+    );
+    if let Some(a) = announce {
+        crate::announce::spawn(a, state.clone());
+    }
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

@@ -1,0 +1,1317 @@
+//! Registered profiles: a name belongs to whoever registered it, proven by a
+//! 6-digit PIN. The only state the seat server keeps across restarts, in one
+//! SQLite database (WAL, one row per profile). PINs are stored as Argon2id
+//! hashes; names unused for `expire_days` become free again, except reserved
+//! ones (claimed by the admin, never by the API).
+//!
+//! Hashing (the slow part) never runs under the database lock; callers run
+//! these methods on a blocking thread with a bounded number at once (see
+//! http.rs), since each hash takes 8 MiB.
+//!
+//! An old `registry.json` (the previous format) next to the database, or
+//! configured as the file, is imported once and renamed `*.json.imported`.
+//!
+//! Friendships live here too, one row per pair: `pending` (a request from
+//! `requester` to `addressee`) or `accepted` (mutual). Every way a profile
+//! goes away (owner delete, admin release, expiry sweep, takeover of an
+//! expired name) deletes its row, and the foreign keys cascade its
+//! friendships and requests with it.
+//!
+//! Voice-chat abuse reports live here too, for the server host to review
+//! (`server admin reports`). A profile has at most one open report (a partial
+//! unique index). Reports are not tied to the profiles by foreign keys: one
+//! about a player stays when that player goes away, for review. Both sides are
+//! a name key plus that profile's `created`, so a later owner of the same
+//! gamertag is someone else: they don't see, block or withdraw the old owner's
+//! report. The reporter deleting their profile deletes the reports they filed.
+//! Every report is deleted `REPORT_KEEP_DAYS` after it was filed.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use argon2::password_hash::{rand_core::OsRng as HashRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
+use rand::Rng;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+
+use crate::names;
+
+const DAY: u64 = 86_400;
+/// last_seen is rewritten at most this often per name (fewer writes).
+const SEEN_GRANULARITY: u64 = DAY;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegistryError {
+    Invalid(String),
+    Taken,
+    Reserved,
+    NotFound,
+    WrongPin,
+    /// A friend request or answer that can't be done: (code, message).
+    Friend(&'static str, String),
+    /// A report that can't be filed or found: (code, message).
+    Report(&'static str, String),
+    /// The name (or the caller's address) is banned from this server.
+    Banned,
+    Io(String),
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RegistryError::Invalid(m) => f.write_str(m),
+            RegistryError::Taken => f.write_str("that gamertag is already registered"),
+            RegistryError::Reserved => f.write_str("that gamertag is reserved"),
+            RegistryError::NotFound => f.write_str("that gamertag is not registered yet"),
+            RegistryError::WrongPin => f.write_str("wrong PIN for that gamertag"),
+            RegistryError::Banned => f.write_str(&ban_message()),
+            RegistryError::Friend(_, m) | RegistryError::Report(_, m) => f.write_str(m),
+            RegistryError::Io(m) => write!(f, "registry: {m}"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for RegistryError {
+    fn from(e: rusqlite::Error) -> Self {
+        RegistryError::Io(e.to_string())
+    }
+}
+
+pub struct Registry {
+    db: Mutex<Connection>,
+    path: Option<PathBuf>,
+    reserved: Vec<String>, // name keys
+    expire_secs: u64,
+}
+
+fn hasher() -> Argon2<'static> {
+    // ~8 MiB, 2 passes: slow enough for a leaked file, cheap on a 1 GB VM.
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(8 * 1024, 2, 1, None).expect("argon2 params"))
+}
+
+pub fn new_pin() -> String {
+    format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000u32))
+}
+
+fn hash_pin(pin: &str) -> String {
+    let salt = SaltString::generate(&mut HashRng);
+    hasher().hash_password(pin.as_bytes(), &salt).expect("argon2 hash").to_string()
+}
+
+fn pin_ok(pin: &str, hash: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|h| hasher().verify_password(pin.as_bytes(), &h).is_ok())
+}
+
+pub fn valid_pin(pin: &str) -> bool {
+    pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// One row, as stored.
+struct Row {
+    name: String,
+    pin_hash: String,
+    last_seen: u64,
+}
+
+#[derive(Deserialize)]
+struct JsonProfile {
+    name: String,
+    pin_hash: String,
+    created: u64,
+    last_seen: u64,
+}
+
+#[derive(Deserialize)]
+struct JsonFile {
+    profiles: Vec<JsonProfile>,
+}
+
+const SCHEMA: &str = "
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    CREATE TABLE IF NOT EXISTS profiles (
+        key       TEXT PRIMARY KEY,   -- lower-case name
+        name      TEXT NOT NULL,      -- spelling as registered
+        pin_hash  TEXT NOT NULL,      -- Argon2id PHC string
+        created   INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS profiles_last_seen ON profiles(last_seen);
+    CREATE TABLE IF NOT EXISTS friendships (
+        requester TEXT NOT NULL REFERENCES profiles(key) ON DELETE CASCADE,
+        addressee TEXT NOT NULL REFERENCES profiles(key) ON DELETE CASCADE,
+        status    TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+        created   INTEGER NOT NULL,
+        updated   INTEGER NOT NULL,
+        PRIMARY KEY (requester, addressee)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS friendships_addressee ON friendships(addressee);
+    CREATE TABLE IF NOT EXISTS reports (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused
+        reporter         TEXT NOT NULL,     -- name key
+        reporter_created INTEGER NOT NULL,  -- with the key: this owner of the name
+        reporter_name    TEXT NOT NULL,
+        reported         TEXT NOT NULL,     -- name key
+        reported_name    TEXT NOT NULL,
+        reported_created INTEGER NOT NULL,  -- tells a later owner of the name apart
+        reason           TEXT NOT NULL,
+        details          TEXT NOT NULL,
+        created          INTEGER NOT NULL,
+        status           TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+        closed           INTEGER,
+        outcome          TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS reports_one_open ON reports(reporter, reporter_created) WHERE status = 'open';
+    CREATE INDEX IF NOT EXISTS reports_created ON reports(created);
+    CREATE TABLE IF NOT EXISTS bans (
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused
+        kind    TEXT NOT NULL CHECK (kind IN ('name', 'ip')),
+        value   TEXT NOT NULL,     -- name key, or the address in canonical form
+        name    TEXT NOT NULL,     -- the banned profile's spelling (for an address: the profile it was banned with)
+        reason  TEXT NOT NULL,
+        detail  TEXT NOT NULL,
+        created INTEGER NOT NULL,  -- an address ban ends IP_BAN_DAYS after it
+        UNIQUE (kind, value)
+    );
+";
+
+/// What a banned profile or address is told (the launcher shows it as is).
+pub fn ban_message() -> String {
+    format!("This profile is banned from {} servers.", product::get().name)
+}
+/// An address ban ends this long after it was made (addresses change hands); a name ban never ends.
+pub const IP_BAN_DAYS: u64 = 14;
+
+/// One ban. Not tied to the profile row: it outlives the profile (expiry, delete, release), so
+/// the name can never be registered again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ban {
+    pub id: i64,
+    /// `name` or `ip`.
+    pub kind: String,
+    /// The name key, or the address.
+    pub value: String,
+    /// The banned profile (for an address: the profile it was banned with).
+    pub name: String,
+    pub reason: String,
+    pub detail: String,
+    pub created: u64,
+    /// When an address ban ends (seconds); `None`: permanent (names).
+    pub expires: Option<u64>,
+}
+
+/// An address as bans compare it: parsed, an IPv4-mapped IPv6 address as IPv4. `None`: not an
+/// address, or one that is never banned (loopback: the tunnel and the admin; unspecified).
+pub fn ip_key(ip: &str) -> Option<String> {
+    let ip = ip.trim().parse::<std::net::IpAddr>().ok()?.to_canonical();
+    (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
+}
+
+/// Why a player is reported (the launcher offers these).
+pub const REPORT_REASONS: [&str; 6] = ["harassment", "hate", "sexual", "threats", "disruption", "other"];
+/// What a report is about; `voice` when the client doesn't say.
+pub const REPORT_KINDS: [&str; 2] = ["voice", "camera"];
+/// Longest free-text part of a report, in characters.
+pub const REPORT_DETAILS_MAX: usize = 500;
+/// Every report (open or closed) is deleted this long after it was filed.
+pub const REPORT_KEEP_DAYS: u64 = 90;
+
+/// One stored report.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub id: i64,
+    pub reporter: String,
+    pub reported: String,
+    /// When the reported profile was registered (seconds).
+    pub reported_created: u64,
+    pub reason: String,
+    pub details: String,
+    pub created: u64,
+    pub status: String,
+    pub closed: Option<u64>,
+    pub outcome: Option<String>,
+    pub kind: String,
+}
+
+fn report_err(code: &'static str, msg: impl Into<String>) -> RegistryError {
+    RegistryError::Report(code, msg.into())
+}
+
+/// Printable text only, trimmed and cut to `max` characters.
+fn clean_text(s: &str, max: usize) -> String {
+    let t: String = s.chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
+    t.trim().chars().take(max).collect()
+}
+
+/// Accepted friends per profile.
+pub const MAX_FRIENDS: usize = 100;
+/// Requests a profile may have waiting for an answer.
+pub const MAX_OUTGOING: usize = 50;
+
+/// What a request did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Requested {
+    /// Waiting for them to accept.
+    Pending,
+    /// They had asked you already: you're friends now.
+    Accepted,
+}
+
+/// One profile's friends and requests (display spellings).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FriendLists {
+    pub friends: Vec<String>,
+    /// (name, since) asking you.
+    pub incoming: Vec<(String, u64)>,
+    /// (name, since) you asked.
+    pub outgoing: Vec<(String, u64)>,
+}
+
+fn friend_err(code: &'static str, msg: impl Into<String>) -> RegistryError {
+    RegistryError::Friend(code, msg.into())
+}
+
+impl Registry {
+    /// Open (or create) the database at `path`; `None`: in memory (tests).
+    /// A `.json` path means the old format: the database goes next to it
+    /// (`.db`) and the JSON is imported.
+    pub fn open(path: Option<&Path>, reserved: &[String], expire_days: u64) -> Result<Self, RegistryError> {
+        let (db_path, json) = match path {
+            None => (None, None),
+            Some(p) if p.extension().is_some_and(|e| e == "json") => (Some(p.with_extension("db")), Some(p.to_path_buf())),
+            Some(p) => (Some(p.to_path_buf()), Some(p.with_extension("json"))),
+        };
+        let conn = match &db_path {
+            Some(p) => Connection::open(p).map_err(|e| RegistryError::Io(format!("{}: {e}", p.display())))?,
+            None => Connection::open_in_memory()?,
+        };
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Per connection, and a no-op inside a transaction: set it first.
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(SCHEMA)?;
+        // Databases made before reports had a kind (1.2.0) get the column, every row a voice report.
+        let has_kind: bool =
+            conn.query_row("SELECT COUNT(*) FROM pragma_table_info('reports') WHERE name = 'kind'", [], |r| r.get::<_, i64>(0))? > 0;
+        if !has_kind {
+            conn.execute_batch("ALTER TABLE reports ADD COLUMN kind TEXT NOT NULL DEFAULT 'voice';")?;
+        }
+        // Consent to the server's privacy policy (1.3.1): the SHA-256 of the text accepted, and when.
+        let has_privacy: bool = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('profiles') WHERE name = 'privacy_version'", [], |r| r.get::<_, i64>(0))?
+            > 0;
+        if !has_privacy {
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN privacy_version TEXT; ALTER TABLE profiles ADD COLUMN privacy_at INTEGER;")?;
+        }
+        let r = Self {
+            db: Mutex::new(conn),
+            path: db_path,
+            reserved: reserved.iter().map(|n| names::key(n)).collect(),
+            expire_secs: expire_days * DAY,
+        };
+        if let Some(j) = json.filter(|j| j.exists()) {
+            r.import_json(&j)?;
+        }
+        Ok(r)
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// One-time import of the old JSON file; renamed afterwards so it never
+    /// runs twice. Rows already in the database win.
+    fn import_json(&self, file: &Path) -> Result<(), RegistryError> {
+        let text = std::fs::read_to_string(file).map_err(|e| RegistryError::Io(format!("{}: {e}", file.display())))?;
+        let f: JsonFile = serde_json::from_str(&text).map_err(|e| RegistryError::Io(format!("{}: {e}", file.display())))?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        for p in &f.profiles {
+            tx.execute(
+                "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![names::key(&p.name), p.name, p.pin_hash, p.created as i64, p.last_seen as i64],
+            )?;
+        }
+        tx.commit()?;
+        let done = file.with_extension("json.imported");
+        std::fs::rename(file, &done).map_err(|e| RegistryError::Io(format!("{}: {e}", file.display())))?;
+        eprintln!("registry: imported {} profiles from {} (now {})", f.profiles.len(), file.display(), done.display());
+        Ok(())
+    }
+
+    pub fn is_reserved(&self, name: &str) -> bool {
+        self.reserved.contains(&names::key(name))
+    }
+
+    fn expired_at(&self, key: &str, last_seen: u64, now: u64) -> bool {
+        self.expire_secs > 0 && !self.reserved.iter().any(|r| r == key) && now.saturating_sub(last_seen) > self.expire_secs
+    }
+
+    fn row(&self, key: &str) -> Result<Option<Row>, RegistryError> {
+        let db = self.db.lock().unwrap();
+        Ok(db
+            .query_row("SELECT name, pin_hash, last_seen FROM profiles WHERE key = ?1", [key], |r| {
+                Ok(Row { name: r.get(0)?, pin_hash: r.get(1)?, last_seen: r.get::<_, i64>(2)? as u64 })
+            })
+            .optional()?)
+    }
+
+    /// The live (unexpired) row for `name`.
+    fn live(&self, name: &str, now: u64) -> Result<Option<Row>, RegistryError> {
+        let key = names::key(name);
+        Ok(self.row(&key)?.filter(|r| !self.expired_at(&key, r.last_seen, now)))
+    }
+
+    pub fn exists(&self, name: &str, now: u64) -> bool {
+        self.live(name, now).ok().flatten().is_some()
+    }
+
+    /// Register a free name; returns its PIN (shown once). `admin` may take
+    /// reserved names.
+    pub fn register(&self, name: &str, now: u64, admin: bool) -> Result<String, RegistryError> {
+        self.register_with(name, None, now, admin)
+    }
+
+    /// Register a free name with the PIN the caller already has (a launcher
+    /// restoring a profile that expired), or a new one. Choosing the PIN gives
+    /// nothing away: whoever registers a free name picks who can use it.
+    pub fn register_with(&self, name: &str, pin: Option<&str>, now: u64, admin: bool) -> Result<String, RegistryError> {
+        names::validate(name).map_err(|e| RegistryError::Invalid(e.to_string()))?;
+        if pin.is_some_and(|p| !valid_pin(p)) {
+            return Err(RegistryError::Invalid("a PIN is 6 digits".into()));
+        }
+        if self.banned_name(name) {
+            return Err(RegistryError::Banned); // nobody registers a banned name, the admin included
+        }
+        if self.is_reserved(name) && !admin {
+            return Err(RegistryError::Reserved);
+        }
+        if self.exists(name, now) {
+            return Err(RegistryError::Taken);
+        }
+        let pin = pin.map(str::to_string).unwrap_or_else(new_pin);
+        let hash = hash_pin(&pin); // outside the lock
+        let key = names::key(name);
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        // Take over an expired row: delete it first, so its friendships and
+        // requests go with it (an in-place update wouldn't cascade).
+        if self.expire_secs > 0 && !self.is_reserved(name) {
+            let cutoff = now.saturating_sub(self.expire_secs) as i64;
+            tx.execute("DELETE FROM profiles WHERE key = ?1 AND last_seen < ?2", params![key, cutoff])?;
+        }
+        // A row that's still here is live: another registration won the race.
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![key, name, hash, now as i64],
+        )?;
+        if n == 0 {
+            return Err(RegistryError::Taken);
+        }
+        tx.commit()?;
+        Ok(pin)
+    }
+
+    /// Check a PIN. On success returns the registered spelling and marks the
+    /// profile as used.
+    pub fn login(&self, name: &str, pin: &str, now: u64) -> Result<String, RegistryError> {
+        if self.banned_name(name) {
+            return Err(RegistryError::Banned);
+        }
+        let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
+        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
+            return Err(RegistryError::WrongPin);
+        }
+        if now.saturating_sub(row.last_seen) >= SEEN_GRANULARITY {
+            let db = self.db.lock().unwrap();
+            db.execute("UPDATE profiles SET last_seen = ?2 WHERE key = ?1", params![names::key(name), now as i64])?;
+        }
+        Ok(row.name)
+    }
+
+    /// The owner deletes their profile: the name becomes free.
+    pub fn delete(&self, name: &str, pin: &str, now: u64) -> Result<(), RegistryError> {
+        let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
+        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
+            return Err(RegistryError::WrongPin);
+        }
+        // Only the row whose PIN was checked (not a re-registration since).
+        let db = self.db.lock().unwrap();
+        let key = names::key(name);
+        let created: Option<i64> =
+            db.query_row("SELECT created FROM profiles WHERE key = ?1 AND pin_hash = ?2", params![key, row.pin_hash], |r| r.get(0)).optional()?;
+        let n = db.execute("DELETE FROM profiles WHERE key = ?1 AND pin_hash = ?2", params![key, row.pin_hash])?;
+        if let (true, Some(c)) = (n > 0, created) {
+            db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, c])?;
+        }
+        Ok(())
+    }
+
+    /// Admin: a new PIN for an existing name.
+    pub fn reset_pin(&self, name: &str) -> Result<String, RegistryError> {
+        if self.row(&names::key(name))?.is_none() {
+            return Err(RegistryError::NotFound);
+        }
+        let pin = new_pin();
+        let hash = hash_pin(&pin);
+        let db = self.db.lock().unwrap();
+        match db.execute("UPDATE profiles SET pin_hash = ?2 WHERE key = ?1", params![names::key(name), hash])? {
+            0 => Err(RegistryError::NotFound),
+            _ => Ok(pin),
+        }
+    }
+
+    /// Admin: free a name (and drop the reports it filed, as an owner delete does).
+    pub fn release(&self, name: &str) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        let key = names::key(name);
+        let created: Option<i64> = db.query_row("SELECT created FROM profiles WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+        match db.execute("DELETE FROM profiles WHERE key = ?1", [&key])? {
+            0 => Err(RegistryError::NotFound),
+            _ => {
+                db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, created])?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Drop expired profiles. Returns how many.
+    pub fn sweep(&self, now: u64) -> usize {
+        if self.expire_secs == 0 {
+            return 0;
+        }
+        let cutoff = now.saturating_sub(self.expire_secs) as i64;
+        let db = self.db.lock().unwrap();
+        let mut n = 0;
+        let keys: Vec<String> = db
+            .prepare("SELECT key FROM profiles WHERE last_seen < ?1")
+            .and_then(|mut st| st.query_map([cutoff], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        for k in keys.iter().filter(|k| !self.reserved.contains(k)) {
+            n += db.execute("DELETE FROM profiles WHERE key = ?1 AND last_seen < ?2", params![k, cutoff]).unwrap_or(0);
+        }
+        n
+    }
+
+    pub fn count(&self) -> usize {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
+    }
+
+    pub fn list(&self) -> Vec<(String, u64, u64, bool)> {
+        let db = self.db.lock().unwrap();
+        let rows: Vec<(String, u64, u64)> = db
+            .prepare("SELECT name, created, last_seen FROM profiles ORDER BY key")
+            .and_then(|mut st| {
+                st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))?.collect()
+            })
+            .unwrap_or_default();
+        rows.into_iter().map(|(n, c, l)| (n.clone(), c, l, self.is_reserved(&n))).collect()
+    }
+}
+
+impl Registry {
+    /// The display name of a live profile, with the lock held.
+    fn live_name(&self, db: &Connection, key: &str, now: u64) -> Result<Option<String>, RegistryError> {
+        let row: Option<(String, i64)> = db
+            .query_row("SELECT name, last_seen FROM profiles WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row.filter(|(_, seen)| !self.expired_at(key, *seen as u64, now)).map(|(n, _)| n))
+    }
+
+    fn count_where(db: &Connection, sql: &str, key: &str) -> Result<usize, RegistryError> {
+        Ok(db.query_row(sql, [key], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    fn accepted_count(db: &Connection, key: &str) -> Result<usize, RegistryError> {
+        Self::count_where(
+            db,
+            "SELECT COUNT(*) FROM friendships WHERE status = 'accepted' AND (requester = ?1 OR addressee = ?1)",
+            key,
+        )
+    }
+
+    /// `me` asks `other` to be friends. If `other` already asked `me`, that
+    /// request is accepted instead. Returns the other's display name too.
+    pub fn request_friend(&self, me: &str, other: &str, now: u64) -> Result<(Requested, String), RegistryError> {
+        let (mk, ok) = (names::key(me), names::key(other));
+        if mk == ok {
+            return Err(friend_err("FRIEND_SELF", "that's your own gamertag"));
+        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        self.live_name(&tx, &mk, now)?.ok_or(RegistryError::NotFound)?;
+        let other_name = self
+            .live_name(&tx, &ok, now)?
+            .ok_or_else(|| friend_err("FRIEND_UNKNOWN", format!("no player has the gamertag {other}")))?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT requester, status FROM friendships
+                 WHERE (requester = ?1 AND addressee = ?2) OR (requester = ?2 AND addressee = ?1)",
+                params![mk, ok],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let outcome = match existing {
+            Some((_, status)) if status == "accepted" => {
+                return Err(friend_err("FRIEND_EXISTS", format!("you and {other_name} are friends already")))
+            }
+            Some((requester, _)) if requester == mk => {
+                return Err(friend_err("FRIEND_PENDING", format!("you asked {other_name} already")))
+            }
+            Some(_) => {
+                // They asked first: accept.
+                if Self::accepted_count(&tx, &mk)? >= MAX_FRIENDS || Self::accepted_count(&tx, &ok)? >= MAX_FRIENDS {
+                    return Err(friend_err("FRIEND_LIMIT", format!("at most {MAX_FRIENDS} friends")));
+                }
+                tx.execute(
+                    "UPDATE friendships SET status = 'accepted', updated = ?3 WHERE requester = ?2 AND addressee = ?1",
+                    params![mk, ok, now as i64],
+                )?;
+                Requested::Accepted
+            }
+            None => {
+                if Self::accepted_count(&tx, &mk)? >= MAX_FRIENDS {
+                    return Err(friend_err("FRIEND_LIMIT", format!("at most {MAX_FRIENDS} friends")));
+                }
+                let out = Self::count_where(
+                    &tx,
+                    "SELECT COUNT(*) FROM friendships WHERE status = 'pending' AND requester = ?1",
+                    &mk,
+                )?;
+                if out >= MAX_OUTGOING {
+                    return Err(friend_err("FRIEND_LIMIT", format!("at most {MAX_OUTGOING} requests waiting")));
+                }
+                tx.execute(
+                    "INSERT INTO friendships (requester, addressee, status, created, updated) VALUES (?1, ?2, 'pending', ?3, ?3)",
+                    params![mk, ok, now as i64],
+                )?;
+                Requested::Pending
+            }
+        };
+        tx.commit()?;
+        Ok((outcome, other_name))
+    }
+
+    /// `me` accepts the request `other` sent.
+    pub fn accept_friend(&self, me: &str, other: &str, now: u64) -> Result<(), RegistryError> {
+        let (mk, ok) = (names::key(me), names::key(other));
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if Self::accepted_count(&tx, &mk)? >= MAX_FRIENDS || Self::accepted_count(&tx, &ok)? >= MAX_FRIENDS {
+            return Err(friend_err("FRIEND_LIMIT", format!("at most {MAX_FRIENDS} friends")));
+        }
+        let n = tx.execute(
+            "UPDATE friendships SET status = 'accepted', updated = ?3
+             WHERE requester = ?2 AND addressee = ?1 AND status = 'pending'",
+            params![mk, ok, now as i64],
+        )?;
+        if n == 0 {
+            return Err(friend_err("REQUEST_NOT_FOUND", format!("no request from {other}")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reject a request from `other`, cancel one to `other`, or end a
+    /// friendship: whatever links the two goes.
+    pub fn remove_friend(&self, me: &str, other: &str) -> Result<(), RegistryError> {
+        let (mk, ok) = (names::key(me), names::key(other));
+        let db = self.db.lock().unwrap();
+        let n = db.execute(
+            "DELETE FROM friendships WHERE (requester = ?1 AND addressee = ?2) OR (requester = ?2 AND addressee = ?1)",
+            params![mk, ok],
+        )?;
+        if n == 0 {
+            return Err(friend_err("REQUEST_NOT_FOUND", format!("{other} isn't on your friends list")));
+        }
+        Ok(())
+    }
+
+    /// `me`'s friends, incoming and outgoing requests, alphabetical.
+    pub fn friend_lists(&self, me: &str) -> Result<FriendLists, RegistryError> {
+        let mk = names::key(me);
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(
+            "SELECT p.name, f.status, f.requester = ?1, f.created
+             FROM friendships f JOIN profiles p
+               ON p.key = CASE WHEN f.requester = ?1 THEN f.addressee ELSE f.requester END
+             WHERE f.requester = ?1 OR f.addressee = ?1
+             ORDER BY p.key",
+        )?;
+        let rows = st.query_map([&mk], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, i64>(3)? as u64))
+        })?;
+        let mut out = FriendLists::default();
+        for row in rows {
+            let (name, status, mine, since) = row?;
+            match (status.as_str(), mine) {
+                ("accepted", _) => out.friends.push(name),
+                (_, true) => out.outgoing.push((name, since)),
+                (_, false) => out.incoming.push((name, since)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Accepted friendships among `names` (keys), as (key, friend display
+    /// name) pairs in both directions: one query for a whole roster call.
+    pub fn friends_among(&self, keys: &[String]) -> Result<Vec<(String, String)>, RegistryError> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        let marks = vec!["?"; keys.len()].join(",");
+        let sql = format!(
+            "SELECT f.requester, f.addressee, pr.name, pa.name FROM friendships f
+             JOIN profiles pr ON pr.key = f.requester JOIN profiles pa ON pa.key = f.addressee
+             WHERE f.status = 'accepted' AND (f.requester IN ({marks}) OR f.addressee IN ({marks}))"
+        );
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> = keys.iter().chain(keys.iter()).map(|k| k as &dyn rusqlite::ToSql).collect();
+        let rows = st.query_map(params.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        })?;
+        let mut out = vec![];
+        for row in rows {
+            let (rk, ak, rn, an) = row?;
+            out.push((rk, an));
+            out.push((ak, rn));
+        }
+        out.retain(|(k, _)| keys.contains(k));
+        Ok(out)
+    }
+
+    /// The privacy policy version this profile accepted and when (seconds), if it did.
+    pub fn privacy(&self, name: &str) -> Option<(String, u64)> {
+        let db = self.db.lock().unwrap();
+        db.query_row(
+            "SELECT privacy_version, privacy_at FROM profiles WHERE key = ?1 AND privacy_version IS NOT NULL",
+            [names::key(name)],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0) as u64)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Record consent to `version` at `now`, or (`None`) withdraw it.
+    pub fn set_privacy(&self, name: &str, version: Option<&str>, now: u64) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        let n = db.execute(
+            "UPDATE profiles SET privacy_version = ?2, privacy_at = ?3 WHERE key = ?1",
+            params![names::key(name), version, version.map(|_| now as i64)],
+        )?;
+        if n == 0 {
+            return Err(RegistryError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// The PIN hash of a profile (tokens are bound to it).
+    pub fn pin_hash(&self, name: &str) -> Option<String> {
+        self.row(&names::key(name)).ok().flatten().map(|r| r.pin_hash)
+    }
+}
+
+/// Reports filed by the current owner of the name key `?1`.
+const MINE: &str = "reporter = ?1 AND reporter_created = (SELECT created FROM profiles WHERE key = ?1)";
+
+const REPORT_COLS: &str =
+    "id, reporter_name, reported_name, reported_created, reason, details, created, status, closed, outcome, kind";
+
+fn report_row(r: &rusqlite::Row) -> rusqlite::Result<Report> {
+    Ok(Report {
+        id: r.get(0)?,
+        reporter: r.get(1)?,
+        reported: r.get(2)?,
+        reported_created: r.get::<_, i64>(3)? as u64,
+        reason: r.get(4)?,
+        details: r.get(5)?,
+        created: r.get::<_, i64>(6)? as u64,
+        status: r.get(7)?,
+        closed: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        outcome: r.get(9)?,
+        kind: r.get(10)?,
+    })
+}
+
+impl Registry {
+    /// `me` reports `other` for voice-chat abuse. One open report per
+    /// reporter; `other` must be a live profile.
+    pub fn file_report(&self, me: &str, other: &str, reason: &str, details: &str, now: u64) -> Result<Report, RegistryError> {
+        self.file_report_kind(me, other, "voice", reason, details, now)
+    }
+
+    /// The same, naming what the report is about (`voice` or `camera`).
+    pub fn file_report_kind(
+        &self,
+        me: &str,
+        other: &str,
+        kind: &str,
+        reason: &str,
+        details: &str,
+        now: u64,
+    ) -> Result<Report, RegistryError> {
+        if !REPORT_KINDS.contains(&kind) {
+            return Err(report_err("REPORT_INVALID", format!("kind: one of {}", REPORT_KINDS.join(", "))));
+        }
+        let (mk, ok) = (names::key(me), names::key(other));
+        if mk == ok {
+            return Err(report_err("REPORT_SELF", "you can't report yourself"));
+        }
+        if !REPORT_REASONS.contains(&reason) {
+            return Err(report_err("REPORT_INVALID", format!("reason: one of {}", REPORT_REASONS.join(", "))));
+        }
+        let details = clean_text(details, REPORT_DETAILS_MAX);
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let me_name = self.live_name(&tx, &mk, now)?.ok_or(RegistryError::NotFound)?;
+        let me_created: i64 = tx.query_row("SELECT created FROM profiles WHERE key = ?1", [&mk], |r| r.get(0))?;
+        let (other_name, other_created): (String, i64) = tx
+            .query_row("SELECT name, created, last_seen FROM profiles WHERE key = ?1", [&ok], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()?
+            .filter(|(_, _, seen)| !self.expired_at(&ok, *seen as u64, now))
+            .map(|(n, c, _)| (n, c))
+            .ok_or_else(|| report_err("REPORT_UNKNOWN", format!("no player has the gamertag {other}")))?;
+        let open: Option<String> = tx
+            .query_row(
+                "SELECT reported_name FROM reports WHERE reporter = ?1 AND reporter_created = ?2 AND status = 'open'",
+                params![mk, me_created],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(about) = open {
+            return Err(report_err(
+                "REPORT_ACTIVE",
+                format!("you already have a report waiting for review (about {about}); withdraw it first"),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO reports (reporter, reporter_created, reporter_name, reported, reported_name, reported_created, reason, details, created, status, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10)",
+            params![mk, me_created, me_name, ok, other_name, other_created, reason, details, now as i64, kind],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Report {
+            id,
+            reporter: me_name,
+            reported: other_name,
+            reported_created: other_created as u64,
+            reason: reason.to_string(),
+            details,
+            created: now,
+            status: "open".into(),
+            closed: None,
+            outcome: None,
+            kind: kind.to_string(),
+        })
+    }
+
+    /// `me`'s open report, if any (this owner of the name: not one a former
+    /// owner of the gamertag filed).
+    pub fn open_report(&self, me: &str) -> Result<Option<Report>, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let sql = format!("SELECT {REPORT_COLS} FROM reports WHERE {MINE} AND status = 'open'");
+        Ok(db.query_row(&sql, [names::key(me)], report_row).optional()?)
+    }
+
+    /// `me` takes back their open report (it is deleted).
+    pub fn withdraw_report(&self, me: &str) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        match db.execute(&format!("DELETE FROM reports WHERE {MINE} AND status = 'open'"), [names::key(me)])? {
+            0 => Err(report_err("REPORT_NOT_FOUND", "you have no report waiting for review")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Admin: reports, oldest first. `status`: "open", "closed" or "all".
+    pub fn reports(&self, status: &str) -> Result<Vec<Report>, RegistryError> {
+        let filter = match status {
+            "open" | "closed" => "WHERE status = ?1",
+            "all" => "WHERE ?1 = ?1",
+            _ => return Err(report_err("REPORT_INVALID", "status: open | closed | all")),
+        };
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&format!("SELECT {REPORT_COLS} FROM reports {filter} ORDER BY created, id"))?;
+        let rows = st.query_map([status], report_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Admin: mark a report reviewed, with a short note of what was done.
+    pub fn close_report(&self, id: i64, outcome: &str, now: u64) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        let n = db.execute(
+            "UPDATE reports SET status = 'closed', closed = ?2, outcome = ?3 WHERE id = ?1",
+            params![id, now as i64, clean_text(outcome, REPORT_DETAILS_MAX)],
+        )?;
+        if n == 0 {
+            return Err(report_err("REPORT_NOT_FOUND", format!("no report {id}")));
+        }
+        Ok(())
+    }
+
+    /// Admin: delete a report now.
+    pub fn delete_report(&self, id: i64) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        match db.execute("DELETE FROM reports WHERE id = ?1", [id])? {
+            0 => Err(report_err("REPORT_NOT_FOUND", format!("no report {id}"))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Delete reports filed more than REPORT_KEEP_DAYS ago. Returns how many.
+    pub fn sweep_reports(&self, now: u64) -> usize {
+        let cutoff = now.saturating_sub(REPORT_KEEP_DAYS * DAY) as i64;
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM reports WHERE created < ?1", [cutoff]).unwrap_or(0)
+    }
+}
+
+// ---- bans ----------------------------------------------------------------------------------
+
+fn ban_row(r: &rusqlite::Row) -> rusqlite::Result<Ban> {
+    let (kind, created): (String, i64) = (r.get(1)?, r.get(6)?);
+    let created = created as u64;
+    let expires = (kind == "ip").then(|| created + IP_BAN_DAYS * DAY);
+    Ok(Ban { id: r.get(0)?, kind, value: r.get(2)?, name: r.get(3)?, reason: r.get(4)?, detail: r.get(5)?, created, expires })
+}
+
+impl Registry {
+    /// Ban a profile name, for good. `false`: it was banned already (nothing changes).
+    pub fn ban_name(&self, name: &str, reason: &str, detail: &str, now: u64) -> Result<bool, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let key = names::key(name.trim());
+        let spelling: Option<String> = db.query_row("SELECT name FROM profiles WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+        let n = db.execute(
+            "INSERT OR IGNORE INTO bans (kind, value, name, reason, detail, created) VALUES ('name', ?1, ?2, ?3, ?4, ?5)",
+            params![key, spelling.as_deref().unwrap_or(name.trim()), clean_text(reason, 100), clean_text(detail, 300), now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Ban an address for IP_BAN_DAYS from `now` (banned again: from the new `now`). `name` is the
+    /// profile it is banned with. `false`: not an address that can be banned ([`ip_key`]).
+    pub fn ban_ip(&self, ip: &str, name: &str, reason: &str, detail: &str, now: u64) -> Result<bool, RegistryError> {
+        let Some(ip) = ip_key(ip) else { return Ok(false) };
+        let db = self.db.lock().unwrap();
+        // REPLACE: a renewed ban is a new row (and id), so the lobby's revision moves.
+        db.execute(
+            "INSERT OR REPLACE INTO bans (kind, value, name, reason, detail, created) VALUES ('ip', ?1, ?2, ?3, ?4, ?5)",
+            params![ip, name.trim(), clean_text(reason, 100), clean_text(detail, 300), now as i64],
+        )?;
+        Ok(true)
+    }
+
+    pub fn banned_name(&self, name: &str) -> bool {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT 1 FROM bans WHERE kind = 'name' AND value = ?1", [names::key(name.trim())], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Is this address banned at `now` (seconds)? A ban older than IP_BAN_DAYS no longer counts.
+    pub fn banned_ip(&self, ip: &str, now: u64) -> bool {
+        let Some(ip) = ip_key(ip) else { return false };
+        let db = self.db.lock().unwrap();
+        let created: Option<i64> =
+            db.query_row("SELECT created FROM bans WHERE kind = 'ip' AND value = ?1", [ip], |r| r.get(0)).optional().ok().flatten();
+        created.is_some_and(|c| now < c as u64 + IP_BAN_DAYS * DAY)
+    }
+
+    /// Every ban in force at `now`, oldest first.
+    pub fn bans(&self, now: u64) -> Result<Vec<Ban>, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT id, kind, value, name, reason, detail, created FROM bans ORDER BY id")?;
+        let rows = st.query_map([], ban_row)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter(|b| !b.expires.is_some_and(|e| now >= e)).collect())
+    }
+
+    /// Admin: lift the ban of a name (with every address banned with that profile) or of one
+    /// address. Returns how many bans went; none: `NotFound`.
+    pub fn unban(&self, target: &str) -> Result<usize, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let n = match target.trim().parse::<std::net::IpAddr>() {
+            Ok(ip) => db.execute("DELETE FROM bans WHERE kind = 'ip' AND value = ?1", [ip.to_canonical().to_string()])?,
+            Err(_) => db.execute(
+                "DELETE FROM bans WHERE (kind = 'name' AND value = ?1) OR (kind = 'ip' AND lower(name) = ?1)",
+                [names::key(target.trim())],
+            )?,
+        };
+        if n == 0 {
+            return Err(RegistryError::NotFound);
+        }
+        Ok(n)
+    }
+
+    /// Delete address bans that ended. Returns how many.
+    pub fn sweep_bans(&self, now: u64) -> usize {
+        let cutoff = now.saturating_sub(IP_BAN_DAYS * DAY) as i64;
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM bans WHERE kind = 'ip' AND created <= ?1", [cutoff]).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bans_names_for_good_and_addresses_for_fourteen_days() {
+        let r = reg();
+        let pin = r.register("Ana", 0, false).unwrap();
+        assert!(r.ban_name("ana", "name spoofing", "claimed \"Bia\"", 100).unwrap());
+        assert!(!r.ban_name("ANA", "again", "", 200).unwrap(), "idempotent");
+        assert_eq!(r.login("Ana", &pin, 300), Err(RegistryError::Banned));
+        assert_eq!(r.register("ana", 300, true), Err(RegistryError::Banned), "not even the admin");
+        // the profile goes (released, or expired): the name stays banned
+        r.release("Ana").unwrap();
+        assert_eq!(r.register("Ana", 400, false), Err(RegistryError::Banned));
+        assert_eq!(r.register("Ana", 400 + 4000 * DAY, false), Err(RegistryError::Banned), "permanent");
+
+        assert!(r.ban_ip("::ffff:203.0.113.7", "Ana", "name spoofing", "", 100).unwrap());
+        assert!(!r.ban_ip("127.0.0.1", "Ana", "x", "", 100).unwrap(), "loopback is never banned");
+        assert!(!r.ban_ip("not an ip", "Ana", "x", "", 100).unwrap());
+        let end = 100 + IP_BAN_DAYS * DAY;
+        assert!(r.banned_ip("203.0.113.7", end - 1) && !r.banned_ip("203.0.113.7", end) && !r.banned_ip("203.0.113.8", 100));
+        let list = r.bans(200).unwrap();
+        assert_eq!(
+            list.iter().map(|b| (b.kind.as_str(), b.value.as_str(), b.expires)).collect::<Vec<_>>(),
+            vec![("name", "ana", None), ("ip", "203.0.113.7", Some(end))]
+        );
+        assert_eq!((list[0].name.as_str(), list[0].reason.as_str()), ("Ana", "name spoofing"));
+        assert_eq!(r.bans(end).unwrap().len(), 1, "an ended address ban is not listed");
+        assert_eq!((r.sweep_bans(end - 1), r.sweep_bans(end)), (0, 1));
+        // banned again: fourteen days from then
+        r.ban_ip("203.0.113.7", "Ana", "x", "", end + 5).unwrap();
+        assert!(r.banned_ip("203.0.113.7", end + 5 + IP_BAN_DAYS * DAY - 1));
+        // the admin lifts a name with its addresses, or one address
+        assert_eq!(r.unban("ANA").unwrap(), 2);
+        assert_eq!(r.unban("ana"), Err(RegistryError::NotFound));
+        assert!(r.register("Ana", end + 10, false).is_ok());
+        r.ban_ip("198.51.100.2", "Bia", "x", "", 0).unwrap();
+        assert_eq!(r.unban("198.51.100.2").unwrap(), 1);
+    }
+
+    fn reg() -> Registry {
+        Registry::open(None, &["peppy".into()], 180).unwrap()
+    }
+
+    #[test]
+    fn register_then_login_with_pin() {
+        let r = reg();
+        let pin = r.register("Ana", 0, false).unwrap();
+        assert!(valid_pin(&pin));
+        assert_eq!(r.login("ana", &pin, 10).unwrap(), "Ana");
+        let wrong = if pin == "000000" { "111111" } else { "000000" };
+        assert_eq!(r.login("ANA", wrong, 10), Err(RegistryError::WrongPin));
+        assert_eq!(r.login("bia", &pin, 10), Err(RegistryError::NotFound));
+        assert_eq!(r.register("ANA", 10, false), Err(RegistryError::Taken));
+    }
+
+    #[test]
+    fn owner_deletes_with_the_pin() {
+        let r = reg();
+        let pin = r.register("Ana", 0, false).unwrap();
+        let wrong = if pin == "000000" { "111111" } else { "000000" };
+        assert_eq!(r.delete("ana", wrong, 1), Err(RegistryError::WrongPin));
+        r.delete("ANA", &pin, 1).unwrap();
+        assert!(!r.exists("ana", 1));
+        assert!(r.register("ana", 2, false).is_ok());
+    }
+
+    #[test]
+    fn reserved_names_need_the_admin() {
+        let r = reg();
+        assert_eq!(r.register("Peppy", 0, false), Err(RegistryError::Reserved));
+        let pin = r.register("peppy", 0, true).unwrap();
+        assert_eq!(r.login("peppy", &pin, 0).unwrap(), "peppy");
+    }
+
+    #[test]
+    fn unused_names_expire_but_reserved_do_not() {
+        let r = reg();
+        let pin = r.register("Ana", 0, false).unwrap();
+        r.register("peppy", 0, true).unwrap();
+        let later = 181 * DAY;
+        assert_eq!(r.login("ana", &pin, later), Err(RegistryError::NotFound));
+        assert!(r.register("ana", later, false).is_ok(), "an expired name can be taken over");
+        assert_eq!(r.sweep(later), 0); // the new "ana" is fresh; peppy is reserved
+        assert!(r.exists("peppy", later * 3));
+        assert_eq!(r.sweep(later * 3), 1);
+        assert_eq!(r.count(), 1);
+    }
+
+    #[test]
+    fn using_a_name_keeps_it() {
+        let r = reg();
+        let pin = r.register("Ana", 0, false).unwrap();
+        r.login("ana", &pin, 170 * DAY).unwrap();
+        assert!(r.login("ana", &pin, 300 * DAY).is_ok());
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("npln-registry-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn persists_hashes_not_pins() {
+        let dir = temp("persist");
+        let path = dir.join("registry.db");
+        let pin = Registry::open(Some(&path), &[], 180).unwrap().register("Ana", 0, false).unwrap();
+        let raw = std::fs::read(&path).unwrap_or_default();
+        let wal = std::fs::read(path.with_extension("db-wal")).unwrap_or_default();
+        let all = String::from_utf8_lossy(&[raw, wal].concat()).into_owned();
+        assert!(all.contains("$argon2id$") && !all.contains(&pin));
+        let r = Registry::open(Some(&path), &[], 180).unwrap();
+        assert_eq!(r.login("ana", &pin, 1).unwrap(), "Ana");
+        let new = r.reset_pin("ana").unwrap();
+        assert!(r.login("ana", &new, 1).is_ok());
+        r.release("ana").unwrap();
+        assert!(!Registry::open(Some(&path), &[], 180).unwrap().exists("ana", 1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn imports_the_old_json_once() {
+        let dir = temp("import");
+        let json = dir.join("registry.json");
+        let hash = hash_pin("123456");
+        std::fs::write(
+            &json,
+            serde_json::json!({"profiles": [{"name": "Ana", "pin_hash": hash, "created": 5, "last_seen": 7}]}).to_string(),
+        )
+        .unwrap();
+        // The config still names the .json: the database goes next to it.
+        let r = Registry::open(Some(&json), &[], 180).unwrap();
+        assert_eq!(r.path(), Some(dir.join("registry.db").as_path()));
+        assert_eq!(r.login("ana", "123456", 8).unwrap(), "Ana");
+        assert!(!json.exists() && dir.join("registry.json.imported").exists());
+        drop(r);
+        let r = Registry::open(Some(&dir.join("registry.db")), &[], 180).unwrap();
+        assert_eq!(r.list(), vec![("Ana".to_string(), 5, 7, false)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_registrations_of_one_name_have_one_winner() {
+        let r = std::sync::Arc::new(reg());
+        let wins: usize = (0..8)
+            .map(|_| {
+                let r = r.clone();
+                std::thread::spawn(move || r.register("Race", 0, false).is_ok() as usize)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+        assert_eq!(wins, 1);
+    }
+
+    #[test]
+    fn restore_registers_with_the_old_pin() {
+        let r = reg();
+        assert_eq!(r.register_with("Ana", Some("123456"), 0, false).unwrap(), "123456");
+        assert_eq!(r.login("ana", "123456", 1).unwrap(), "Ana");
+        assert_eq!(r.register_with("Bia", Some("12a456"), 0, false), Err(RegistryError::Invalid("a PIN is 6 digits".into())));
+        assert_eq!(r.register_with("ANA", Some("654321"), 1, false), Err(RegistryError::Taken));
+    }
+
+    #[test]
+    fn one_open_report_per_reporter() {
+        let r = reg();
+        let pin = r.register("Ana", 0, false).unwrap();
+        for n in ["Bia", "Cid"] {
+            r.register(n, 0, false).unwrap();
+        }
+        let code = |e: RegistryError| match e {
+            RegistryError::Report(c, _) => c,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code(r.file_report("ana", "ana", "hate", "", 1).unwrap_err()), "REPORT_SELF");
+        assert_eq!(code(r.file_report("ana", "zed", "hate", "", 1).unwrap_err()), "REPORT_UNKNOWN");
+        assert_eq!(code(r.file_report("ana", "bia", "spam", "", 1).unwrap_err()), "REPORT_INVALID");
+        let long = "x".repeat(REPORT_DETAILS_MAX + 50);
+        let rep = r.file_report("ana", "BIA", "harassment", &format!("  {long}\u{7}"), 1).unwrap();
+        assert_eq!((rep.reporter.as_str(), rep.reported.as_str(), rep.details.chars().count()), ("Ana", "Bia", REPORT_DETAILS_MAX));
+        assert_eq!(code(r.file_report("ana", "cid", "hate", "", 2).unwrap_err()), "REPORT_ACTIVE");
+        // Someone else may report too.
+        r.file_report("cid", "bia", "threats", "", 2).unwrap();
+        assert_eq!(r.open_report("ana").unwrap().unwrap().id, rep.id);
+        // Withdraw, then a new one.
+        r.withdraw_report("ana").unwrap();
+        assert_eq!(code(r.withdraw_report("ana").unwrap_err()), "REPORT_NOT_FOUND");
+        let second = r.file_report("ana", "cid", "hate", "", 3).unwrap();
+        assert!(second.id > rep.id + 1, "ids are never reused");
+        // Closed by the host: Ana may file again.
+        r.close_report(second.id, "warned", 4).unwrap();
+        assert!(r.open_report("ana").unwrap().is_none());
+        r.file_report("ana", "bia", "other", "again", 5).unwrap();
+        assert_eq!(r.reports("open").unwrap().len(), 2);
+        assert_eq!(r.reports("closed").unwrap()[0].outcome.as_deref(), Some("warned"));
+        assert_eq!(r.reports("all").unwrap().len(), 3);
+        // Ana deletes her profile: her reports go; Cid's report about Bia stays.
+        r.delete("ana", &pin, 6).unwrap();
+        let left = r.reports("all").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].reporter, "Cid");
+        // The report outlives the reported profile, then expires.
+        r.release("bia").unwrap();
+        assert_eq!(r.reports("all").unwrap().len(), 1);
+        assert_eq!(r.sweep_reports(REPORT_KEEP_DAYS * DAY + 1), 0);
+        assert_eq!(r.sweep_reports(REPORT_KEEP_DAYS * DAY + 3), 1);
+    }
+
+    /// A gamertag that expired and was registered again is someone else: the
+    /// old owner's open report is not theirs to see, be blocked by or withdraw.
+    #[test]
+    fn a_new_owner_of_a_gamertag_does_not_inherit_its_report() {
+        let r = Registry::open(None, &[], 30).unwrap();
+        r.register("Ana", 0, false).unwrap();
+        let bia = r.register("Bia", 0, false).unwrap();
+        r.file_report("ana", "bia", "hate", "old owner's words", 1).unwrap();
+        let later = 31 * DAY;
+        r.login("bia", &bia, 20 * DAY).unwrap(); // Bia stays live
+        assert_eq!(r.sweep(later), 1, "Ana expired");
+        let pin = r.register("ana", later, false).unwrap();
+        assert_eq!(r.open_report("ana").unwrap(), None);
+        assert!(matches!(r.withdraw_report("ana"), Err(RegistryError::Report("REPORT_NOT_FOUND", _))));
+        r.file_report("ana", "bia", "other", "new owner", later + 1).unwrap();
+        assert_eq!(r.open_report("ana").unwrap().unwrap().details, "new owner");
+        // The new owner deleting their profile leaves the old owner's report for review.
+        r.delete("ana", &pin, later + 2).unwrap();
+        let left = r.reports("all").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].details, "old owner's words");
+    }
+
+    fn friends(r: &Registry, who: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let l = r.friend_lists(who).unwrap();
+        (l.friends, l.incoming.into_iter().map(|x| x.0).collect(), l.outgoing.into_iter().map(|x| x.0).collect())
+    }
+
+    #[test]
+    fn requests_accepts_and_removes() {
+        let r = reg();
+        for n in ["Ana", "Bia", "Cid"] {
+            r.register(n, 0, false).unwrap();
+        }
+        assert_eq!(r.request_friend("ana", "BIA", 1).unwrap(), (Requested::Pending, "Bia".into()));
+        assert_eq!(friends(&r, "ana"), (vec![], vec![], vec!["Bia".into()]));
+        assert_eq!(friends(&r, "bia"), (vec![], vec!["Ana".into()], vec![]));
+        assert!(matches!(r.request_friend("ana", "bia", 2), Err(RegistryError::Friend("FRIEND_PENDING", _))));
+        assert!(matches!(r.request_friend("ana", "ana", 2), Err(RegistryError::Friend("FRIEND_SELF", _))));
+        assert!(matches!(r.request_friend("ana", "zed", 2), Err(RegistryError::Friend("FRIEND_UNKNOWN", _))));
+        r.accept_friend("bia", "ana", 3).unwrap();
+        assert_eq!(friends(&r, "ana").0, vec!["Bia".to_string()]);
+        assert!(matches!(r.request_friend("bia", "ana", 4), Err(RegistryError::Friend("FRIEND_EXISTS", _))));
+        // Asking someone who asked you accepts.
+        r.request_friend("cid", "ana", 5).unwrap();
+        assert_eq!(r.request_friend("ana", "cid", 6).unwrap().0, Requested::Accepted);
+        assert_eq!(friends(&r, "ana").0, vec!["Bia".to_string(), "Cid".to_string()]);
+        let among = r.friends_among(&["ana".into(), "cid".into()]).unwrap();
+        assert!(among.contains(&("ana".into(), "Bia".into())) && among.contains(&("cid".into(), "Ana".into())));
+        assert!(!among.iter().any(|(k, _)| k == "bia"));
+        r.remove_friend("bia", "ana").unwrap();
+        assert_eq!(friends(&r, "ana").0, vec!["Cid".to_string()]);
+        assert!(matches!(r.accept_friend("ana", "bia", 7), Err(RegistryError::Friend("REQUEST_NOT_FOUND", _))));
+    }
+
+    #[test]
+    fn outgoing_requests_are_capped() {
+        let r = reg();
+        r.register("Ana", 0, false).unwrap();
+        for i in 0..=MAX_OUTGOING {
+            let n = format!("P{i:03}");
+            r.register(&n, 0, false).unwrap();
+            let res = r.request_friend("ana", &n, 1);
+            assert_eq!(res.is_ok(), i < MAX_OUTGOING, "{i}");
+        }
+    }
+
+    /// Every way a profile goes away takes its friendships and requests with
+    /// it: a new owner of the name starts with none.
+    #[test]
+    fn friendships_never_outlive_their_profile() {
+        let setup = || {
+            let r = reg();
+            for n in ["Ana", "Bia", "Cid"] {
+                r.register(n, 0, false).unwrap();
+            }
+            r.request_friend("ana", "bia", 0).unwrap();
+            r.accept_friend("bia", "ana", 0).unwrap();
+            r.request_friend("ana", "cid", 0).unwrap();
+            r.request_friend("ana", "cid", 0).unwrap_err();
+            r
+        };
+        let clean = |r: &Registry, now: u64| {
+            r.register("Ana", now, false).unwrap();
+            assert_eq!(friends(r, "ana"), (vec![], vec![], vec![]));
+            assert_eq!(friends(r, "bia"), (vec![], vec![], vec![]));
+            assert_eq!(friends(r, "cid"), (vec![], vec![], vec![]));
+        };
+        // Owner delete.
+        let r = setup();
+        let pin = { r.release("ana").unwrap(); r.register("Ana", 0, false).unwrap() };
+        let _ = pin;
+        assert_eq!(friends(&r, "bia").0, Vec::<String>::new());
+        let r = setup();
+        r.reset_pin("ana").unwrap();
+        assert_eq!(friends(&r, "bia").0, vec!["Ana".to_string()], "a new PIN keeps friends");
+        let r = setup();
+        let p = r.register("Zed", 0, false).unwrap();
+        r.request_friend("zed", "ana", 0).unwrap();
+        r.delete("zed", &p, 0).unwrap();
+        assert_eq!(friends(&r, "ana").1, Vec::<String>::new(), "owner delete");
+        // Admin release.
+        let r = setup();
+        r.release("ana").unwrap();
+        clean(&r, 0);
+        // Expiry sweep (bia and cid stay fresh).
+        let r = setup();
+        let later = 181 * DAY;
+        r.db.lock().unwrap().execute("UPDATE profiles SET last_seen = ?1 WHERE key != 'ana'", [later as i64]).unwrap();
+        assert_eq!(r.sweep(later), 1);
+        clean(&r, later);
+        // Takeover of an expired name without a sweep.
+        let r = setup();
+        r.db.lock().unwrap().execute("UPDATE profiles SET last_seen = ?1 WHERE key != 'ana'", [later as i64]).unwrap();
+        clean(&r, later);
+    }
+
+    #[test]
+    fn a_1_2_0_database_gets_the_report_kind_column() {
+        let dir = std::env::temp_dir().join(format!("npln-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("registry.db");
+        {
+            // The 1.2.0 reports table, with one report in it.
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap(); // SCHEMA has no kind: that is the ALTER below
+            c.execute(
+                "INSERT INTO reports (reporter, reporter_created, reporter_name, reported, reported_name, reported_created, reason, details, created, status)
+                 VALUES ('ana', 1, 'ana', 'bia', 'bia', 1, 'hate', '', 1, 'open')",
+                [],
+            )
+            .unwrap();
+        }
+        let r = Registry::open(Some(&path), &[], 30).unwrap();
+        let all = r.reports("all").unwrap();
+        assert_eq!((all.len(), all[0].kind.as_str()), (1, "voice"));
+        drop(r);
+        // Opening again is a no-op.
+        Registry::open(Some(&path), &[], 30).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["product", "config", "contracts", "ticket", "beholder", "seat", "lobby", "gateway", "server"]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+tonic = "0.12"
+tonic-build = "0.12"
+prost = "0.13"
+prost-types = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+contracts = { path = "contracts" }
+config = { path = "config" }
+product = { path = "product" }
