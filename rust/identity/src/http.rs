@@ -1,0 +1,973 @@
+//! The accounts' HTTP API: the privacy policy and consent, profiles (gamertags and PINs), the launcher's sign-in
+//! (presence), friends, game invitations, reports, bans and their admin calls. JSON in and out; a signed-in launcher
+//! authenticates with `Authorization: Bearer <token>`, an admin call with the admin token, from this machine only.
+//!
+//! [`router`] serves it under a prefix: a seat server with its own accounts serves it as `/seat/v1/...`, beside its
+//! seats. What the accounts need to know of the seats (is a friend playing, a ban ends a seat) comes through
+//! [`Seats`].
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::limits::{self, Limiter};
+use crate::presence::{Presence, Who};
+use crate::privacy::Policy;
+use crate::registry::{Registry, RegistryError};
+
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64)
+}
+
+/// What the accounts know of the seats of the server they serve. Every method answers as a server without seats
+/// would ([`NoSeats`]).
+pub trait Seats: Send + Sync + 'static {
+    /// The state of the session `name` holds: `"seated"`, another state while queued, `None` when it holds none.
+    fn state_of(&self, name: &str) -> Option<&'static str> {
+        let _ = name;
+        None
+    }
+    /// A number that moves whenever a state [`Self::state_of`] answers changes (the friends long-poll watches it).
+    fn changes(&self) -> u64 {
+        0
+    }
+    /// The address `name`'s seat was taken from.
+    fn ip_of(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
+    /// End `name`'s session now (its profile was deleted or banned).
+    fn drop_name(&self, name: &str, now: u64) {
+        let _ = (name, now);
+    }
+}
+
+/// A server without seats.
+pub struct NoSeats;
+
+impl Seats for NoSeats {}
+
+/// Concurrent PIN hashes (each ~8 MiB and a few ms of one core).
+const HASH_SLOTS: usize = 4;
+
+/// The accounts' state, shared by every request.
+#[derive(Clone)]
+pub struct Accounts {
+    registry: Arc<Registry>,
+    presence: Arc<Mutex<Presence>>,
+    /// Bumped on every friendship change (the friends long-poll watches it).
+    friend_changes: Arc<std::sync::atomic::AtomicU64>,
+    /// Game invitations waiting for their recipient (name key -> [(from, data hex, at ms)]), kept a few minutes.
+    invites: Arc<Mutex<std::collections::HashMap<String, Vec<(String, String, u64)>>>>,
+    /// Argon2 hashes in flight (8 MiB each): a burst of registrations queues
+    /// here instead of exhausting memory or the async workers.
+    hashing: Arc<tokio::sync::Semaphore>,
+    limiter: Arc<Mutex<Limiter>>,
+    admin_token: Arc<Option<String>>,
+    privacy: Arc<Policy>,
+    seats: Arc<dyn Seats>,
+    clock: Clock,
+}
+
+impl Accounts {
+    pub fn new(registry: Registry, admin_token: Option<String>, clock: Clock, seats: Arc<dyn Seats>) -> Self {
+        Self {
+            registry: Arc::new(registry),
+            presence: Arc::new(Mutex::new(Presence::default())),
+            friend_changes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            invites: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            hashing: Arc::new(tokio::sync::Semaphore::new(HASH_SLOTS)),
+            limiter: Arc::new(Mutex::new(Limiter::default())),
+            admin_token: Arc::new(admin_token),
+            privacy: Arc::new(Policy::default()),
+            seats,
+            clock,
+        }
+    }
+
+    /// Serve this privacy policy (default: the built-in one, not enforced).
+    pub fn with_privacy(mut self, policy: Policy) -> Self {
+        self.privacy = Arc::new(policy);
+        self
+    }
+
+    pub fn privacy(&self) -> &Policy {
+        &self.privacy
+    }
+
+    pub fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    pub fn presence(&self) -> &Arc<Mutex<Presence>> {
+        &self.presence
+    }
+
+    pub fn limiter(&self) -> &Arc<Mutex<Limiter>> {
+        &self.limiter
+    }
+
+    /// Run a registry call that hashes or verifies a PIN on a blocking
+    /// thread, at most HASH_SLOTS at once.
+    pub async fn hashing<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Registry) -> Result<T, RegistryError> + Send + 'static,
+    ) -> Result<T, RegistryError> {
+        let _permit = self.hashing.acquire().await.map_err(|e| RegistryError::Io(e.to_string()))?;
+        let r = self.registry.clone();
+        tokio::task::spawn_blocking(move || f(&r)).await.map_err(|e| RegistryError::Io(e.to_string()))?
+    }
+
+    /// Anything a friends list shows changed since this number moved.
+    pub fn epoch(&self) -> u64 {
+        let p = self.presence.lock().unwrap().changes();
+        self.seats.changes() + p + self.friend_changes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn friends_changed(&self) {
+        self.friend_changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    /// Whether `name` accepted the current policy.
+    pub fn privacy_accepted(&self, name: &str) -> bool {
+        self.registry.privacy(name).is_some_and(|(v, _)| v == self.privacy.version)
+    }
+
+    /// 403 PRIVACY_REQUIRED while consent is enforced and `name` hasn't accepted the current policy.
+    #[allow(clippy::result_large_err)]
+    pub fn privacy_gate(&self, name: &str) -> Result<(), Response> {
+        if !self.privacy.enforce || self.privacy_accepted(name) {
+            return Ok(());
+        }
+        let body = json!({"error": {
+            "code": "PRIVACY_REQUIRED",
+            "message": "accept this server's privacy policy first",
+            "privacyVersion": self.privacy.version,
+        }});
+        Err((StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+    }
+
+    /// `403 BANNED` for a banned profile name, or a caller whose address is banned (for 14 days
+    /// from the ban). The message is all a client is told.
+    #[allow(clippy::result_large_err)]
+    pub fn ban_gate(&self, ip: &str, name: &str) -> Result<(), Response> {
+        if self.registry.banned_ip(ip, self.now() / 1000) || self.registry.banned_name(name) {
+            return Err(registry_error(RegistryError::Banned));
+        }
+        Ok(())
+    }
+
+    /// 429 while the caller (`ip`) or the name has too many wrong PINs behind it.
+    #[allow(clippy::result_large_err)]
+    pub fn pin_wait(&self, ip: &str, name: &str, now: u64) -> Result<(), Response> {
+        let mut l = self.limiter.lock().unwrap();
+        let w = l
+            .wait_ms(&format!("pinfail:{ip}"), limits::PIN_FAIL_PER_IP, now)
+            .max(l.wait_ms(&pin_fail_key(name), limits::PIN_FAIL_PER_NAME, now));
+        if w > 0 {
+            return Err(too_many(w));
+        }
+        Ok(())
+    }
+
+    /// Count a wrong PIN against the caller and the name.
+    pub fn pin_failed(&self, ip: &str, name: &str, now: u64) {
+        let mut l = self.limiter.lock().unwrap();
+        l.record(&format!("pinfail:{ip}"), limits::PIN_FAIL_PER_IP, now);
+        l.record(&pin_fail_key(name), limits::PIN_FAIL_PER_NAME, now);
+    }
+
+    /// Ban a profile name for good, and for 14 days the address the lobby saw its game at and the
+    /// address its seat was taken from. Its seat and launcher presences end now: the lobby's roster
+    /// sees the seat dead, friends see it offline. Reporting the same ban again changes nothing but
+    /// the addresses' 14 days.
+    pub fn apply_ban(&self, name: &str, ip: Option<&str>, reason: &str, detail: &str) -> Result<(), RegistryError> {
+        let now = self.now();
+        let fresh = self.registry.ban_name(name, reason, detail, now / 1000)?;
+        let seat_ip = self.seats.ip_of(name);
+        for ip in ip.into_iter().chain(seat_ip.as_deref()) {
+            self.registry.ban_ip(ip, name, reason, detail, now / 1000)?;
+        }
+        self.seats.drop_name(name, now);
+        self.presence.lock().unwrap().end_name(name);
+        self.friends_changed();
+        if fresh {
+            eprintln!("seat: banned {name} ({reason}; {detail})");
+        }
+        Ok(())
+    }
+
+    /// The bans in force, as a lobby enforces them, with a revision that moves with every change.
+    pub fn ban_view(&self) -> Result<(String, Vec<String>, Vec<serde_json::Value>), RegistryError> {
+        let list = self.registry.bans(self.now() / 1000)?;
+        let rev = format!("{}.{}", list.len(), list.iter().map(|b| b.id).max().unwrap_or(0));
+        let names = list.iter().filter(|b| b.kind == "name").map(|b| b.value.clone()).collect();
+        let ips = list.iter().filter(|b| b.kind == "ip").map(|b| json!({"ip": b.value, "expires": b.expires})).collect();
+        Ok((rev, names, ips))
+    }
+}
+
+fn pin_fail_key(name: &str) -> String {
+    format!("name:{}", crate::names::key(name))
+}
+
+/// The accounts' routes, under `prefix` (e.g. `/seat/v1`), and the policy's text at `/privacy`.
+pub fn router(accounts: Accounts, prefix: &str) -> Router {
+    let p = |path: &str| format!("{prefix}{path}");
+    Router::new()
+        .route("/privacy", get(privacy_text))
+        .route(&p("/privacy"), put(privacy_answer))
+        .route(&p("/profiles"), post(register))
+        .route(&p("/profiles/:name"), get(profile).delete(delete_profile))
+        .route(&p("/admin/profiles"), get(admin_list).post(admin_action))
+        .route(&p("/presence"), post(presence_sign_in).delete(presence_end))
+        .route(&p("/friends"), get(friends_list).post(friend_request))
+        .route(&p("/invites"), get(invites_take).post(invite_send))
+        .route(&p("/friends/:name/accept"), post(friend_accept))
+        .route(&p("/friends/:name"), delete(friend_remove))
+        .route(&p("/admin/bans"), get(admin_bans).post(admin_ban_action))
+        .route(&p("/reports"), get(report_get).post(report_file).delete(report_withdraw))
+        .route(&p("/admin/reports"), get(admin_reports).post(admin_report_action))
+        .with_state(accounts)
+}
+
+pub fn error(status: StatusCode, code: &str, message: impl ToString) -> Response {
+    (status, Json(json!({"error": {"code": code, "message": message.to_string()}}))).into_response()
+}
+
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+pub fn no_store(body: impl serde::Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+/// The client's address. Behind the Cloudflare tunnel every request comes
+/// from loopback with CF-Connecting-IP set by Cloudflare; a direct request
+/// is its peer address.
+pub fn client_ip(peer: SocketAddr, h: &HeaderMap) -> String {
+    if peer.ip().is_loopback() {
+        if let Some(ip) = h.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+            return ip.trim().to_string();
+        }
+    }
+    peer.ip().to_string()
+}
+
+pub fn too_many(wait_ms: u64) -> Response {
+    let secs = wait_ms.div_ceil(1000).max(1);
+    let mut r = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "RATE_LIMITED",
+        format!("too many tries; wait {} min", secs.div_ceil(60)),
+    );
+    r.headers_mut().insert(header::RETRY_AFTER, secs.to_string().parse().unwrap());
+    r
+}
+
+pub fn registry_error(e: RegistryError) -> Response {
+    let (status, code) = match &e {
+        RegistryError::Invalid(_) => (StatusCode::BAD_REQUEST, "NAME_INVALID"),
+        RegistryError::Taken => (StatusCode::CONFLICT, "NAME_REGISTERED"),
+        RegistryError::Reserved => (StatusCode::FORBIDDEN, "NAME_RESERVED"),
+        RegistryError::NotFound => (StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND"),
+        RegistryError::WrongPin => (StatusCode::UNAUTHORIZED, "PIN_WRONG"),
+        RegistryError::Banned => (StatusCode::FORBIDDEN, "BANNED"),
+        RegistryError::Friend(code, _) => {
+            let status = match *code {
+                "FRIEND_UNKNOWN" | "REQUEST_NOT_FOUND" => StatusCode::NOT_FOUND,
+                "FRIEND_SELF" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::CONFLICT,
+            };
+            (status, *code)
+        }
+        RegistryError::Report(code, _) => {
+            let status = match *code {
+                "REPORT_UNKNOWN" | "REPORT_NOT_FOUND" => StatusCode::NOT_FOUND,
+                "REPORT_ACTIVE" => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (status, *code)
+        }
+        RegistryError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "REGISTRY_ERROR"),
+    };
+    error(status, code, e)
+}
+
+// ---- privacy policy and consent ------------------------------------------------
+
+/// The policy as Markdown. `ETag` is the quoted version (the SHA-256 of the text);
+/// `If-None-Match` with it answers 304.
+async fn privacy_text(State(s): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("read:{}", client_ip(peer, &h)), limits::READS_PER_IP, s.now()) {
+        return too_many(w);
+    }
+    let etag = format!("\"{}\"", s.privacy.version);
+    let hit = h
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim().trim_start_matches("W/") == etag || t.trim() == "*"));
+    let headers = [
+        (header::ETAG, etag.clone()),
+        (header::CACHE_CONTROL, "no-cache".to_string()),
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_string()),
+        (header::ACCESS_CONTROL_EXPOSE_HEADERS, "ETag".to_string()),
+    ];
+    if hit {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    let mut r = (headers, s.privacy.text.clone()).into_response();
+    r.headers_mut().insert(header::CONTENT_TYPE, "text/markdown; charset=utf-8".parse().unwrap());
+    r
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivacyBody {
+    accepted: bool,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// Accept the policy version the launcher showed, or withdraw consent.
+async fn privacy_answer(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<PrivacyBody>) -> Response {
+    let (token, who) = match me(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let now = s.now();
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("privacy:{token}"), limits::PRIVACY_PER_TOKEN, now) {
+        return too_many(w);
+    }
+    let version = match (b.accepted, b.version.as_deref()) {
+        (false, _) => None,
+        (true, None) => return error(StatusCode::BAD_REQUEST, "REQUEST_INVALID", "version is required to accept"),
+        (true, Some(v)) if v != s.privacy.version => {
+            let body = json!({"error": {
+                "code": "PRIVACY_VERSION",
+                "message": "the policy changed; show the current one",
+                "privacyVersion": s.privacy.version,
+            }});
+            return (StatusCode::CONFLICT, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response();
+        }
+        (true, Some(v)) => Some(v.to_string()),
+    };
+    match s.registry.set_privacy(&who.name, version.as_deref(), now / 1000) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(RegistryError::NotFound) => error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"),
+        Err(e) => registry_error(e),
+    }
+}
+
+// ---- profiles ---------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RegisterBody {
+    name: String,
+    /// The PIN to register with (a launcher restoring its expired profile);
+    /// without it the server picks one.
+    #[serde(default)]
+    pin: Option<String>,
+}
+
+/// Register a free name. The PIN is in this answer only.
+async fn register(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(b): Json<RegisterBody>,
+) -> Response {
+    let now = s.now();
+    let ip = client_ip(peer, &h);
+    // Only successful registrations count: 3 new names per IP per hour.
+    let wait = s.limiter.lock().unwrap().wait_ms(&format!("register:{ip}"), limits::REGISTER_PER_IP, now);
+    if wait > 0 {
+        return too_many(wait);
+    }
+    if let Err(r) = s.ban_gate(&ip, &b.name) {
+        return r;
+    }
+    let (name, pin) = (b.name.clone(), b.pin.clone());
+    let result = s.hashing(move |r| r.register_with(&name, pin.as_deref(), now / 1000, false)).await;
+    match result {
+        Ok(pin) => {
+            s.presence.lock().unwrap().end_name(&b.name);
+            s.friends_changed();
+            s.limiter.lock().unwrap().record(&format!("register:{ip}"), limits::REGISTER_PER_IP, now);
+            (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(json!({"name": b.name, "pin": pin})))
+                .into_response()
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PinBody {
+    pin: String,
+}
+
+/// The owner deletes their profile (PIN required, wrong PINs rate-limited
+/// like joins). Its live session, if any, ends.
+async fn delete_profile(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(name): Path<String>,
+    h: HeaderMap,
+    Json(b): Json<PinBody>,
+) -> Response {
+    let now = s.now();
+    let ip = client_ip(peer, &h);
+    if let Err(r) = s.pin_wait(&ip, &name, now) {
+        return r;
+    }
+    let (n, pin) = (name.clone(), b.pin.clone());
+    let result = s.hashing(move |r| r.delete(&n, &pin, now / 1000)).await;
+    match result {
+        Ok(()) => {
+            s.seats.drop_name(&name, now);
+            s.presence.lock().unwrap().end_name(&name);
+            s.friends_changed();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(RegistryError::WrongPin) => {
+            s.pin_failed(&ip, &name, now);
+            registry_error(RegistryError::WrongPin)
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+/// Is a name registered? (Names are public; PINs never leave a register answer.)
+async fn profile(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(name): Path<String>,
+    h: HeaderMap,
+) -> Response {
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("read:{}", client_ip(peer, &h)), limits::READS_PER_IP, s.now()) {
+        return too_many(w);
+    }
+    let now = s.now() / 1000;
+    let r = &s.registry;
+    no_store(json!({"name": name, "registered": r.exists(&name, now), "reserved": r.is_reserved(&name)}))
+}
+
+// ---- admin --------------------------------------------------------------------
+
+/// Admin calls: only from this machine (loopback, not through the tunnel)
+/// and with the admin token.
+fn admin_ok(s: &Accounts, peer: SocketAddr, h: &HeaderMap) -> bool {
+    let local = peer.ip().is_loopback() && !h.contains_key("cf-connecting-ip");
+    let token = s.admin_token.as_ref().as_ref();
+    local && token.is_some_and(|t| bearer(h) == Some(t.as_str()))
+}
+
+async fn admin_list(State(s): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    if !admin_ok(&s, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "admin only");
+    }
+    let list: Vec<_> = s
+        .registry
+        .list()
+        .into_iter()
+        .map(|(name, created, last_seen, reserved)| json!({"name": name, "created": created, "lastSeen": last_seen, "reserved": reserved}))
+        .collect();
+    no_store(json!({"profiles": list}))
+}
+
+#[derive(Deserialize)]
+struct AdminBody {
+    action: String, // register | reset-pin | release
+    name: String,
+}
+
+async fn admin_action(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(b): Json<AdminBody>,
+) -> Response {
+    if !admin_ok(&s, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "admin only");
+    }
+    let now = s.now() / 1000;
+    let name = b.name.clone();
+    let result = match b.action.as_str() {
+        "register" => s.hashing(move |r| r.register(&name, now, true).map(Some)).await,
+        "reset-pin" => s.hashing(move |r| r.reset_pin(&name).map(Some)).await,
+        "release" => s.registry.release(&b.name).map(|_| None),
+        _ => return error(StatusCode::BAD_REQUEST, "BAD_ACTION", "action: register | reset-pin | release"),
+    };
+    match result {
+        Ok(pin) => {
+            s.presence.lock().unwrap().end_name(&b.name);
+            s.friends_changed();
+            no_store(json!({"name": b.name, "pin": pin}))
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+async fn admin_bans(State(s): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    if !admin_ok(&s, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "admin only");
+    }
+    match s.registry.bans(s.now() / 1000) {
+        Ok(list) => no_store(json!({"bans": list})),
+        Err(e) => registry_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminBanBody {
+    action: String, // ban | unban
+    /// A profile name or an address.
+    target: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn admin_ban_action(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(b): Json<AdminBanBody>,
+) -> Response {
+    if !admin_ok(&s, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "admin only");
+    }
+    let target = b.target.trim();
+    let is_ip = target.parse::<std::net::IpAddr>().is_ok();
+    let reason = if b.reason.trim().is_empty() { "admin" } else { b.reason.trim() };
+    let r = match b.action.as_str() {
+        "unban" => s.registry.unban(target).map(|_| ()),
+        "ban" if is_ip => match s.registry.ban_ip(target, "", reason, "", s.now() / 1000) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(RegistryError::Invalid("that address is never banned (loopback)".into())),
+            Err(e) => Err(e),
+        },
+        "ban" if crate::names::is_valid(target) => s.apply_ban(target, None, reason, ""),
+        "ban" => Err(RegistryError::Invalid("a gamertag or an IP address".into())),
+        _ => return error(StatusCode::BAD_REQUEST, "BAD_ACTION", "action: ban | unban"),
+    };
+    match r {
+        Ok(()) => {
+            s.friends_changed();
+            no_store(json!({"target": target, "done": b.action}))
+        }
+        Err(RegistryError::NotFound) => error(StatusCode::NOT_FOUND, "BAN_NOT_FOUND", "no such ban"),
+        Err(e) => registry_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReportsQuery {
+    status: Option<String>,
+}
+
+async fn admin_reports(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<ReportsQuery>,
+    h: HeaderMap,
+) -> Response {
+    if !admin_ok(&s, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "admin only");
+    }
+    match s.registry.reports(q.status.as_deref().unwrap_or("open")) {
+        Ok(list) => no_store(json!({"reports": list})),
+        Err(e) => registry_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminReportBody {
+    action: String, // close | delete
+    id: i64,
+    #[serde(default)]
+    outcome: String,
+}
+
+async fn admin_report_action(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(b): Json<AdminReportBody>,
+) -> Response {
+    if !admin_ok(&s, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "admin only");
+    }
+    let r = match b.action.as_str() {
+        "close" => s.registry.close_report(b.id, &b.outcome, s.now() / 1000),
+        "delete" => s.registry.delete_report(b.id),
+        _ => return error(StatusCode::BAD_REQUEST, "BAD_ACTION", "action: close | delete"),
+    };
+    match r {
+        Ok(()) => no_store(json!({"id": b.id, "done": b.action})),
+        Err(e) => registry_error(e),
+    }
+}
+
+// ---- launcher presence and friends ------------------------------------------
+
+#[derive(Deserialize)]
+struct PresenceBody {
+    name: String,
+    pin: String,
+}
+
+/// The launcher signs in with name + PIN (never takes a seat). Same PIN
+/// limits as joins; the token then authenticates the friends API.
+async fn presence_sign_in(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(b): Json<PresenceBody>,
+) -> Response {
+    let now = s.now();
+    let ip = client_ip(peer, &h);
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("presence:{ip}"), limits::PRESENCE_PER_IP, now) {
+        return too_many(w);
+    }
+    if let Err(r) = s.pin_wait(&ip, &b.name, now) {
+        return r;
+    }
+    if let Err(r) = s.ban_gate(&ip, &b.name) {
+        return r;
+    }
+    let (name, pin) = (b.name.clone(), b.pin.clone());
+    let login = s.hashing(move |r| r.login(&name, &pin, now / 1000).map(|n| (r.pin_hash(&n), n))).await;
+    match login {
+        Ok((Some(hash), display)) => {
+            let token = s.presence.lock().unwrap().sign_in(&display, &hash, now);
+            no_store(json!({
+                "token": token,
+                "name": display,
+                "ttlMs": crate::presence::TTL_MS,
+                "privacyAccepted": s.privacy_accepted(&display),
+                "privacyVersion": s.privacy.version,
+                "privacyEnforced": s.privacy.enforce,
+            }))
+        }
+        Ok((None, _)) => registry_error(RegistryError::NotFound),
+        Err(RegistryError::WrongPin) => {
+            s.pin_failed(&ip, &b.name, now);
+            registry_error(RegistryError::WrongPin)
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+/// The launcher quits: offline at once.
+async fn presence_end(State(s): State<Accounts>, h: HeaderMap) -> StatusCode {
+    if let Some(t) = bearer(&h) {
+        s.presence.lock().unwrap().end(t);
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// The presence behind the bearer token, still bound to the profile's
+/// current PIN; else 401 (sign in again).
+#[allow(clippy::result_large_err)]
+fn me(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
+    let unauthorized = || error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again");
+    let token = bearer(h).ok_or_else(unauthorized)?.to_string();
+    let who = s.presence.lock().unwrap().touch(&token, s.now()).ok_or_else(unauthorized)?;
+    if s.registry.banned_name(&who.name) {
+        s.presence.lock().unwrap().end_name(&who.name);
+        return Err(registry_error(RegistryError::Banned));
+    }
+    if s.registry.pin_hash(&who.name).as_deref() != Some(who.pin_hash.as_str()) {
+        s.presence.lock().unwrap().end(&token);
+        return Err(unauthorized());
+    }
+    Ok((token, who))
+}
+
+/// [`me`], and consent to the current privacy policy when it is enforced (friends, reports).
+#[allow(clippy::result_large_err)]
+fn member(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
+    let (token, who) = me(s, h)?;
+    s.privacy_gate(&who.name)?;
+    Ok((token, who))
+}
+
+#[derive(Deserialize)]
+struct Since {
+    since: Option<u64>,
+}
+
+/// How long a friends long-poll waits for a change.
+const LONG_POLL_MS: u64 = 25_000;
+
+/// Friends with their state, and requests both ways. With `?since=<cursor>`
+/// from the last answer, waits (up to 25 s) until something changes.
+async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: HeaderMap) -> Response {
+    let (token, who) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("fget:{token}"), limits::FRIENDS_GET_PER_TOKEN, s.now()) {
+        return too_many(w);
+    }
+    if let Some(since) = q.since {
+        let until = s.now() + LONG_POLL_MS;
+        while s.epoch() == since && s.now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        // Keep the presence fresh across the wait.
+        s.presence.lock().unwrap().touch(&token, s.now());
+    }
+    let cursor = s.epoch();
+    let lists = match s.registry.friend_lists(&who.name) {
+        Ok(l) => l,
+        Err(e) => return registry_error(e),
+    };
+    let now = s.now();
+    // The seats' states first, then the presences: no two locks held at once.
+    let seat_states: Vec<Option<&'static str>> = lists.friends.iter().map(|name| s.seats.state_of(name)).collect();
+    let p = s.presence.lock().unwrap();
+    let mut friends: Vec<(u8, String, &str)> = lists
+        .friends
+        .into_iter()
+        .zip(seat_states)
+        .map(|(name, seat)| {
+            let state = match seat {
+                Some("seated") => "playing",
+                Some(_) => "online",
+                None if p.online(&crate::names::key(&name), now) => "online",
+                None => "offline",
+            };
+            let rank = match state { "playing" => 0, "online" => 1, _ => 2 };
+            (rank, name, state)
+        })
+        .collect();
+    drop(p);
+    friends.sort_by_key(|(rank, name, _)| (*rank, crate::names::key(name)));
+    let list = |v: Vec<(String, u64)>| v.into_iter().map(|(name, since)| json!({"name": name, "since": since})).collect::<Vec<_>>();
+    no_store(json!({
+        "cursor": cursor,
+        "friends": friends.into_iter().map(|(_, name, state)| json!({"name": name, "state": state})).collect::<Vec<_>>(),
+        "incoming": list(lists.incoming),
+        "outgoing": list(lists.outgoing),
+    }))
+}
+
+#[derive(Deserialize)]
+struct FriendBody {
+    name: String,
+}
+
+/// A game invitation (the game's invitation data, hex) to some friends, or to every
+/// friend when `to` is empty. Only friends receive it; it waits for them up to `INVITE_TTL_MS`.
+#[derive(Deserialize)]
+struct InviteBody {
+    #[serde(default)]
+    to: Vec<String>,
+    data: String,
+}
+const INVITE_TTL_MS: u64 = 5 * 60 * 1000;
+const INVITE_MAX_HEX: usize = 1024;
+
+async fn invite_send(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<InviteBody>) -> Response {
+    let (_, who) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let now = s.now();
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("fadd:{}", who.key), limits::FRIEND_ADD_PER_NAME, now) {
+        return too_many(w);
+    }
+    if b.data.is_empty() || b.data.len() > INVITE_MAX_HEX || !b.data.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return (StatusCode::BAD_REQUEST, "data: hex, at most 512 bytes").into_response();
+    }
+    let friends = match s.registry.friend_lists(&who.name) {
+        Ok(l) => l.friends,
+        Err(e) => return registry_error(e),
+    };
+    let wanted: Vec<String> = if b.to.is_empty() {
+        friends
+    } else {
+        friends.into_iter().filter(|f| b.to.iter().any(|t| crate::names::key(t) == crate::names::key(f))).collect()
+    };
+    let mut inv = s.invites.lock().unwrap();
+    for f in &wanted {
+        let q = inv.entry(crate::names::key(f)).or_default();
+        q.retain(|(from, _, at)| *from != who.name && now.saturating_sub(*at) < INVITE_TTL_MS);
+        q.push((who.name.clone(), b.data.to_ascii_lowercase(), now));
+        q.truncate(16);
+    }
+    s.friends_changed(); // wakes the recipients' friends long-poll
+    no_store(json!({"sent": wanted}))
+}
+
+/// The invitations waiting for the caller (each given once).
+async fn invites_take(State(s): State<Accounts>, h: HeaderMap) -> Response {
+    let (_, who) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let now = s.now();
+    let list = s.invites.lock().unwrap().remove(&who.key).unwrap_or_default();
+    let list: Vec<_> = list
+        .into_iter()
+        .filter(|(_, _, at)| now.saturating_sub(*at) < INVITE_TTL_MS)
+        .map(|(from, data, at)| json!({"from": from, "data": data, "at": at}))
+        .collect();
+    no_store(json!({"invites": list}))
+}
+
+/// Ask someone to be friends (or accept, if they asked first).
+async fn friend_request(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<FriendBody>) -> Response {
+    let (_, who) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let now = s.now();
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("fadd:{}", who.key), limits::FRIEND_ADD_PER_NAME, now) {
+        return too_many(w);
+    }
+    match s.registry.request_friend(&who.name, b.name.trim(), now / 1000) {
+        Ok((outcome, name)) => {
+            s.friends_changed();
+            let state = match outcome {
+                crate::registry::Requested::Pending => "pending",
+                crate::registry::Requested::Accepted => "accepted",
+            };
+            no_store(json!({"name": name, "state": state}))
+        }
+        Err(RegistryError::NotFound) => error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"),
+        Err(e) => registry_error(e),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn friend_act(s: &Accounts, who: &Who) -> Result<(), Response> {
+    s.limiter.lock().unwrap().take(&format!("fact:{}", who.key), limits::FRIEND_ACT_PER_NAME, s.now()).map_err(too_many)
+}
+
+async fn friend_accept(State(s): State<Accounts>, Path(name): Path<String>, h: HeaderMap) -> Response {
+    let (_, who) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if let Err(r) = friend_act(&s, &who) {
+        return r;
+    }
+    match s.registry.accept_friend(&who.name, &name, s.now() / 1000) {
+        Ok(()) => {
+            s.friends_changed();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+/// Reject a request, cancel yours, or remove a friend (allowed without privacy consent: it only
+/// removes data).
+async fn friend_remove(State(s): State<Accounts>, Path(name): Path<String>, h: HeaderMap) -> Response {
+    let (_, who) = match me(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if let Err(r) = friend_act(&s, &who) {
+        return r;
+    }
+    match s.registry.remove_friend(&who.name, &name) {
+        Ok(()) => {
+            s.friends_changed();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+// ---- voice-chat abuse reports ------------------------------------------------
+
+/// The caller's open report (`{"report": null}` when none).
+async fn report_get(State(s): State<Accounts>, h: HeaderMap) -> Response {
+    let (token, who) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("rget:{token}"), limits::REPORT_GET_PER_TOKEN, s.now()) {
+        return too_many(w);
+    }
+    match s.registry.open_report(&who.name) {
+        Ok(r) => no_store(json!({"report": r})),
+        Err(e) => registry_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReportBody {
+    name: String,
+    reason: String,
+    #[serde(default)]
+    details: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// File a report about a player's voice chat. One open report per profile;
+/// 5 tries per profile and 10 per address a day.
+async fn report_file(
+    State(s): State<Accounts>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(b): Json<ReportBody>,
+) -> Response {
+    let (_, who) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let now = s.now();
+    {
+        let ip = client_ip(peer, &h);
+        let mut l = s.limiter.lock().unwrap();
+        let w = l
+            .wait_ms(&format!("report:{}", who.key), limits::REPORT_PER_NAME, now)
+            .max(l.wait_ms(&format!("reportip:{ip}"), limits::REPORT_PER_IP, now));
+        if w > 0 {
+            return too_many(w);
+        }
+        l.record(&format!("report:{}", who.key), limits::REPORT_PER_NAME, now);
+        l.record(&format!("reportip:{ip}"), limits::REPORT_PER_IP, now);
+    }
+    let kind = b.kind.as_deref().map(str::trim).unwrap_or("voice");
+    match s.registry.file_report_kind(&who.name, b.name.trim(), kind, b.reason.trim(), &b.details, now / 1000) {
+        Ok(r) => (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(json!({"report": r}))).into_response(),
+        Err(RegistryError::NotFound) => error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"),
+        Err(e) => registry_error(e),
+    }
+}
+
+/// Take back the caller's open report (allowed without privacy consent: it only removes data).
+async fn report_withdraw(State(s): State<Accounts>, h: HeaderMap) -> Response {
+    let (_, who) = match me(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("rdel:{}", who.key), limits::REPORT_WITHDRAW_PER_NAME, s.now()) {
+        return too_many(w);
+    }
+    match s.registry.withdraw_report(&who.name) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => registry_error(e),
+    }
+}

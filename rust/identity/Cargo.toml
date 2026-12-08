@@ -13,3 +13,10 @@ rand = "0.8"
 argon2 = "0.5"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
+tokio = { workspace = true, features = ["sync", "time"] }
+axum = "0.7"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

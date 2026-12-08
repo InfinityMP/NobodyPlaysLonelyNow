@@ -847,13 +847,17 @@ name = "identity"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "axum",
  "config",
+ "http-body-util",
  "product",
  "rand 0.8.8",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
+ "tower 0.5.3",
 ]
 
 [[package]]
