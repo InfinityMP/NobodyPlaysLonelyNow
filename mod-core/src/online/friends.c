@@ -126,6 +126,7 @@ static void note_set(FriendsNote note, const SeatApiResult *r, const char *name,
     snprintf(g_view.note_name, sizeof g_view.note_name, "%s", name ? name : "");
     snprintf(g_view.note_detail, sizeof g_view.note_detail, "%s", r && note == FRIENDS_E_REFUSED ? r->message : "");
     g_note_is_poll = poll;
+    if (!poll) g_view.acted++;
     g_view.rev++;
 }
 

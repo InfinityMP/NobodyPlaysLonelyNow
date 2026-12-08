@@ -1,0 +1,46 @@
+// What changed between two friends lists that is worth telling the player at once (a toast): a friend came online or
+// started playing, someone asked to be a friend, someone accepted the player's request.
+//
+// Pure: the caller keeps a FriendNews and gives every list the friends service loads (online/friends.h's view), with
+// the account it is of and the time. The first list of an account tells no presence (everyone who is online then
+// would be news): only how many requests wait. After that a friend's coming online is told once per
+// FRIENDNEWS_QUIET_MS (a connection that drops and returns is not news each time), and no more than
+// FRIENDNEWS_PRESENCE_MAX presences per list.
+#ifndef NPLN_ONLINE_FRIENDNEWS_H
+#define NPLN_ONLINE_FRIENDNEWS_H
+
+#include "../seatapi.h"
+
+#include <stdint.h>
+
+enum {
+    FRIENDNEWS_ONLINE = 1,        // name: was offline, is online (or playing) now
+    FRIENDNEWS_PLAYING,           // name: was online, plays now
+    FRIENDNEWS_REQUEST,           // name asks to be a friend
+    FRIENDNEWS_ACCEPTED,          // name accepted the request the player sent
+    FRIENDNEWS_REQUESTS_WAITING,  // the first list of an account: count requests wait (name: the first one's)
+};
+enum { FRIENDNEWS_QUIET_MS = 300000, FRIENDNEWS_PRESENCE_MAX = 3, FRIENDNEWS_TOLD = 32 };
+
+typedef struct FriendNewsItem {
+    int kind, count;
+    char name[SEATAPI_NAME_MAX + 1];
+} FriendNewsItem;
+
+typedef struct FriendNews {
+    int has;                                  // a list of this account was seen
+    char account[SEATAPI_NAME_MAX + 1];
+    SeatApiFriends was;
+    struct {
+        char name[SEATAPI_NAME_MAX + 1];
+        uint64_t at;                          // when their presence was last told
+        int kind;
+    } told[FRIENDNEWS_TOLD];
+    int next;                                 // the slot the next one takes
+} FriendNews;
+
+// The news of `now` against the list before it; at most cap items in out, their count returned. account: whose list
+// (another one than the last: a first list again).
+int friendnews_step(FriendNews *n, const char *account, const SeatApiFriends *now, uint64_t now_ms, FriendNewsItem *out, int cap);
+
+#endif

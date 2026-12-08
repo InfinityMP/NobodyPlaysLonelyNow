@@ -68,6 +68,7 @@ typedef struct FriendsView {
     int loaded;             // the first list of this account came
     int busy;               // an action is queued or runs
     int note;               // FriendsNote
+    uint32_t acted;         // counts the player's actions that ended: note says how the last one did
     int note_seconds;       // FRIENDS_E_RATE_LIMITED
     char note_name[SEATAPI_NAME_MAX + 1];   // who an action's note is about
     char note_detail[200];  // FRIENDS_E_REFUSED
