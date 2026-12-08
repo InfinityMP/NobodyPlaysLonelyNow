@@ -196,7 +196,7 @@ static int newest(const char *body, const UpdSemVer *current, int alpha, Found *
             if (!nxj_str(nxj_get(a, "name"), name, sizeof name)) continue;
             zip |= !strcmp(name, want), sums |= !strcmp(name, "SHA256SUMS"), sig |= !strcmp(name, "SHA256SUMS.sig");
         }
-        found->package = zip && sums && sig;
+        found->package = zip && sums && (sig || sizeof NPLN_RELEASE_KEY == 1);   // no key: its releases are not signed
     }
     // the notes: this version's section only (up to the first rule), without carriage returns
     char *rule = strstr(found->notes, "\n---");

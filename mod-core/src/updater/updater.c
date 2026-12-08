@@ -7,6 +7,7 @@
 //                 [--wait-pid PID] [--wait-seconds N] [--keep-runtime] [--restart] [--live] [--quiet]
 //   <id>-updater --rollback [--mod-dir DIR] [--game-dir DIR] [--wait-seconds N] [--restart] [--quiet]
 //   <id>-updater --verify-sums SHA256SUMS SHA256SUMS.sig X.Y.Z        (checks a signed list, changes nothing)
+//   <id>-updater --verify-sums SHA256SUMS X.Y.Z                       (the same for a product without a release key)
 //
 // The mod's folder is this program's own unless --mod-dir says so; the game's folder is two above it (<game>/mods/
 // <mod>), so a portable install is updated where it stands. Everything this program writes besides the install's own
@@ -17,7 +18,10 @@
 //      that already holds them) into .<id>-update/stage/;
 //   2. VERIFIES before anything else is touched: the Ed25519 signature of SHA256SUMS by the release key built into
 //      this program (no option, variable or file replaces the key), that the list is for exactly <version>, the
-//      zip's SHA-256 against the list, then the zip itself (safe names, CRC of every file, mod.json's version);
+//      zip's SHA-256 against the list, then the zip itself (safe names, CRC of every file, mod.json's version).
+//      A product without a release key (NPLN_RELEASE_KEY, product.h) has no SHA256SUMS.sig: this program then asks
+//      for none and checks everything else the same, so the list says the package arrived whole, not who made it:
+//      that rests on where it came from (GitHub, over https);
 //   3. replaces the mod's files and nothing else: the runtime is never touched (--keep-runtime is taken and means
 //      nothing);
 //   4. waits until the game is gone: --wait-pid, then no program running from a folder below the game's (mods/ apart: the
@@ -33,8 +37,8 @@
 //      went in.
 // The release's files come from GitHub, or, with <ENV>_UPDATE_API set (the variable online/update.c reads the list
 // from), from <api>/repos/<repo>/releases/download/<tag>/: over https, or over plain http when the host is this PC
-// (127.0.0.1, localhost: the tests, a trial). The signature is checked all the same. A test build (UPDATER_TEST_KEY)
-// opens no window with <ENV>_UPDATER_QUIET set.
+// (127.0.0.1, localhost: the tests, a trial). The signature is checked all the same. A test build (UPDATER_TEST_KEY,
+// UPDATER_TESTING) opens no window with <ENV>_UPDATER_QUIET set.
 // The outcome is also written to .<id>-update/result.txt ("code=N", "version=X.Y.Z", "message=..."), which the mod
 // reads after a --live start (it shows no window then: --quiet).
 // Exit: 0 updated (or nothing to do), 1 bad arguments, 2 the release did not verify, 3 the game is still running,
@@ -76,16 +80,28 @@
 // The public release keys ("kid:base64url"). The private half never
 // leaves the release machine. A test build adds the tests' own key; a shipped build has no way to add one.
 static const char *const kKeys[] = {
-    // the build gives the product's public key; without it this program accepts no release
+    // the build gives the product's public key (the updater's own flag, else the product's: product.h); with none
+    // at all the product's releases are not signed (releases_signed)
 #ifdef UPDATER_RELEASE_KEY
     UPDATER_RELEASE_KEY,
+#else
+    NPLN_RELEASE_KEY,
 #endif
-    NULL,   // upd_sums_verify passes over it: the list is never empty
 #ifdef UPDATER_TEST_KEY
     UPDATER_TEST_KEY,
 #endif
 };
 enum { N_KEYS = sizeof kKeys / sizeof kKeys[0] };
+#if defined(UPDATER_TEST_KEY) && !defined(UPDATER_TESTING)
+#define UPDATER_TESTING 1   // what a test may ask of this program: a step that fails, no window
+#endif
+
+// 1 when this program was built with a key: a release then needs SHA256SUMS.sig, and that key's signature in it.
+static int releases_signed(void) {
+    for (int i = 0; i < N_KEYS; i++)
+        if (kKeys[i] && kKeys[i][0]) return 1;
+    return 0;
+}
 
 #define RELEASES "https://github.com/" NPLN_PRODUCT_REPO "/releases/download"
 #define WORK_DIR "." NPLN_PRODUCT_ID "-update"
@@ -844,7 +860,7 @@ static int swap(const char *from_version) {
     if (!m) return logf_("cannot write %s", path), EXIT_ROLLED_BACK;
     fprintf(m, NPLN_PRODUCT_ID "-update 1\nfrom %s\nto %s\n", from_version, C.version);
     long fail_at = -1;
-#ifdef UPDATER_TEST_KEY
+#ifdef UPDATER_TESTING
     if (getenv(NPLN_PRODUCT_ENV "_UPDATER_FAIL_AT")) fail_at = strtol(getenv(NPLN_PRODUCT_ENV "_UPDATER_FAIL_AT"), NULL, 10);   // tests: the disk "fails" at a step
 #endif
     int i = 0, ok = 1;
@@ -955,11 +971,17 @@ static int finish(int code, const char *problem) {
     return code;
 }
 
+// sig_path NULL: the list of a product without a release key. Each build takes its own kind only: one with a key
+// never passes a list without its signature, one without a key cannot say anything of a signature.
 static int verify_sums_command(const char *sums_path, const char *sig_path, const char *version) {
     size_t n = 0, sn = 0;
     char why[200] = "";
-    char *sums = (char *)x_read(sums_path, &n, UPD_SUMS_MAX), *sig = (char *)x_read(sig_path, &sn, 4096);
-    int ok = sums && sig && upd_sums_verify(sums, n, sig, kKeys, N_KEYS, version, why, sizeof why);
+    char *sums = (char *)x_read(sums_path, &n, UPD_SUMS_MAX), *sig = sig_path ? (char *)x_read(sig_path, &sn, 4096) : NULL;
+    int ok = 0;
+    if (releases_signed() != (sig_path != NULL))
+        snprintf(why, sizeof why, "%s", sig_path ? "this updater has no release key: it checks no signature" : "this updater has a release key: it wants SHA256SUMS.sig");
+    else if (sig_path) ok = sums && sig && upd_sums_verify(sums, n, sig, kKeys, N_KEYS, version, why, sizeof why);
+    else ok = sums && upd_sums_check(sums, n, version, why, sizeof why);
     printf("%s\n", ok ? "verified" : why[0] ? why : "cannot read the files");
     return ok ? EXIT_OK : EXIT_VERIFY;
 }
@@ -998,7 +1020,8 @@ static int run(void) {
     if (C.source[0]) snprintf(base, sizeof base, "%s", C.source);
     else snprintf(base, sizeof base, "%s/%s", RELEASES, C.tag);
     ui_status("Downloading the update...");
-    if (!fetch(base, "SHA256SUMS", stage, UPD_SUMS_MAX, why, sizeof why) || !fetch(base, "SHA256SUMS.sig", stage, 4096, why, sizeof why) ||
+    const int with_sig = releases_signed();   // a product without a release key: no SHA256SUMS.sig is asked for
+    if (!fetch(base, "SHA256SUMS", stage, UPD_SUMS_MAX, why, sizeof why) || (with_sig && !fetch(base, "SHA256SUMS.sig", stage, 4096, why, sizeof why)) ||
         !fetch(base, zip_name, stage, (uint64_t)MAX_DOWNLOAD_MB << 20, why, sizeof why)) {
         logf_("%s", why);
         snprintf(line, sizeof line, "The update could not be downloaded (%s). " NPLN_PRODUCT_NAME " was not changed.", why);
@@ -1009,19 +1032,24 @@ static int run(void) {
     join(path, stage, "SHA256SUMS");
     char *sums = (char *)x_read(path, &sums_n, UPD_SUMS_MAX);
     join(path, stage, "SHA256SUMS.sig");
-    char *sig = (char *)x_read(path, &sig_n, 4096);
+    char *sig = with_sig ? (char *)x_read(path, &sig_n, 4096) : NULL;
     char want[65], have[65];
     Path zip_path;
     join(zip_path, stage, zip_name);
-    if (!sums || !sig || !upd_sums_verify(sums, sums_n, sig, kKeys, N_KEYS, C.version, why, sizeof why)) {
+    if (with_sig && (!sums || !sig || !upd_sums_verify(sums, sums_n, sig, kKeys, N_KEYS, C.version, why, sizeof why))) {
         logf_("NOT VERIFIED: %s", why[0] ? why : "the signed list cannot be read");
         return finish(EXIT_VERIFY, "The update's signature is not " NPLN_PRODUCT_NAME "'s. Nothing was changed.");
     }
-    if (!upd_sums_find(sums, sums_n, zip_name, want) || !x_sha256(zip_path, have) || strcmp(want, have)) {
-        logf_("NOT VERIFIED: %s does not have the hash the signed list gives", zip_name);
-        return finish(EXIT_VERIFY, "The update's files are not the ones " NPLN_PRODUCT_NAME " signed. Nothing was changed.");
+    if (!with_sig && (!sums || !upd_sums_check(sums, sums_n, C.version, why, sizeof why))) {
+        logf_("NOT VERIFIED: %s", why[0] ? why : "the list cannot be read");
+        return finish(EXIT_VERIFY, "The update's list of files is not this version's. Nothing was changed.");
     }
-    logf_("verified: SHA256SUMS is signed for %s, %s is %s", C.version, zip_name, have);
+    if (!upd_sums_find(sums, sums_n, zip_name, want) || !x_sha256(zip_path, have) || strcmp(want, have)) {
+        logf_("NOT VERIFIED: %s does not have the hash the %s gives", zip_name, with_sig ? "signed list" : "list");
+        return finish(EXIT_VERIFY, with_sig ? "The update's files are not the ones " NPLN_PRODUCT_NAME " signed. Nothing was changed."
+                                            : "The update's package is not the one its list names. Nothing was changed.");
+    }
+    logf_("verified: SHA256SUMS is %s %s, %s is %s", with_sig ? "signed for" : "for", C.version, zip_name, have);
 
     // what is installed: never an older version over a newer one
     char installed[UPD_SEMVER_TEXT] = "";
@@ -1123,16 +1151,17 @@ static int usage(void) {
     fprintf(stderr, "usage: " NPLN_PRODUCT_ID "-updater --version X.Y.Z [--tag TAG] [--source DIR|https://...] [--mod-dir DIR] [--game-dir DIR]\n"
                     "                     [--wait-pid PID] [--wait-seconds N] [--keep-runtime] [--restart] [--live] [--quiet]\n"
                     "       " NPLN_PRODUCT_ID "-updater --rollback [--mod-dir DIR] [--game-dir DIR] [--wait-seconds N] [--restart] [--quiet]\n"
-                    "       " NPLN_PRODUCT_ID "-updater --verify-sums SHA256SUMS SHA256SUMS.sig X.Y.Z\n");
+                    "       " NPLN_PRODUCT_ID "-updater --verify-sums SHA256SUMS [SHA256SUMS.sig] X.Y.Z\n");
     return EXIT_USAGE;
 }
 
 static int updater_main(int argc, char **argv) {
     C.wait_seconds = 900;
-#ifdef UPDATER_TEST_KEY
+#ifdef UPDATER_TESTING
     if (getenv(NPLN_PRODUCT_ENV "_UPDATER_QUIET")) C.quiet = 1;   // no window when online/update.c starts this
 #endif
     if (argc == 5 && !strcmp(argv[1], "--verify-sums")) return verify_sums_command(argv[2], argv[3], argv[4]);
+    if (argc == 4 && !strcmp(argv[1], "--verify-sums")) return verify_sums_command(argv[2], NULL, argv[3]);
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--keep-runtime")) C.keep_runtime = 1;

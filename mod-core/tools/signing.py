@@ -1,7 +1,8 @@
-"""A release's signature: Ed25519, and the signed list the mod's updater checks (src/updater/upd_crypto.c).
+"""A release's list and its signature: SHA256SUMS, and Ed25519 over it (src/updater/upd_crypto.c checks both).
 
 SHA256SUMS is "# <product id> <version>", then "<sha256>  <name>" per asset. SHA256SUMS.sig is the signature over
-those bytes, base64url without padding. A key's private half is a 32-byte seed as base64url; its public half, as the
+those bytes, base64url without padding: a product with a release key (src/product.h, NPLN_RELEASE_KEY) publishes it,
+one without publishes the list alone. A key's private half is a 32-byte seed as base64url; its public half, as the
 updater is built with it, is "kid:base64url".
 
 Ed25519 is written here from RFC 8032 (section 6, the reference: plain and slow), so signing needs no package. It
@@ -104,7 +105,8 @@ def load_seed(path):
 
 # ---- the signed list
 def write_sums(product, version, seed, assets, folder=None):
-    """SHA256SUMS and SHA256SUMS.sig of product's release over the assets, in folder (default: the first asset's)."""
+    """SHA256SUMS of product's release over the assets, in folder (default: the first asset's), and SHA256SUMS.sig,
+    its signature by seed (None: a release that is not signed, the list alone). Returns the list's bytes."""
     assets = [pathlib.Path(a) for a in assets]
     folder = pathlib.Path(folder) if folder else assets[0].parent
     lines = [f"# {product} {version}"]
@@ -112,5 +114,6 @@ def write_sums(product, version, seed, assets, folder=None):
         lines.append(f"{hashlib.sha256(a.read_bytes()).hexdigest()}  {a.name}")
     sums = ("\n".join(lines) + "\n").encode()
     (folder / "SHA256SUMS").write_bytes(sums)
-    (folder / "SHA256SUMS.sig").write_bytes((b64url(sign(sums, seed)) + "\n").encode())
+    if seed is not None:
+        (folder / "SHA256SUMS.sig").write_bytes((b64url(sign(sums, seed)) + "\n").encode())
     return sums

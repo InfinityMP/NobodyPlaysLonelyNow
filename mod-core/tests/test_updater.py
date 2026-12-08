@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The mod's update from end to end, on this PC alone (modcore.py --test builds what it runs).
 
-    test_updater.py --updater EXE --shipped EXE --game EXE --work DIR [--sh SCRIPT]
+    test_updater.py --updater EXE --shipped EXE --game EXE --unsigned-updater EXE --unsigned-game EXE --work DIR [--sh SCRIPT]
 
 Nothing here reaches GitHub or any server but tests/fake_release.py's on 127.0.0.1, and nothing is signed by a
 release key: the releases are signed with the tests' key (TEST_SEED), which only --updater accepts (a test build).
@@ -16,6 +16,11 @@ starts the game again, which now is 0.2.0 and finds nothing newer.
 The rest runs the updater by itself: --rollback, and what it must refuse without touching a file (a package changed
 after it was signed, another key's signature, the tests' key in a shipped build, an older version, a release host
 over plain http that is not this PC, a game that still runs), then an install from a folder (--source).
+
+The last part is a product without a release key (src/product.h): --unsigned-game and --unsigned-updater are built
+with none. Its release is the package and SHA256SUMS alone; the same whole path runs over it, no SHA256SUMS.sig is
+asked for, and a package or a list that is not the release's is still refused. A product WITH a key is never offered
+that release, and its updater never installs it.
 """
 import argparse
 import json
@@ -58,10 +63,14 @@ def tree(folder):
 
 
 class Case:
-    def __init__(self, args):
+    def __init__(self, args, signed=True):
+        """signed False: the product without a release key, in a folder of its own under the work folder."""
         self.args = args
-        self.work = pathlib.Path(args.work)
-        self.updater_bytes = pathlib.Path(args.updater).read_bytes()
+        self.signed = signed
+        self.work = pathlib.Path(args.work) if signed else pathlib.Path(args.work) / "unsigned"
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.game_exe = args.game if signed else args.unsigned_game
+        self.updater_bytes = pathlib.Path(args.updater if signed else args.unsigned_updater).read_bytes()
         self.sh_bytes = pathlib.Path(args.sh).read_bytes().replace(b"\r\n", b"\n") if args.sh else None
         self.game = self.work / "Game"
         self.mod = self.game / "mods" / ID
@@ -97,11 +106,14 @@ class Case:
         if not WINDOWS:
             (self.mod / UPDATER).chmod(0o755)
         self.runtime.parent.mkdir(parents=True)
-        shutil.copy2(self.args.game, self.runtime)
+        shutil.copy2(self.game_exe, self.runtime)
         (self.game / "lanceur.txt").write_text("where the launcher is\n")
 
-    def release(self, name, version=NEW, seed=TEST_SEED, tamper=False):
-        """A folder of releases (as tests/fake_release.py serves them) with one release in it."""
+    def release(self, name, version=NEW, seed=..., tamper=False):
+        """A folder of releases (as tests/fake_release.py serves them) with one release in it: signed with the tests'
+        key, or with no signature for the product without a release key."""
+        if seed is ...:
+            seed = TEST_SEED if self.signed else None
         folder = self.work / name / fake_release.tag_of(version)
         folder.mkdir(parents=True)
         zpath = folder / f"{ID}-mod-{version}.zip"
@@ -189,10 +201,12 @@ def the_whole_path(c):
         check(have.get(name) == data, f"the player's {name} was touched")
     backup = tree(c.game / ("." + ID + "-update") / "backup" / "m")
     check(backup.get("mod.json") == mod_json(OLD) and "plugin/gone.dll" in backup, "the replaced files are not in the backup")
-    want = [LIST_PATH] + [f"{LIST_PATH}/download/v{NEW}/{n}" for n in ("SHA256SUMS", "SHA256SUMS.sig", f"{ID}-mod-{NEW}.zip")]
+    sig = f"{LIST_PATH}/download/v{NEW}/SHA256SUMS.sig"
+    want = [LIST_PATH] + [f"{LIST_PATH}/download/v{NEW}/{n}" for n in ("SHA256SUMS", f"{ID}-mod-{NEW}.zip")] + [sig] * c.signed
     check(all(w in server.hits for w in want), f"asked of the fake host: {server.hits}")
-    print(f"the whole path: {OLD} found {NEW} on {api}, the updater verified it, waited, swapped {len(c.new_files())} files, "
-          f"and started the game again as {NEW}")
+    check(c.signed or sig not in server.hits, "a product without a release key asked for a signature")
+    print(f"the whole path{'' if c.signed else ' (no release key, no signature)'}: {OLD} found {NEW} on {api}, the updater "
+          f"verified it, waited, swapped {len(c.new_files())} files, and started the game again as {NEW}")
 
     # ---- --rollback: the files of 0.1.0 again
     c.updater("--rollback")
@@ -249,15 +263,75 @@ def from_a_folder(c):
     print("--source: 0.2.0 installed from a folder")
 
 
+def verify_sums(exe, *args):
+    """<updater> --verify-sums ...: (exit code, what it said)."""
+    r = subprocess.run([str(exe), "--verify-sums", *[str(a) for a in args]], timeout=60, capture_output=True, text=True, errors="replace")
+    return r.returncode, r.stdout.strip()
+
+
+def without_a_key(u, c, api):
+    """u: the product without a release key, at 0.1.0 again, its release served at api. c: the one with a key."""
+    before = tree(u.mod)
+
+    def unchanged(what, case=u, files=None):
+        check(tree(case.mod) == (files or before), f"{what}: the mod's files changed")
+        print(f"refused, nothing changed: {what}")
+
+    tampered = fake_release.serve(u.release("tampered", tamper=True), REPO)
+    u.updater("--version", NEW, api=f"http://127.0.0.1:{tampered.server_address[1]}", expect=2)
+    unchanged("without a key: a package that is not the one the list names")
+    tampered.shutdown()
+
+    folder = u.release("otherlist")
+    sums = folder / f"v{NEW}" / "SHA256SUMS"
+    sums.write_bytes(sums.read_bytes().replace(f"# {ID} {NEW}".encode(), f"# {ID} 9.9.9".encode()))
+    other = fake_release.serve(folder, REPO)
+    u.updater("--version", NEW, api=f"http://127.0.0.1:{other.server_address[1]}", expect=2)
+    unchanged("without a key: the list of another version")
+    other.shutdown()
+
+    # the product WITH a key: that release is there, and is neither offered for Install nor installed
+    c.install_old()
+    held = tree(c.mod)
+    report = c.work / "report-unsigned.txt"
+    r = subprocess.run([str(c.runtime), str(c.mod), str(report)], env=dict(c.env, **{ENV + "_UPDATE_API": api}), cwd=c.runtime.parent, timeout=120)
+    lines = report.read_text().splitlines()
+    check(r.returncode == 0 and len(lines) == 1 and lines[0].startswith(f"run version={OLD} state=available latest={NEW} can_install=0 "),
+          f"a product with a release key was offered a release without a signature: {lines}")
+    c.updater("--version", NEW, api=api, expect=6)
+    unchanged("with a key: a release without a signature", c, held)
+
+    # each build checks its own kind of list, and says so of the other
+    good, signed_good = u.work / "good" / f"v{NEW}", c.work / "good" / f"v{NEW}"
+    check(verify_sums(u.mod / UPDATER, good / "SHA256SUMS", NEW) == (0, "verified"), "--verify-sums without a key")
+    check(verify_sums(u.mod / UPDATER, good / "SHA256SUMS", "9.9.9")[0] == 2, "--verify-sums without a key took another version")
+    check(verify_sums(u.mod / UPDATER, signed_good / "SHA256SUMS", signed_good / "SHA256SUMS.sig", NEW)[0] == 2,
+          "--verify-sums without a key answered for a signature")
+    check(verify_sums(c.mod / UPDATER, signed_good / "SHA256SUMS", signed_good / "SHA256SUMS.sig", NEW) == (0, "verified"), "--verify-sums with a key")
+    check(verify_sums(c.mod / UPDATER, signed_good / "SHA256SUMS", NEW)[0] == 2, "--verify-sums with a key passed a list without its signature")
+    print("--verify-sums: a build without a key checks the list alone, one with a key never without the signature")
+
+    # a signed release is a release all the same: the signature beside it is not asked for
+    u.updater("--version", NEW, "--source", str(signed_good))
+    have = tree(u.mod)
+    check(all(have.get(n) == d for n, d in c.new_files().items()) and "plugin/gone.dll" not in have, "--source did not install 0.2.0")
+    print("without a key, --source: 0.2.0 installed from a folder that also holds a signature")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    for name in ("--updater", "--shipped", "--game", "--work"):
+    for name in ("--updater", "--shipped", "--game", "--unsigned-updater", "--unsigned-game", "--work"):
         ap.add_argument(name, required=True)
     ap.add_argument("--sh")
-    c = Case(ap.parse_args())
+    args = ap.parse_args()
+    c = Case(args)
     server, api = the_whole_path(c)
     refusals(c, api)
     from_a_folder(c)
+    server.shutdown()
+    u = Case(args, signed=False)
+    server, api = the_whole_path(u)
+    without_a_key(u, c, api)
     server.shutdown()
     print("test_updater: OK")
 

@@ -40,5 +40,11 @@
 #ifndef NPLN_RETIRED_SERVER
 #define NPLN_RETIRED_SERVER ""
 #endif
+// The public half of the key its releases are signed with, "kid:base64url" ("": its releases are not signed). With a
+// key a release is <id>-mod-<version>.zip, SHA256SUMS and SHA256SUMS.sig, and the updater takes it only under that
+// key's signature; without one it is the zip and SHA256SUMS, and the updater checks the zip's hash against the list.
+#ifndef NPLN_RELEASE_KEY
+#define NPLN_RELEASE_KEY ""
+#endif
 
 #endif

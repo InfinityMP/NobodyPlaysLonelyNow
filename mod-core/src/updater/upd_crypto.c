@@ -398,6 +398,11 @@ int upd_sums_verify(const char *sums, size_t n, const char *sig_text, const char
         trusted = upd_ed25519_verify(key, sums, n, sig);
     }
     if (!trusted) return say(why, why_cap, "SHA256SUMS signature does not verify"), 0;
+    return upd_sums_check(sums, n, version, why, why_cap);
+}
+
+int upd_sums_check(const char *sums, size_t n, const char *version, char *why, size_t why_cap) {
+    if (n == 0 || n > UPD_SUMS_MAX) return say(why, why_cap, "SHA256SUMS is empty or too large"), 0;
     if (memchr(sums, 0, n)) return say(why, why_cap, "SHA256SUMS is not text"), 0;
     const char *end = sums + n, *next;
     char want[96];

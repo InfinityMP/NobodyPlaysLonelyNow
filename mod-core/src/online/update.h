@@ -12,13 +12,13 @@
 //
 // Installing: the mod does not touch its own files. update_install starts the updater that ships in the mod's folder
 // (<id>-updater.exe, <id>-updater.sh: src/updater/) with the version and the tag. In the game it asks the host to
-// quit; the updater downloads, VERIFIES the release's signature and hashes, waits until the game is gone, swaps and
+// quit; the updater downloads, VERIFIES the release (its hashes, and its signature when the product has a key), waits until the game is gone, swaps and
 // starts the game again. In the runtime's start screen nothing can end the process (the "ui" extension has no quit, and
 // on Windows that process waits for every game it starts), so on Windows the updater runs there with --live --quiet:
 // it verifies and swaps the mod's files at once, the next Play (a new process) loads them, and the mod watches its
 // .<id>-update/result.txt to say how it went (UPDATE_INSTALLED, or the problem). The player does nothing but press
-// Update. A release is offered for that only when it carries <id>-mod-<version>.zip with SHA256SUMS and
-// SHA256SUMS.sig.
+// Update. A release is offered for that only when it carries <id>-mod-<version>.zip with SHA256SUMS and, for a
+// product whose releases are signed (NPLN_RELEASE_KEY, product.h), SHA256SUMS.sig.
 //
 // Required for online play (D6): a seat server may say the oldest mod it lets online, "minModVersion" in
 // GET /seat/v1/status. A mod older than that refuses Online Play on that server and says why; offline play is never
@@ -52,7 +52,7 @@ typedef struct UpdateView {
     char current[48];           // the running version
     char latest[48], tag[64];   // AVAILABLE, STARTED
     char notes[UPDATE_NOTES];   // the release's own notes (its first section), cut
-    int has_package;            // the release carries the mod's package and its signed list
+    int has_package;            // the release carries the mod's package and its list (signed, for a product with a release key)
     int can_install;            // ... and the updater is in the mod's folder
     int live;                   // STARTED, INSTALLED: installed while the start screen runs (no restart)
     char error[160];            // FAILED, or why the updater did not start

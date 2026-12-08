@@ -64,11 +64,13 @@ def host():
 
 
 def product_defines(id=None, name=None, repo=None, env=None, runtime=None, runtime_key_prefix=None, form_network=None,
-                    default_server=None, retired_server=None):
-    """The -D flags of a product (src/product.h); what is None keeps the header's default."""
+                    default_server=None, retired_server=None, release_key=None):
+    """The -D flags of a product (src/product.h); what is None keeps the header's default. release_key is the public
+    half of the key its releases are signed with ("kid:base64url"), for the mod and its updater alike: without one a
+    release is the package and SHA256SUMS, with no signature."""
     names = {"NPLN_PRODUCT_ID": id, "NPLN_PRODUCT_NAME": name, "NPLN_PRODUCT_REPO": repo, "NPLN_PRODUCT_ENV": env,
              "NPLN_RUNTIME_NAME": runtime, "NPLN_RUNTIME_KEY_PREFIX": runtime_key_prefix, "NPLN_FORM_NETWORK": form_network,
-             "NPLN_DEFAULT_SERVER": default_server, "NPLN_RETIRED_SERVER": retired_server}
+             "NPLN_DEFAULT_SERVER": default_server, "NPLN_RETIRED_SERVER": retired_server, "NPLN_RELEASE_KEY": release_key}
     out = []
     for macro, value in names.items():
         if value is not None:
@@ -78,14 +80,18 @@ def product_defines(id=None, name=None, repo=None, env=None, runtime=None, runti
     return out
 
 
-def updater_command(zig, out, triple, extra, defines, release_key, test_key=None):
-    """zig's command for the updater: release_key is the key it accepts (None: none), test_key a second one (a test
-    or a dev build: UPDATER_TEST_KEY, which also lets a test fail a step and hide the window)."""
+def updater_command(zig, out, triple, extra, defines, release_key=None, test_key=None, testing=False):
+    """zig's command for the updater: release_key is the key it accepts (None: the one in defines, product_defines'
+    release_key; with neither, the product's releases are not signed and it asks for no signature), test_key a second
+    one (a test or a dev build: UPDATER_TEST_KEY, which also lets a test fail a step and hide the window; testing
+    gives a build without a key those two)."""
     cmd = [zig, "cc", *(["-target", triple] if triple else []), "-O2", "-s", *UPDATER_WARN, *defines]
     if release_key:
         cmd.append(f'-DUPDATER_RELEASE_KEY="{release_key}"')
     if test_key:
         cmd.append(f'-DUPDATER_TEST_KEY="{test_key}"')
+    if testing:
+        cmd.append("-DUPDATER_TESTING=1")
     return cmd + ["-o", str(out), *[str(SRC / s) for s in UPDATER], *extra]
 
 
@@ -181,7 +187,8 @@ def test_modules(zig, build):
 def test_updater(zig, build):
     """An update from end to end, never GitHub (tests/test_updater.py): a fake release on 127.0.0.1 signed with the
     tests' key, a fake game that runs online/update.c (tests/test_update_game.c), and the updater as a test build
-    (the tests' key added) and as it ships (a release key only). Returns the script's exit code."""
+    (the tests' key added) and as it ships (a release key only); then the same for a product without a release key
+    (a game and an updater built with none, a release without a signature). Returns the script's exit code."""
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(TESTS))
     import test_updater as tu
@@ -192,15 +199,23 @@ def test_updater(zig, build):
     out_dir = pathlib.Path(build) / "test-updater"
     out_dir.mkdir(parents=True, exist_ok=True)
     extra = UPDATER_LIBS_WIN if h == "windows" else []
+    signed = product_defines(**TEST_PRODUCT, release_key=tu.key_entry("release"))   # a product with a release key
     built = {"updater": out_dir / ("updater-test" + ext), "shipped": out_dir / ("updater-shipped" + ext),
-             "game": out_dir / ("update-game" + ext)}
-    cmds = [updater_command(zig, built["updater"], None, extra, defines, tu.key_entry("release"), tu.key_entry("test")),
+             "game": out_dir / ("update-game" + ext), "unsigned-updater": out_dir / ("updater-unsigned" + ext),
+             "unsigned-game": out_dir / ("update-game-unsigned" + ext)}
+
+    def game(out, product):
+        return [zig, "cc", "-O1", "-g", *WARN, *product, *(["-D_GNU_SOURCE="] if h == "linux" else []), "-o", str(out),
+                str(TESTS / "test_update_game.c"),
+                *[str(SRC / s) for s in ["online/update.c", "online/core.c", "online/nx_json.c", "updater/upd_semver.c",
+                                         f"plat_{sfx}.c", f"plat_http_{sfx}.c", f"plat_files_{sfx}.c", f"plat_secret_{sfx}.c"]],
+                *PLAT[h][1]]
+    # the key reaches the updater by the product's flags or by its own: one build of each
+    cmds = [updater_command(zig, built["updater"], None, extra, signed, test_key=tu.key_entry("test")),
             updater_command(zig, built["shipped"], None, extra, defines, tu.key_entry("release")),
-            [zig, "cc", "-O1", "-g", *WARN, *defines, *(["-D_GNU_SOURCE="] if h == "linux" else []), "-o", str(built["game"]),
-             str(TESTS / "test_update_game.c"),
-             *[str(SRC / s) for s in ["online/update.c", "online/core.c", "online/nx_json.c", "updater/upd_semver.c",
-                                      f"plat_{sfx}.c", f"plat_http_{sfx}.c", f"plat_files_{sfx}.c", f"plat_secret_{sfx}.c"]],
-             *PLAT[h][1]]]
+            game(built["game"], signed),
+            updater_command(zig, built["unsigned-updater"], None, extra, defines, testing=True),
+            game(built["unsigned-game"], defines)]
     for cmd in cmds:
         print("+", " ".join(cmd), flush=True)
         if subprocess.run(cmd).returncode:
@@ -208,7 +223,8 @@ def test_updater(zig, build):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", TEMP=tmp, TMP=tmp, TMPDIR=tmp)
         cmd = [sys.executable, "-I", str(TESTS / "test_updater.py"), "--updater", str(built["updater"]),
-               "--shipped", str(built["shipped"]), "--game", str(built["game"]), "--work", tmp]
+               "--shipped", str(built["shipped"]), "--game", str(built["game"]),
+               "--unsigned-updater", str(built["unsigned-updater"]), "--unsigned-game", str(built["unsigned-game"]), "--work", tmp]
         if h == "linux":
             cmd += ["--sh", str(UPDATER_SH)]
         print("+", " ".join(cmd), flush=True)
