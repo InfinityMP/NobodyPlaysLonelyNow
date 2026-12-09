@@ -80,6 +80,9 @@ pub trait GameRules: Send + Sync + 'static {
     ///
     /// Asked when a gathering session is assigned, with everyone in it, and again at each later join. Only members
     /// with no team yet take one from the answer: a team never changes while its member is in the session.
+    ///
+    /// Also asked while a session gathers, about who is there so far: it starts only with someone on two teams, or
+    /// when it is full. Nobody takes a team from that answer.
     fn teams(&self, mode: &str, members: &[TeamMember]) -> Vec<Option<String>> {
         let _ = (mode, members);
         Vec::new()

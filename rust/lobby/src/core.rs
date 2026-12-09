@@ -1437,6 +1437,10 @@ impl State {
             info!(user = %uid, %lobby, with = %with, "group placement: joining the group's lobby");
         }
         let prefer = prefer.map(|(l, _)| l);
+        for t in self.mm.search_of(name).into_iter().chain([id]) {
+            let Some(party) = self.mm.tickets.get(&t).map(|t| self.party_key(t.uid(), &t.mode, now)) else { continue };
+            self.mm.tickets.get_mut(&t).expect("exists").party = party;
+        }
         let numbers = &mut self.users;
         let a = self.mm.track(id, key, |u| numbers.number(u), now, prefer);
         if let (Some(want), Some(got)) = (prefer, self.mm.tickets.get(&id).and_then(|t| t.lobby)) {
@@ -1485,10 +1489,20 @@ impl State {
 
     /// The members of `lobby` without a team get theirs, before any document says it.
     fn settle_teams(&mut self, lobby: LobbyId, now: f64) {
+        self.note_parties(lobby, now);
+        if let Some(l) = self.mm.lobbies.get_mut(&lobby) {
+            l.settle_teams(&*self.rules);
+        }
+    }
+
+    /// Who is in a party with whom in `lobby`, as it is now.
+    fn note_parties(&mut self, lobby: LobbyId, now: f64) {
         let Some(l) = self.mm.lobbies.get(&lobby) else { return };
         let parties: Vec<String> = l.seats.iter().map(|s| self.party_key(s.uid(), &l.mode, now)).collect();
         if let Some(l) = self.mm.lobbies.get_mut(&lobby) {
-            l.settle_teams(&*self.rules, &parties);
+            for (s, party) in l.seats.iter_mut().zip(parties) {
+                s.party = party;
+            }
         }
     }
 
@@ -2078,6 +2092,10 @@ impl State {
         self.banned_ips.retain(|_, until| now < *until);
         self.groups.sweep(now);
         let mut sends = Sends::new();
+        let gathering: Vec<LobbyId> = self.mm.lobbies.values().filter(|l| l.state == LobbyState::Gathering).map(|l| l.id).collect();
+        for l in gathering {
+            self.note_parties(l, now);
+        }
         for a in self.mm.tick(now) {
             self.assign(a, now, &mut sends);
         }

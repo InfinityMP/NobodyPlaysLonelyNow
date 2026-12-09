@@ -7,7 +7,8 @@
 //! - into a new GATHERING lobby when every lobby of the mode is full or past its join window.
 //!
 //! A gathering lobby is assigned (one match assignment to every seat) when it reaches its
-//! capacity, or [`Policy::min_start`] players and [`Policy::gather_secs`] have passed since.
+//! capacity, or [`Policy::min_start`] players and [`Policy::gather_secs`] have passed since. Where the game gives
+//! its members teams, those players must also be on two of them: a party alone waits for opponents.
 //! Each lobby owns its Gamesync documents, its listeners and its game's session rules: game document paths carry
 //! no session id, so the lobby is resolved from the caller (token -> user -> seat).
 
@@ -112,6 +113,8 @@ pub struct Ticket {
     pub players: usize,
     pub lobby: Option<LobbyId>,
     pub trackers: HashSet<StreamKey>,
+    /// What names its user's party, the same for everyone in it.
+    pub party: String,
     /// The leader's ticket this one came with: the game knows both by the leader's name.
     pub leader: Option<TicketId>,
     /// The tickets of the other users this one brings, each with a seat of its own.
@@ -148,6 +151,8 @@ pub struct Seat {
     pub players: usize,
     /// Order inside the lobby (P2P initiation order).
     pub join_seq: u64,
+    /// What names its party ([`Ticket::party`]).
+    pub party: String,
     /// Its team's name ([`GameRules::teams`]), from the assignment until it leaves.
     pub team: Option<String>,
     /// Seat has received its match assignment.
@@ -278,6 +283,7 @@ impl Lobby {
             players: 1,
             lobby: Some(lobby.id),
             trackers: HashSet::new(),
+            party: String::new(),
             leader: None,
             companions: Vec::new(),
         };
@@ -327,6 +333,7 @@ impl Lobby {
             ussid,
             players: ticket.players,
             join_seq: self.next_seq,
+            party: ticket.party.clone(),
             team: None,
             assigned_at: None,
             streams: HashSet::new(),
@@ -339,23 +346,38 @@ impl Lobby {
         }
     }
 
-    /// Give a team to each member that has none, as the game's rules say. `parties`: what names each seat's
-    /// party, in seat order.
-    pub fn settle_teams(&mut self, rules: &dyn GameRules, parties: &[String]) {
-        if self.seats.iter().all(|s| s.team.is_some()) {
-            return;
-        }
+    /// The team of each member, in seat order, as the game's rules say now.
+    fn teams(&self, rules: &dyn GameRules) -> Vec<Option<String>> {
         let members: Vec<TeamMember> = self
             .seats
             .iter()
-            .zip(parties)
-            .map(|(s, g)| TeamMember {
-                party: parties.iter().position(|o| o == g).expect("its own"),
+            .map(|s| TeamMember {
+                party: self.seats.iter().position(|o| o.party == s.party).expect("its own"),
                 players: s.players,
                 team: s.team.clone(),
             })
             .collect();
-        for (seat, team) in self.seats.iter_mut().zip(rules.teams(&self.mode, &members)) {
+        rules.teams(&self.mode, &members)
+    }
+
+    /// Start the wait for more players once there are enough for a match, and stop it when there no longer are: the
+    /// policy's number and, in a game with teams here, someone on two of them.
+    fn gather(&mut self, policy: &Policy, rules: &dyn GameRules, now: f64) {
+        let enough = self.players() >= policy.min_start && {
+            let teams = self.teams(rules);
+            let named: HashSet<&str> = teams.iter().flatten().map(String::as_str).collect();
+            named.len() != 1
+        };
+        self.gather_since = enough.then(|| self.gather_since.unwrap_or(now));
+    }
+
+    /// Give a team to each member that has none.
+    pub fn settle_teams(&mut self, rules: &dyn GameRules) {
+        if self.seats.iter().all(|s| s.team.is_some()) {
+            return;
+        }
+        let teams = self.teams(rules);
+        for (seat, team) in self.seats.iter_mut().zip(teams) {
             if let (None, Some(team)) = (&seat.team, team) {
                 tracing::info!(lobby = %self.id, user = %seat.uid(), %team, "team");
                 seat.team = Some(team);
@@ -483,6 +505,7 @@ impl Matchmaker {
             players: players.max(1),
             lobby: None,
             trackers: HashSet::new(),
+            party: crate::users::tail(user).to_owned(),
             leader: None,
             companions: Vec::new(),
         };
@@ -540,9 +563,7 @@ impl Matchmaker {
             self.tickets.get_mut(&t.id).expect("exists").lobby = Some(lobby_id);
         }
         if lobby.state == State::Gathering {
-            if lobby.gather_since.is_none() && lobby.players() >= self.policy.min_start {
-                lobby.gather_since = Some(now);
-            }
+            lobby.gather(&self.policy, &*self.rules, now);
             return self.assign_if_ready(lobby_id, now);
         }
         for t in &together {
@@ -636,7 +657,11 @@ impl Matchmaker {
 
     /// Gathering lobbies whose wait is over.
     pub fn tick(&mut self, now: f64) -> Vec<Assignment> {
-        let ids: Vec<LobbyId> = self.lobbies.values().filter(|l| l.state == State::Gathering).map(|l| l.id).collect();
+        let mut ids: Vec<LobbyId> = Vec::new();
+        for l in self.lobbies.values_mut().filter(|l| l.state == State::Gathering) {
+            l.gather(&self.policy, &*self.rules, now);
+            ids.push(l.id);
+        }
         ids.into_iter().filter_map(|id| self.assign_if_ready(id, now)).collect()
     }
 
@@ -655,9 +680,8 @@ impl Matchmaker {
         let lobby = self.lobbies.get_mut(&lobby_id)?;
         if lobby.state == State::Gathering {
             lobby.seats.retain(|s| s.ticket != ticket_id);
-            if lobby.players() < self.policy.min_start {
-                lobby.gather_since = None;
-            }
+            let since = lobby.gather_since.unwrap_or_default();
+            lobby.gather(&self.policy, &*self.rules, since);
             if lobby.host.as_deref() == Some(ticket.uid()) {
                 lobby.host = lobby.seats.first().map(|s| s.uid().to_owned());
             }

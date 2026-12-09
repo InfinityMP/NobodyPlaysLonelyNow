@@ -1423,10 +1423,51 @@ fn a_search_keeps_the_side_session_until_the_match_is_joined() {
     party_ticket(&w, &mut a, &mut b, "side-teams", &token);
     track(&w, &mut a);
     track(&w, &mut b);
-    w.advance(11.0);
+    search(&w, &mut c, "side-teams");
     let (second, _) = assignment(&mut a).expect("matched again");
     assert_eq!(assignment(&mut b).expect("matched again").0, second);
     assert_ne!(second, first);
+}
+
+#[test]
+fn a_party_alone_waits_for_opponents() {
+    let w = world(Policy::default());
+    let (mut a, mut b, token) = party_of_two(&w);
+    let _party = (open_gamesync(&w, &a), open_gamesync(&w, &b));
+    let [mut c, mut d] = ["cris", "dan"].map(|n| sign_in(&w, &dev_ticket(n)));
+    party_ticket(&w, &mut a, &mut b, "side-teams", &token);
+    track(&w, &mut a);
+    track(&w, &mut b);
+    let waits = |p: &mut Player| drain(p.track.as_mut().unwrap()).is_empty();
+    w.advance(11.0);
+    w.advance(600.0);
+    assert!(waits(&mut a) && waits(&mut b), "no match and no error, however long");
+
+    // An opponent comes and goes before the start: they wait again.
+    search(&w, &mut c, "side-teams");
+    w.advance(5.0);
+    w.unary(c.conn, CANCEL, Some(&c.token), &Msg::new().bytes(1, &c.ticket).0).unwrap();
+    w.advance(60.0);
+    assert!(waits(&mut a) && waits(&mut b));
+
+    // The next one stays: the gather time runs from its arrival, then all three are matched, the party on one side.
+    search(&w, &mut d, "side-teams");
+    w.advance(9.0);
+    assert!(waits(&mut a) && waits(&mut d));
+    w.advance(2.0);
+    let teams = [&mut a, &mut b, &mut d].map(|p| {
+        assert_eq!(assignment(p).expect("matched").1.len(), 3);
+        let (_, _, _, mut rx) = open_gamesync(&w, p);
+        changes(&messages(&mut rx))[0].3.get("tn").and_then(Value::as_str).unwrap().to_owned()
+    });
+    assert_eq!(teams, ["red", "red", "blue"]);
+
+    // Without teams a party is enough by itself.
+    party_ticket(&w, &mut a, &mut b, "side", &token);
+    track(&w, &mut a);
+    track(&w, &mut b);
+    w.advance(11.0);
+    assert!(assignment(&mut a).is_some() && assignment(&mut b).is_some());
 }
 
 /// A game that keeps fewer characters of a user id: its players sign in under the start it keeps, and are the
