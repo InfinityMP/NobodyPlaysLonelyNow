@@ -1,0 +1,82 @@
+# Infinity privacy policy
+
+This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official": MKWMP and StarFoxMP). They are run as a hobby by the maintainer of those mods, not by Nintendo. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 9 December 2026.
+
+## Who can use it
+
+Only people **18 or older**. The mod asks you to confirm it before it registers a gamertag, signs in or plays. If you're under 18, please don't use Infinity.
+
+## One account for several games
+
+Your gamertag, PIN and friends are kept in one place, Infinity, and work in every game that uses it. If you had a gamertag on the official MKWMP server when Infinity started, it was copied here with its PIN hash and friends, so you don't have to register again.
+
+## What Infinity keeps
+
+In its database:
+
+- your **gamertag** and a **hash of your PIN** (Argon2id; the PIN itself is never stored);
+- an **account number**: a random number made for your account. It stays the same until the account is deleted and is never given to anyone else;
+- when you registered and when you last signed in;
+- **which version of this policy you accepted and when**;
+- your **friends and friend requests**;
+- any **voice-chat or camera report** you file: who you reported, the reason, what you wrote, when, and the host's note once it's reviewed;
+- **bans**: the banned gamertag, the reason and when, and sometimes the IP address it played from.
+
+We don't ask for your email, real name, age or any payment details, and there are no ads, trackers or analytics.
+
+## What game servers get
+
+When you play on a server that uses Infinity, official or not, the mod gives it a pass for that server only, which says your **gamertag** and **account number**. The pass lasts a few minutes and also lets that server read your **friends' gamertags and account numbers**, so the game can show them. The mod never gives a game server your PIN.
+
+The one exception: older MKWMP versions send your gamertag and PIN to the official MKWMP server, which passes them to Infinity and doesn't keep them.
+
+A game server may keep its own data about you, such as progress or things you made, under your account number. The official servers for MKWMP and StarFoxMP don't: they keep only their own bans.
+
+## What is only held while it runs
+
+Who's online, which game and server you're playing on, seats and the queue, the game lobbies, game invitations (up to 5 minutes), and rate-limit counters keyed by your IP address. These live in memory and are gone when the server restarts.
+
+## Logs
+
+The servers' logs can contain your gamertag, the game's user id and sometimes your IP address. They're used to fix problems and look into reports, and are deleted after **7 days**.
+
+## Voice chat
+
+Where a game has voice chat, it works only in **friend rooms**, not in matchmade lobbies. Your voice is relayed live to the players in your room, only while voice chat is on. The server forwards the audio without decoding it and **never records or stores** it. Your mute list stays on your computer.
+
+## Camera
+
+Where a game has the camera, it is **off** until you turn it on in the mod's settings and say yes when the game asks. It works only in a friend room: small pictures are relayed live to the players in that room who are your **mutual friends** and who chose to see cameras. Muting a player hides their camera and stops yours going to them. The server forwards the pictures without decoding them and **never records or stores** them.
+
+## Who sees what
+
+Your friends see whether you're playing, online or offline, and which game and server you're playing on. Players in your lobby see your gamertag. In a friend room they can hear you, and your mutual friends there can see your camera if it's on. The game connects the players in a lobby to each other, directly or through the server's relay, so they may also see your IP address, as in any online game. Anyone can look up whether a gamertag is registered. Only the host sees reports.
+
+## The server list
+
+The official servers list themselves in the Beholder, the public server directory, with their name, address and how many seats are taken. The directory holds no player data: no gamertags and no IP addresses of players.
+
+## How long it's kept
+
+- An account you haven't signed in to for **365 days** is deleted, with its account number, friends, requests and policy acceptance.
+- Reports are deleted **90 days** after they're filed, reviewed or not.
+- A banned gamertag stays banned until the host lifts it, even if the account is deleted. A banned IP address is deleted after **14 days**.
+- Logs are kept **7 days**. Backup copies of the database are deleted after **7 days**.
+
+## Your choices
+
+Deleting your account in the mod's settings deletes your gamertag, PIN, account number, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for up to 7 more days. It needs your PIN, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
+
+You can withdraw a report while it waits for review. You can **withdraw your acceptance of this policy** in the mod; the server may then stop giving you a seat until you accept again. Reports other players filed about you are kept until they expire, so the host can review them.
+
+## Who else is involved
+
+The servers run on a virtual machine at **Vultr** in São Paulo, Brazil. Some connections, such as the server list, go through **Cloudflare**. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
+
+## Bug reports
+
+A bug or crash report made in the mod is a file on your computer (your PIN is left out). It's only shared if you attach it to a GitHub issue yourself, and issues are public.
+
+## Changes and questions
+
+When this policy changes, the mod asks you to accept it again. Changes are dated here and kept in the project's history on GitHub. For questions, open an issue at https://github.com/InfinityMP/mkwmp/issues/new/choose, without personal details in it.
