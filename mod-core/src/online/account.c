@@ -16,7 +16,7 @@
 
 typedef struct Request {
     int op, accepted;
-    char name[SEATAPI_NAME_MAX + 4], pin[SEATAPI_PIN_LEN + 2], server[256], version[SEATAPI_PRIVACY_VERSION_MAX + 1];
+    char name[SEATAPI_NAME_MAX + 4], pin[SEATAPI_PIN_LEN + 2], server[256], identity[256], version[SEATAPI_PRIVACY_VERSION_MAX + 1];
 } Request;
 
 static PlatLock g_alock = PLAT_LOCK_INIT;   // g_req and g_shown
@@ -82,10 +82,18 @@ static void get(const char *key, char *out, size_t cap) {
 }
 static int put(const char *key, const char *value) { return online_core_setting_set(key, value && *value ? value : NULL); }
 
-// The key the profile of a server is kept under. An account without a server in the settings is on the default one, as
-// the game's own sign-in reads it (seatapi_base).
-static int slot_of(const char *server, char key[17]) {
-    return account_server_key(server && *server ? server : SEATAPI_DEFAULT_SERVER, key);
+// The key a profile is kept under: its identity origin's (accounts: an accounts address, seatapi.h), so every server
+// naming the same Identity Provider finds the same profile, and a server with its own accounts the one it always had.
+// An account without a server in the settings is on the default one, as the game's own sign-in reads it.
+static int slot_of(const char *accounts, char key[17]) {
+    char origin[300];
+    seatapi_untag(accounts ? accounts : "", origin, sizeof origin);
+    return account_server_key(origin[0] ? origin : SEATAPI_DEFAULT_SERVER, key);
+}
+
+// The accounts address of a server and the Identity Provider it names ("" for its own accounts).
+static void accounts_of(const char *server, const char *identity, char *out, size_t cap) {
+    if (!seatapi_accounts_base(server && *server ? server : SEATAPI_DEFAULT_SERVER, identity, out, cap)) out[0] = 0;
 }
 static void slot_key(const char *slot, const char *field, char *out, size_t cap) {
     snprintf(out, cap, "acct.%s.%s", slot, field);
@@ -157,37 +165,40 @@ int account_servers(char (*out)[256], int max) {
     return n;
 }
 
-// The servers page measures the servers the player has a profile on wherever they are in a long list.
+// The servers page measures the servers the player has a profile on wherever they are in a long list (an Identity
+// Provider's profile is no server of the list).
 static void tell_servers(void) {
     static char list[ACCOUNT_SERVERS_MAX][256];   // the worker's thread only
     const char *addresses[ACCOUNT_SERVERS_MAX];
-    int n = account_servers(list, ACCOUNT_SERVERS_MAX);
-    for (int i = 0; i < n; i++) addresses[i] = list[i];
-    servers_set_used(addresses, n);
+    int n = account_servers(list, ACCOUNT_SERVERS_MAX), m = 0;
+    for (int i = 0; i < n; i++)
+        if (!seatapi_is_identity(list[i])) addresses[m++] = list[i];
+    servers_set_used(addresses, m);
 }
 
-// The profile kept for server from now on.
-static void remember(const char *server, const char *name, const char *pin, int consent) {
-    char slot[17], base[300];
-    if (!slot_of(server, slot) || !seatapi_base(server, base, sizeof base)) return;
+// The profile kept for an identity origin (its accounts address) from now on.
+static void remember(const char *accounts, const char *name, const char *pin, int consent) {
+    char slot[17];
+    if (!accounts || !accounts[0] || !slot_of(accounts, slot)) return;
     list_set(slot, 1);
-    slot_put(slot, "server", base);
+    slot_put(slot, "server", accounts);
     slot_put(slot, "name", name);
     slot_put(slot, "pin", pin);
     slot_put(slot, "consent", consent ? "1" : "0");
 }
 
-// Nothing is kept for server any more.
-static void forget_slot(const char *server) {
+// Nothing is kept for an identity origin any more.
+static void forget_slot(const char *accounts) {
     static const char *const fields[] = {"server", "name", "pin", "consent", "privacy"};
     char slot[17];
-    if (!slot_of(server, slot)) return;
+    if (!slot_of(accounts, slot)) return;
     for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) slot_put(slot, fields[i], NULL);
     list_set(slot, 0);
 }
 
 typedef struct Saved {
-    char server[256], base[300], name[64], pin[16];
+    char server[256], identity[256], name[64], pin[16];
+    char base[300];   // the accounts address: where the profile, the sign-in and the consent are
     int consent;
     int has;   // a name and a PIN the server could take
 } Saved;
@@ -196,12 +207,13 @@ static void saved_read(Saved *a) {
     char consent[8];
     memset(a, 0, sizeof *a);
     get(online_core_server_key(), a->server, sizeof a->server);
+    get(ONLINE_IDENTITY_KEY, a->identity, sizeof a->identity);
     get("pin_name", a->name, sizeof a->name);
     get("pin", a->pin, sizeof a->pin);
     get("consent18", consent, sizeof consent);
     a->consent = !strcmp(consent, "1");
     a->has = seatapi_name_ok(a->name) && seatapi_pin_ok(a->pin);
-    if (!seatapi_base(a->server, a->base, sizeof a->base)) a->base[0] = 0;
+    accounts_of(a->server, a->identity, a->base, sizeof a->base);
 }
 
 // ---- how an action ends: one change of the snapshot
@@ -323,8 +335,8 @@ static void run_register(const Request *q, Finish *f) {
         return;
     }
     // saved before anything else: the server shows this PIN once, and keeps only its hash
-    forget_slot(a.server);
-    int saved = adopt(a.server, q->name, pin, 1);
+    forget_slot(a.base);
+    int saved = adopt(a.base, q->name, pin, 1);
     shown_set(pin);
     f->reset = 1, f->checked = 1, f->pin_shown = 1, f->pin_new = 1;
     f->result = saved ? ACCOUNT_REGISTERED : ACCOUNT_E_NOT_SAVED;
@@ -334,7 +346,7 @@ static void run_register(const Request *q, Finish *f) {
     if (online_core_running()) {   // (a host that is closing does not wait for it)
         r = seatapi_sign_in(a.base, q->name, pin, &p);
         if (r.status == 200 || r.status == 201) {
-            consent_from(a.server, &p, f);
+            consent_from(a.base, &p, f);
             seatapi_presence_end(a.base, p.token);
         }
     }
@@ -383,10 +395,10 @@ static void run_sign_in(const Request *q, Finish *f, int typed) {
     if (in || restored) {
         const char *as = in && p.name[0] ? p.name : name;   // the server's spelling
         int other = !same_name(a.name, as) || strcmp(a.pin, pin);
-        int saved = !other || adopt(a.server, as, pin, 0);
-        if (!other) remember(a.server, as, pin, a.consent);
+        int saved = !other || adopt(a.base, as, pin, 0);
+        if (!other) remember(a.base, as, pin, a.consent);
         if (in) {
-            consent_from(a.server, &p, f);
+            consent_from(a.base, &p, f);
             seatapi_presence_end(a.base, p.token);
         }
         f->reset = other, f->checked = 1;
@@ -399,7 +411,7 @@ static void run_sign_in(const Request *q, Finish *f, int typed) {
         online_core_log("account: signed in as %s on %s%s", as, a.base, restored ? " (restored)" : "");
     } else if (typed && transient(&r)) {
         // the server cannot say now: the PIN stays, to be tried at the next sign-in
-        int saved = adopt(a.server, name, pin, 0);
+        int saved = adopt(a.base, name, pin, 0);
         f->reset = 1, f->checked = 0;
         f->result = saved ? ACCOUNT_PIN_KEPT : ACCOUNT_E_NOT_SAVED;
         f->retry_after = r.retry_after;
@@ -430,7 +442,7 @@ static void run_delete(Finish *f) {
         fail(f, &r);
         return;
     }
-    forget(a.server);
+    forget(a.base);
     f->reset = 1;
     f->result = ACCOUNT_DELETED;
     if (absent) online_core_log("account: %s has no profile %s: forgotten", a.base, a.name);
@@ -441,18 +453,34 @@ static void run_sign_out(Finish *f) {
     Saved a;
     saved_read(&a);
     snprintf(f->about, sizeof f->about, "%s", a.name);
-    forget(a.server);
+    forget(a.base);
     f->reset = 1;
     f->result = ACCOUNT_SIGNED_OUT;
     online_core_log("account: signed out on this device");
 }
 
-// A PIN belongs to one name on one server, and so does the consent.
-static void run_server(const char *to, Finish *f) {
+// A server that kept its own accounts names an Identity Provider now, and nothing is kept for that one yet: the profile
+// the server kept goes with it (its registry seeded the Identity Provider: the same name and PIN hold there).
+static void carry_over(const char *server, const char *accounts) {
+    char own[300], from[17], to[17], name[64] = "", pin[16] = "", consent[8] = "", have[64] = "";
+    if (!seatapi_is_identity(accounts) || !seatapi_base(server, own, sizeof own) || !slot_of(own, from) || !slot_of(accounts, to))
+        return;
+    slot_get(to, "name", have, sizeof have);
+    slot_get(from, "name", name, sizeof name);
+    slot_get(from, "pin", pin, sizeof pin);
+    slot_get(from, "consent", consent, sizeof consent);
+    if (have[0] || !seatapi_name_ok(name) || !seatapi_pin_ok(pin)) return;
+    remember(accounts, name, pin, !strcmp(consent, "1"));
+    online_core_log("account: the server's accounts moved to its Identity Provider: the profile kept for it goes along");
+}
+
+// A PIN belongs to one name at one identity origin (a server with its own accounts, or an Identity Provider), and so
+// does the consent: servers naming the same Identity Provider share them.
+static void run_server(const char *to, const char *identity, Finish *f) {
     Saved a;
     saved_read(&a);
     snprintf(f->about, sizeof f->about, "%s", a.name);
-    char server[256], base[300], was[17] = "", now[17] = "";
+    char server[256], base[300], accounts[300] = "", was[17] = "", now[17] = "";
     const char *s = to ? to : "";
     while (*s == ' ' || *s == '\t') s++;
     snprintf(server, sizeof server, "%s", s);
@@ -461,12 +489,17 @@ static void run_server(const char *to, Finish *f) {
         f->result = ACCOUNT_E_NO_SERVER;
         return;
     }
-    if (a.has) remember(a.server, a.name, a.pin, a.consent);   // (settings written by hand have no such entry)
-    if (a.server[0] || a.has) slot_of(a.server, was);
-    if (server[0]) account_server_key(server, now);
+    if (a.has) remember(a.base, a.name, a.pin, a.consent);   // (settings written by hand have no such entry)
+    if (a.server[0] || a.has) slot_of(a.base, was);
+    if (server[0]) {
+        accounts_of(server, identity, accounts, sizeof accounts);
+        carry_over(server, accounts);
+        slot_of(accounts, now);
+    }
     put(online_core_server_key(), server);
+    put(ONLINE_IDENTITY_KEY, server[0] && identity ? identity : NULL);
     f->result = ACCOUNT_SERVER_SET;
-    if (!strcmp(was, now)) return;   // the same server, spelt another way
+    if (!strcmp(was, now)) return;   // the same identity origin: the same server spelt another way, or one more server of it
     char name[64] = "", pin[16] = "", consent[8] = "";
     if (now[0]) {
         slot_get(now, "name", name, sizeof name);
@@ -522,7 +555,7 @@ static void run_consent(const Request *q, Finish *f, int enforced_before) {
     }
     int saved = put("consent18", q->accepted ? "1" : "0");
     char slot[17];
-    if (a.has && slot_of(a.server, slot)) {
+    if (a.has && slot_of(a.base, slot)) {
         slot_put(slot, "consent", q->accepted ? "1" : "0");
         slot_put(slot, "privacy", q->accepted && stored ? version : NULL);
     }
@@ -549,7 +582,7 @@ static void run(void *arg) {
     case ACCOUNT_OP_CHECK: run_sign_in(&q, &f, 0); break;
     case ACCOUNT_OP_DELETE: run_delete(&f); break;
     case ACCOUNT_OP_SIGN_OUT: run_sign_out(&f); break;
-    case ACCOUNT_OP_SERVER: run_server(q.server, &f); break;
+    case ACCOUNT_OP_SERVER: run_server(q.server, q.identity, &f); break;
     case ACCOUNT_OP_CONSENT: run_consent(&q, &f, s.acct.privacy_enforced); break;
     default: break;
     }
@@ -562,11 +595,11 @@ static void run(void *arg) {
     online_core_edit(finish_apply, &f);
 }
 
-// online/servers.c's seam (servers_on_selected): the servers page is about to write `server`. On the worker, inside
-// its job, so before any account action that follows.
-void account_server_selected(const char *base) {
+// online/servers.c's seam (servers_on_selected): the servers page is about to write `server` and the Identity Provider
+// it names. On the worker, inside its job, so before any account action that follows.
+void account_server_selected(const char *base, const char *identity) {
     Finish f = {.op = ACCOUNT_OP_SERVER, .quiet = 1, .checked = -1, .pin_shown = -1, .pin_new = -1};
-    run_server(base, &f);
+    run_server(base, identity, &f);
     saved_read(&f.now);
     memset(f.now.pin + 1, 0, sizeof f.now.pin - 1);
     tell_servers();
@@ -644,10 +677,11 @@ int account_check(void) { return begin(&(Request){.op = ACCOUNT_OP_CHECK}, 1); }
 int account_delete(void) { return begin(&(Request){.op = ACCOUNT_OP_DELETE}, 0); }
 int account_sign_out(void) { return begin(&(Request){.op = ACCOUNT_OP_SIGN_OUT}, 0); }
 
-int account_set_server(const char *server) {
+int account_set_server(const char *server, const char *identity) {
     Request q = {.op = ACCOUNT_OP_SERVER};
-    if (server && strlen(server) >= sizeof q.server) return 0;
+    if ((server && strlen(server) >= sizeof q.server) || (identity && strlen(identity) >= sizeof q.identity)) return 0;
     snprintf(q.server, sizeof q.server, "%s", server ? server : "");
+    snprintf(q.identity, sizeof q.identity, "%s", identity ? identity : "");
     return begin(&q, 0);
 }
 

@@ -115,7 +115,7 @@ static PlatEvent *g_ran;
 static char g_listed[ACCOUNT_SERVERS_MAX][256];
 static int g_nlisted;
 static void job_select(void *arg) {
-    account_server_selected(arg);
+    account_server_selected(arg, "");
     plat_event_set(g_ran);
 }
 static void job_list(void *arg) {
@@ -277,7 +277,7 @@ static void test_account(void) {
     assert(done(account_register("Fox")) == ACCOUNT_E_NO_SERVER);
     assert(done(account_use_pin("Rafa", "222222")) == ACCOUNT_E_NO_SERVER);
     assert(done(account_check()) == ACCOUNT_E_NO_ACCOUNT);
-    assert(done(account_set_server(g_server)) == ACCOUNT_SERVER_SET);
+    assert(done(account_set_server(g_server, NULL)) == ACCOUNT_SERVER_SET);
     assert(setting_is("seat", g_server) && setting_is("server", "lobby.example:8905") && !strcmp(snap().server, g_server));
 
     // names the server does not give
@@ -336,11 +336,11 @@ static void test_account(void) {
     assert(done(account_use_pin("Nobody", "777777")) == ACCOUNT_PIN_KEPT);   // it cannot say now: tried at the next sign-in
     assert(setting_is("pin", "777777") && !snap().acct.checked);
     assert(done(account_check()) == ACCOUNT_E_UNREACHABLE);
-    assert(done(account_set_server(g_server)) == ACCOUNT_SERVER_SET);
+    assert(done(account_set_server(g_server, NULL)) == ACCOUNT_SERVER_SET);
     assert(setting_is("seat", g_server) && setting_is("pin", "000000") && snap().has_pin);
     on_worker(job_list, NULL);
     assert(g_nlisted == 2 && listed(g_server) && listed(DEAD));
-    assert(done(account_set_server("not an address")) == ACCOUNT_E_NO_SERVER && setting_is("seat", g_server));
+    assert(done(account_set_server("not an address", NULL)) == ACCOUNT_E_NO_SERVER && setting_is("seat", g_server));
 
     // signing out forgets the account here; the profile stays on the server
     assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT);
@@ -359,7 +359,7 @@ static void test_account(void) {
     assert(done(account_use_pin("Rafa", "222222")) == ACCOUNT_SIGNED_IN);
     online_core_mark_online();
     assert(done(account_register("Late")) == ACCOUNT_E_IN_GAME && done(account_sign_out()) == ACCOUNT_E_IN_GAME);
-    assert(done(account_set_server(DEAD)) == ACCOUNT_E_IN_GAME && setting_is("seat", g_server) && setting_is("pin_name", "Rafa"));
+    assert(done(account_set_server(DEAD, NULL)) == ACCOUNT_E_IN_GAME && setting_is("seat", g_server) && setting_is("pin_name", "Rafa"));
     assert(done(account_check()) == ACCOUNT_SIGNED_IN);
 
     // no PIN was ever logged or put in the snapshot
@@ -374,6 +374,52 @@ static void test_account(void) {
     assert(!strcmp(online_core_server_key(), "server"));
 }
 
+// ---- a server that names an Identity Provider: the fake is one too, reached under another spelling (another origin)
+static int calls_identity(void) {
+    const char *s = strstr(fake("GET", "/test/v1/state", NULL), "\"identity\": ");
+    return s ? atoi(s + 12) : -1;
+}
+
+static void test_identity(void) {
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    char idp[160], accounts[300];
+    snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);
+    plat_lock(&G.lock);
+    G.n = 0, G.log[0] = 0;
+    plat_unlock(&G.lock);
+    assert(online_core_start(&host));
+    wait_read();
+
+    // the server keeps its own accounts at first: a profile kept for it
+    assert(done(account_set_server(g_server, NULL)) == ACCOUNT_SERVER_SET && setting_none("identity"));
+    assert(done(account_use_pin("Rafa", "222222")) == ACCOUNT_SIGNED_IN);
+    int before = calls_identity();
+    assert(before >= 0);
+
+    // it names an Identity Provider now: the profile goes along, and the account's calls go there
+    assert(done(account_set_server(g_server, idp)) == ACCOUNT_SERVER_SET && setting_is("identity", idp));
+    assert(setting_is("pin_name", "Rafa") && setting_is("pin", "222222") && snap().has_pin);
+    assert(logged("account: the server's accounts moved to its Identity Provider"));
+    assert(online_core_accounts(accounts, sizeof accounts) && seatapi_is_identity(accounts) && strstr(accounts, "localhost"));
+    assert(done(account_check()) == ACCOUNT_SIGNED_IN && calls_identity() > before);
+
+    // a seat on it: a token from the Identity Provider, addressed to the server
+    SeatApiView v;
+    SeatApiResult r = seatapi_join_account(g_server, accounts, "Rafa", "222222", &v);
+    assert(r.status == 201 && !strcmp(v.state, "seated"));
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"token_seats\": 1"));
+    seatapi_leave(g_server, v.session_id, v.session_key);
+
+    // another server of the same Identity Provider: the same profile, nothing asked again
+    assert(done(account_set_server(DEAD, idp)) == ACCOUNT_SERVER_SET && setting_is("pin", "222222") && snap().has_pin);
+    on_worker(job_list, NULL);
+    assert(listed(g_server) && listed(accounts));   // the server's own origin, and the Identity Provider's
+    // a server with its own accounts again: its own profile
+    assert(done(account_set_server(g_server, NULL)) == ACCOUNT_SERVER_SET && setting_none("identity") && setting_is("pin", "222222"));
+    pin_is_secret("222222");
+    online_core_stop();
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     char text[32];
@@ -385,6 +431,7 @@ int main(int argc, char **argv) {
     test_pure();
     test_providers();
     test_account();
+    test_identity();
     printf("test_account: ok\n");
     return 0;
 }

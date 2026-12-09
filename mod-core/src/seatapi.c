@@ -54,6 +54,32 @@ int seatapi_base(const char *setting, char *out, size_t cap) {
     return w > 0 && (size_t)w < cap;
 }
 
+// ---- the accounts address
+static const char *tag_of(const char *base) {
+    size_t n = base ? strlen(base) : 0, t = sizeof SEATAPI_IDENTITY_TAG - 1;
+    return n > t && !strcmp(base + n - t, SEATAPI_IDENTITY_TAG) ? base + n - t : NULL;
+}
+
+int seatapi_is_identity(const char *base) { return tag_of(base) != NULL; }
+
+void seatapi_untag(const char *base, char *out, size_t cap) {
+    if (!cap) return;
+    const char *t = tag_of(base);
+    snprintf(out, cap, "%.*s", (int)(t ? (size_t)(t - base) : base ? strlen(base) : 0), base ? base : "");
+}
+
+int seatapi_accounts_base(const char *server, const char *identity, char *out, size_t cap) {
+    char own[300], id[300];
+    if (!cap) return 0;
+    out[0] = 0;
+    if (!seatapi_base(server, own, sizeof own)) return 0;
+    // An Identity Provider is never the default server: an empty identity is the server's own accounts.
+    int remote = identity && *identity && seatapi_base(identity, id, sizeof id) && strcmp(id, own);
+    int w = remote ? snprintf(out, cap, "%s%s", id, SEATAPI_IDENTITY_TAG) : snprintf(out, cap, "%s", own);
+    if (w <= 0 || (size_t)w >= cap) return out[0] = 0, 0;
+    return 1;
+}
+
 // ---- JSON
 // The byte after "key": and its spaces, or NULL.
 static const char *value_of(const char *body, const char *key) {
@@ -137,7 +163,10 @@ int seatapi_json_span(const char *body, const char *key, const char **begin, con
 static SeatApiResult call_t(const char *method, const char *base, const char *path, const char *bearer,
                             const char *json, char *out, size_t cap, int timeout_ms) {
     char url[600];
-    snprintf(url, sizeof url, "%s%s", base, path);
+    const char *tag = tag_of(base);
+    if (tag && !strncmp(path, "/seat/v1/", 9))   // an Identity Provider: the same account routes under its prefix
+        snprintf(url, sizeof url, "%.*s/identity/v1/%s", (int)(tag - base), base, path + 9);
+    else snprintf(url, sizeof url, "%.*s%s", (int)(tag ? (size_t)(tag - base) : strlen(base)), base, path);
     PlatHttpResult h = plat_http(method, url, bearer, json, out, cap, timeout_ms);
     SeatApiResult r = {0};
     r.status = h.status;
@@ -253,6 +282,10 @@ SeatApiResult seatapi_status(const char *base, SeatApiStatus *s) {
         seatapi_json_bool(privacy, "enforced", &s->privacy_enforced);
         if (!version_ok(s->privacy_version)) s->privacy_version[0] = 0;
     }
+    char identity[256];
+    if (seatapi_json_str(out, "identity", identity, sizeof identity) && identity[0] &&
+        !seatapi_base(identity, s->identity, sizeof s->identity))
+        s->identity[0] = 0;
     char *ca = malloc(16384 + 1);
     if (ca && seatapi_json_str(out, "lobbyCa", ca, 16384 + 1) && strstr(ca, "-----BEGIN CERTIFICATE-----")) s->lobby_ca = ca;
     else free(ca);
@@ -319,6 +352,98 @@ SeatApiResult seatapi_leave(const char *base, const char *session_id, const char
     char path[160], out[256];
     snprintf(path, sizeof path, "/seat/v1/sessions/%s", session_id);
     return call("DELETE", base, path, session_key, NULL, out, sizeof out);
+}
+
+// ---- seats on a server that trusts an Identity Provider
+// A token as it may go into a JSON body: the base64url alphabet and its dots, nothing else.
+static int token_ok(const char *t) {
+    size_t n = t ? strlen(t) : 0;
+    if (!n || n > SEATAPI_TOKEN_MAX) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!isalnum((unsigned char)t[i]) && t[i] != '-' && t[i] != '_' && t[i] != '.') return 0;
+    return 1;
+}
+
+SeatApiResult seatapi_identity_token(const char *accounts, const char *presence_token, const char *aud, char *token,
+                                     size_t cap) {
+    char json[400], out[2048], server[300];
+    if (cap) token[0] = 0;
+    seatapi_untag(aud, server, sizeof server);
+    if (!seatapi_is_identity(accounts) || !server[0] || strchr(server, '"') || strchr(server, '\\')) {
+        SeatApiResult r = {400, 0, "AUDIENCE_INVALID", "an Identity Provider and a server's address"};
+        return r;
+    }
+    snprintf(json, sizeof json, "{\"aud\":\"%s\"}", server);
+    SeatApiResult r = call("POST", accounts, "/seat/v1/tokens", presence_token, json, out, sizeof out);
+    if (r.status == 200 && !(seatapi_json_str(out, "token", token, cap) && token_ok(token))) {
+        if (cap) token[0] = 0;
+        r.status = 0;
+        snprintf(r.code, sizeof r.code, "BAD_ANSWER");
+        snprintf(r.message, sizeof r.message, "the Identity Provider's answer has no token");
+    }
+    return r;
+}
+
+SeatApiResult seatapi_identity_token_for(const char *accounts, const char *name, const char *pin, const char *server,
+                                         char *token, size_t cap) {
+    SeatApiPresence p;
+    if (cap) token[0] = 0;
+    SeatApiResult r = seatapi_sign_in(accounts, name, pin, &p);
+    if (r.status != 200 && r.status != 201) return r;
+    r = seatapi_identity_token(accounts, p.token, server, token, cap);
+    seatapi_presence_end(accounts, p.token);   // the launcher's own sign-in is the friends service's
+    memset(&p, 0, sizeof p);
+    return r;
+}
+
+SeatApiResult seatapi_join_token(const char *base, const char *identity_token, SeatApiView *v) {
+    char json[SEATAPI_TOKEN_MAX + 32], out[2048];
+    memset(v, 0, sizeof *v);
+    if (!token_ok(identity_token)) {
+        SeatApiResult r = {401, 0, "TOKEN_INVALID", "no identity token"};
+        return r;
+    }
+    snprintf(json, sizeof json, "{\"identityToken\":\"%s\"}", identity_token);
+    SeatApiResult r = call("POST", base, "/seat/v1/sessions", NULL, json, out, sizeof out);
+    if (r.status == 201 || r.status == 200) parse_view(out, v);
+    return r;
+}
+
+SeatApiResult seatapi_join_account(const char *server, const char *accounts, const char *name, const char *pin,
+                                   SeatApiView *v) {
+    if (!seatapi_is_identity(accounts)) return seatapi_join(server, name, pin, v);
+    char token[SEATAPI_TOKEN_MAX + 1];
+    memset(v, 0, sizeof *v);
+    SeatApiResult r = seatapi_identity_token_for(accounts, name, pin, server, token, sizeof token);
+    if (r.status == 200) r = seatapi_join_token(server, token, v);
+    memset(token, 0, sizeof token);
+    return r;
+}
+
+SeatApiResult seatapi_session_identity(const char *base, const char *session_id, const char *session_key,
+                                       const char *identity_token) {
+    char path[160], json[SEATAPI_TOKEN_MAX + 32], out[512];
+    if (!token_ok(identity_token)) {
+        SeatApiResult r = {401, 0, "TOKEN_INVALID", "no identity token"};
+        return r;
+    }
+    snprintf(path, sizeof path, "/seat/v1/sessions/%s/identity", session_id);
+    snprintf(json, sizeof json, "{\"identityToken\":\"%s\"}", identity_token);
+    return call("PUT", base, path, session_key, json, out, sizeof out);
+}
+
+SeatApiResult seatapi_activity(const char *accounts, const char *token, const char *game, const char *server, int joinable) {
+    char json[400], out[512], where[300];
+    if (!game) return call("DELETE", accounts, "/seat/v1/presence/activity", token, NULL, out, sizeof out);
+    seatapi_untag(server, where, sizeof where);
+    for (const char *c = game; *c; c++)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-')) game = "";
+    if (!*game || strlen(game) > 24 || !where[0] || strchr(where, '"') || strchr(where, '\\')) {
+        SeatApiResult r = {400, 0, "ACTIVITY_INVALID", "a game id and a server's address"};
+        return r;
+    }
+    snprintf(json, sizeof json, "{\"game\":\"%s\",\"server\":\"%s\",\"joinable\":%s}", game, where, joinable ? "true" : "false");
+    return call("PUT", accounts, "/seat/v1/presence/activity", token, json, out, sizeof out);
 }
 
 SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pin, SeatApiPresence *p) {

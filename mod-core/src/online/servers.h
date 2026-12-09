@@ -46,6 +46,9 @@ typedef struct ServerEntry {
     int capacity, seated, queued;
     int latency_ms;       // -1 until measured, and when it did not answer
     int online;           // -1 not measured, 0 did not answer as a server of the product, 1 answered
+    // The Identity Provider whose accounts its players use (`identity`), as a base URL; "" when the listing names
+    // none: the server keeps its own (or a beholder that does not carry it).
+    char identity[256];
 } ServerEntry;
 
 typedef struct HiddenEntry {
@@ -110,6 +113,10 @@ typedef struct ServerRow {
     char name[97], region[49], version[49], host[96];
     int capacity, seated, queued, latency_ms, online;   // as ServerEntry; latency and online -1 when closest is off
     int in_use;           // the server in the mod's settings
+    // host[:port] of the Identity Provider it names ("" when its own accounts), and whether the account in use is
+    // kept there already: choosing it asks the player for nothing
+    char identity_host[96];
+    int same_accounts;
 } ServerRow;
 
 typedef struct ServersView {
@@ -128,6 +135,7 @@ typedef struct ServersView {
     int typed_seats, typed_seated, typed_queued;
     int typed_latency_ms; // the round trip to it (as a row's); -1 when it was not measured
     char typed_version[49];   // the server's version, when its status says one; "" else
+    char typed_identity[256]; // the Identity Provider its status names; "" when its own accounts
     // the server in use, as servers_probe last found it (current_state NONE: not asked since it was selected)
     int current_state;    // SERVERS_TYPED_*: NONE, CHECKING, OK, UNREACHABLE, NOT_OURS, TOO_OLD
     char current_name[97], current_version[49];   // the version: the status's, else the listing's; "" when neither
@@ -150,8 +158,8 @@ void servers_poll(void);
 
 // ---- what the player does. Each answers at once and does the saving and the network on the worker.
 enum { SERVERS_OK, SERVERS_NO_SUCH, SERVERS_IN_USE, SERVERS_LOCKED, SERVERS_BAD_ADDRESS };
-// Takes the server of a row into the settings (`server`), then asks the core to read the account again. A row with
-// id "" is not a row: use servers_use_address.
+// Takes the server of a row into the settings (`server`, and its Identity Provider as ONLINE_IDENTITY_KEY), then asks
+// the core to read the account again. A row with id "" is not a row: use servers_use_address.
 int servers_use(const char *row_id);
 // A typed address that servers_check found to be a server of the product.
 int servers_use_address(const char *address);
@@ -176,8 +184,11 @@ int servers_probe(void);
 void servers_set_used(const char *const *addresses, int n);
 // The id of a row for an entry id (a ServerEntry's or a HiddenEntry's): "s." and eight hex digits.
 void servers_row_id(const char *entry_id, char out[16]);
-// Set by whoever keeps the account per server (M1): called on the worker with the base URL (or "" for disconnect)
-// right before `server` is written, so the name and PIN can follow the server. May be NULL.
-extern void (*servers_on_selected)(const char *base);
+// Set by whoever keeps the account per identity origin (online/account.c account_server_selected): called on the
+// worker with the server's base URL (or "" for disconnect) and the Identity Provider it names ("" for its own
+// accounts) right before `server` and ONLINE_IDENTITY_KEY are written, so the name and PIN follow. Also when the server
+// in use is found to name another Identity Provider than the settings have (its status says so; a listing that names
+// one). May be NULL.
+extern void (*servers_on_selected)(const char *base, const char *identity);
 
 #endif

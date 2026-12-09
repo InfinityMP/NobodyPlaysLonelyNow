@@ -15,7 +15,7 @@ static char g_asked[256];   // the server the queued job asks; under g_lock
 
 static void job_fetch(void *arg) {
     (void)arg;
-    char base[256];
+    char base[300];
     plat_lock_shared(&g_lock);
     snprintf(base, sizeof base, "%s", g_asked);
     plat_unlock_shared(&g_lock);
@@ -49,7 +49,7 @@ static void job_fetch(void *arg) {
 }
 
 int policy_want(const char *server, int again) {
-    char base[256];
+    char base[300];
     if (!server || !server[0] || !seatapi_base(server, base, sizeof base)) return 0;
     plat_lock(&g_lock);
     int same = !strcmp(g_view.server, base);

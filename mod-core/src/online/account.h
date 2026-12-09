@@ -4,12 +4,21 @@
 // privacy policy.
 //
 // Where it is kept: the mod's settings of the player playing (through the core's host), plain text:
-//   <server>, pin_name, pin, consent18   the account in use: the keys the game's own sign-in reads. <server> is
-//                                        online_core_server_key(): `server` unless the mod names another
+//   <server>, identity, pin_name, pin, consent18
+//                                        the account in use: the keys the game's own sign-in reads. <server> is
+//                                        online_core_server_key(): `server` unless the mod names another; `identity`
+//                                        (ONLINE_IDENTITY_KEY) the Identity Provider the server names, if any
 //   acct.<key>.server/name/pin/consent/privacy
-//                                        the profile kept for each server the player signed in on (<key>:
-//                                        account_server_key), so a PIN belongs to one name on one server and comes back
-//                                        when the player returns there; `privacy` is the policy version accepted
+//                                        the profile kept for each identity origin the player signed in at (<key>:
+//                                        account_server_key of the origin; `server` holds its accounts address): the
+//                                        server itself when it keeps its own accounts, else its Identity Provider. A
+//                                        PIN belongs to one name at one origin and comes back when the player returns
+//                                        there, or picks another server of the same Identity Provider; `privacy` is
+//                                        the policy version accepted
+//
+// The account's calls (register, sign in, delete, consent) go to the accounts address (seatapi_accounts_base): the
+// Identity Provider of the chosen server, or the server. The player never picks an Identity Provider: it comes from
+// the server.
 //
 // Every action below only queues: the request runs on the core's worker (online_core_post), one action at a time, and
 // ends with one change of the core's snapshot (OnlineSnapshot.acct, and its server / name / has_pin / consent), which
@@ -105,17 +114,21 @@ int account_delete(void);
 // Forgets name, PIN and consent in this player's settings, and what is kept for this server. Nothing is asked of the
 // server: the profile stays there, and its PIN is the only way back to it.
 int account_sign_out(void);
-// Another server from now on ("" or NULL: none). The name stays; the PIN and the consent become the ones kept for
-// that name on that server, or none: a PIN never goes to a server it was not given by. A servers page calls this
-// instead of writing the server's setting alone.
-int account_set_server(const char *server);
+// Another server from now on ("" or NULL: none), and the Identity Provider it names (its listing's or its status's
+// `identity`; "" or NULL: its own accounts). The name stays; the PIN and the consent become the ones kept for that
+// name at the server's identity origin, or none: a PIN never goes to an origin it was not given by, and a server
+// naming the same Identity Provider as the last asks for nothing. A server that kept its own accounts and names an
+// Identity Provider now brings the profile kept for it along. A servers page calls this instead of writing the
+// settings alone.
+int account_set_server(const char *server, const char *identity);
 // The same change done at once, for online/servers.c's seam (servers_on_selected, which the mod sets to this):
 // the worker's thread only, from the job that then writes `server`. It is no action: acct.busy, result
 // and seq stay as they are; the snapshot's account does change.
-void account_server_selected(const char *base);
+void account_server_selected(const char *base, const char *identity);
 
-// The servers the player has a profile kept on, for the server list (which measures them wherever they are in it:
-// servers_set_used, told after every action and by account_sync). The worker's thread: it reads the settings.
+// The identity origins the player has a profile kept at, as accounts addresses (seatapi.h: a server's base, or an
+// Identity Provider's, tagged). The servers among them go to the server list (which measures them wherever they are
+// in it: servers_set_used, told after every action and by account_sync). The worker's thread: it reads the settings.
 enum { ACCOUNT_SERVERS_MAX = 16 };
 int account_servers(char (*out)[256], int max);
 // Queues the one-time rewrite of the settings that name the official server's retired address (seatapi.h

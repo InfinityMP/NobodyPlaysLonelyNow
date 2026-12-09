@@ -5,6 +5,7 @@
 #include "core.h"
 
 #include "../plat.h"
+#include "../seatapi.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -133,14 +134,24 @@ static const char *g_server_key = "server";   // written before the core starts,
 void online_core_set_server_key(const char *key) { g_server_key = key && *key ? key : "server"; }
 const char *online_core_server_key(void) { return g_server_key; }
 
-// ---- the account as the settings have it (<id>.ini: consent18, the server's key, pin_name, pin)
-typedef struct { int consent, has_pin; char server[256], name[64]; } Account;
+int online_core_accounts(char *out, size_t cap) {
+    char server[256] = "", identity[256] = "";
+    if (cap) out[0] = 0;
+    online_core_setting_get(g_server_key, server, sizeof server);
+    online_core_setting_get(ONLINE_IDENTITY_KEY, identity, sizeof identity);
+    return server[0] && seatapi_accounts_base(server, identity, out, cap);
+}
+
+// ---- the account as the settings have it (<id>.ini: consent18, the server's key, identity, pin_name, pin)
+typedef struct { int consent, has_pin; char server[256], identity[256], accounts[300], name[64]; } Account;
 
 static void account_apply(OnlineSnapshot *s, void *arg) {
     const Account *a = arg;
     s->account_read = 1;
     s->consent = a->consent, s->has_pin = a->has_pin;
     memcpy(s->server, a->server, sizeof s->server);
+    memcpy(s->identity, a->identity, sizeof s->identity);
+    memcpy(s->accounts, a->accounts, sizeof s->accounts);
     memcpy(s->name, a->name, sizeof s->name);
     s->reloads++;
 }
@@ -151,6 +162,8 @@ static void job_reload(void *arg) {
     char consent[8] = "", pin[16] = "";
     online_core_setting_get("consent18", consent, sizeof consent);
     online_core_setting_get(g_server_key, a.server, sizeof a.server);
+    online_core_setting_get(ONLINE_IDENTITY_KEY, a.identity, sizeof a.identity);
+    online_core_accounts(a.accounts, sizeof a.accounts);
     online_core_setting_get("pin_name", a.name, sizeof a.name);
     online_core_setting_get("pin", pin, sizeof pin);
     a.consent = !strcmp(consent, "1");

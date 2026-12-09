@@ -197,7 +197,15 @@ static void test_parse(void) {
                      "\"meta\":{\"queued\":2},\"firstSeen\":\"2026-12-06T10:00:00Z\",\"lastSeen\":\"2026-12-06T10:00:30Z\"}]}";
     ServerEntry one;
     assert(servers_parse(v2, strlen(v2), &one, 1) == 1 && !strcmp(one.key, "k9") && one.seated == 5 && one.queued == 2 &&
-           one.capacity == 32 && !strcmp(one.version, "1.8.0"));
+           one.capacity == 32 && !strcmp(one.version, "1.8.0") && !one.identity[0]);
+    // the Identity Provider it names: kept, and written with the list; naming itself is its own accounts
+    const char *named = "{\"items\":[{\"publicKey\":\"a\",\"name\":\"A\",\"endpoint\":\"https://a.example.org\",\"identity\":\"https://id.example.org/\"},"
+                        "{\"publicKey\":\"b\",\"name\":\"B\",\"endpoint\":\"https://b.example.org\",\"identity\":\"https://b.example.org\"}]}";
+    ServerEntry two[2];
+    assert(servers_parse(named, strlen(named), two, 2) == 2 && !strcmp(two[0].identity, "https://id.example.org") && !two[1].identity[0]);
+    char written[2048];
+    size_t wl = servers_serialize(two, 2, written, sizeof written);
+    assert(wl > 0 && servers_parse(written, wl, two, 2) == 2 && !strcmp(two[0].identity, "https://id.example.org"));
 
     // not a list
     const char *notlist[] = {"", "[]", "{}", "{\"items\":{}}", "{\"items\":[1,", "{\"items\":[{\"a\":}]}", "not json"};
@@ -343,7 +351,7 @@ static int h_set(void *ctx, const char *key, const char *value) {
     int i = 0;
     while (i < G.n && strcmp(G.key[i], key)) i++;
     if (i == G.n) G.n++, snprintf(G.key[i], sizeof G.key[i], "%s", key);
-    snprintf(G.value[i], sizeof G.value[i], "%s", value);
+    snprintf(G.value[i], sizeof G.value[i], "%s", value ? value : "");   // NULL removes the key: absent reads as ""
     plat_unlock(&G.lock);
     return 1;
 }
@@ -383,7 +391,8 @@ static void rows_text(char *out, size_t cap, int n) {
 
 static const char *g_selected_base;
 static int g_selected_calls;
-static void on_selected(const char *base) { g_selected_base = base[0] ? "set" : "", g_selected_calls++; }
+static void on_selected(const char *base, const char *identity) {
+    (void)identity; g_selected_base = base[0] ? "set" : "", g_selected_calls++; }
 
 static char g_dir[400];
 

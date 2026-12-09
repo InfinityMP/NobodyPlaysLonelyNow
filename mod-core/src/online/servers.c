@@ -7,6 +7,7 @@
 
 #include "../plat.h"
 #include "../plat_http.h"
+#include "../seatapi.h"
 #include "core.h"
 
 #include <ctype.h>
@@ -398,6 +399,10 @@ int servers_parse(const char *json, size_t len, ServerEntry *out, int max) {
         if (!e.name[0]) snprintf(e.name, sizeof e.name, "%s", e.address);
         if (js_member(eb, ee, "region", &fb, &fe)) js_str(fb, fe, e.region, sizeof e.region, 1, 32);
         if (js_member(eb, ee, "version", &fb, &fe)) js_str(fb, fe, e.version, sizeof e.version, 1, 32);
+        // an address by the same rules as the endpoint's, or none (a malformed one is no reason to drop the row)
+        if (!js_member(eb, ee, "identity", &fb, &fe) || *fb != '"' || js_str(fb, fe, raw, sizeof raw, 0, 0) < 1 ||
+            !servers_endpoint(raw, e.identity, sizeof e.identity) || servers_same(e.identity, e.address))
+            e.identity[0] = 0;
         long long v;
         if (js_member(eb, ee, "capacity", &fb, &fe) && js_int(fb, fe, &v)) e.capacity = clamp100k(v);
         // v1 (and the cache file): seated, queued; v2 (/v2/<id>/listings): players, meta.queued
@@ -458,6 +463,7 @@ size_t servers_serialize(const ServerEntry *list, int n, char *out, size_t cap) 
         out_raw(&o, ",\"capacity\":"), out_num(&o, e->capacity);
         out_raw(&o, ",\"seated\":"), out_num(&o, e->seated);
         out_raw(&o, ",\"queued\":"), out_num(&o, e->queued);
+        if (e->identity[0]) out_raw(&o, ",\"identity\":"), out_str(&o, e->identity);
         out_raw(&o, "}");
     }
     out_raw(&o, "]}\n");
@@ -601,17 +607,17 @@ static struct {
     int typed_state;
     char typed[256], typed_name[97], want_check[256];
     int typed_seats, typed_seated, typed_queued, typed_latency;
-    char typed_version[49];
+    char typed_version[49], typed_identity[256];
     // the server in use, as the last probe found it: cur is the address it was asked at
     int cur_state, cur_seats, cur_seated, cur_queued, cur_latency;
     char cur[256], cur_name[97], cur_version[49];
-    char want_server[256];
+    char want_server[256], want_identity[256];
     unsigned want;                // W_* asked and not taken yet by job_run
     uint64_t last_measure_ms;
     uint32_t rev;
 } S = {.closest = 1, .state = SERVERS_LOADING};
 static PlatLock g_lock = PLAT_LOCK_INIT;
-void (*servers_on_selected)(const char *base);
+void (*servers_on_selected)(const char *base, const char *identity);
 
 static void changed(void) { online_core_edit(NULL, NULL); }
 
@@ -839,16 +845,37 @@ static void do_save_settings(void) {
     online_core_setting_set(SETTING_BEHOLDER, beholder);
 }
 
+// The server and the Identity Provider it names go into the settings together: the account follows them first.
+static void select_now(const char *base, const char *identity) {
+    if (servers_on_selected) servers_on_selected(base, identity);
+    online_core_setting_set(SETTING_SERVER, base);
+    online_core_setting_set(ONLINE_IDENTITY_KEY, identity[0] ? identity : NULL);
+    online_core_reload();
+}
+
 static void do_use(void) {
-    char base[256];
+    char base[256], identity[256];
     plat_lock_shared(&g_lock);
     snprintf(base, sizeof base, "%s", S.want_server);
+    snprintf(identity, sizeof identity, "%s", base[0] ? S.want_identity : "");
     plat_unlock_shared(&g_lock);
-    if (servers_on_selected) servers_on_selected(base);
-    online_core_setting_set(SETTING_SERVER, base);
-    online_core_reload();
+    select_now(base, identity);
     online_core_log("servers: %s", base[0] ? "a server was selected" : "disconnected");
     changed();
+}
+
+// The server in use names this Identity Provider (its status: always; a listing: only when it names one, as a beholder
+// that does not carry the field says nothing). One that differs from the settings' takes their place, with the account
+// kept for it. The worker's.
+static void follow_identity(const char *base, const char *identity) {
+    char server[256] = "", had[256] = "", was[300] = "";
+    online_core_setting_get(SETTING_SERVER, server, sizeof server);
+    online_core_setting_get(ONLINE_IDENTITY_KEY, had, sizeof had);
+    if (!server[0] || !servers_same(server, base)) return;
+    if (had[0] && !servers_base(had, was, sizeof was)) was[0] = 0;
+    if (servers_same(was, identity) || (!was[0] && !identity[0])) return;
+    select_now(server, identity);
+    online_core_log("servers: the server in use names %s for its accounts now", identity[0] ? "an Identity Provider" : "its own");
 }
 
 // ---- measuring
@@ -865,6 +892,7 @@ typedef struct {
     int valid, has_lobby, seats, seated, queued;
     char name[97];
     char version[49];   // "" when the status says none
+    char identity[256]; // the Identity Provider it names, as a base URL; "" when its own accounts
 } Status;
 
 static Status status_parse(const char *body, size_t len) {
@@ -879,6 +907,10 @@ static Status status_parse(const char *body, size_t len) {
     s.valid = 1, s.seats = clamp100k(total), s.seated = clamp100k(seated), s.queued = clamp100k(queued);
     s.has_lobby = js_member(body, end, "lobbyEndpoint", &vb, &ve) && *vb == '"';
     if (js_member(body, end, "version", &vb, &ve) && *vb == '"' && js_str(vb, ve, s.version, sizeof s.version, 1, 32) < 0) s.version[0] = 0;
+    char raw[300];
+    if (js_member(body, end, "identity", &vb, &ve) && *vb == '"' && js_str(vb, ve, raw, sizeof raw, 0, 0) > 0 &&
+        !servers_endpoint(raw, s.identity, sizeof s.identity))
+        s.identity[0] = 0;
     return s;
 }
 
@@ -1080,6 +1112,8 @@ static void do_refresh(void) {
         S.state = SERVERS_READY;
         rerank();
         plat_unlock(&g_lock);
+        for (int i = 0; i < n; i++)   // a listing that names an Identity Provider for the server in use
+            if (fresh[i].identity[0]) follow_identity(fresh[i].address, fresh[i].identity);
         size_t cap = (size_t)n * 1700 + 64;
         char *text = malloc(cap);
         size_t len = text ? servers_serialize(fresh, n, text, cap) : 0;
@@ -1131,6 +1165,7 @@ static void do_check(void) {
         S.typed_state = state;
         snprintf(S.typed_name, sizeof S.typed_name, "%s", st.name);
         snprintf(S.typed_version, sizeof S.typed_version, "%s", st.version);
+        snprintf(S.typed_identity, sizeof S.typed_identity, "%s", st.identity);
         S.typed_seats = st.seats, S.typed_seated = st.seated, S.typed_queued = st.queued;
         S.typed_latency = latency;
         S.rev++;
@@ -1160,6 +1195,7 @@ static void do_probe(void) {
         S.rev++;
     }
     plat_unlock(&g_lock);
+    if (state == SERVERS_TYPED_OK) follow_identity(base, st.identity);   // its own word, whichever way
     changed();
 }
 
@@ -1240,6 +1276,7 @@ void servers_view(ServersView *out, int limit) {
     out->typed_seats = S.typed_seats, out->typed_seated = S.typed_seated, out->typed_queued = S.typed_queued;
     out->typed_latency_ms = S.typed_state == SERVERS_TYPED_OK ? S.typed_latency : -1;
     snprintf(out->typed_version, sizeof out->typed_version, "%s", S.typed_version);
+    snprintf(out->typed_identity, sizeof out->typed_identity, "%s", S.typed_identity);
     out->current_latency_ms = -1;
     if (core.server[0] && S.cur[0] && servers_same(core.server, S.cur)) {
         out->current_state = S.cur_state;
@@ -1271,6 +1308,11 @@ void servers_view(ServersView *out, int limit) {
         r->latency_ms = S.closest ? e->latency_ms : -1;   // a measure taken while it was on is not shown
         r->online = S.closest ? e->online : -1;
         r->in_use = core.server[0] && servers_same(core.server, e->address);
+        if (e->identity[0])
+            snprintf(r->identity_host, sizeof r->identity_host, "%s", url_split(e->identity, &u) ? u.authority : e->identity);
+        char accounts[300];
+        r->same_accounts = core.has_pin && core.accounts[0] && seatapi_accounts_base(e->address, e->identity, accounts, sizeof accounts) &&
+                           !strcmp(accounts, core.accounts);
     }
     out->nrows = n;
     plat_unlock_shared(&g_lock);
@@ -1289,10 +1331,11 @@ int servers_hidden_list(HiddenEntry *out, int max) {
 // process may choose one too.
 static int in_game(void) { return online_core_setup_locked(); }
 
-static int select_base(const char *base) {
+static int select_base(const char *base, const char *identity) {
     if (in_game()) return SERVERS_LOCKED;
     plat_lock(&g_lock);
     snprintf(S.want_server, sizeof S.want_server, "%s", base);
+    snprintf(S.want_identity, sizeof S.want_identity, "%s", identity);
     plat_unlock(&g_lock);
     return ask(W_USE) ? SERVERS_OK : SERVERS_LOCKED;
 }
@@ -1311,24 +1354,28 @@ static int entry_of_row(const char *row_id) {
 }
 
 int servers_use(const char *row_id) {
-    char base[256];
+    char base[256], identity[256];
     plat_lock_shared(&g_lock);
     int at = row_id ? entry_of_row(row_id) : -1;
-    if (at >= 0) snprintf(base, sizeof base, "%s", S.list[at].address);
+    if (at >= 0) {
+        snprintf(base, sizeof base, "%s", S.list[at].address);
+        snprintf(identity, sizeof identity, "%s", S.list[at].identity);
+    }
     plat_unlock_shared(&g_lock);
-    return at < 0 ? SERVERS_NO_SUCH : select_base(base);
+    return at < 0 ? SERVERS_NO_SUCH : select_base(base, identity);
 }
 
 int servers_use_address(const char *address) {
-    char base[256];
+    char base[256], identity[256];
     plat_lock_shared(&g_lock);
     int ok = S.typed_state == SERVERS_TYPED_OK && address && servers_same(address, S.typed);
     snprintf(base, sizeof base, "%s", S.typed);
+    snprintf(identity, sizeof identity, "%s", S.typed_identity);
     plat_unlock_shared(&g_lock);
-    return ok ? select_base(base) : SERVERS_NO_SUCH;
+    return ok ? select_base(base, identity) : SERVERS_NO_SUCH;
 }
 
-int servers_disconnect(void) { return select_base(""); }
+int servers_disconnect(void) { return select_base("", ""); }
 
 int servers_hide(const char *row_id) {
     OnlineSnapshot core;

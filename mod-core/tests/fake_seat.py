@@ -7,8 +7,13 @@ A fake seat server for the account's tests (tests/test_account.c) and a mod's ow
 
 Only what src/online/account.c calls through src/seatapi.c, with the seat API's answers and error codes. Names that
 make the server answer what a test cannot provoke otherwise are in TRAPS. POST /test/v1/config {enforce?, text?,
-legacy?} changes the policy (legacy: a server that says nothing of privacy) and POST /test/v1/friends {a, b, kind} makes two names friends or one
-ask the other; they are the fake's own, no server has them.
+legacy?, identity?} changes the policy (legacy: a server that says nothing of privacy; identity: the Identity Provider
+its status names) and POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other; they are the
+fake's own, no server has them.
+
+It is an Identity Provider too (docs/identity-provider.md): the same account routes under /identity/v1, its status,
+and POST /identity/v1/tokens {aud}; a seat takes {identityToken} as well as {name, pin}. A test reaches it under
+another spelling of its address (http://localhost:port) so that it is another identity origin.
 """
 import hashlib
 import json
@@ -24,7 +29,11 @@ LOCK = threading.Lock()
 PROFILES = {"Rafa": "222222", "Luz": "333333"}   # name -> PIN; two players already signed up
 PRESENCE = {}    # token -> name
 SESSIONS = {}    # id -> {key, name}: the seats
-POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a PIN.\n", "enforce": False, "legacy": False}
+POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a PIN.\n", "enforce": False, "legacy": False,
+          "identity": ""}
+TOKENS = {}      # identity token -> (name, aud)
+CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": ""}   # what the tests look at
+ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invites)(/|\?|$)")
 ACCEPTED = {}    # name -> the policy version it accepted
 FRIENDS = set()  # frozenset({a, b}): two names that are friends
 REQUESTS = set() # (from, to): a friend request waiting
@@ -122,6 +131,16 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return {}
 
+    def route(self):
+        """The path, an Identity Provider's account routes read as the seat server's (the same routes), counted."""
+        p = self.path
+        if p.startswith("/identity/v1/"):
+            CALLS["identity"] += 1
+            return "/seat/v1" + p[len("/identity/v1"):]
+        if p.startswith("/seat/v1/") and ACCOUNT_ROUTES.match(p[len("/seat/v1"):]):
+            CALLS["seat_accounts"] += 1
+        return p
+
     def bearer(self):
         a = self.headers.get("Authorization") or ""
         return a[7:] if a.startswith("Bearer ") else ""
@@ -145,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         with LOCK:
-            p = self.path
+            p = self.route()
             m = re.match(r"^/seat/v1/sessions/([^/]+)$", p)
             if m:
                 s = SESSIONS.get(m.group(1))
@@ -157,6 +176,8 @@ class Handler(BaseHTTPRequestHandler):
                           "seated": 0, "queued": 0, "lobbies": {}}
                 if not POLICY["legacy"]:
                     status["privacy"] = {"version": version(), "enforced": POLICY["enforce"]}
+                if POLICY["identity"]:
+                    status["identity"] = POLICY["identity"]
                 return self.send(200, status)
             if p == "/ping":
                 return self.send(204)
@@ -173,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "outgoing": [{"name": b} for a, b in sorted(REQUESTS) if a == me]})
             if p == "/test/v1/state":   # the fake's own: what the tests look at
                 return self.send(200, {"profiles": sorted(PROFILES), "presences": sorted(PRESENCE.values()),
-                                       "accepted": sorted(n for n in ACCEPTED if accepted(n))})
+                                       "accepted": sorted(n for n in ACCEPTED if accepted(n)), "calls": CALLS})
             m = re.match(r"^/seat/v1/profiles/([^/]+)$", p)
             if m:
                 if self.trapped(m.group(1)):
@@ -184,9 +205,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         with LOCK:
-            p, b = self.path, self.body()
+            p, b = self.route(), self.body()
             if p == "/test/v1/config":   # the fake's own: the tests set the policy
-                for k in ("text", "enforce", "legacy"):
+                for k in ("text", "enforce", "legacy", "identity"):
                     if k in b:
                         POLICY[k] = b[k]
                 return self.send(204)
@@ -256,6 +277,22 @@ class Handler(BaseHTTPRequestHandler):
                 PROFILES[name] = pin
                 ACCEPTED.pop(name, None)   # a registered-again name starts without consent
                 return self.send(201, {"name": name, "pin": pin})
+            if p == "/seat/v1/tokens":   # the Identity Provider's: a token for one server, consent first
+                me = self.friend_caller()
+                if not me:
+                    return
+                token = "nplnid1.%s.%s" % (uuid.uuid4().hex, uuid.uuid4().hex)
+                TOKENS[token] = (me, str(b.get("aud", "")))
+                return self.send(200, {"token": token, "name": me, "aud": TOKENS[token][1], "expiresAt": 0})
+            if p == "/seat/v1/sessions" and "identityToken" in b:   # a seat on a server that trusts an Identity Provider
+                held = TOKENS.get(b["identityToken"])
+                if not held:
+                    return self.error(401, "TOKEN_INVALID")
+                CALLS["token_seats"] += 1
+                CALLS["aud"] = held[1]
+                sid = uuid.uuid4().hex
+                SESSIONS[sid] = {"key": uuid.uuid4().hex, "name": held[0]}
+                return self.send(201, dict(self.view(sid), sessionKey=SESSIONS[sid]["key"]))
             if p in ("/seat/v1/sessions", "/seat/v1/presence"):
                 if self.trapped(b.get("name", "")):
                     return
@@ -282,7 +319,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         with LOCK:
-            p, b = self.path, self.body()
+            p, b = self.route(), self.body()
             if p == "/seat/v1/privacy" and not POLICY["legacy"]:
                 me = PRESENCE.get(self.bearer())
                 if not me:
@@ -303,7 +340,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         with LOCK:
-            p, b = self.path, self.body()
+            p, b = self.route(), self.body()
             m = re.match(r"^/seat/v1/profiles/([^/]+)$", p)
             if m:
                 if self.trapped(m.group(1)):

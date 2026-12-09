@@ -121,7 +121,7 @@ def test_modules(zig, build):
         "test_update": ["updater/upd_semver.c"],
         "test_bugreport": ["online/bugreport.c", "zipw.c", "updater/upd_zip.c", f"plat_{sfx}.c", f"plat_files_{sfx}.c",
                            f"plat_secret_{sfx}.c"],
-        "test_servers": ["online/core.c", "online/servers.c", f"plat_{sfx}.c", f"plat_http_{sfx}.c"],
+        "test_servers": ["online/core.c", "online/servers.c", "seatapi.c", f"plat_{sfx}.c", f"plat_http_{sfx}.c"],
         "test_account": ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "seatapi.c",
                          f"plat_{sfx}.c", f"plat_http_{sfx}.c"],
         "test_friendnews": ["online/friendnews.c"],
@@ -207,7 +207,7 @@ def test_updater(zig, build):
     def game(out, product):
         return [zig, "cc", "-O1", "-g", *WARN, *product, *(["-D_GNU_SOURCE="] if h == "linux" else []), "-o", str(out),
                 str(TESTS / "test_update_game.c"),
-                *[str(SRC / s) for s in ["online/update.c", "online/core.c", "online/nx_json.c", "updater/upd_semver.c",
+                *[str(SRC / s) for s in ["online/update.c", "online/core.c", "seatapi.c", "online/nx_json.c", "updater/upd_semver.c",
                                          f"plat_{sfx}.c", f"plat_http_{sfx}.c", f"plat_files_{sfx}.c", f"plat_secret_{sfx}.c"]],
                 *PLAT[h][1]]
     # the key reaches the updater by the product's flags or by its own: one build of each

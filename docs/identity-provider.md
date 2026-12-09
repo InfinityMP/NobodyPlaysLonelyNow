@@ -1,7 +1,7 @@
 # The Identity Provider
 
-Status, 2026-12-09: steps 1 to 3 below are built (the `identity` crate, `server identity`, `[identity]` on a game
-server); steps 4 and 5 are not.
+Status, 2026-12-09: steps 1 to 4 below are built (the `identity` crate, `server identity`, `[identity]` on a game
+server, mod-core); step 5 (the deploy) and the games' own wiring (StarFoxMP, MKWMP) are not.
 
 ## Goal
 
@@ -78,7 +78,7 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    the token, then its own bans, then seats the player as today. The seat ticket for the lobby doesn't change.
 2. **Friends in the lobby:** the lobby roster gives the game each player's friends. The server reads the friend names
    once per seat with the player's token (`GET /identity/v1/friends/names`, bearer = the token, whose `aud` is this
-   server), and again when the mod's heartbeat brings a fresh token. Which of those friends are seated here is the
+   server), and again when the mod brings a fresh token (`PUT /seat/v1/sessions/:id/identity`). Which of those friends are seated here is the
    server's own knowledge, as today.
 3. **Reports and bans:** players file reports with the Identity Provider (released launchers through the forwarded
    `/seat/v1/reports`), and its bans are network bans: a banned player gets no token, so within a token's lifetime
@@ -128,8 +128,10 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
      minutes, and when a token names an unknown key (at most every 30 s).
    - `POST /seat/v1/sessions {"identityToken"}`; this server's bans still apply. A server with local identity answers
      400 `IDENTITY_LOCAL`.
-   - Friends: read with the token at the seat, and again (at most once a minute) when a heartbeat
-     (`GET /seat/v1/sessions/:id`) brings a fresh one in the `Identity-Token` header. The lobby roster gives them.
+   - Friends: read with the token at the seat, and again (at most once a minute) when the mod brings a fresh one:
+     `PUT /seat/v1/sessions/:id/identity {"identityToken"}` (bearer: the session key; 204; a token for another
+     player is 401 `TOKEN_INVALID`). A route rather than a header: the mod's HTTP client sends no custom headers.
+     The lobby roster gives them.
    - Released launchers: `{name, pin}` seats are signed in at the Identity Provider for a token (its refusals, such as
      `PIN_WRONG`, `BANNED` or `PRIVACY_REQUIRED`, are relayed); `/privacy` and the account routes
      (`identity::http::PUBLIC_PATHS`) are forwarded. Their seats' friends are read only at the seat: they send no
@@ -137,7 +139,21 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    - `/seat/v1/status` has `"identity": "<url>"` and the Identity Provider's privacy version; the v2 announcement
      carries `identity`. The admin routes stay the server's own (its bans).
    - Not built: forwarding the lobby's bans to the Identity Provider (above).
-4. **mod-core:** accounts per identity origin; the profile page against the Identity Provider; friends and presence
-   there; the migration of `acct.<key>`.
+4. **mod-core:** *Done* (the games call it next).
+   - The server's identity comes with it: from its Beholder listing (when it names one: a v1 Beholder has no such
+     field) and from its own status, which is authoritative both ways. Choosing a server writes server and
+     identity (ONLINE_IDENTITY_KEY); servers_on_selected(base, identity) and ccount_set_server(server,
+     identity) take both. The servers view shows each row's Identity Provider host and whether its accounts are
+     the ones in use (same_accounts).
+   - The **accounts address** (seatapi_accounts_base): the Identity Provider's base tagged #identity, or the
+     server's own base. Every account call (register, sign-in, delete, consent, friends, presence, the policy) takes
+     it unchanged; seatapi sends a tagged address's /seat/v1/... routes to /identity/v1/....
+     online_core_accounts and OnlineSnapshot.accounts give the one in use.
+   - Profiles are kept per identity origin (cct.<key> of the accounts address): servers naming the same Identity
+     Provider share one, with nothing asked again. A server that kept its own accounts and names an Identity
+     Provider now carries its profile over the first time (its registry seeded the Identity Provider).
+   - A seat: seatapi_join_account(server, accounts, name, pin) (a token with ud the server, then
+     {identityToken}; {name, pin} for a server with its own accounts); seatapi_session_identity brings a fresh
+     token; seatapi_activity tells what the player plays.
 5. **Deploy on one VM:** the Identity Provider seeded from the MKWMP snapshot; MKWMP (after it moves onto NPLN) and
    StarFoxMP both on remote identity; a port table, and `server host` able to set up all three.

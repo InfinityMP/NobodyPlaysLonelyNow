@@ -58,6 +58,11 @@ typedef struct OnlineSnapshot {
     int consent;          // consent18 = 1
     int has_pin;          // a PIN is stored
     char server[256];     // "" when none
+    // The Identity Provider the server names (ONLINE_IDENTITY_KEY), "" when it keeps its own accounts; and the
+    // accounts address both make (seatapi_accounts_base): where the account, friends and consent are. "" without a
+    // server.
+    char identity[256];
+    char accounts[300];
     char name[64];        // pin_name; "" when none
     uint32_t reloads;     // how often the settings were read since the start
     OnlineAccount acct;   // online/account.c
@@ -111,6 +116,12 @@ int online_core_setup_locked(void);
 // kept, not copied (a string literal); NULL or "": `server` again. Before online_core_start.
 void online_core_set_server_key(const char *key);
 const char *online_core_server_key(void);
+// The setting that holds the chosen server's Identity Provider (its listing's and its status's `identity`), written
+// with the server's by online/servers.c; empty or absent: the server keeps its own accounts.
+#define ONLINE_IDENTITY_KEY "identity"
+// The accounts address of the settings now (the server's key and ONLINE_IDENTITY_KEY; seatapi_accounts_base): 1 and
+// out, else 0 (no server). The worker's thread, or any thread while the core runs.
+int online_core_accounts(char *out, size_t cap);
 
 // The host's settings and log, for the core's jobs and the pages. 0 / nothing when the core is not running.
 int online_core_setting_get(const char *key, char *out, size_t cap);

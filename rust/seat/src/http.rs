@@ -124,6 +124,7 @@ pub fn router(state: AppState) -> Router {
         .route(&p("/keys"), get(keys))
         .route(&p("/sessions"), post(create))
         .route(&p("/sessions/:id"), get(poll).delete(leave))
+        .route(&p("/sessions/:id/identity"), axum::routing::put(session_identity))
         .route(&p("/lobby/roster"), post(lobby_roster))
         .route(&p("/lobby/bans"), post(lobby_bans))
         .with_state(state.clone());
@@ -201,10 +202,7 @@ struct JoinBody {
     identity_token: Option<String>,
 }
 
-/// The header a seated launcher's heartbeat may bring a fresh identity token in: the server reads the player's
-/// friends with it again.
-pub const IDENTITY_TOKEN_HEADER: &str = "identity-token";
-/// Friends are read again with a heartbeat's token at most this often.
+/// Friends are read again with a session's fresh token at most this often.
 const FRIENDS_REFRESH_MS: u64 = 60_000;
 
 async fn create(
@@ -305,34 +303,49 @@ async fn poll(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -
         return too_many(w);
     }
     let key = bearer(&h).unwrap_or("");
-    let touched = s.roster.lock().unwrap().touch(&id, key, now);
-    let v = match touched {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    if let (Some(remote), Some(token)) = (&s.remote, h.get(IDENTITY_TOKEN_HEADER).and_then(|t| t.to_str().ok())) {
-        refresh_friends(&s, remote, &id, token, now).await;
+    match s.roster.lock().unwrap().touch(&id, key, now) {
+        Ok(v) => no_store(v),
+        Err(e) => e.into_response(),
     }
-    no_store(v)
 }
 
-/// A heartbeat's fresh identity token, for this session's player: read their friends again (at most every minute).
-async fn refresh_friends(s: &AppState, remote: &Remote, sid: &str, token: &str, now: u64) {
-    let name = {
-        let r = s.roster.lock().unwrap();
-        if !r.friends_due(sid, now, FRIENDS_REFRESH_MS) {
-            return;
-        }
-        r.name_of(sid).map(crate::names::key)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IdentityBody {
+    identity_token: String,
+}
+
+/// `PUT /seat/v1/sessions/:id/identity {"identityToken"}` (bearer: the session key): a seated launcher's fresh identity
+/// token for its player. The server reads their friends with it again, at most once a minute (an earlier one is
+/// taken and changes nothing). 204; 401 TOKEN_INVALID (expired, another server's, another player's); 404 under local
+/// identity or for no such session.
+async fn session_identity(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap, Json(b): Json<IdentityBody>) -> Response {
+    let now = s.now();
+    let Some(remote) = s.remote.clone() else {
+        return error(StatusCode::NOT_FOUND, "IDENTITY_LOCAL", "this server keeps its own accounts");
     };
-    let Ok(claims) = remote.check(token, now).await else { return };
-    if name.as_deref() != Some(claims.sub.as_str()) {
-        return;
+    if let Err(w) = s.limiter().lock().unwrap().take(&format!("poll:{id}"), limits::POLL_PER_SESSION, now) {
+        return too_many(w);
     }
-    match remote.friend_names(token).await {
-        Ok(friends) => s.roster.lock().unwrap().set_friends(sid, friends, now),
-        Err(e) => eprintln!("seat: friends of {}: {e}", claims.name),
+    let (name, due) = {
+        let mut r = s.roster.lock().unwrap();
+        if let Err(e) = r.touch(&id, bearer(&h).unwrap_or(""), now) {
+            return e.into_response();
+        }
+        (r.name_of(&id).map(crate::names::key), r.friends_due(&id, now, FRIENDS_REFRESH_MS))
+    };
+    let claims = match remote.check(&b.identity_token, now).await {
+        Ok(c) if name.as_deref() == Some(c.sub.as_str()) => c,
+        Ok(_) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", "identity token of another player"),
+        Err(e) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", e),
+    };
+    if due {
+        match remote.friend_names(&b.identity_token).await {
+            Ok(friends) => s.roster.lock().unwrap().set_friends(&id, friends, now),
+            Err(e) => eprintln!("seat: friends of {}: {e}", claims.name),
+        }
     }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn leave(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> StatusCode {

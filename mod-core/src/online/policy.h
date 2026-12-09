@@ -24,7 +24,7 @@ enum { POLICY_MAX = 256 * 1024 };   // a text longer than this is cut (truncated
 typedef struct PolicyView {
     int state;              // POLICY_*
     uint32_t rev;           // counts the changes
-    char server[256];       // the server the state is about ("" before any)
+    char server[300];       // the address the state is about ("" before any)
     char version[SEATAPI_PRIVACY_VERSION_MAX + 1];   // what a consent names; "" when the server says none
     int enforced, truncated;
     size_t len;             // the text's bytes
@@ -32,6 +32,9 @@ typedef struct PolicyView {
 
 // The policy of server is wanted: asked for when another server's is held, when none was asked, or with again after
 // a failure. 1 held, loading or queued; 0 when server is no address or the core does not run. Any thread.
+// The consent is the accounts' (account_set_consent): pass the accounts address (OnlineSnapshot.accounts), so the
+// policy shown is the one of the Identity Provider the server names. (A server's own address works too: a server that
+// trusts an Identity Provider serves its policy and status.)
 int policy_want(const char *server, int again);
 void policy_view(PolicyView *out);
 // The text into out (cap bytes with the NUL); returns its length, 0 while none is held.

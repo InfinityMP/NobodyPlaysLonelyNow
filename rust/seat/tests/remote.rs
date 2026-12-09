@@ -156,15 +156,21 @@ async fn a_heartbeat_s_fresh_token_brings_new_friends() {
     assert_eq!(h.roster_friends(&[&sid]).await, vec![vec![]]);
 
     h.befriend(&ana, &cid, "Cid", "Ana").await;
-    let fresh = h.token(&ana, AUD).await;
-    let beat = [("identity-token", fresh.as_str())];
-    // Within a minute of the last read, the heartbeat reads nothing.
+    let fresh = json!({"identityToken": h.token(&ana, AUD).await});
+    let path = format!("/seat/v1/sessions/{sid}/identity");
+    // Within a minute of the last read, a fresh token reads nothing.
     h.clock.fetch_add(30_000, Ordering::SeqCst);
-    assert_eq!(h.seat("GET", &format!("/seat/v1/sessions/{sid}"), Some(&key), None, &beat).await.0, StatusCode::OK);
+    assert_eq!(h.seat("PUT", &path, Some(&key), Some(fresh.clone()), &[]).await.0, StatusCode::NO_CONTENT);
     assert_eq!(h.roster_friends(&[&sid]).await, vec![vec![]]);
     h.clock.fetch_add(31_000, Ordering::SeqCst);
-    assert_eq!(h.seat("GET", &format!("/seat/v1/sessions/{sid}"), Some(&key), None, &beat).await.0, StatusCode::OK);
+    assert_eq!(h.seat("PUT", &path, Some(&key), Some(fresh.clone()), &[]).await.0, StatusCode::NO_CONTENT);
     assert_eq!(h.roster_friends(&[&sid]).await, vec![vec![("Cid".to_string(), false)]]);
+
+    // Another player's token, or the wrong session key, changes nothing.
+    let cid_token = json!({"identityToken": h.token(&cid, AUD).await});
+    let (st, v) = h.seat("PUT", &path, Some(&key), Some(cid_token), &[]).await;
+    assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("TOKEN_INVALID")));
+    assert_eq!(h.seat("PUT", &path, Some("not-the-key"), Some(fresh), &[]).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

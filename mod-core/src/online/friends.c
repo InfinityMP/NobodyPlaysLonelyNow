@@ -13,7 +13,7 @@
 
 typedef struct Ident {
     int why;                          // FRIENDS_ON when there is an account to sign in with, else why not
-    char base[256];                   // the server's base URL
+    char base[300];                   // the accounts address (seatapi_accounts_base)
     char name[SEATAPI_NAME_MAX + 1];
     char pin[SEATAPI_PIN_LEN + 2];
 } Ident;
@@ -131,14 +131,14 @@ static void note_set(FriendsNote note, const SeatApiResult *r, const char *name,
 }
 
 // ---- the account in the settings
+// The account at the chosen server's identity origin: its Identity Provider, or the server itself.
 static void ident_read(Ident *id) {
-    char server[256] = "", name[64] = "", pin[16] = "", consent[8] = "";
-    online_core_setting_get(online_core_server_key(), server, sizeof server);
+    char name[64] = "", pin[16] = "", consent[8] = "";
     online_core_setting_get("pin_name", name, sizeof name);
     online_core_setting_get("pin", pin, sizeof pin);
     online_core_setting_get("consent18", consent, sizeof consent);
     memset(id, 0, sizeof *id);
-    if (!server[0] || !seatapi_base(server, id->base, sizeof id->base) || !seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
+    if (!online_core_accounts(id->base, sizeof id->base) || !seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
         id->base[0] = 0;
         id->why = FRIENDS_NO_ACCOUNT;
         return;
@@ -154,7 +154,7 @@ static int ident_same(const Ident *a, const Ident *b) {
 
 // Ends the presence of the account in use, when there is one: friends see the player offline at once.
 static void presence_end(void) {
-    char base[256], token[160];
+    char base[300], token[160];
     plat_lock(&g_lock);
     snprintf(base, sizeof base, "%s", g_id.base);
     snprintf(token, sizeof token, "%s", g_token);

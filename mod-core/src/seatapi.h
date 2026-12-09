@@ -40,6 +40,21 @@ int seatapi_pin_ok(const char *pin);    // six digits
 // The server's base URL from a setting: trimmed, a missing scheme gets https://, no trailing '/'. 0 when unusable.
 int seatapi_base(const char *setting, char *out, size_t cap);
 
+// ---- the accounts address (docs/identity-provider.md)
+// Every server has an identity origin: the Identity Provider it names (its Beholder listing's and its status's
+// `identity`), else itself. The account calls below (profiles, presence, privacy, friends, reports) take an accounts
+// address: a seat server's base URL (they go to /seat/v1/...), or an Identity Provider's base URL tagged with
+// SEATAPI_IDENTITY_TAG (they go to /identity/v1/..., the same routes). The tag is never sent. Seats (join, poll, leave,
+// status, ping) always take the game server's own base URL.
+#define SEATAPI_IDENTITY_TAG "#identity"
+// The accounts address of a server: its Identity Provider's when identity names one (base URL + tag), else the server
+// itself (seatapi_base of server). 0 when the one that is used is unusable. A server that names itself is local.
+int seatapi_accounts_base(const char *server, const char *identity, char *out, size_t cap);
+// 1 when base is an Identity Provider's accounts address.
+int seatapi_is_identity(const char *base);
+// The address without the tag: what a player reads, and what a token's audience or a key is made of.
+void seatapi_untag(const char *base, char *out, size_t cap);
+
 // ---- flat JSON readers for the server's answers (no escapes in its keys; string values are unescaped)
 int seatapi_json_str(const char *body, const char *key, char *out, size_t cap);
 int seatapi_json_int(const char *body, const char *key, long long *out);
@@ -78,6 +93,9 @@ typedef struct {
     // friends and reports are refused without the consent to it
     char privacy_version[SEATAPI_PRIVACY_VERSION_MAX + 1];
     int privacy_enforced;
+    // The Identity Provider whose accounts the server's players use, as a base URL; "" when its own (local
+    // identity). The policy above is then that Identity Provider's.
+    char identity[256];
 } SeatApiStatus;
 SeatApiResult seatapi_status(const char *base, SeatApiStatus *out);
 // The kinds a status body lists in `reportKinds` (["voice","camera"]), as SEATAPI_KIND_* bits; 0 without the field.
@@ -97,6 +115,32 @@ typedef struct {
 SeatApiResult seatapi_join(const char *base, const char *name, const char *pin, SeatApiView *out);
 SeatApiResult seatapi_poll(const char *base, const char *session_id, const char *session_key, SeatApiView *out);
 SeatApiResult seatapi_leave(const char *base, const char *session_id, const char *session_key);
+
+// ---- seats on a server that trusts an Identity Provider
+enum { SEATAPI_TOKEN_MAX = 1024 };
+// POST /identity/v1/tokens {aud} (bearer: a presence token of accounts, an Identity Provider's accounts address): an
+// identity token for the server aud (its base URL), lasting about 10 minutes. 200 on success. 403 PRIVACY_REQUIRED:
+// the consent first.
+SeatApiResult seatapi_identity_token(const char *accounts, const char *presence_token, const char *aud, char *token,
+                                     size_t cap);
+// The whole of it with a name and PIN: sign in at accounts, take a token for server, end that sign-in. 200 on
+// success; the sign-in's or the token's refusal else.
+SeatApiResult seatapi_identity_token_for(const char *accounts, const char *name, const char *pin, const char *server,
+                                         char *token, size_t cap);
+// POST /seat/v1/sessions {identityToken}: a seat for the token's player. 201 on success; 401 TOKEN_INVALID; 400
+// IDENTITY_LOCAL: the server keeps its own accounts (seatapi_join).
+SeatApiResult seatapi_join_token(const char *base, const char *identity_token, SeatApiView *out);
+// A seat at server for the account at accounts, whichever kind: name and PIN on a server with its own accounts; an
+// identity token taken with them on one that trusts an Identity Provider. 201 on success.
+SeatApiResult seatapi_join_account(const char *server, const char *accounts, const char *name, const char *pin,
+                                   SeatApiView *out);
+// PUT /seat/v1/sessions/{id}/identity {identityToken}: a seated session's fresh token; the server reads the player's
+// friends with it again (at most once a minute). 204 on success.
+SeatApiResult seatapi_session_identity(const char *base, const char *session_id, const char *session_key,
+                                       const char *identity_token);
+// PUT /identity/v1/presence/activity {game, server, joinable} (bearer: the presence token): what the player plays and
+// where, which friends see ("playing"). game NULL: DELETE, back at the menu. 204 on success.
+SeatApiResult seatapi_activity(const char *accounts, const char *token, const char *game, const char *server, int joinable);
 
 // ---- presence and friends
 // POST /seat/v1/presence {name, pin}: a token for the friends routes. Also how a PIN is checked: 401 PIN_WRONG.
