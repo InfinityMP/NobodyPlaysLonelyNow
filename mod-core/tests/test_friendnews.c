@@ -13,6 +13,7 @@ static void friend_(const char *name, const char *state) {
     snprintf(L.friends[L.nfriends].name, sizeof L.friends[0].name, "%s", name);
     snprintf(L.friends[L.nfriends++].state, sizeof L.friends[0].state, "%s", state);
 }
+static void set(int i, const char *state) { snprintf(L.friends[i].state, sizeof L.friends[0].state, "%s", state); }
 static void incoming(const char *name) { snprintf(L.incoming[L.nincoming++].name, sizeof L.incoming[0].name, "%s", name); }
 static void outgoing(const char *name) { snprintf(L.outgoing[L.noutgoing++].name, sizeof L.outgoing[0].name, "%s", name); }
 
@@ -31,26 +32,31 @@ int main(void) {
     // the same list again: nothing
     CHECK(friendnews_step(&n, "Me", &L, t + 10, out, 8) == 0);
 
-    // Bo comes online, Ana starts playing, Gus asks, Fay accepted (and is online: no presence news of a new friend)
+    // Bo comes online (no news), Ana starts playing, Gus asks, Fay accepted (and is online: no presence news of a new friend)
     clear();
     friend_("Ana", "playing"), friend_("Bo", "online"), friend_("Cy", "playing"), friend_("Fay", "online");
     incoming("Dee"), incoming("Eli"), incoming("Gus");
-    CHECK(friendnews_step(&n, "Me", &L, t + 1000, out, 8) == 4);
+    CHECK(friendnews_step(&n, "Me", &L, t + 1000, out, 8) == 3);
     CHECK(out[0].kind == FRIENDNEWS_REQUEST && !strcmp(out[0].name, "Gus"));
     CHECK(out[1].kind == FRIENDNEWS_ACCEPTED && !strcmp(out[1].name, "Fay"));
     CHECK(out[2].kind == FRIENDNEWS_PLAYING && !strcmp(out[2].name, "Ana"));
-    CHECK(out[3].kind == FRIENDNEWS_ONLINE && !strcmp(out[3].name, "Bo"));
 
-    // Bo drops and returns within the quiet time: not told again; after it: told
-    L.friends[1].state[0] = 0, snprintf(L.friends[1].state, sizeof L.friends[1].state, "offline");
+    // Bo leaves, then plays straight from offline: told once
+    set(1, "offline");
     CHECK(friendnews_step(&n, "Me", &L, t + 2000, out, 8) == 0);
-    snprintf(L.friends[1].state, sizeof L.friends[1].state, "online");
-    CHECK(friendnews_step(&n, "Me", &L, t + 3000, out, 8) == 0);
-    snprintf(L.friends[1].state, sizeof L.friends[1].state, "offline");
+    set(1, "playing");
+    CHECK(friendnews_step(&n, "Me", &L, t + 3000, out, 8) == 1);
+    CHECK(out[0].kind == FRIENDNEWS_PLAYING && !strcmp(out[0].name, "Bo"));
+    // Bo drops and returns within the quiet time: not told again; after it: told
+    set(1, "offline");
     CHECK(friendnews_step(&n, "Me", &L, t + 4000, out, 8) == 0);
-    snprintf(L.friends[1].state, sizeof L.friends[1].state, "playing");   // straight into a game: online
-    CHECK(friendnews_step(&n, "Me", &L, t + 4000 + FRIENDNEWS_QUIET_MS, out, 8) == 1);
-    CHECK(out[0].kind == FRIENDNEWS_ONLINE && !strcmp(out[0].name, "Bo"));
+    set(1, "playing");
+    CHECK(friendnews_step(&n, "Me", &L, t + 5000, out, 8) == 0);
+    set(1, "online");
+    CHECK(friendnews_step(&n, "Me", &L, t + 6000, out, 8) == 0);
+    set(1, "playing");
+    CHECK(friendnews_step(&n, "Me", &L, t + 3000 + FRIENDNEWS_QUIET_MS, out, 8) == 1);
+    CHECK(out[0].kind == FRIENDNEWS_PLAYING && !strcmp(out[0].name, "Bo"));
 
     // many at once: no more than FRIENDNEWS_PRESENCE_MAX
     clear();
@@ -58,7 +64,7 @@ int main(void) {
     for (int i = 0; i < 10; i++) snprintf(name, sizeof name, "P%d", i), friend_(name, "offline");
     static FriendNews m;
     CHECK(friendnews_step(&m, "Me", &L, t, out, 8) == 0);
-    for (int i = 0; i < 10; i++) snprintf(L.friends[i].state, sizeof L.friends[i].state, "online");
+    for (int i = 0; i < 10; i++) set(i, "playing");
     CHECK(friendnews_step(&m, "Me", &L, t + 1, out, 8) == FRIENDNEWS_PRESENCE_MAX);
 
     // another account: a first list again
