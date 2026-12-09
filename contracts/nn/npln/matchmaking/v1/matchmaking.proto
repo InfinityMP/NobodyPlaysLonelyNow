@@ -29,7 +29,10 @@ service Matchmaker {
   // state counts once the stream ends. End every stream with a final state
   // (MATCHED, TIMED_OUT, FAILED, CANCELLED or DECLINED) and OK trailers:
   // OK without a final state is "Unknown error" (2321-0384). The client
-  // gives up after 150 s without a message.
+  // gives up after a time of the game's own without a message (150 s in one
+  // game, 210 s in Star Fox 2.0.0, seen live: it resets the stream, sends no
+  // Cancel and signs out). That a message which is not final extends it is
+  // likely from the code, not seen.
   rpc TrackMatchmakingTicket(TrackMatchmakingTicketRequest) returns (stream MatchmakingTicket);
   // Sent when the player backs out of a search. Answer, then finish the
   // Track stream with CANCELLED.
