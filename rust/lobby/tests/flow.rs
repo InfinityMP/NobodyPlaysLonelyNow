@@ -285,10 +285,32 @@ fn lobbies_are_isolated_and_unlimited() {
     let mut e = sign_in(&w, &dev_ticket("enzo"));
     search(&w, &mut e, "versus");
     assert_eq!(w.core.counts()["versus"].lobbies, 3);
-    // ...and cancelling the search drops it again, ending the tracker with CANCELLED.
+    // ...and cancelling the search drops it again: the tracker gets the ticket as CANCELLED (state 6), then OK.
     w.unary(e.conn, CANCEL, Some(&e.token), &Msg::new().bytes(1, &e.ticket).0).unwrap();
-    assert!(drain(e.track.as_mut().unwrap()).contains(&Out::End { grpc_status: 1, message: None }));
+    assert_cancelled(&mut e);
     assert_eq!(w.core.counts()["versus"].lobbies, 2);
+}
+
+/// The tracker got the ticket's final state CANCELLED and an OK end, and nothing else.
+fn assert_cancelled(p: &mut Player) {
+    let out = drain(p.track.as_mut().unwrap());
+    let [Out::Message(m), end] = &out[..] else { panic!("{out:?}") };
+    assert_eq!((wire::varint_field(m, 5).unwrap(), end), (Some(6), &Out::ok()));
+    let id = p.ticket.rsplit('/').next().unwrap();
+    assert!(wire::str_field(m, 1).unwrap().unwrap().ends_with(id));
+    assert_eq!(wire::str_field(m, 2).unwrap().as_deref(), Some("tenants/t-test/matchmakingConfigs/versus"));
+}
+
+#[test]
+fn a_search_another_one_replaces_ends_as_cancelled() {
+    let w = world(Policy::default());
+    let mut a = sign_in(&w, &dev_ticket("ana"));
+    search(&w, &mut a, "versus");
+    let (old_ticket, old_track) = (a.ticket.clone(), a.track.take());
+    search(&w, &mut a, "race");
+    (a.ticket, a.track) = (old_ticket, old_track);
+    assert_cancelled(&mut a);
+    assert_eq!(w.core.counts()["race"].players, 1);
 }
 
 #[test]

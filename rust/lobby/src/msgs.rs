@@ -296,6 +296,16 @@ pub fn assignment(
     out.msg(7, &session).into_bytes()
 }
 
+/// The last `TrackMatchmakingTicket` message of a search that ends without a match: 1 ticket, 2 config, 5 state
+/// (6 = cancelled).
+pub fn ticket_cancelled(tenant: &str, ticket: &str, mode: &str) -> Vec<u8> {
+    Msg::new()
+        .bytes(1, format!("{tenant}/matchmakingTickets/{ticket}"))
+        .bytes(2, format!("{tenant}/matchmakingConfigs/{mode}"))
+        .varint(5, 6)
+        .into_bytes()
+}
+
 // ---- GameSessionService: rooms, short aliases, friend sessions ------
 
 /// A GameSession as the room / friend-session RPCs show it:

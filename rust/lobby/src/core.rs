@@ -504,7 +504,7 @@ impl Core {
                             s.leave(lobby, &seated, "seat ended", now, &mut sends);
                         }
                         if let Some(t) = s.mm.ticket_of(&seated).map(|t| t.id) {
-                            s.end_trackers(t, code::CANCELLED, &mut sends);
+                            s.cancel_trackers(t, &mut sends);
                             s.mm.cancel(t);
                         }
                     }
@@ -751,6 +751,7 @@ impl State {
             sends.push((key, exhausted(path.rsplit('/').next().unwrap_or(path))));
             return;
         }
+        let mut after = Sends::new(); // what follows the answer
         let reply = match path {
             AUTH_SIGN_IN => self.sign_in(key, body, now),
             AUTH_REFRESH => self.refresh_token(key, body, now),
@@ -763,7 +764,7 @@ impl State {
             GS_WRITE_DOCUMENTS => self.write_documents(key, body, now, sends),
             MM_CREATE => self.create_ticket(key, body, now, sends),
             MM_CANCEL => {
-                self.cancel_ticket(body, now, sends);
+                self.cancel_ticket(body, now, &mut after);
                 Ok(Vec::new())
             }
             LATENCY_SERVERS => Ok(msgs::latency_servers(std::env::var(msgs::latency_server_env()).ok().as_deref())),
@@ -816,6 +817,7 @@ impl State {
             }
             Err(end) => sends.push((key, end)),
         }
+        sends.extend(after);
     }
 
     // ---- auth -------------------------------------------------------------------------------
@@ -1315,7 +1317,7 @@ impl State {
                 return Ok(ticket_name(&tenant, &old.id.to_string()));
             }
             let old_id = old.id;
-            self.end_trackers(old_id, code::CANCELLED, sends);
+            self.cancel_trackers(old_id, sends);
             if let Some((lobby, uid)) = self.mm.cancel(old_id) {
                 self.leave(lobby, &uid, "new search", now, sends);
             }
@@ -1359,15 +1361,28 @@ impl State {
 
     fn cancel_ticket(&mut self, body: &[u8], now: f64, sends: &mut Sends) {
         let Some(id) = msgs::parse_ticket_name(body) else { return };
-        // The game waits for the tracking stream to end before leaving the menu (CANCELLED).
-        self.end_trackers(id, code::CANCELLED, sends);
+        // The game waits for the tracking stream to end before leaving the menu.
+        self.cancel_trackers(id, sends);
         if let Some((lobby, uid)) = self.mm.cancel(id) {
             self.leave(lobby, &uid, "ticket cancelled", now, sends);
         }
         info!(ticket = %id, "ticket cancelled");
     }
 
-    fn end_trackers(&mut self, id: uuid::Uuid, status: u32, sends: &mut Sends) {
+    /// A search ends without a match: its trackers get the ticket's last state, CANCELLED, and OK. Ended with a gRPC
+    /// status instead, the game reports an error and signs out (Star Fox, live 2026-12-09).
+    fn cancel_trackers(&mut self, id: uuid::Uuid, sends: &mut Sends) {
+        if let Some(t) = self.mm.tickets.get_mut(&id) {
+            let last = msgs::ticket_cancelled(users::tenant(&t.user), &id.to_string(), &t.mode);
+            for k in t.trackers.drain() {
+                sends.push((k, Out::Message(last.clone())));
+                sends.push((k, Out::ok()));
+            }
+        }
+    }
+
+    /// A search is refused: its trackers end with the gRPC status.
+    fn refuse_trackers(&mut self, id: uuid::Uuid, status: u32, sends: &mut Sends) {
         if let Some(t) = self.mm.tickets.get_mut(&id) {
             for k in t.trackers.drain() {
                 sends.push((k, Out::End { grpc_status: status, message: None }));
@@ -1607,7 +1622,7 @@ impl State {
             .map(|t| t.id)
             .collect();
         for old in old {
-            self.end_trackers(old, code::CANCELLED, sends);
+            self.cancel_trackers(old, sends);
             if let Some((lobby, uid)) = self.mm.cancel(old) {
                 self.leave(lobby, &uid, "joined another session", now, sends);
             }
@@ -1934,7 +1949,7 @@ impl State {
             self.leave(lobby, uid, "banned", now, sends);
         }
         while let Some(t) = self.mm.ticket_of(uid).map(|t| t.id) {
-            self.end_trackers(t, code::PERMISSION_DENIED, sends);
+            self.refuse_trackers(t, code::PERMISSION_DENIED, sends);
             self.mm.cancel(t);
         }
         self.groups.unbind(uid);
