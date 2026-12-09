@@ -402,6 +402,12 @@ static void test_identity(void) {
     assert(logged("account: the server's accounts moved to its Identity Provider"));
     assert(online_core_accounts(accounts, sizeof accounts) && seatapi_is_identity(accounts) && strstr(accounts, "localhost"));
     assert(done(account_check()) == ACCOUNT_SIGNED_IN && calls_identity() > before);
+    // its own name, read from its status and kept with it for the next start
+    for (uint64_t until = plat_ms() + 10000; !snap().identity_name[0] && plat_ms() < until; plat_sleep_ms(5)) on_worker(job_nothing, NULL);
+    assert(!strcmp(snap().identity_name, "fake"));
+    char kept[400];
+    snprintf(kept, sizeof kept, "%s fake", idp);
+    assert(setting_is("identity_name", kept));
 
     // a seat on it: a token from the Identity Provider, addressed to the server
     SeatApiView v;

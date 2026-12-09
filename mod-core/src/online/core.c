@@ -9,6 +9,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum { MAX_JOBS = 32 };
@@ -142,8 +143,50 @@ int online_core_accounts(char *out, size_t cap) {
     return server[0] && seatapi_accounts_base(server, identity, out, cap);
 }
 
+// ---- the Identity Provider's name (OnlineSnapshot.identity_name). The worker's thread only.
+static char g_named[300];          // the accounts address whose name was asked for this run
+static uint64_t g_named_at;        // when (plat_ms): asked again at most once a minute while it does not answer
+
+// The name kept for the Identity Provider at accounts (ONLINE_IDENTITY_NAME_KEY: "<base> <name>"), or "".
+static void kept_name(const char *accounts, char *out, size_t cap) {
+    char kept[400] = "", base[300];
+    out[0] = 0;
+    if (!seatapi_is_identity(accounts)) return;
+    seatapi_untag(accounts, base, sizeof base);
+    online_core_setting_get(ONLINE_IDENTITY_NAME_KEY, kept, sizeof kept);
+    size_t n = strlen(base);
+    if (n && !strncmp(kept, base, n) && kept[n] == ' ') snprintf(out, cap, "%s", kept + n + 1);
+}
+
+typedef struct { char accounts[300], name[64]; } Named;
+static void named_apply(OnlineSnapshot *s, void *arg) {
+    const Named *n = arg;
+    if (strcmp(s->accounts, n->accounts)) return;   // another server was chosen meanwhile
+    snprintf(s->identity_name, sizeof s->identity_name, "%s", n->name);
+    s->reloads++;
+}
+
+static void job_identity_name(void *arg) {
+    (void)arg;
+    Named n = {0};
+    SeatApiStatus st;
+    if (!online_core_accounts(n.accounts, sizeof n.accounts) || !seatapi_is_identity(n.accounts)) return;
+    SeatApiResult r = seatapi_status(n.accounts, &st);   // a tagged address: the Identity Provider's own status
+    free(st.lobby_ca);
+    if (r.status != 200 || !st.name[0]) {
+        online_core_log("core: the Identity Provider's name was not read (%d %s)", r.status, r.code);
+        return;
+    }
+    char base[300], kept[400];
+    seatapi_untag(n.accounts, base, sizeof base);
+    snprintf(n.name, sizeof n.name, "%s", st.name);
+    snprintf(kept, sizeof kept, "%s %s", base, n.name);
+    online_core_setting_set(ONLINE_IDENTITY_NAME_KEY, kept);
+    online_core_edit(named_apply, &n);
+}
+
 // ---- the account as the settings have it (<id>.ini: consent18, the server's key, identity, pin_name, pin)
-typedef struct { int consent, has_pin; char server[256], identity[256], accounts[300], name[64]; } Account;
+typedef struct { int consent, has_pin; char server[256], identity[256], accounts[300], identity_name[64], name[64]; } Account;
 
 static void account_apply(OnlineSnapshot *s, void *arg) {
     const Account *a = arg;
@@ -152,6 +195,7 @@ static void account_apply(OnlineSnapshot *s, void *arg) {
     memcpy(s->server, a->server, sizeof s->server);
     memcpy(s->identity, a->identity, sizeof s->identity);
     memcpy(s->accounts, a->accounts, sizeof s->accounts);
+    memcpy(s->identity_name, a->identity_name, sizeof s->identity_name);
     memcpy(s->name, a->name, sizeof s->name);
     s->reloads++;
 }
@@ -164,11 +208,18 @@ static void job_reload(void *arg) {
     online_core_setting_get(g_server_key, a.server, sizeof a.server);
     online_core_setting_get(ONLINE_IDENTITY_KEY, a.identity, sizeof a.identity);
     online_core_accounts(a.accounts, sizeof a.accounts);
+    kept_name(a.accounts, a.identity_name, sizeof a.identity_name);
     online_core_setting_get("pin_name", a.name, sizeof a.name);
     online_core_setting_get("pin", pin, sizeof pin);
     a.consent = !strcmp(consent, "1");
     a.has_pin = pin[0] != 0;
     online_core_edit(account_apply, &a);
+    // its name is read once a run (it may have changed), or again a minute after a failure; behind the jobs queued now
+    if (seatapi_is_identity(a.accounts) && (strcmp(g_named, a.accounts) || (!a.identity_name[0] && plat_ms() - g_named_at >= 60000))) {
+        snprintf(g_named, sizeof g_named, "%s", a.accounts);
+        g_named_at = plat_ms();
+        online_core_post(job_identity_name, NULL);
+    }
 }
 
 int online_core_reload(void) { return online_core_post(job_reload, NULL); }

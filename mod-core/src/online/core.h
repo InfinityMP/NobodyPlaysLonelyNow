@@ -63,6 +63,10 @@ typedef struct OnlineSnapshot {
     // server.
     char identity[256];
     char accounts[300];
+    // The Identity Provider's own name (its status's `name`, e.g. "Infinity"), for texts that say where the account
+    // lives. "" when the accounts are the server's own, or the name was never read: show the host then. Kept in the
+    // settings (ONLINE_IDENTITY_NAME_KEY) with the provider it belongs to, so it shows offline too.
+    char identity_name[64];
     char name[64];        // pin_name; "" when none
     uint32_t reloads;     // how often the settings were read since the start
     OnlineAccount acct;   // online/account.c
@@ -119,6 +123,8 @@ const char *online_core_server_key(void);
 // The setting that holds the chosen server's Identity Provider (its listing's and its status's `identity`), written
 // with the server's by online/servers.c; empty or absent: the server keeps its own accounts.
 #define ONLINE_IDENTITY_KEY "identity"
+// The last Identity Provider name read (OnlineSnapshot.identity_name), as "<provider's base URL> <name>". The core's.
+#define ONLINE_IDENTITY_NAME_KEY "identity_name"
 // The accounts address of the settings now (the server's key and ONLINE_IDENTITY_KEY; seatapi_accounts_base): 1 and
 // out, else 0 (no server). The worker's thread, or any thread while the core runs.
 int online_core_accounts(char *out, size_t cap);

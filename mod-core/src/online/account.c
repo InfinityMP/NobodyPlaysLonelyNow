@@ -593,6 +593,7 @@ static void run(void *arg) {
     memset(f.now.pin + 1, 0, sizeof f.now.pin - 1);   // only whether there is one leaves this thread
     tell_servers();
     online_core_edit(finish_apply, &f);
+    online_core_reload();   // the rest of the account the settings now say: the identity, the accounts address and its name
 }
 
 // online/servers.c's seam (servers_on_selected): the servers page is about to write `server` and the Identity Provider
@@ -604,6 +605,7 @@ void account_server_selected(const char *base, const char *identity) {
     memset(f.now.pin + 1, 0, sizeof f.now.pin - 1);
     tell_servers();
     online_core_edit(finish_apply, &f);
+    online_core_reload();   // the rest of the account the settings now say: the identity, the accounts address and its name
 }
 
 static void run_sync(void *arg) {
