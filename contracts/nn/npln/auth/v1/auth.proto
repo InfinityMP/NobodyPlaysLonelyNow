@@ -7,6 +7,8 @@ import "google/protobuf/duration.proto";
 
 service Auth {
   rpc IssuePrearrangedUserToken(IssuePrearrangedUserTokenRequest) returns (IssuePrearrangedUserTokenResponse);
+  // A new token for a user that signed in before, proven by its account again.
+  rpc IssueToken(IssueTokenRequest) returns (IssueTokenResponse);
 }
 
 message IssuePrearrangedUserTokenRequest {
@@ -21,6 +23,23 @@ message Assertion {
 message IssuePrearrangedUserTokenResponse {
   reserved 1;                     // User; omitted, accepted without it
   Token token = 2;
+}
+
+message IssueTokenRequest {
+  string user = 1;                // "tenants/<tenant>/users/<id>", never "current"
+  Credential credential = 2;
+}
+
+message Credential {
+  oneof kind {
+    string account_id_token = 1;  // the only one seen
+    string unknown_2 = 2;
+  }
+}
+
+// The client aborts when token.user is missing or malformed, and takes it as its own user.
+message IssueTokenResponse {
+  Token token = 1;                // not 2, as at sign-in
 }
 
 // Also used by Gamesync IssueToken.

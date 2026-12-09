@@ -326,6 +326,9 @@ pub struct Lobby {
     /// random per process.
     #[serde(default)]
     pub token_secret_file: Option<PathBuf>,
+    /// Seconds an access token lasts: 60 to 43200 (12 h). Short only to see a game refresh its token.
+    #[serde(default = "d_token_ttl")]
+    pub token_ttl_secs: u64,
     /// Where bans the lobby made (name spoofing) wait until the seat server has them, so a
     /// restart while the seat server is unreachable loses none. None = kept in memory only.
     #[serde(default)]
@@ -362,6 +365,7 @@ pub struct LobbyPolicy {
 }
 
 fn d_roster_secs() -> u64 { 15 }
+fn d_token_ttl() -> u64 { 12 * 3600 }
 fn d_gamesync_host() -> String { "gamesync.npln.nintendo.net".into() }
 
 fn d_host() -> String { "127.0.0.1".into() }
@@ -432,6 +436,9 @@ impl ServerConfig {
         cfg.lobby.token_secret_file = cfg.lobby.token_secret_file.map(|p| resolve(base, &p));
         cfg.lobby.ban_queue_file = cfg.lobby.ban_queue_file.map(|p| resolve(base, &p));
         cfg.lobby.relay_range()?;
+        if !(60..=d_token_ttl()).contains(&cfg.lobby.token_ttl_secs) {
+            return Err(ConfigError::Invalid("lobby.token_ttl_secs must be 60 to 43200"));
+        }
         if cfg.lobby.public_host.parse::<std::net::Ipv4Addr>().is_err() {
             return Err(ConfigError::Invalid("lobby.public_host must be an IPv4 address"));
         }

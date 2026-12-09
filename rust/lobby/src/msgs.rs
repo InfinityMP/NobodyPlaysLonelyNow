@@ -3,9 +3,10 @@
 use crate::value::{Document, Fields, Value};
 use crate::wire::{self, Msg, Result};
 
-/// `google.protobuf.Duration` of one token lifetime.
-fn token_duration() -> Msg {
-    wire::seconds(crate::users::TOKEN_TTL_SECS)
+/// `Token{1 user, 2 access, 3 refresh, 4 Duration}`, good for `ttl` seconds. The game parses `user` as
+/// "tenants/<t>/users/<u>" and aborts when it doesn't parse; without field 4 the token counts as expired.
+fn token(user: &str, access: &str, refresh: &str, ttl: u64) -> Msg {
+    Msg::new().bytes(1, user).bytes(2, access).bytes(3, refresh).msg(4, &wire::seconds(ttl))
 }
 
 /// Auth `IssuePrearrangedUserToken` request: `{1 tenant, ..., 3 {1 token}}`.
@@ -24,16 +25,35 @@ pub fn parse_sign_in(buf: &[u8], default_tenant: &str) -> Result<SignIn> {
     Ok(SignIn { tenant, token })
 }
 
-/// Auth response: `{2: Token{1 user, 2 access, 3 refresh, 4 Duration}}`. Also the
-/// answer to Auth `RefreshToken`: the game parses `user` as "tenants/<t>/users/<u>" and aborts
-/// when it doesn't parse, so an empty answer there kills the game.
-pub fn sign_in_response(user: &str, access: &str, refresh: &str) -> Vec<u8> {
-    let token = Msg::new()
-        .bytes(1, user)
-        .bytes(2, access)
-        .bytes(3, refresh)
-        .msg(4, &token_duration());
-    Msg::new().msg(2, &token).into_bytes()
+/// Auth `IssueToken` request: `{1 user, 2 {1 account id token | 2 another credential, never seen}}`.
+pub struct IssueToken {
+    pub user: String,
+    pub token: String,
+}
+
+/// `None` without a well-formed user or an account id token.
+pub fn parse_issue_token(buf: &[u8]) -> Option<IssueToken> {
+    let user = wire::str_field(buf, 1).ok()??;
+    user_resource_uid(&user)?;
+    let token = wire::str_field(wire::bytes_field(buf, 2).ok()??, 1).ok()??;
+    Some(IssueToken { user, token })
+}
+
+/// Auth `IssuePrearrangedUserToken` response: `{1 User (left out), 2 Token}`.
+pub fn sign_in_response(user: &str, access: &str, refresh: &str, ttl: u64) -> Vec<u8> {
+    Msg::new().msg(2, &token(user, access, refresh, ttl)).into_bytes()
+}
+
+/// Auth `IssueToken` response: `{1 Token}`.
+pub fn issue_token_response(user: &str, access: &str, refresh: &str, ttl: u64) -> Vec<u8> {
+    Msg::new().msg(1, &token(user, access, refresh, ttl)).into_bytes()
+}
+
+/// Auth `RefreshToken` response. Star Fox's code points to `{1 Token}`, and no game was seen to take either layout,
+/// so the Token goes out in both places until one is proven live: a reader skips the field it doesn't know.
+pub fn refresh_token_response(user: &str, access: &str, refresh: &str, ttl: u64) -> Vec<u8> {
+    let token = token(user, access, refresh, ttl);
+    Msg::new().msg(1, &token).msg(2, &token).into_bytes()
 }
 
 /// Messaging `RecvMessage` response for a relayed message:
@@ -89,13 +109,8 @@ fn collect_texts(buf: &[u8], depth: u8, out: &mut Vec<String>) {
 
 /// Gamesync `IssueToken` / `RefreshToken` (request `{1, 2}`; response
 /// `{1: Token}`, Token of the same layout as Auth's).
-pub fn gamesync_token_response(subject: &str, access: &str) -> Vec<u8> {
-    let token = Msg::new()
-        .bytes(1, subject)
-        .bytes(2, access)
-        .bytes(3, format!("{access}-refresh"))
-        .msg(4, &token_duration());
-    Msg::new().msg(1, &token).into_bytes()
+pub fn gamesync_token_response(subject: &str, access: &str, ttl: u64) -> Vec<u8> {
+    Msg::new().msg(1, &token(subject, access, &format!("{access}-refresh"), ttl)).into_bytes()
 }
 
 /// Fixed TURN credentials (the relay accepts exactly these): the product's id, for all three.

@@ -681,6 +681,7 @@ fn token_refresh_answers_a_token_for_the_same_user() {
     let req = Msg::new().bytes(1, &user).bytes(2, &refresh).into_bytes();
     let reply = w.unary(w.id(), REFRESH, None, &req).expect("refreshed");
     let t = wire::bytes_field(&reply, 2).unwrap().expect("a Token in field 2");
+    assert_eq!(wire::bytes_field(&reply, 1).unwrap(), Some(t), "and the same in field 1");
     assert_eq!(wire::str_field(t, 1).unwrap().unwrap(), user, "Token.user = tenants/<t>/users/<u>");
     let access = wire::str_field(t, 2).unwrap().unwrap();
     assert!(!access.is_empty() && !wire::str_field(t, 3).unwrap().unwrap().is_empty());
@@ -695,6 +696,33 @@ fn token_refresh_answers_a_token_for_the_same_user() {
     assert_eq!(w.unary(w.id(), REFRESH, None, &old), Err(16));
     let forged = Msg::new().bytes(2, format!("{refresh}x")).into_bytes();
     assert_eq!(w.unary(w.id(), REFRESH, None, &forged), Err(16));
+}
+
+#[test]
+fn issue_token_answers_the_tickets_own_user_only() {
+    let w = World::with_config(CoreConfig { token_ttl_secs: 120, ..CoreConfig::default() });
+    let a = sign_in(&w, &dev_ticket("Ana"));
+    let b = sign_in(&w, &dev_ticket("Bia"));
+    let ask = |user: &str, ticket: &str| Msg::new().bytes(1, user).msg(2, &Msg::new().bytes(1, ticket)).into_bytes();
+
+    // A new connection, no bearer: the Token is in field 1, with all four of its fields.
+    let reply = w.unary(w.id(), ISSUE_TOKEN, None, &ask(&a.user, &dev_ticket("Ana"))).expect("issued");
+    assert_eq!(wire::bytes_field(&reply, 2).unwrap(), None);
+    let t = wire::bytes_field(&reply, 1).unwrap().expect("a Token in field 1");
+    assert_eq!(wire::str_field(t, 1).unwrap().unwrap(), a.user);
+    assert!(!wire::str_field(t, 3).unwrap().unwrap().is_empty());
+    assert_eq!(wire::varint_field(wire::bytes_field(t, 4).unwrap().unwrap(), 1).unwrap(), Some(120));
+    let access = wire::str_field(t, 2).unwrap().unwrap();
+    w.unary(w.id(), REFRESH, Some(&access), &[]).expect("the new token is a bearer");
+
+    // Another player's ticket, no credential, no full user name: refused, never an empty OK.
+    assert_eq!(w.unary(w.id(), ISSUE_TOKEN, None, &ask(&b.user, &dev_ticket("Ana"))), Err(7));
+    assert_eq!(w.unary(w.id(), ISSUE_TOKEN, None, &Msg::new().bytes(1, &a.user).0), Err(3));
+    assert_eq!(w.unary(w.id(), ISSUE_TOKEN, None, &ask("current", &dev_ticket("Ana"))), Err(3));
+
+    // Where tickets are required, one that doesn't verify is refused as at sign-in.
+    let w = World::with_config(CoreConfig { require_ticket: true, ..CoreConfig::default() });
+    assert_eq!(w.unary(w.id(), ISSUE_TOKEN, None, &ask(&a.user, &dev_ticket("Ana"))), Err(16));
 }
 
 #[test]
@@ -1027,6 +1055,8 @@ fn a_ban_from_the_seat_server_drops_a_connected_player() {
     assert!(c.iter().any(|c| c.1 == ChangeKind::Removed as u64 && c.2 == format!("docs/__us/{ussid_b}")), "{c:?}");
     assert!(drain(&mut bia.kus.as_mut().unwrap().1).iter().any(|o| matches!(o, Out::End { grpc_status: BANNED, .. })));
     assert!(w.core.pending_bans().is_empty(), "nothing to report back");
+    let ask = Msg::new().bytes(1, &bia.user).msg(2, &Msg::new().bytes(1, dev_ticket("Bia"))).into_bytes();
+    assert_eq!(w.unary(w.id(), ISSUE_TOKEN, None, &ask), Err(BANNED), "no new token either");
 }
 
 #[test]

@@ -27,7 +27,8 @@ pub fn second_local_token() -> String {
     let id = product::get().id;
     format!("eyJhbGciOiJub25lIn0.{}.", B64.encode(format!(r#"{{"sub":"{id}-local-2","iss":"{id}"}}"#)))
 }
-/// Token lifetime advertised to the game (Duration in the Token message).
+/// Default token lifetime advertised to the game (Duration in the Token message), and how long after its end a token
+/// still proves its user.
 /// 12 h (was 1 h): the game refreshes shortly before expiry (Auth RefreshToken), so a long
 /// lifetime keeps most sessions from ever needing a refresh.
 pub const TOKEN_TTL_SECS: u64 = 12 * 3600;
@@ -96,11 +97,17 @@ struct Claims {
 /// Mints and checks the lobby's access tokens.
 pub struct Tokens {
     secret: Vec<u8>,
+    ttl: u64,
 }
 
 impl Tokens {
-    pub fn new(secret: Vec<u8>) -> Self {
-        Self { secret }
+    /// `ttl`: how long a token lasts, in seconds.
+    pub fn new(secret: Vec<u8>, ttl: u64) -> Self {
+        Self { secret, ttl }
+    }
+
+    pub fn ttl(&self) -> u64 {
+        self.ttl
     }
 
     fn mac(&self, input: &str) -> String {
@@ -111,7 +118,7 @@ impl Tokens {
 
     pub fn mint(&self, user: &str, aud: Audience, now: u64) -> String {
         let header = B64.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
-        let claims = Claims { sub: user.into(), iss: issuer().into(), aud, iat: now, exp: now + TOKEN_TTL_SECS };
+        let claims = Claims { sub: user.into(), iss: issuer().into(), aud, iat: now, exp: now + self.ttl };
         let payload = B64.encode(serde_json::to_vec(&claims).expect("claims serialize"));
         let input = format!("{header}.{payload}");
         let sig = self.mac(&input);
@@ -119,7 +126,7 @@ impl Tokens {
     }
 
     /// The user resource of a valid, unexpired token of ours (any audience).
-    /// Expiry is checked with a grace hour: the game refreshes late after a long race.
+    /// Expiry is checked with a grace of [`TOKEN_TTL_SECS`]: the game refreshes late after a long race.
     pub fn subject(&self, token: &str, now: u64) -> Option<String> {
         let (input, sig) = token.rsplit_once('.')?;
         let expected = self.mac(input);
@@ -224,11 +231,11 @@ mod tests {
 
     #[test]
     fn tokens_roundtrip_and_reject_tampering() {
-        let t = Tokens::new(b"secret".to_vec());
+        let t = Tokens::new(b"secret".to_vec(), TOKEN_TTL_SECS);
         let tok = t.mint("tenants/x/users/abc", Audience::Npln, 1000);
         assert_eq!(t.subject(&tok, 1001).as_deref(), Some("tenants/x/users/abc"));
         assert_eq!(t.subject(&tok, 1000 + 3 * TOKEN_TTL_SECS), None);
-        assert_eq!(Tokens::new(b"other".to_vec()).subject(&tok, 1001), None);
+        assert_eq!(Tokens::new(b"other".to_vec(), TOKEN_TTL_SECS).subject(&tok, 1001), None);
         let mut bad = tok.clone();
         bad.insert(40, 'A');
         assert_eq!(t.subject(&bad, 1001), None);

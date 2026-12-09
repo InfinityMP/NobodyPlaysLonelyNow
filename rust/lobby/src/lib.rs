@@ -52,6 +52,8 @@ pub struct CoreConfig {
     /// HMAC key of the lobby's access tokens. Keep it across restarts so running games stay
     /// recognised; `None` = random per process.
     pub token_secret: Option<Vec<u8>>,
+    /// How long an access token lasts, in seconds. Short only to see a game refresh its token.
+    pub token_ttl_secs: u64,
     /// Seat-ticket public keys, `"kid:base64url"` (see rust/ticket).
     pub ticket_keys: Vec<String>,
     /// Refuse sign-ins without a valid seat ticket (production). Off for local tests,
@@ -75,6 +77,7 @@ impl Default for CoreConfig {
             ticket_keys: Vec::new(),
             require_ticket: false,
             ban_enforce: true,
+            token_ttl_secs: users::TOKEN_TTL_SECS,
         }
     }
 }

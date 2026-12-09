@@ -53,6 +53,7 @@ require_ticket = false         # true: sign-in needs a seat ticket
 # roster_token_file = "../scratch/keys/lobby-token.txt"  # one line of its lobby_tokens_file
 gamesync_host = "gamesync.npln.nintendo.net"  # advertised; the patch redirects it, the cert covers it
 # token_secret_file = "../scratch/keys/lobby-token-secret"  # 32 random bytes: restarts keep running games
+# token_ttl_secs = 43200  # how long a game's token lasts (default 12 h); short only to test the refresh
 # ban_queue_file = "../scratch/lobby-bans-pending.json"     # bans the seat server has not confirmed yet survive a restart
 # ban_enforce = true    # ban a game that claims another name (default false: only logs "name spoofing (would ban)")
 

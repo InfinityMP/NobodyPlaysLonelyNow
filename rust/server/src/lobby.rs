@@ -133,6 +133,7 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
             gamesync_host: l.gamesync_host.clone(),
             gamesync_port: if l.gamesync_port == 0 { l.npln_port } else { l.gamesync_port },
             token_secret,
+            token_ttl_secs: l.token_ttl_secs,
             ticket_keys: cfg.ticket.public_keys.clone(),
             require_ticket: l.require_ticket,
             ban_enforce: l.ban_enforce,

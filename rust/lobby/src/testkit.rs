@@ -13,6 +13,7 @@ use crate::wire::{self, Msg};
 use crate::{Call, Core, CoreConfig, GameRules, NoRules, Out, Policy};
 
 pub const SIGN_IN: &str = "/nn.npln.auth.v1.Auth/IssuePrearrangedUserToken";
+pub const ISSUE_TOKEN: &str = "/nn.npln.auth.v1.Auth/IssueToken";
 pub const REFRESH: &str = "/nn.npln.auth.v1.Auth/RefreshToken";
 pub const CREATE: &str = "/nn.npln.matchmaking.v1.Matchmaker/CreateMatchmakingTicket";
 pub const TRACK: &str = "/nn.npln.matchmaking.v1.Matchmaker/TrackMatchmakingTicket";

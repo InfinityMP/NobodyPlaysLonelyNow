@@ -20,6 +20,8 @@ use crate::value::{Document, Fields, Value};
 use crate::{ban_message, code, BanReport, Call, ConnId, CoreConfig, Out, RosterEntry, StreamId, IP_BAN_SECS};
 
 pub const AUTH_SIGN_IN: &str = "/nn.npln.auth.v1.Auth/IssuePrearrangedUserToken";
+/// A signed-in game asks for a new token with its account ticket; an empty answer makes it abort.
+pub const AUTH_ISSUE: &str = "/nn.npln.auth.v1.Auth/IssueToken";
 /// The game refreshes its NPLN token shortly before it expires, on a new connection.
 pub const AUTH_REFRESH: &str = "/nn.npln.auth.v1.Auth/RefreshToken";
 /// Unary calls the game makes whose answer it ignores: an empty OK, as always (seen in production).
@@ -140,7 +142,7 @@ fn exhausted(what: &str) -> Out {
 /// The limit of a unary RPC by path.
 fn unary_rule(path: &str) -> Rule {
     match path {
-        AUTH_SIGN_IN | AUTH_REFRESH => Rule::SignIn,
+        AUTH_SIGN_IN | AUTH_ISSUE | AUTH_REFRESH => Rule::SignIn,
         GS_ISSUE_TOKEN | GS_REFRESH_TOKEN => Rule::GamesyncToken,
         MM_CREATE => Rule::Ticket,
         ROOM_CREATE | ALIAS_CREATE => Rule::RoomCreate,
@@ -273,7 +275,7 @@ impl Core {
         });
         let secret = cfg.token_secret.clone().unwrap_or_else(|| rand::random::<[u8; 32]>().to_vec());
         let state = State {
-            tokens: Tokens::new(secret),
+            tokens: Tokens::new(secret, cfg.token_ttl_secs),
             verifier,
             users: Directory::default(),
             mm: Matchmaker::with_rules(policy, rules.clone()),
@@ -740,7 +742,7 @@ impl State {
 
     fn unary(&mut self, key: StreamKey, path: &str, body: &[u8], now: f64, sends: &mut Sends) {
         // Sign-in is limited per IP (no user yet); everything else per user.
-        let subject = if path == AUTH_SIGN_IN {
+        let subject = if matches!(path, AUTH_SIGN_IN | AUTH_ISSUE) {
             self.streams.get(&key).map_or_else(String::new, |s| format!("ip:{}", s.peer))
         } else {
             self.subject(key)
@@ -754,6 +756,7 @@ impl State {
         let mut after = Sends::new(); // what follows the answer
         let reply = match path {
             AUTH_SIGN_IN => self.sign_in(key, body, now),
+            AUTH_ISSUE => self.issue_token(key, body, now),
             AUTH_REFRESH => self.refresh_token(key, body, now),
             DELEGATION => self.delegation(key, body, now),
             GS_ISSUE_TOKEN | GS_REFRESH_TOKEN => Ok(self.gamesync_token(key, body, now)),
@@ -858,26 +861,45 @@ impl State {
 
     fn sign_in(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
         let req = msgs::parse_sign_in(body, self.rules.default_tenant()).map_err(|e| Out::status(code::INVALID_ARGUMENT, e.to_string()))?;
-        let token = req.token.unwrap_or_default();
-        let (uid, name) = if token.starts_with(&format!("{}.", ticket::prefix())) {
-            let (name, sid) = self.ticket_name(&token, now)?;
+        let (user, access, refresh) = self.authenticate(key, &req.tenant, &req.token.unwrap_or_default(), None, now)?;
+        Ok(msgs::sign_in_response(&user, &access, &refresh, self.tokens.ttl()))
+    }
+
+    /// Auth `IssueToken`: a signed-in game asks for a new token with its account's ticket (Star Fox, before its next
+    /// match). The same checks as a sign-in, and the user it names must be the ticket's: the game takes the user of
+    /// the answer as its own.
+    fn issue_token(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
+        let req = msgs::parse_issue_token(body).ok_or_else(|| Out::status(code::INVALID_ARGUMENT, "a user and its account token are needed"))?;
+        let (user, access, refresh) = self.authenticate(key, users::tenant(&req.user), &req.token, Some(users::tail(&req.user)), now)?;
+        Ok(msgs::issue_token_response(&user, &access, &refresh, self.tokens.ttl()))
+    }
+
+    /// Sign the connection in as the player of `token` (a seat ticket), who must be `expected` when given. Answers
+    /// (user resource, access token, refresh token).
+    fn authenticate(&mut self, key: StreamKey, tenant: &str, token: &str, expected: Option<&str>, now: f64) -> Result<(String, String, String), Out> {
+        let (uid, name, sid) = if token.starts_with(&format!("{}.", ticket::prefix())) {
+            let (name, sid) = self.ticket_name(token, now)?;
             // The game's rules may sign its players in under the short form of the seat-ticket id (a game that
             // keeps fewer characters of a user id): the same player as the seat-ticket id everywhere here.
-            let uid = self.rules.user_id(&req.tenant, &users::ticket_user_id(&name));
+            let uid = self.rules.user_id(tenant, &users::ticket_user_id(&name));
             if self.is_banned(&uid) || self.ip_banned(key, now) {
                 warn!(user = %uid, name = %name, peer = ?self.streams.get(&key).map(|s| s.peer), "sign-in refused (banned)");
                 return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
             }
-            if let Some(sid) = sid {
-                self.seat_sessions.insert(uid.clone(), sid);
-            }
-            (uid, Some(name))
+            (uid, Some(name), sid)
         } else if self.cfg.require_ticket {
             return Err(Out::status(code::UNAUTHENTICATED, format!("sign in through the {} mod", product::get().name)));
         } else {
-            (users::legacy_user(if token == users::second_local_token() { 2 } else { 1 }), None)
+            (users::legacy_user(if token == users::second_local_token() { 2 } else { 1 }), None, None)
         };
-        let user = format!("{}/users/{uid}", req.tenant);
+        if let Some(expected) = expected.filter(|e| *e != uid) {
+            warn!(user = %uid, %expected, "token refused: the ticket is another player's");
+            return Err(Out::status(code::PERMISSION_DENIED, "the account token is another user's"));
+        }
+        if let Some(sid) = sid {
+            self.seat_sessions.insert(uid.clone(), sid);
+        }
+        let user = format!("{tenant}/users/{uid}");
         let number = self.users.number(&uid);
         if let Some(name) = &name {
             self.users.set_name(&uid, name);
@@ -890,7 +912,7 @@ impl State {
         if new_online {
             self.pending_social = true;
         }
-        Ok(msgs::sign_in_response(&user, &access, &refresh))
+        Ok((user, access, refresh))
     }
 
     /// GameSessionService `IssueUserDelegationToken`: a follower's token to follow its leader. The
@@ -995,7 +1017,7 @@ impl State {
         let refresh = self.tokens.mint(&user, Audience::Npln, now as u64);
         self.conn_user.insert(key.0, user.clone());
         info!(user = %users::tail(&user), proof, "token refreshed");
-        Ok(msgs::sign_in_response(&user, &access, &refresh))
+        Ok(msgs::refresh_token_response(&user, &access, &refresh, self.tokens.ttl()))
     }
 
     /// Display name from a seat ticket. Verified when keys are configured (always in
@@ -1025,7 +1047,7 @@ impl State {
             let uid = users::tail(u).to_owned();
             self.bind_gamesync(key.0, &uid);
         }
-        msgs::gamesync_token_response(&subject, &access)
+        msgs::gamesync_token_response(&subject, &access, self.tokens.ttl())
     }
 
     /// UserService `QueryUserExternalIds` (asked by a game's host after NAT traversal to a peer):
