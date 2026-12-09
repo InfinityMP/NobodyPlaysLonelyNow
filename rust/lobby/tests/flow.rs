@@ -453,7 +453,12 @@ fn first_friend_users_message_names_friends_before_they_sign_in() {
     let w = world(Policy::default());
     w.core.roster(Vec::new());
     let b = sign_in(&w, &seat_ticket("Bia", "s-bia"));
+    let signal = w.core.roster_signal();
     let (_, mut friends) = w.call(b.conn, FRIENDS, Some(&b.token), Some(&parent), true);
+    // the roster sync is woken at once (the game's sign-in waits on this answer), not at its next round
+    let woken = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+        .block_on(async { tokio::time::timeout(std::time::Duration::from_millis(100), signal.notified()).await.is_ok() });
+    assert!(woken, "a waiting first answer wakes the roster sync");
     w.advance(1.0);
     assert!(messages(&mut friends).is_empty(), "nothing before the roster names Bia's friends");
     w.core.roster(vec![e("Bia", "s-bia", &["Ana"])]);

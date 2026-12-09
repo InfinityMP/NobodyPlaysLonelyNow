@@ -217,6 +217,8 @@ struct State {
     ban_outbox: Vec<BanReport>,
     /// Wakes whoever delivers `ban_outbox`.
     ban_signal: Arc<tokio::sync::Notify>,
+    /// Wakes the roster sync: a sign-in's first friend-users answer waits for the roster.
+    roster_signal: Arc<tokio::sync::Notify>,
 }
 
 struct Inner {
@@ -298,6 +300,7 @@ impl Core {
             banned_conns: HashSet::new(),
             ban_outbox: Vec::new(),
             ban_signal: Arc::new(tokio::sync::Notify::new()),
+            roster_signal: Arc::new(tokio::sync::Notify::new()),
             cfg,
         };
         Self { inner: Arc::new(Inner { state: Mutex::new(state), clock }) }
@@ -352,6 +355,7 @@ impl Core {
             if kind == Kind::FriendUsers && s.awaits_roster(key) {
                 debug!(?key, "friend users: first answer waits for the roster");
                 s.friend_wait.insert(key, now + FRIEND_WAIT_SECS);
+                s.roster_signal.notify_one();   // ask now, not at the next round: the game's sign-in waits on it
             }
         })
     }
@@ -569,6 +573,11 @@ impl Core {
             }
             s.ban_signal.notify_one();
         })
+    }
+
+    /// Notified when a sign-in waits for the roster (its first friend-users answer): sync the roster now.
+    pub fn roster_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.run(|s, _| s.roster_signal.clone())
     }
 
     /// Notified whenever a ban is made: deliver [`Core::pending_bans`] now.

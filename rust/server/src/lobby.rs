@@ -206,6 +206,7 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
     let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().expect("http client");
     let mut seen = Seen::default();
     let mut failing = false;
+    let signal = core.roster_signal();
     loop {
         let lobbies: std::collections::BTreeMap<String, usize> =
             core.counts().into_iter().map(|(mode, c)| (mode, c.lobbies)).collect();
@@ -261,7 +262,11 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
         if ok && !sids.is_empty() {
             core.roster(entries);
         }
-        tokio::time::sleep(Duration::from_secs(every)).await;
+        // The next round: on time, or at once for a sign-in waiting on it (its friends hold the game's sign-in).
+        tokio::select! {
+            _ = signal.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(every)) => {}
+        }
     }
 }
 
