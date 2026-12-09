@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use identity::http::{bearer, error, no_store, registry_error, too_many, Accounts, Seats};
 use serde::Deserialize;
@@ -23,6 +23,7 @@ use crate::limits::{self, Limiter};
 use crate::presence::Presence;
 use crate::privacy::Policy;
 use crate::registry::{Registry, RegistryError};
+use crate::remote::Remote;
 use crate::roster::{Roster, RosterError};
 
 pub const MAX_ROSTER_IDS: usize = 256;
@@ -53,6 +54,8 @@ pub struct AppState {
     roster: Arc<Mutex<Roster>>,
     accounts: Accounts,
     lobby_tokens: Arc<Vec<String>>,
+    /// The Identity Provider whose accounts this server's players use; `None`: its own (local identity).
+    remote: Option<Arc<Remote>>,
 }
 
 impl AppState {
@@ -65,7 +68,17 @@ impl AppState {
     ) -> Self {
         let roster = Arc::new(Mutex::new(roster));
         let accounts = Accounts::new(registry, admin_token, clock, Arc::new(RosterSeats(roster.clone())));
-        Self { roster, accounts, lobby_tokens: Arc::new(lobby_tokens) }
+        Self { roster, accounts, lobby_tokens: Arc::new(lobby_tokens), remote: None }
+    }
+
+    /// Trust this Identity Provider for the players' accounts. The registry then keeps only this server's bans.
+    pub fn with_remote(mut self, remote: Arc<Remote>) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
+    pub fn remote(&self) -> Option<&Arc<Remote>> {
+        self.remote.as_ref()
     }
 
     /// Serve this privacy policy (default: the built-in one, not enforced).
@@ -114,7 +127,19 @@ pub fn router(state: AppState) -> Router {
         .route(&p("/lobby/roster"), post(lobby_roster))
         .route(&p("/lobby/bans"), post(lobby_bans))
         .with_state(state.clone());
-    identity::http::router(state.accounts.clone(), PREFIX).merge(seats).layer(DefaultBodyLimit::max(16 * 1024))
+    let accounts = match &state.remote {
+        None => identity::http::router(state.accounts.clone(), PREFIX),
+        // Released launchers' account calls go on to the Identity Provider; the admin's stay here, for this
+        // server's own bans.
+        Some(remote) => {
+            let forwarded = std::iter::once("/privacy".to_string()).chain(identity::http::PUBLIC_PATHS.iter().map(|path| p(path)));
+            forwarded
+                .fold(Router::new(), |r, path| r.route(&path, any(crate::remote::forward)))
+                .with_state(remote.clone())
+                .merge(identity::http::admin_router(state.accounts.clone(), PREFIX))
+        }
+    };
+    accounts.merge(seats).layer(DefaultBodyLimit::max(16 * 1024))
 }
 
 impl IntoResponse for RosterError {
@@ -140,8 +165,19 @@ async fn status(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<Socket
         return too_many(w);
     }
     let mut v = serde_json::to_value(s.roster.lock().unwrap().status(now)).unwrap();
-    let privacy = s.privacy();
-    v["privacy"] = json!({"version": privacy.version, "enforced": privacy.enforce});
+    match &s.remote {
+        None => {
+            let privacy = s.privacy();
+            v["privacy"] = json!({"version": privacy.version, "enforced": privacy.enforce});
+        }
+        // The players' accounts, and the policy they consent to, are the Identity Provider's.
+        Some(remote) => {
+            v["identity"] = json!(remote.url());
+            if let Some(p) = remote.privacy() {
+                v["privacy"] = json!({"version": p.version, "enforced": p.enforced});
+            }
+        }
+    }
     let mut r = no_store(v);
     r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
     r
@@ -154,11 +190,22 @@ async fn keys(State(s): State<AppState>) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct JoinBody {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     pin: String,
+    /// From the player's Identity Provider, addressed to this server (remote identity).
+    #[serde(default)]
+    identity_token: Option<String>,
 }
+
+/// The header a seated launcher's heartbeat may bring a fresh identity token in: the server reads the player's
+/// friends with it again.
+pub const IDENTITY_TOKEN_HEADER: &str = "identity-token";
+/// Friends are read again with a heartbeat's token at most this often.
+const FRIENDS_REFRESH_MS: u64 = 60_000;
 
 async fn create(
     State(s): State<AppState>,
@@ -168,10 +215,58 @@ async fn create(
 ) -> Response {
     let now = s.now();
     let ip = client_ip(peer, &h);
-    let a = &s.accounts;
     if let Err(w) = s.limiter().lock().unwrap().take(&format!("join:{ip}"), limits::JOIN_PER_IP, now) {
         return too_many(w);
     }
+    match s.remote.clone() {
+        Some(remote) => create_remote(&s, &remote, &ip, b, now).await,
+        None if b.identity_token.is_some() => {
+            error(StatusCode::BAD_REQUEST, "IDENTITY_LOCAL", "this server keeps its own accounts: sign in with name and PIN")
+        }
+        None => create_local(&s, &ip, b, now).await,
+    }
+}
+
+/// A seat for an identity token addressed to this server, or for a released launcher's name and PIN, which the
+/// Identity Provider exchanges for one. This server's own bans still apply; consent is the Identity Provider's (it
+/// gives no token without it).
+async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, now: u64) -> Response {
+    let token = match b.identity_token {
+        Some(t) => t,
+        None => match remote.sign_in(&b.name, &b.pin, ip).await {
+            Ok(t) => t,
+            Err(r) => return r,
+        },
+    };
+    let claims = match remote.check(&token, now).await {
+        Ok(c) => c,
+        Err(e) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", e),
+    };
+    if let Err(r) = s.accounts.ban_gate(ip, &claims.name) {
+        return r;
+    }
+    let created = s.roster.lock().unwrap().join(&claims.name, now);
+    let c = match created {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    let sid = c.view.session_id.clone();
+    s.roster.lock().unwrap().set_ip(&sid, ip);
+    // The lobby gives the game its players' friends. Without them the seat still stands; a heartbeat's token tries
+    // again.
+    match remote.friend_names(&token).await {
+        Ok(friends) => s.roster.lock().unwrap().set_friends(&sid, friends, now),
+        Err(e) => eprintln!("seat: friends of {}: {e}", claims.name),
+    }
+    let mut v = serde_json::to_value(&c.view).unwrap();
+    v["sessionKey"] = json!(c.session_key);
+    (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
+}
+
+/// A seat for a name and PIN of this server's own registry.
+async fn create_local(s: &AppState, ip: &str, b: JoinBody, now: u64) -> Response {
+    let a = &s.accounts;
+    let ip = ip.to_string();
     if let Err(r) = a.pin_wait(&ip, &b.name, now) {
         return r;
     }
@@ -210,9 +305,33 @@ async fn poll(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -
         return too_many(w);
     }
     let key = bearer(&h).unwrap_or("");
-    match s.roster.lock().unwrap().touch(&id, key, now) {
-        Ok(v) => no_store(v),
-        Err(e) => e.into_response(),
+    let touched = s.roster.lock().unwrap().touch(&id, key, now);
+    let v = match touched {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    if let (Some(remote), Some(token)) = (&s.remote, h.get(IDENTITY_TOKEN_HEADER).and_then(|t| t.to_str().ok())) {
+        refresh_friends(&s, remote, &id, token, now).await;
+    }
+    no_store(v)
+}
+
+/// A heartbeat's fresh identity token, for this session's player: read their friends again (at most every minute).
+async fn refresh_friends(s: &AppState, remote: &Remote, sid: &str, token: &str, now: u64) {
+    let name = {
+        let r = s.roster.lock().unwrap();
+        if !r.friends_due(sid, now, FRIENDS_REFRESH_MS) {
+            return;
+        }
+        r.name_of(sid).map(crate::names::key)
+    };
+    let Ok(claims) = remote.check(token, now).await else { return };
+    if name.as_deref() != Some(claims.sub.as_str()) {
+        return;
+    }
+    match remote.friend_names(token).await {
+        Ok(friends) => s.roster.lock().unwrap().set_friends(sid, friends, now),
+        Err(e) => eprintln!("seat: friends of {}: {e}", claims.name),
     }
 }
 
@@ -324,10 +443,16 @@ async fn lobby_roster(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Ros
     // all of them, seated or not: the game maps the lobby's friend users onto
     // its friend list once per sign-in, so an offline friend must already be
     // there when they come online later.
-    let keys: Vec<String> = sessions.iter().filter_map(|e| e.name.as_deref().map(crate::names::key)).collect();
-    let pairs = match s.registry().friends_among(&keys) {
-        Ok(p) => p,
-        Err(e) => return registry_error(e),
+    // Under remote identity, from the friends the Identity Provider gave each seat.
+    let pairs = match &s.remote {
+        Some(_) => s.roster.lock().unwrap().friend_pairs(&b.session_ids),
+        None => {
+            let keys: Vec<String> = sessions.iter().filter_map(|e| e.name.as_deref().map(crate::names::key)).collect();
+            match s.registry().friends_among(&keys) {
+                Ok(p) => p,
+                Err(e) => return registry_error(e),
+            }
+        }
     };
     let r = s.roster.lock().unwrap();
     for e in sessions.iter_mut().filter(|e| e.alive) {

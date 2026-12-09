@@ -232,6 +232,7 @@ async fn announcer_lists_this_server_in_a_real_beholder() {
         name: "Example".into(),
         region: "sa-east".into(),
         capacity: 5,
+        identity: None,
         key: SigningKey::from_bytes(&[9; 32]),
         v1_only: Default::default(),
     };
@@ -271,6 +272,7 @@ async fn announcer_lists_this_server_in_beholder_v2() {
         name: "Example v2".into(),
         region: "sa-east".into(),
         capacity: 5,
+        identity: None,
         key: SigningKey::from_bytes(&[7; 32]),
         v1_only: Default::default(),
     };

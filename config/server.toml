@@ -79,6 +79,13 @@ beholder_url = ""
 # region = "sa-east"
 # key_file = "../scratch/keys/beholder-ed25519.key"  # made on first start; default: next to the ticket key
 
+[identity]
+# Whose accounts players use. Unset: this server's own ([registry], [privacy]). Set: an Identity Provider's
+# (`server identity`, docs/identity-provider.md): seats take its tokens addressed to [announce] endpoint (required),
+# released launchers' account calls are forwarded to it, and [registry] keeps only this server's own bans.
+# url = "https://id.example.net"           # its public URL, the tokens' issuer
+# internal_url = "http://127.0.0.1:7999"   # same machine: call it here (it then sees each player's address)
+
 [tls]
 # Shared by both endpoints. Paths relative to this file.
 cert = "../scratch/certs/capture-cert.pem"

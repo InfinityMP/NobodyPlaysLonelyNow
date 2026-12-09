@@ -40,6 +40,34 @@ pub struct ServerConfig {
     pub privacy: PrivacyCfg,
     #[serde(default)]
     pub announce: AnnounceCfg,
+    #[serde(default)]
+    pub identity: RemoteIdentity,
+}
+
+/// Whose accounts the game server's players use. Unset: its own (local identity). Set: an Identity Provider's
+/// (docs/identity-provider.md); the server still keeps its own bans in `[registry]`.
+#[derive(Debug, Default, Deserialize)]
+pub struct RemoteIdentity {
+    /// The Identity Provider's public URL, its tokens' issuer (http(s)://host[:port], no path). Requires
+    /// `[announce] endpoint`: the server takes tokens addressed to it.
+    #[serde(default)]
+    pub url: String,
+    /// Where this server calls the Identity Provider, when it can reach it more directly (e.g.
+    /// http://127.0.0.1:7999 on the same machine: on loopback the Identity Provider believes the player's address
+    /// this server forwards, for its per-address limits). Empty: `url`.
+    #[serde(default)]
+    pub internal_url: String,
+}
+
+impl RemoteIdentity {
+    pub fn is_remote(&self) -> bool {
+        !self.url.is_empty()
+    }
+}
+
+fn base_url(url: &str) -> bool {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
+    !rest.is_empty() && !rest.contains('/') && !rest.contains('@')
 }
 
 /// The server's privacy policy (`GET /privacy`) and whether consent gates play.
@@ -143,9 +171,7 @@ impl IdentityConfig {
         cfg.registry.file = cfg.registry.file.map(|p| resolve(base, &p));
         cfg.registry.admin_token_file = cfg.registry.admin_token_file.map(|p| resolve(base, &p));
         cfg.privacy.file = cfg.privacy.file.map(|p| resolve(base, &p));
-        let url = &cfg.identity.public_url;
-        let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
-        if rest.is_empty() || rest.contains('/') || rest.contains('@') {
+        if !base_url(&cfg.identity.public_url) {
             return Err(ConfigError::Invalid("identity.public_url must be http(s)://host[:port], no path"));
         }
         if cfg.token.kid.is_empty() {
@@ -380,6 +406,19 @@ impl ServerConfig {
         if !cfg.announce.beholder_url.is_empty() && cfg.announce.endpoint.is_empty() {
             return Err(ConfigError::Invalid("announce.endpoint must be set to announce to a beholder"));
         }
+        let id = &mut cfg.identity;
+        id.url = id.url.trim().trim_end_matches('/').to_string();
+        id.internal_url = id.internal_url.trim().trim_end_matches('/').to_string();
+        if id.is_remote() {
+            if !base_url(&id.url) || !(id.internal_url.is_empty() || base_url(&id.internal_url)) {
+                return Err(ConfigError::Invalid("identity.url and internal_url must be http(s)://host[:port], no path"));
+            }
+            if cfg.announce.endpoint.trim().is_empty() {
+                return Err(ConfigError::Invalid("announce.endpoint must be set: identity tokens are addressed to it"));
+            }
+        } else if !id.internal_url.is_empty() {
+            return Err(ConfigError::Invalid("identity.internal_url needs identity.url"));
+        }
         if cfg.seats.capacity == 0 {
             return Err(ConfigError::Invalid("seats.capacity must be > 0"));
         }
@@ -453,6 +492,27 @@ mod tests {
         let p = std::env::temp_dir().join("npln_bad_identity.toml");
         std::fs::write(&p, "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net/v1\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n").unwrap();
         assert!(matches!(IdentityConfig::load(&p), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn remote_identity_needs_the_server_s_endpoint() {
+        const BASE: &str = concat!(
+            "[server]\nname=\"x\"\nbind=\"x\"\n[seats]\ncapacity=5\nbind=\"x\"\nlobby_endpoint=\"x\"\n",
+            "[lobby]\n[tls]\ncert=\"c\"\nkey=\"k\"\n");
+        let load = |extra: &str| {
+            let p = std::env::temp_dir().join("npln_remote_identity.toml");
+            std::fs::write(&p, format!("{BASE}{extra}")).unwrap();
+            ServerConfig::load(&p)
+        };
+        assert!(!load("").unwrap().identity.is_remote());
+        assert!(matches!(load("[identity]\nurl=\"https://id.example.net\"\n"), Err(ConfigError::Invalid(_))));
+        let ok = concat!(
+            "[identity]\nurl=\"https://id.example.net/\"\ninternal_url=\"http://127.0.0.1:7999\"\n",
+            "[announce]\nendpoint=\"https://play.example.net:8001\"\n");
+        let cfg = load(ok).unwrap();
+        assert_eq!((cfg.identity.url.as_str(), cfg.identity.internal_url.as_str()), ("https://id.example.net", "http://127.0.0.1:7999"));
+        let bad = "[identity]\nurl=\"https://id.example.net/v1\"\n[announce]\nendpoint=\"https://play.example.net\"\n";
+        assert!(matches!(load(bad), Err(ConfigError::Invalid(_))));
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub struct Settings {
     pub name: String,
     pub region: String,
     pub capacity: u32,
+    /// The Identity Provider's URL, under remote identity: the players' accounts are kept there.
+    pub identity: Option<String>,
     pub key: SigningKey,
     /// Set once the beholder answered 404 to v2: it only knows v1.
     pub v1_only: AtomicBool,
@@ -59,6 +61,7 @@ impl Settings {
             name: name.to_string(),
             region: a.region.trim().to_string(),
             capacity: u32::try_from(cfg.seats.capacity).unwrap_or(u32::MAX),
+            identity: cfg.identity.is_remote().then(|| cfg.identity.url.clone()),
             key: load_or_create_key(&key_file)?,
             v1_only: AtomicBool::new(false),
         };
@@ -96,7 +99,7 @@ impl Settings {
     /// "beholder-v2\nannounce\n<product id>\n\n" + body (the key is standard base64 there).
     pub fn v2(&self, seated: usize, queued: usize, issued_at: u64) -> (Vec<u8>, String) {
         let f = self.fields(seated, queued);
-        let body = serde_json::to_vec(&serde_json::json!({
+        let mut body = serde_json::json!({
             "publicKey": B64STD.encode(self.key.verifying_key().as_bytes()),
             "issuedAt": issued_at,
             "name": f.name,
@@ -106,8 +109,12 @@ impl Settings {
             "capacity": f.capacity,
             "meta": {"queued": f.queued},
             "endpoint": f.endpoint,
-        }))
-        .expect("plain JSON");
+        });
+        // Beholders that know it list it; a mod then keeps one account for every server naming the same URL.
+        if let Some(id) = &self.identity {
+            body["identity"] = serde_json::json!(id);
+        }
+        let body = serde_json::to_vec(&body).expect("plain JSON");
         let mut msg = format!("beholder-v2\nannounce\n{}\n\n", product::get().id).into_bytes();
         msg.extend_from_slice(&body);
         let sig = B64STD.encode(self.key.sign(&msg).to_bytes());

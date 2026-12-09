@@ -102,6 +102,8 @@ struct Session {
     room: Option<RoomView>,
     /// The address the join came from (a ban of the name bans it too).
     ip: Option<String>,
+    /// The player's friends as the Identity Provider last said, and when (remote identity only).
+    friends: Option<(Vec<String>, u64)>,
 }
 
 /// A seat's room as the lobby knows it (sent with the roster call). Shown to that seat's own
@@ -291,7 +293,7 @@ impl Roster {
         let key = random_hex(32);
         self.sessions.insert(
             sid.clone(),
-            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None },
+            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None },
         );
         self.by_name.insert(names::key(name), sid.clone());
         self.queue.push_back(sid.clone());
@@ -307,7 +309,7 @@ impl Roster {
         let sid = random_hex(16);
         let key = random_hex(32);
         let seated = prev.seat.is_some();
-        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None });
+        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None });
         self.by_name.insert(names::key(name), sid.clone());
         if seated {
             let seat = self.sign(&sid, now); // the ticket names the new session
@@ -378,6 +380,37 @@ impl Roster {
             self.remove(&sid);
             self.promote(now);
         }
+    }
+
+    /// The name a session plays as.
+    pub fn name_of(&self, sid: &str) -> Option<&str> {
+        self.sessions.get(sid).map(|s| s.name.as_str())
+    }
+
+    /// Keep a session's friends, as its player's Identity Provider gave them.
+    pub fn set_friends(&mut self, sid: &str, friends: Vec<String>, now: u64) {
+        if let Some(s) = self.sessions.get_mut(sid) {
+            s.friends = Some((friends, now));
+        }
+    }
+
+    /// Whether a session's friends were never read, or were read at least `every_ms` ago.
+    pub fn friends_due(&self, sid: &str, now: u64, every_ms: u64) -> bool {
+        self.sessions
+            .get(sid)
+            .is_some_and(|s| s.friends.as_ref().is_none_or(|(_, at)| now.saturating_sub(*at) >= every_ms))
+    }
+
+    /// Accepted friendships of the named sessions' players, as (name key, friend's name) pairs, from the friends
+    /// kept with [`Roster::set_friends`] (what the registry's `friends_among` gives under local identity).
+    pub fn friend_pairs(&self, sids: &[String]) -> Vec<(String, String)> {
+        sids.iter()
+            .filter_map(|sid| self.sessions.get(sid))
+            .flat_map(|s| {
+                let key = names::key(&s.name);
+                s.friends.iter().flat_map(|(l, _)| l.iter()).map(move |f| (key.clone(), f.clone()))
+            })
+            .collect()
     }
 
     /// Note the address a session was created from.

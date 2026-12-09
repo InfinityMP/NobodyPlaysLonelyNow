@@ -225,23 +225,50 @@ fn pin_fail_key(name: &str) -> String {
     format!("name:{}", crate::names::key(name))
 }
 
+/// The paths of [`public_router`] under its prefix (`/privacy` itself is served at the root). A game server that
+/// trusts an Identity Provider forwards these to it.
+pub const PUBLIC_PATHS: &[&str] = &[
+    "/privacy",
+    "/profiles",
+    "/profiles/:name",
+    "/presence",
+    "/presence/activity",
+    "/friends",
+    "/invites",
+    "/friends/:name/accept",
+    "/friends/:name",
+    "/reports",
+];
+
 /// The accounts' routes, under `prefix` (e.g. `/seat/v1`), and the policy's text at `/privacy`.
 pub fn router(accounts: Accounts, prefix: &str) -> Router {
+    public_router(accounts.clone(), prefix).merge(admin_router(accounts, prefix))
+}
+
+/// What players call: sign-up, sign-in, consent, friends, invitations, reports ([`PUBLIC_PATHS`]).
+pub fn public_router(accounts: Accounts, prefix: &str) -> Router {
     let p = |path: &str| format!("{prefix}{path}");
     Router::new()
         .route("/privacy", get(privacy_text))
         .route(&p("/privacy"), put(privacy_answer))
         .route(&p("/profiles"), post(register))
         .route(&p("/profiles/:name"), get(profile).delete(delete_profile))
-        .route(&p("/admin/profiles"), get(admin_list).post(admin_action))
         .route(&p("/presence"), post(presence_sign_in).delete(presence_end))
         .route(&p("/presence/activity"), put(activity_set).delete(activity_clear))
         .route(&p("/friends"), get(friends_list).post(friend_request))
         .route(&p("/invites"), get(invites_take).post(invite_send))
         .route(&p("/friends/:name/accept"), post(friend_accept))
         .route(&p("/friends/:name"), delete(friend_remove))
-        .route(&p("/admin/bans"), get(admin_bans).post(admin_ban_action))
         .route(&p("/reports"), get(report_get).post(report_file).delete(report_withdraw))
+        .with_state(accounts)
+}
+
+/// `server admin`'s calls (loopback and the admin token): profiles, bans, reports.
+pub fn admin_router(accounts: Accounts, prefix: &str) -> Router {
+    let p = |path: &str| format!("{prefix}{path}");
+    Router::new()
+        .route(&p("/admin/profiles"), get(admin_list).post(admin_action))
+        .route(&p("/admin/bans"), get(admin_bans).post(admin_ban_action))
         .route(&p("/admin/reports"), get(admin_reports).post(admin_report_action))
         .with_state(accounts)
 }

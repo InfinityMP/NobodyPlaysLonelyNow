@@ -1,6 +1,7 @@
 # The Identity Provider
 
-Status, 2026-12-08: steps 1 and 2 below are built (the `identity` crate, `server identity`); steps 3 to 5 are not.
+Status, 2026-12-09: steps 1 to 3 below are built (the `identity` crate, `server identity`, `[identity]` on a game
+server); steps 4 and 5 are not.
 
 ## Goal
 
@@ -76,10 +77,11 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    once per seat with the player's token (`GET /identity/v1/friends/names`, bearer = the token, whose `aud` is this
    server), and again when the mod's heartbeat brings a fresh token. Which of those friends are seated here is the
    server's own knowledge, as today.
-3. **Reports and network bans:** a server with a key the Identity Provider trusts (`[identity] server_token_file`;
-   Infinity Official's servers) forwards voice reports and name-spoofing bans to it, through a queue that survives a
-   restart (as `ban_queue_file` does), and fetches the network ban list from time to time. A server without one keeps
-   only its own bans.
+3. **Reports and bans:** players file reports with the Identity Provider (released launchers through the forwarded
+   `/seat/v1/reports`), and its bans are network bans: a banned player gets no token, so within a token's lifetime
+   no server seats them. The bans a game server's lobby makes (name spoofing) are the server's own, kept in its
+   `[registry]`. *Not built:* a server with a key the Identity Provider trusts (`[identity] server_token_file`)
+   forwarding those bans to it, to make them network bans.
 4. **If the Identity Provider is down,** seated players keep playing and tokens already issued still seat players
    until they expire. New sign-ins and friends wait.
 
@@ -116,9 +118,22 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}]}`, what servers check tokens with;
    - `GET friends/names` (bearer: an identity token): `{"name", "friends": [...]}`;
    - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.
-3. **Remote identity in `seat`:** `[identity] url`; token-based sessions; friend names by token; reports and bans
-   forwarded; the old account routes forwarded for released mods; `identity` in `/seat/v1/status` and in the
-   announcement.
+3. **Remote identity in `seat`:** *Done* (`seat::remote`, `config/server.toml` `[identity]`).
+   - `[identity] url` (the issuer) and `internal_url` (where the server calls it: `http://127.0.0.1:7999` on the same
+     machine, so the Identity Provider's per-address limits see each player's address, which the server forwards).
+     The server's audience is `[announce] endpoint`. Keys and the privacy policy are fetched at start, every 5
+     minutes, and when a token names an unknown key (at most every 30 s).
+   - `POST /seat/v1/sessions {"identityToken"}`; this server's bans still apply. A server with local identity answers
+     400 `IDENTITY_LOCAL`.
+   - Friends: read with the token at the seat, and again (at most once a minute) when a heartbeat
+     (`GET /seat/v1/sessions/:id`) brings a fresh one in the `Identity-Token` header. The lobby roster gives them.
+   - Released launchers: `{name, pin}` seats are signed in at the Identity Provider for a token (its refusals, such as
+     `PIN_WRONG`, `BANNED` or `PRIVACY_REQUIRED`, are relayed); `/privacy` and the account routes
+     (`identity::http::PUBLIC_PATHS`) are forwarded. Their seats' friends are read only at the seat: they send no
+     fresh token.
+   - `/seat/v1/status` has `"identity": "<url>"` and the Identity Provider's privacy version; the v2 announcement
+     carries `identity`. The admin routes stay the server's own (its bans).
+   - Not built: forwarding the lobby's bans to the Identity Provider (above).
 4. **mod-core:** accounts per identity origin; the profile page against the Identity Provider; friends and presence
    there; the migration of `acct.<key>`.
 5. **Deploy on one VM:** the Identity Provider seeded from the MKWMP snapshot; MKWMP (after it moves onto NPLN) and

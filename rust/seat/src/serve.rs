@@ -1,9 +1,11 @@
 //! `server seat`: load the key, build the roster, serve the seat API.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::http::{router, system_clock, AppState};
 use crate::registry::Registry;
+use crate::remote::Remote;
 use crate::roster::{Roster, Rules};
 use ticket::Issuer;
 
@@ -72,7 +74,36 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
     };
     let policy = crate::privacy::Policy::load(&cfg.privacy)?;
     let announce = crate::announce::Settings::from_config(cfg)?;
-    let state = AppState::new(roster, registry, lobby_tokens.clone(), admin_token, system_clock()).with_privacy(policy);
+    let mut state = AppState::new(roster, registry, lobby_tokens.clone(), admin_token, system_clock()).with_privacy(policy);
+    let id = &cfg.identity;
+    if id.is_remote() {
+        let remote = Arc::new(Remote::new(&id.url, &id.internal_url, cfg.announce.endpoint.trim().trim_end_matches('/')));
+        // Unreachable at start: seats wait for the keys, fetched again every 30 s until they come.
+        match remote.refresh(state.now()).await {
+            Ok(()) => println!("identity: players' accounts are {}'s; tokens for {}", remote.url(), remote.audience()),
+            Err(e) => eprintln!("identity: {e}; trying again"),
+        }
+        let (r, clock) = (remote.clone(), state.clone());
+        tokio::spawn(async move {
+            let mut ok = r.privacy().is_some();
+            loop {
+                tokio::time::sleep(Duration::from_secs(if ok { 300 } else { 30 })).await;
+                match r.refresh(clock.now()).await {
+                    Ok(()) if !ok => {
+                        println!("identity: {} reached", r.url());
+                        ok = true;
+                    }
+                    Ok(()) => {}
+                    Err(e) if ok => {
+                        eprintln!("identity: {e}");
+                        ok = false;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+        state = state.with_remote(remote);
+    }
 
     // Sweep silent sessions even when no request arrives.
     let sweeper = state.clone();
@@ -100,17 +131,19 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
         cfg.server.name, s.bind, s.capacity, s.max_queue
     );
     println!("ticket key {public}; lobby roster {}", if lobby_tokens.is_empty() { "disabled" } else { "enabled" });
-    println!(
-        "registry: {profiles} profiles in {}",
-        db.unwrap_or_else(|| "memory (no [registry] file!)".to_string())
-    );
-    let p = state.privacy();
-    println!(
-        "privacy policy {} ({}), consent {}",
-        &p.version[..12],
-        cfg.privacy.file.as_ref().map_or("built-in".to_string(), |f| f.display().to_string()),
-        if p.enforce { "enforced" } else { "not enforced" }
-    );
+    let db = db.unwrap_or_else(|| "memory (no [registry] file!)".to_string());
+    if state.remote().is_some() {
+        println!("registry: this server's own bans in {db}");
+    } else {
+        println!("registry: {profiles} profiles in {db}");
+        let p = state.privacy();
+        println!(
+            "privacy policy {} ({}), consent {}",
+            &p.version[..12],
+            cfg.privacy.file.as_ref().map_or("built-in".to_string(), |f| f.display().to_string()),
+            if p.enforce { "enforced" } else { "not enforced" }
+        );
+    }
     if let Some(a) = announce {
         crate::announce::spawn(a, state.clone());
     }
