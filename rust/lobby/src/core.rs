@@ -950,9 +950,30 @@ impl State {
         }
     }
 
-    /// The lobby where someone of `uid`'s group sits, if any (placement keeps a group together).
-    fn group_lobby(&self, uid: &str, now: f64) -> Option<(LobbyId, String)> {
-        self.groups.others(uid, now).into_iter().find_map(|o| self.mm.lobby_of(&o).map(|l| (l, o)))
+    /// What names the party `uid` is in as far as a session of `mode` goes: the same for everyone in it. Where `mode`
+    /// is a side session ([`GameRules::side_session`]), a party is the players who share a main session right now:
+    /// they keep it while they search, and a bond may outlive it. Elsewhere it is the group ([`Groups`]).
+    fn party_key(&self, uid: &str, mode: &str, now: f64) -> String {
+        if !self.rules.side_session(mode) {
+            return self.groups.key(uid, now);
+        }
+        self.main_session(uid).map_or_else(|| uid.to_owned(), |l| l.id.to_string())
+    }
+
+    /// The main session `uid` sits in, in a game with side sessions.
+    fn main_session(&self, uid: &str) -> Option<&Lobby> {
+        self.mm.lobbies.values().find(|l| !self.rules.side_session(&l.mode) && l.seat(uid).is_some())
+    }
+
+    /// The lobby where someone of `uid`'s party sits, if any (placement keeps a party together), for a search in
+    /// `mode`.
+    fn group_lobby(&self, uid: &str, mode: &str, now: f64) -> Option<(LobbyId, String)> {
+        if !self.rules.side_session(mode) {
+            return self.groups.others(uid, now).into_iter().find_map(|o| self.mm.lobby_of(&o).map(|l| (l, o)));
+        }
+        let party = self.main_session(uid)?.seats.iter().map(|s| s.uid()).filter(|o| *o != uid);
+        let seated = |o: &str| self.mm.lobbies.values().find(|l| l.mode == mode && l.seat(o).is_some());
+        party.into_iter().find_map(|o| seated(o).map(|l| (l.id, o.to_owned())))
     }
 
     /// Auth `RefreshToken`: a new token for the same user. The user is proven by a token of ours in
@@ -1320,7 +1341,7 @@ impl State {
         };
         let uid = ticket.uid().to_owned();
         let ussid = self.users.number(&uid);
-        let prefer = if ticket.lobby.is_none() { self.group_lobby(&uid, now) } else { None };
+        let prefer = if ticket.lobby.is_none() { self.group_lobby(&uid, &ticket.mode, now) } else { None };
         if let Some((lobby, with)) = &prefer {
             info!(user = %uid, %lobby, with = %with, "group placement: joining the group's lobby");
         }
@@ -1356,9 +1377,10 @@ impl State {
 
     /// The members of `lobby` without a team get theirs, before any document says it.
     fn settle_teams(&mut self, lobby: LobbyId, now: f64) {
-        let groups = &self.groups;
+        let Some(l) = self.mm.lobbies.get(&lobby) else { return };
+        let parties: Vec<String> = l.seats.iter().map(|s| self.party_key(s.uid(), &l.mode, now)).collect();
         if let Some(l) = self.mm.lobbies.get_mut(&lobby) {
-            l.settle_teams(&*self.rules, |uid| groups.key(uid, now));
+            l.settle_teams(&*self.rules, &parties);
         }
     }
 

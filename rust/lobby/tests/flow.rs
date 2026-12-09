@@ -15,11 +15,11 @@ use lobby::{Core, CoreConfig, GameRules, GroupWrite, Out, Policy, SessionRules, 
 /// - a member writes its name into `docs/Profile/<its ussid>`, and nobody else's;
 /// - `docs/Party/<n>` says whom its writer follows (`leader`), or that it follows nobody;
 /// - a Player's `build` attribute names its build; every build but "b1" reads the session's size in its assignment;
-/// - modes named `Closed*` are not run; `party` and `side` sessions hold 8 and are held together (`side` beside
-///   `party`);
+/// - modes named `Closed*` are not run; `party` and `side` sessions hold 8 and are held together (`side` and
+///   `side-teams` beside `party`);
 /// - a match opens with `docs/Match/start` and ends with `docs/Match/end`, with `docs/Result/current` as the
 ///   server's word on it;
-/// - `teams` sessions have two teams, "red" and "blue": a party stays on one, the smaller one takes the next.
+/// - `teams` and `side-teams` sessions have two teams, "red" and "blue": a party stays on one, the smaller one takes the next.
 struct Example;
 
 fn own_profile(name: &str, writer: &str, ussid: u32) -> Option<bool> {
@@ -41,13 +41,13 @@ impl GameRules for Example {
         !mode.starts_with("Closed")
     }
     fn dual_sessions(&self, mode: &str) -> bool {
-        mode == "party" || mode == "side"
+        mode == "party" || self.side_session(mode)
     }
     fn side_session(&self, mode: &str) -> bool {
-        mode == "side"
+        mode == "side" || mode == "side-teams"
     }
     fn teams(&self, mode: &str, members: &[TeamMember]) -> Vec<Option<String>> {
-        if mode != "teams" {
+        if mode != "teams" && mode != "side-teams" {
             return Vec::new();
         }
         let mut out: Vec<Option<String>> = members.iter().map(|m| m.team.clone()).collect();
@@ -779,6 +779,60 @@ fn teams_keep_parties_together_and_never_change() {
     want.insert(d.uid.clone(), blue);
     join_session(&w, &mut d);
     assert_eq!(teams_seen(&w, &mut d), want);
+}
+
+/// Where a party is a main session its members keep while they search, that session is the party: not the bond an
+/// invitation made, which outlives it.
+#[test]
+fn a_party_is_who_shares_the_main_session_now() {
+    let w = world(Policy::default());
+    let [mut a, mut b, mut c] = ["ana", "bia", "cris"].map(|n| sign_in(&w, &dev_ticket(n)));
+    let (party, _) = create_room(&w, &a, "party");
+    create_room(&w, &b, "party");
+    create_room(&w, &c, "party");
+    delegate(&w, &b, &a.user); // Bia accepts Ana's invitation and joins her party
+    let player = Msg::new().bytes(1, "tenants/current/users/current");
+    w.unary(b.conn, &format!("{GSS}JoinGameSession"), Some(&b.token), &Msg::new().bytes(1, &party).msg(3, &player).0).unwrap();
+    // Each searcher's team, in the order they search.
+    let teams = |players: &mut [&mut Player]| -> Vec<String> {
+        for p in players.iter_mut() {
+            search(&w, p, "side-teams");
+        }
+        w.advance(11.0);
+        players
+            .iter_mut()
+            .map(|p| {
+                assignment(p).expect("assigned");
+                let (_, _, _, mut rx) = open_gamesync(&w, p);
+                changes(&messages(&mut rx))[0].3.get("tn").and_then(Value::as_str).unwrap().to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(teams(&mut [&mut a, &mut c, &mut b]), ["red", "blue", "red"], "Ana and Bia together, Cris against them");
+    // Bia goes back to a party of her own; the bond is still there. Both search alone and meet: on opposite sides.
+    create_room(&w, &b, "party");
+    assert_eq!(teams(&mut [&mut a, &mut b]), ["red", "blue"]);
+}
+
+#[test]
+fn a_party_meets_in_the_lobby_one_of_it_searches_in() {
+    let mut policy = Policy { min_start: 1, gather_secs: 0.0, join_window_secs: 600.0, ..Policy::default() };
+    policy.capacity.insert("side".into(), 3);
+    let w = world(policy);
+    let [mut a, mut b, mut c, mut d, mut e, mut f] = ["ana", "bia", "cris", "dan", "eva", "fay"].map(|n| sign_in(&w, &dev_ticket(n)));
+    let (party, _) = create_room(&w, &a, "party");
+    let player = Msg::new().bytes(1, "tenants/current/users/current");
+    w.unary(b.conn, &format!("{GSS}JoinGameSession"), Some(&b.token), &Msg::new().bytes(1, &party).msg(3, &player).0).unwrap();
+    // Ana's lobby fills up, the next two open another; then Ana is alone in hers, and the other is the fuller.
+    for p in [&mut a, &mut c, &mut d, &mut e, &mut f] {
+        search(&w, p, "side");
+    }
+    let (ana_s, eva_s) = (lobby_name(&mut a), lobby_name(&mut e));
+    assert_ne!(ana_s, eva_s);
+    search(&w, &mut c, "race");
+    search(&w, &mut d, "race");
+    search(&w, &mut b, "side");
+    assert_eq!(lobby_name(&mut b), ana_s, "beside her party, not in the fuller lobby");
 }
 
 #[test]

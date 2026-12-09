@@ -326,18 +326,18 @@ impl Lobby {
         }
     }
 
-    /// Give a team to each member that has none, as the game's rules say. `group`: what names a user's party.
-    pub fn settle_teams(&mut self, rules: &dyn GameRules, group: impl Fn(&str) -> String) {
+    /// Give a team to each member that has none, as the game's rules say. `parties`: what names each seat's
+    /// party, in seat order.
+    pub fn settle_teams(&mut self, rules: &dyn GameRules, parties: &[String]) {
         if self.seats.iter().all(|s| s.team.is_some()) {
             return;
         }
-        let groups: Vec<String> = self.seats.iter().map(|s| group(s.uid())).collect();
         let members: Vec<TeamMember> = self
             .seats
             .iter()
-            .zip(&groups)
+            .zip(parties)
             .map(|(s, g)| TeamMember {
-                party: groups.iter().position(|o| o == g).expect("its own"),
+                party: parties.iter().position(|o| o == g).expect("its own"),
                 players: s.players,
                 team: s.team.clone(),
             })

@@ -142,7 +142,8 @@ pub trait GameRules: Send + Sync + 'static {
 /// A member of a session as [`GameRules::teams`] sees it, in join order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TeamMember {
-    /// Members with the same number came as one party (they searched together).
+    /// Members with the same number are one party: they share a main session, when this is a side session
+    /// ([`GameRules::side_session`]); else one follows the other ([`crate::groups`]).
     pub party: usize,
     /// Local players on this console.
     pub players: usize,
