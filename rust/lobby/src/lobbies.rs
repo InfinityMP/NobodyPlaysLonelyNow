@@ -16,7 +16,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::docs::{Store, Write};
-use crate::rules::{GameRules, NoRules, NoSessionRules, SessionRules};
+use crate::rules::{GameRules, NoRules, NoSessionRules, SessionRules, TeamMember};
 use crate::{ConnId, StreamId};
 
 pub type LobbyId = Uuid;
@@ -138,6 +138,8 @@ pub struct Seat {
     pub players: usize,
     /// Order inside the lobby (P2P initiation order).
     pub join_seq: u64,
+    /// Its team's name ([`GameRules::teams`]), from the assignment until it leaves.
+    pub team: Option<String>,
     /// Seat has received its match assignment.
     pub assigned_at: Option<f64>,
     pub streams: HashSet<StreamKey>,
@@ -312,6 +314,7 @@ impl Lobby {
             ussid,
             players: ticket.players,
             join_seq: self.next_seq,
+            team: None,
             assigned_at: None,
             streams: HashSet::new(),
             connected: false,
@@ -320,6 +323,30 @@ impl Lobby {
         });
         if self.host.is_none() {
             self.host = Some(ticket.uid().to_owned());
+        }
+    }
+
+    /// Give a team to each member that has none, as the game's rules say. `group`: what names a user's party.
+    pub fn settle_teams(&mut self, rules: &dyn GameRules, group: impl Fn(&str) -> String) {
+        if self.seats.iter().all(|s| s.team.is_some()) {
+            return;
+        }
+        let groups: Vec<String> = self.seats.iter().map(|s| group(s.uid())).collect();
+        let members: Vec<TeamMember> = self
+            .seats
+            .iter()
+            .zip(&groups)
+            .map(|(s, g)| TeamMember {
+                party: groups.iter().position(|o| o == g).expect("its own"),
+                players: s.players,
+                team: s.team.clone(),
+            })
+            .collect();
+        for (seat, team) in self.seats.iter_mut().zip(rules.teams(&self.mode, &members)) {
+            if let (None, Some(team)) = (&seat.team, team) {
+                tracing::info!(lobby = %self.id, user = %seat.uid(), %team, "team");
+                seat.team = Some(team);
+            }
         }
     }
 

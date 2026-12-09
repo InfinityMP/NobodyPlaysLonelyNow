@@ -119,6 +119,11 @@ impl Groups {
         out
     }
 
+    /// What names `uid`'s group: its leader, or itself when it follows nobody. The same for everyone in a group.
+    pub fn key(&self, uid: &str, now: f64) -> String {
+        self.leader_of(uid, now).map_or(uid, |b| b.leader.as_str()).to_owned()
+    }
+
     pub fn sweep(&mut self, now: f64) {
         self.bonds.retain(|_, b| now - b.at < BOND_TTL_SECS);
         self.delegations.retain(|_, d| now - d.at < DELEGATION_TTL_SECS as f64);

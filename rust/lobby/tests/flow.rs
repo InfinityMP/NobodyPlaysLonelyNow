@@ -9,7 +9,7 @@ use lobby::docs::ChangeKind;
 use lobby::testkit::*;
 use lobby::value::{Document, Fields, Value};
 use lobby::wire::{self, Msg};
-use lobby::{Core, CoreConfig, GameRules, GroupWrite, Out, Policy, SessionRules};
+use lobby::{Core, CoreConfig, GameRules, GroupWrite, Out, Policy, SessionRules, TeamMember};
 
 /// An example game:
 /// - a member writes its name into `docs/Profile/<its ussid>`, and nobody else's;
@@ -18,7 +18,8 @@ use lobby::{Core, CoreConfig, GameRules, GroupWrite, Out, Policy, SessionRules};
 /// - modes named `Closed*` are not run; `party` and `side` sessions hold 8 and are held together (`side` beside
 ///   `party`);
 /// - a match opens with `docs/Match/start` and ends with `docs/Match/end`, with `docs/Result/current` as the
-///   server's word on it.
+///   server's word on it;
+/// - `teams` sessions have two teams, "red" and "blue": a party stays on one, the smaller one takes the next.
 struct Example;
 
 fn own_profile(name: &str, writer: &str, ussid: u32) -> Option<bool> {
@@ -44,6 +45,24 @@ impl GameRules for Example {
     }
     fn side_session(&self, mode: &str) -> bool {
         mode == "side"
+    }
+    fn teams(&self, mode: &str, members: &[TeamMember]) -> Vec<Option<String>> {
+        if mode != "teams" {
+            return Vec::new();
+        }
+        let mut out: Vec<Option<String>> = members.iter().map(|m| m.team.clone()).collect();
+        for i in 0..members.len() {
+            if out[i].is_some() {
+                continue;
+            }
+            let size = |t: &str| members.iter().zip(&out).filter(|(_, o)| o.as_deref() == Some(t)).map(|(m, _)| m.players).sum::<usize>();
+            let with_party = (0..members.len()).find(|j| members[*j].party == members[i].party && out[*j].is_some());
+            out[i] = match with_party {
+                Some(j) => out[j].clone(),
+                None => Some(if size("blue") < size("red") { "blue" } else { "red" }.to_owned()),
+            };
+        }
+        out
     }
     fn session(&self, _lobby: &str, _mode: &str, _build: Option<&'static str>) -> Box<dyn SessionRules> {
         Box::new(Match::default())
@@ -725,6 +744,52 @@ fn a_follower_lands_in_its_leaders_lobby_and_follows_it_to_the_next() {
     assert_ne!(second, first);
     search(&w, &mut bia, "versus");
     assert_eq!(lobby_name(&mut bia), second, "the follower follows the leader");
+}
+
+/// Every member's team as `p` reads it in the member collection.
+fn teams_seen(w: &World, p: &mut Player) -> std::collections::BTreeMap<String, Option<String>> {
+    let got = send_frame(w, p, Msg::new().bytes(1, "userSessions/current").msg(3, &listen(2, true, "docs/__us")));
+    let text = |f: &Fields, k: &str| f.get(k).and_then(Value::as_str).map(str::to_owned);
+    changes(&got).iter().map(|c| (text(&c.3, "uid").unwrap(), text(&c.3, "tn"))).collect()
+}
+
+#[test]
+fn teams_keep_parties_together_and_never_change() {
+    let w = world(Policy { join_window_secs: 60.0, ..Policy::default() });
+    let [mut a, mut b, mut c, mut d] = ["ana", "bia", "cris", "dan"].map(|n| sign_in(&w, &dev_ticket(n)));
+    delegate(&w, &c, &a.user); // Cris follows Ana, and searches after Bia
+    for p in [&mut a, &mut b, &mut c] {
+        search(&w, p, "teams");
+    }
+    w.advance(11.0);
+    let own = |got: Vec<Vec<u8>>| changes(&got)[0].3.get("tn").and_then(Value::as_str).map(str::to_owned);
+    let red = Some("red".to_owned());
+    let blue = Some("blue".to_owned());
+    assert_eq!(own(join_session(&w, &mut a)), red);
+    assert_eq!(own(join_session(&w, &mut b)), blue);
+    assert_eq!(own(join_session(&w, &mut c)), red, "her party's, whatever the order they searched in");
+    let mut want = std::collections::BTreeMap::from([(a.uid.clone(), red.clone()), (b.uid.clone(), blue.clone()), (c.uid.clone(), red)]);
+    assert_eq!(teams_seen(&w, &mut a), want);
+    assert_eq!(teams_seen(&w, &mut b), want, "everyone reads the same");
+
+    // A late join takes the smaller side, is announced with it, and moves nobody.
+    search(&w, &mut d, "teams");
+    let pushed = changes(&pushes(&mut a));
+    assert!(pushed.iter().any(|c| c.3.get("uid").and_then(Value::as_str) == Some(&d.uid) && c.3.get("tn").and_then(Value::as_str) == Some("blue")));
+    want.insert(d.uid.clone(), blue);
+    join_session(&w, &mut d);
+    assert_eq!(teams_seen(&w, &mut d), want);
+}
+
+#[test]
+fn a_game_without_teams_sends_no_team() {
+    let w = world(Policy::default());
+    let [mut a, mut b] = ["ana", "bia"].map(|n| sign_in(&w, &dev_ticket(n)));
+    search(&w, &mut a, "versus");
+    search(&w, &mut b, "versus");
+    w.advance(11.0);
+    assert_eq!(changes(&join_session(&w, &mut a))[0].3.get("tn"), None);
+    assert!(teams_seen(&w, &mut a).values().all(Option::is_none));
 }
 
 #[test]

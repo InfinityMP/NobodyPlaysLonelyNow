@@ -1354,8 +1354,17 @@ impl State {
         }
     }
 
+    /// The members of `lobby` without a team get theirs, before any document says it.
+    fn settle_teams(&mut self, lobby: LobbyId, now: f64) {
+        let groups = &self.groups;
+        if let Some(l) = self.mm.lobbies.get_mut(&lobby) {
+            l.settle_teams(&*self.rules, |uid| groups.key(uid, now));
+        }
+    }
+
     /// Send match assignments; for a late joiner, also announce it to the lobby.
     fn assign(&mut self, a: Assignment, now: f64, sends: &mut Sends) {
+        self.settle_teams(a.lobby, now);
         let Some(lobby) = self.mm.lobbies.get(&a.lobby) else { return };
         let members: Vec<(String, Vec<u8>)> = lobby
             .seats
@@ -1399,7 +1408,7 @@ impl State {
             let lobby = self.mm.lobbies.get_mut(&a.lobby).expect("exists");
             for tid in &a.recipients {
                 if let Some(seat) = lobby.seats.iter().find(|s| s.ticket == *tid) {
-                    let doc = user_session_document(&us_name(&*self.rules, &lobby.mode, seat.ussid), seat.uid(), seat.ussid, seat.join_seq, &lobby.id.to_string(), now as u64);
+                    let doc = user_session_document(&us_name(&*self.rules, &lobby.mode, seat.ussid), seat.uid(), seat.ussid, seat.join_seq, seat.team.as_deref(), &lobby.id.to_string(), now as u64);
                     publish(lobby, &doc, ChangeKind::Added, sends);
                 }
             }
@@ -1602,6 +1611,7 @@ impl State {
         let game = self.rules.build_of(&player);
         self.note_game(&uid, game);
         let (lobby, _) = self.mm.create_room(&user, &req.mode, player, req.players.len(), room, ussid, now);
+        self.settle_teams(lobby, now);
         info!(lobby = %lobby, user = %uid, game = game.unwrap_or("unknown"), "room created by");
         if let Some(l) = self.mm.lobbies.get(&lobby) {
             room_order(l, "room created");
@@ -1731,10 +1741,11 @@ impl State {
             let ussid = self.users.number(&uid);
             let player = req.players.first().cloned().unwrap_or_default();
             self.mm.join(lobby_id, &user, player, players, ussid, now);
+            self.settle_teams(lobby_id, now);
             self.solos.remove(&uid);
             let lobby = self.mm.lobbies.get(&lobby_id).expect("exists");
             if let Some(seat) = lobby.seat(&uid) {
-                let doc = user_session_document(&us_name(&*self.rules, &lobby.mode, seat.ussid), &uid, seat.ussid, seat.join_seq, &lobby_id.to_string(), now as u64);
+                let doc = user_session_document(&us_name(&*self.rules, &lobby.mode, seat.ussid), &uid, seat.ussid, seat.join_seq, seat.team.as_deref(), &lobby_id.to_string(), now as u64);
                 publish(lobby, &doc, ChangeKind::Added, sends);
             }
             info!(lobby = %lobby_id, user = %uid, players = lobby.players(), "joined by id");
@@ -2060,14 +2071,15 @@ fn answer(lobby: &mut Lobby, cfg: &CoreConfig, policy: &Policy, rules: &dyn Game
         // Every member, named as the game keys its members ([`GameRules::member_document_id`]: the ussid, unless
         // the game says otherwise).
         for s in &lobby.seats {
-            docs.push(user_session_document(&us_name(rules, &lobby.mode, s.ussid), s.uid(), s.ussid, s.join_seq, &pgn, now));
+            docs.push(user_session_document(&us_name(rules, &lobby.mode, s.ussid), s.uid(), s.ussid, s.join_seq, s.team.as_deref(), &pgn, now));
         }
     } else if w.target == "docs/__gs/" {
         docs.push(fixed_document(lobby, cfg, policy, now));
         docs.extend(lobby.docs.matching(&w.target).into_iter().filter(|d| d.name != GS_FIXED).cloned());
     } else if let Some(id) = w.target.strip_prefix(US_PREFIX).filter(|id| !id.is_empty()) {
-        let (ussid, seq) = lobby.seat(id).or_else(|| lobby.seat(uid)).map_or((1, 1), |s| (s.ussid, s.join_seq));
-        docs.push(user_session_document(&w.target, id, ussid, seq, &pgn, now));
+        let (ussid, seq, team) =
+            lobby.seat(id).or_else(|| lobby.seat(uid)).map_or((1, 1, None), |s| (s.ussid, s.join_seq, s.team.as_deref()));
+        docs.push(user_session_document(&w.target, id, ussid, seq, team, &pgn, now));
         docs.push(fixed_document(lobby, cfg, policy, now));
     } else {
         docs.extend(lobby.docs.matching(&w.target).into_iter().cloned());
@@ -2110,19 +2122,22 @@ fn name_matches(registered: &str, claimed: &str) -> bool {
 }
 
 /// A member's `__us/<id>` document name in the member collection. `st` 2 = present; a game's member listener erases
-/// members with any other state.
+/// members with any other state. `tn` = the member's team name, when the game takes teams from the server.
 fn us_name(rules: &dyn GameRules, mode: &str, ussid: u32) -> String {
     format!("{US_PREFIX}{}", rules.member_document_id(mode, ussid))
 }
 
-fn user_session_document(name: &str, uid: &str, ussid: u32, upcsid: u64, pgn: &str, now: u64) -> Document {
-    let fields = Fields::new()
+fn user_session_document(name: &str, uid: &str, ussid: u32, upcsid: u64, team: Option<&str>, pgn: &str, now: u64) -> Document {
+    let mut fields = Fields::new()
         .with("uid", Value::str(uid))
         .with("ussid", Value::Int(ussid.into()))
         .with("ucsid", Value::Int(ussid.into()))
         .with("upcsid", Value::Int(upcsid as i64))
         .with("pgn", Value::str(pgn))
         .with("st", Value::Int(2));
+    if let Some(team) = team {
+        fields = fields.with("tn", Value::str(team));
+    }
     Document::new(name, fields, now)
 }
 

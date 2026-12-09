@@ -75,6 +75,16 @@ pub trait GameRules: Send + Sync + 'static {
         ussid.to_string()
     }
 
+    /// The team names of a session of `mode`, one per member in the order given, when the game takes them from the
+    /// server (`tn` in the member's `docs/__us/<id>`). An empty answer: the game has none, or makes its own.
+    ///
+    /// Asked when a gathering session is assigned, with everyone in it, and again at each later join. Only members
+    /// with no team yet take one from the answer: a team never changes while its member is in the session.
+    fn teams(&self, mode: &str, members: &[TeamMember]) -> Vec<Option<String>> {
+        let _ = (mode, members);
+        Vec::new()
+    }
+
     /// The attributes a room of `mode` shows its joiners, from the ones its creator sent (encoded `Attributes`).
     fn room_attributes(&self, mode: &str, attributes: Vec<u8>) -> Vec<u8> {
         let _ = mode;
@@ -127,6 +137,17 @@ pub trait GameRules: Send + Sync + 'static {
         let _ = mode;
         false
     }
+}
+
+/// A member of a session as [`GameRules::teams`] sees it, in join order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamMember {
+    /// Members with the same number came as one party (they searched together).
+    pub party: usize,
+    /// Local players on this console.
+    pub players: usize,
+    /// The team it has already.
+    pub team: Option<String>,
 }
 
 /// What a document says about its writer's group ([`GameRules::group_write`]).
