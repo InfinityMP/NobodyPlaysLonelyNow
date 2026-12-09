@@ -54,7 +54,7 @@ Your friends see whether you're playing, online or offline, and which game and s
 
 ## The server list
 
-The official servers list themselves in the Beholder, the public server directory, with their name, address and how many seats are taken. The directory holds no player data: no gamertags and no IP addresses of players.
+The official servers list themselves in the Beholder, the public server directory, with their name, address and how many seats are taken. For these games the directory lists servers only: no gamertags and no IP addresses of players. Like any website, it sees the IP address your mod asks from.
 
 ## How long it's kept
 
@@ -71,7 +71,7 @@ You can withdraw a report while it waits for review. You can **withdraw your acc
 
 ## Who else is involved
 
-The servers run on a virtual machine at **Vultr** in São Paulo, Brazil. Some connections, such as the server list, go through **Cloudflare**. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
+Infinity and the official game servers run on a virtual machine at **Vultr** in São Paulo, Brazil. The server list runs on the host's own machine in Brazil, and is reached through **Cloudflare**, which handles that connection. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
 
 ## Bug reports
 
