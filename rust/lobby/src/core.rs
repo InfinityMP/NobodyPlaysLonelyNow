@@ -502,6 +502,7 @@ impl Core {
                     info!(user = %uid, name = %e.name, "seat no longer alive");
                     // the player sits under the id it signed in with: the seat-ticket id, or its short form
                     for seated in s.seated_as(&uid) {
+                        s.release_companions(&seated, now, &mut sends);
                         if let Some(lobby) = s.mm.lobby_of(&seated) {
                             s.leave(lobby, &seated, "seat ended", now, &mut sends);
                         }
@@ -767,7 +768,7 @@ impl State {
             GS_WRITE_DOCUMENTS => self.write_documents(key, body, now, sends),
             MM_CREATE => self.create_ticket(key, body, now, sends),
             MM_CANCEL => {
-                self.cancel_ticket(body, now, &mut after);
+                self.cancel_ticket(key, body, now, &mut after);
                 Ok(Vec::new())
             }
             LATENCY_SERVERS => Ok(msgs::latency_servers(std::env::var(msgs::latency_server_env()).ok().as_deref())),
@@ -1331,46 +1332,116 @@ impl State {
         // anything else ends the previous search / session.
         // A search for a side session is the player's second session: the main session's seat stays (as in
         // `leave_current`).
-        let rules = self.rules.clone();
-        let side = rules.side_session(&req.mode);
-        if let Some(old) = self.mm.tickets_of(&uid).into_iter().find(|t| !side || rules.side_session(&t.mode)) {
-            let gathering = old.lobby.and_then(|l| self.mm.lobbies.get(&l)).map_or(true, |l| l.state == LobbyState::Gathering);
-            if old.mode == req.mode && gathering {
-                return Ok(ticket_name(&tenant, &old.id.to_string()));
-            }
-            let old_id = old.id;
-            self.cancel_trackers(old_id, sends);
-            if let Some((lobby, uid)) = self.mm.cancel(old_id) {
-                self.leave(lobby, &uid, "new search", now, sends);
+        let (own, companions) = self.split_players(&uid, &req, body, now);
+        let players = own.len().max(1) + companions.iter().map(|(_, p)| p.len()).sum::<usize>();
+        if !companions.is_empty() && players > self.mm.policy.capacity(&req.mode, &*self.rules) {
+            warn!(user = %uid, mode = %req.mode, players, "ticket refused: the party is larger than the mode");
+            return Err(Out::status(code::FAILED_PRECONDITION, "this party is too large for the mode"));
+        }
+        if let Some(old) = self.previous_search(&uid, &req.mode) {
+            let t = &self.mm.tickets[&old];
+            let with: HashSet<&str> = t.companions.iter().filter_map(|c| self.mm.tickets.get(c)).map(|c| c.uid()).collect();
+            let same = t.leader.is_none() && t.mode == req.mode && with == companions.iter().map(|(u, _)| u.as_str()).collect();
+            if same && !self.mm.assigned(old) {
+                return Ok(ticket_name(&tenant, &old.to_string()));
             }
         }
-        let player = req.players.first().cloned().unwrap_or_default();
+        for who in std::iter::once(&uid).chain(companions.iter().map(|(u, _)| u)) {
+            if let Some(old) = self.previous_search(who, &req.mode) {
+                self.drop_search(old, "new search", now, sends);
+            }
+        }
+        let player = own.first().cloned().unwrap_or_default();
         let game = self.rules.build_of(&player);
         self.note_game(&uid, game);
         let player_log = player.clone();
-        let id = self.mm.create(&user, &req.mode, player, req.players.len());
+        let id = self.mm.create(&user, &req.mode, player, own.len());
+        for (who, players) in companions {
+            info!(user = %who, leader = %uid, ticket = %id, "companion in the ticket");
+            self.mm.add_companion(id, &format!("{tenant}/users/{who}"), players[0].clone(), players.len());
+        }
         info!(user = %uid, mode = %req.mode, ticket = %id, game = game.unwrap_or("unknown"), attrs = %msgs::player_attrs(&player_log), "ticket created");
         Ok(ticket_name(&tenant, &id.to_string()))
     }
 
+    /// The search or seat a new search of `uid` in `mode` replaces.
+    fn previous_search(&self, uid: &str, mode: &str) -> Option<uuid::Uuid> {
+        let side = self.rules.side_session(mode);
+        self.mm.tickets_of(uid).into_iter().find(|t| !side || self.rules.side_session(&t.mode)).map(|t| t.id)
+    }
+
+    /// A ticket's Players: the caller's own (local players of one seat), and per companion (its user id) those that
+    /// name it. A companion gets a seat of its own, so it must have agreed: the ticket carries the delegation token it
+    /// gave the caller, it is online and, where a party is a main session, it is in the caller's. A Player that names
+    /// someone else without that counts as a local player, and nobody else is seated.
+    #[allow(clippy::type_complexity)]
+    fn split_players(&self, uid: &str, req: &msgs::TicketRequest, body: &[u8], now: f64) -> (Vec<Vec<u8>>, Vec<(String, Vec<Vec<u8>>)>) {
+        let strings = crate::wire::repeated_bytes(body, 3).unwrap_or_default();
+        let agreed: Vec<&str> = strings.iter().filter_map(|b| std::str::from_utf8(b).ok()).filter_map(|t| self.groups.delegated(t, uid, now)).collect();
+        let party = |who: &str| self.main_session(who).map(|l| l.id);
+        let (mut own, mut companions) = (Vec::new(), Vec::<(String, Vec<Vec<u8>>)>::new());
+        for p in &req.players {
+            let named = crate::wire::str_field(p, 1).ok().flatten().unwrap_or_default();
+            let named = msgs::user_resource_uid(&named).filter(|n| *n != "current" && !users::same_user(n, uid));
+            let Some(named) = named else {
+                own.push(p.clone());
+                continue;
+            };
+            let token = agreed.iter().copied().find(|f| users::same_user(f, named));
+            let online = token.is_some_and(|f| self.conn_user.values().any(|u| users::tail(u) == f));
+            let together = !self.rules.side_session(&req.mode) || token.is_some_and(|f| party(f).is_some() && party(f) == party(uid));
+            match token.filter(|f| online && together && !self.is_banned(f)) {
+                Some(f) => match companions.iter_mut().find(|(u, _)| u == f) {
+                    Some((_, players)) => players.push(p.clone()),
+                    None => companions.push((f.to_owned(), vec![p.clone()])),
+                },
+                None => {
+                    warn!(user = %uid, companion = %named, token = token.is_some(), online, together, "a Player names another user who did not agree or is not here: a local player");
+                    own.push(p.clone());
+                }
+            }
+        }
+        (own, companions)
+    }
+
+    /// End a search or seat, and with a search the companions it brings: the trackers get CANCELLED.
+    fn drop_search(&mut self, id: uuid::Uuid, reason: &str, now: f64, sends: &mut Sends) {
+        for t in self.mm.search_of(id) {
+            self.cancel_trackers(t, sends);
+            if let Some((lobby, uid)) = self.mm.cancel(t) {
+                self.leave(lobby, &uid, reason, now, sends);
+            }
+        }
+    }
+
+    /// `uid` is going: the companions its searches brought stop searching.
+    fn release_companions(&mut self, uid: &str, now: f64, sends: &mut Sends) {
+        let led: Vec<uuid::Uuid> = self.mm.tickets_of(uid).iter().flat_map(|t| self.mm.search_of(t.id).into_iter().skip(1)).collect();
+        for t in led {
+            self.drop_search(t, "leader gone", now, sends);
+        }
+    }
+
     fn track(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) {
-        let Some(id) = msgs::parse_ticket_name(body) else {
+        let Some(name) = msgs::parse_ticket_name(body) else {
             sends.push((key, Out::status(code::INVALID_ARGUMENT, "invalid ticket name")));
             return;
         };
         let caller = self.caller(key);
-        let Some(ticket) = self.mm.tickets.get(&id).filter(|t| caller.as_deref() == Some(t.user.as_str())) else {
+        // The caller's own ticket: the one it made, or the one its leader's brought it.
+        let Some(ticket) = caller.as_deref().and_then(|u| self.mm.ticket_named(name, u)) else {
             sends.push((key, Out::status(code::NOT_FOUND, "no such ticket")));
             return;
         };
+        let id = ticket.id;
         let uid = ticket.uid().to_owned();
-        let ussid = self.users.number(&uid);
         let prefer = if ticket.lobby.is_none() { self.group_lobby(&uid, &ticket.mode, now) } else { None };
         if let Some((lobby, with)) = &prefer {
             info!(user = %uid, %lobby, with = %with, "group placement: joining the group's lobby");
         }
         let prefer = prefer.map(|(l, _)| l);
-        let a = self.mm.track(id, key, ussid, now, prefer);
+        let numbers = &mut self.users;
+        let a = self.mm.track(id, key, |u| numbers.number(u), now, prefer);
         if let (Some(want), Some(got)) = (prefer, self.mm.tickets.get(&id).and_then(|t| t.lobby)) {
             if want != got {
                 warn!(user = %uid, want = %want, got = %got, "group placement: the group's lobby can't take this ticket; placed elsewhere");
@@ -1381,21 +1452,24 @@ impl State {
         }
     }
 
-    fn cancel_ticket(&mut self, body: &[u8], now: f64, sends: &mut Sends) {
-        let Some(id) = msgs::parse_ticket_name(body) else { return };
+    /// Anyone in a search ends it for everyone in it; once matched, only the caller's own seat.
+    fn cancel_ticket(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) {
+        let Some(name) = msgs::parse_ticket_name(body) else { return };
+        let Some(mine) = self.caller(key).and_then(|u| self.mm.ticket_named(name, &u)).map(|t| t.id) else {
+            info!(ticket = %name, "cancel of a ticket the caller is not in");
+            return;
+        };
+        let all = !self.mm.assigned(mine) && self.mm.tickets.contains_key(&name);
         // The game waits for the tracking stream to end before leaving the menu.
-        self.cancel_trackers(id, sends);
-        if let Some((lobby, uid)) = self.mm.cancel(id) {
-            self.leave(lobby, &uid, "ticket cancelled", now, sends);
-        }
-        info!(ticket = %id, "ticket cancelled");
+        self.drop_search(if all { name } else { mine }, "ticket cancelled", now, sends);
+        info!(ticket = %name, "ticket cancelled");
     }
 
     /// A search ends without a match: its trackers get the ticket's last state, CANCELLED, and OK. Ended with a gRPC
     /// status instead, the game reports an error and signs out (Star Fox, live 2026-12-09).
     fn cancel_trackers(&mut self, id: uuid::Uuid, sends: &mut Sends) {
         if let Some(t) = self.mm.tickets.get_mut(&id) {
-            let last = msgs::ticket_cancelled(users::tenant(&t.user), &id.to_string(), &t.mode);
+            let last = msgs::ticket_cancelled(users::tenant(&t.user), &t.name_id().to_string(), &t.mode);
             for k in t.trackers.drain() {
                 sends.push((k, Out::Message(last.clone())));
                 sends.push((k, Out::ok()));
@@ -1439,7 +1513,7 @@ impl State {
             let msg = msgs::assignment(
                 users::tenant(&t.user),
                 &a.lobby.to_string(),
-                &t.id.to_string(),
+                &t.name_id().to_string(),
                 &t.mode,
                 &Member { user: &t.user, player: &t.player },
                 &member_refs,
@@ -1644,10 +1718,7 @@ impl State {
             .map(|t| t.id)
             .collect();
         for old in old {
-            self.cancel_trackers(old, sends);
-            if let Some((lobby, uid)) = self.mm.cancel(old) {
-                self.leave(lobby, &uid, "joined another session", now, sends);
-            }
+            self.drop_search(old, "joined another session", now, sends);
         }
     }
 
@@ -1827,9 +1898,12 @@ impl State {
         let Some(kind) = self.streams.get(&key).map(|s| s.kind) else { return };
         match kind {
             Kind::Track => {
+                let mut sends = Sends::new();
                 for id in self.mm.untrack(key) {
                     info!(ticket = %id, "search ended (tracker closed)");
+                    self.drop_search(id, "search ended", now, &mut sends);
                 }
+                self.deferred_sends.extend(sends);
             }
             Kind::KeepUserSession => {
                 let Some(uid) = self.session_user.remove(&key) else { return };
@@ -1966,6 +2040,7 @@ impl State {
     /// grace, its search and group end, friends see it offline, every stream of its connections
     /// ends and those connections get no further answer.
     fn expel(&mut self, uid: &str, now: f64, sends: &mut Sends) {
+        self.release_companions(uid, now, sends);
         let seated: Vec<LobbyId> = self.mm.lobbies.values().filter(|l| l.seat(uid).is_some()).map(|l| l.id).collect();
         for lobby in seated {
             self.leave(lobby, uid, "banned", now, sends);

@@ -97,6 +97,13 @@ impl Groups {
         bound
     }
 
+    /// The follower whose token `token` is, when `leader` may use it: the request it came from named nobody else.
+    pub fn delegated(&self, token: &str, leader: &str, now: f64) -> Option<&str> {
+        let d = self.delegations.get(token).filter(|d| now - d.at < DELEGATION_TTL_SECS as f64)?;
+        let theirs = d.leader.as_deref().map_or(true, |l| crate::users::same_user(l, leader));
+        (theirs && !crate::users::same_user(&d.follower, leader)).then_some(d.follower.as_str())
+    }
+
     /// The leader `uid` follows, if any.
     pub fn leader_of(&self, uid: &str, now: f64) -> Option<&Bond> {
         self.bonds.get(uid).filter(|b| now - b.at < BOND_TTL_SECS)

@@ -925,6 +925,155 @@ fn a_leaders_ticket_with_the_token_binds_the_follower() {
     assert_eq!(lobby_name(&mut bia), first);
 }
 
+/// The delegation token `follower` gets for that leader.
+fn delegation_token(w: &World, follower: &Player, leader_user: &str) -> String {
+    wire::str_field(wire::bytes_field(&delegate(w, follower, leader_user), 1).unwrap().unwrap(), 5).unwrap().unwrap()
+}
+
+/// Two players in one "party" room; Bia gave Ana her delegation token.
+fn party_of_two(w: &World) -> (Player, Player, String) {
+    let [a, b] = ["ana", "bia"].map(|n| sign_in(w, &dev_ticket(n)));
+    let (party, _) = create_room(w, &a, "party");
+    let token = delegation_token(w, &b, &a.user);
+    let player = Msg::new().bytes(1, "tenants/current/users/current");
+    w.unary(b.conn, &format!("{GSS}JoinGameSession"), Some(&b.token), &Msg::new().bytes(1, &party).msg(3, &player).0).unwrap();
+    (a, b, token)
+}
+
+/// The leader's ticket with a second Player that names `with`; both get its name, nobody tracks yet.
+fn party_ticket(w: &World, lead: &mut Player, with: &mut Player, mode: &str, token: &str) {
+    let player = |user: &str| Msg::new().bytes(1, user).bytes(2, "attrs");
+    let ticket = Msg::new().bytes(2, format!("tenants/current/matchmakingConfigs/{mode}"))
+        .msg(4, &player("tenants/current/users/current")).msg(4, &player(&with.user));
+    let reply = w.unary(lead.conn, CREATE, Some(&lead.token), &Msg::new().msg(2, &ticket).bytes(3, token).0).unwrap();
+    let name = wire::str_field(&reply, 1).unwrap().unwrap();
+    lead.ticket = format!("tenants/current/matchmakingTickets/{}", name.rsplit('/').next().unwrap());
+    with.ticket = lead.ticket.clone();
+}
+
+fn track(w: &World, p: &mut Player) {
+    p.track = Some(w.call(p.conn, TRACK, Some(&p.token), Some(&Msg::new().bytes(1, &p.ticket).0), true).1);
+}
+
+#[test]
+fn a_leaders_ticket_seats_its_companion_beside_it() {
+    for companion_first in [false, true] {
+        let w = world(Policy::default());
+        let (mut a, mut b, token) = party_of_two(&w);
+        let mut c = sign_in(&w, &dev_ticket("cris"));
+        party_ticket(&w, &mut a, &mut b, "side-teams", &token);
+        // Nobody else may track it.
+        c.ticket = a.ticket.clone();
+        track(&w, &mut c);
+        assert!(matches!(drain(c.track.as_mut().unwrap())[..], [Out::End { grpc_status: 5, .. }]));
+        if companion_first {
+            track(&w, &mut b);
+            track(&w, &mut a);
+        } else {
+            track(&w, &mut a);
+            track(&w, &mut b);
+        }
+        search(&w, &mut c, "side-teams");
+        w.advance(11.0);
+        let (session, members) = assignment(&mut a).expect("assigned");
+        assert_eq!(members, [a.user.clone(), b.user.clone(), c.user.clone()]);
+        assert_eq!(assignment(&mut b), Some((session.clone(), members.clone())));
+        assert_eq!(assignment(&mut c), Some((session, members)));
+        // A seat, a number and a team of its own; the party's main session is still there.
+        let mut seen = Vec::new();
+        for p in [&a, &b, &c] {
+            let (_, _, _, mut rx) = open_gamesync(&w, p);
+            let us = changes(&messages(&mut rx))[0].3.clone();
+            seen.push((us.get("ussid").and_then(Value::as_int).unwrap(), us.get("tn").and_then(Value::as_str).unwrap().to_owned()));
+        }
+        assert_eq!([&seen[0].1, &seen[1].1, &seen[2].1], ["red", "red", "blue"]);
+        assert_ne!(seen[0].0, seen[1].0);
+        assert_eq!((w.core.counts()["party"].players, w.core.counts()["side-teams"].players), (2, 3));
+    }
+}
+
+#[test]
+fn a_companion_that_tracks_late_gets_its_assignment_then() {
+    let w = world(Policy::default());
+    let (mut a, mut b, token) = party_of_two(&w);
+    party_ticket(&w, &mut a, &mut b, "side", &token);
+    track(&w, &mut a);
+    w.advance(11.0);
+    let got = assignment(&mut a).expect("assigned");
+    track(&w, &mut b);
+    assert_eq!(assignment(&mut b), Some(got));
+}
+
+#[test]
+fn the_end_of_a_party_search_reaches_everyone_in_it() {
+    let cancelled = |p: &mut Player| matches!(&drain(p.track.as_mut().unwrap())[..], [Out::Message(m), Out::End { grpc_status: 0, .. }]
+        if wire::varint_field(m, 5).unwrap() == Some(6) && wire::str_field(m, 1).unwrap().unwrap().ends_with(p.ticket.rsplit('/').next().unwrap()));
+    let gone = |w: &World| !w.core.counts().contains_key("side") && w.core.counts()["party"].players == 2;
+
+    // Cancelled by either of them, not by anyone else.
+    for by_leader in [true, false] {
+        let w = world(Policy::default());
+        let (mut a, mut b, token) = party_of_two(&w);
+        let c = sign_in(&w, &dev_ticket("cris"));
+        party_ticket(&w, &mut a, &mut b, "side", &token);
+        track(&w, &mut a);
+        track(&w, &mut b);
+        let name = Msg::new().bytes(1, &a.ticket).0;
+        w.unary(c.conn, CANCEL, Some(&c.token), &name).unwrap();
+        assert_eq!(w.core.counts()["side"].players, 2);
+        let by = if by_leader { &a } else { &b };
+        w.unary(by.conn, CANCEL, Some(&by.token), &name).unwrap();
+        assert!(cancelled(&mut a) && cancelled(&mut b) && gone(&w));
+    }
+
+    // The leader's stream is lost: the companion's search ends. The companion's is lost: the leader goes on alone.
+    let w = world(Policy::default());
+    let (mut a, mut b, token) = party_of_two(&w);
+    party_ticket(&w, &mut a, &mut b, "side", &token);
+    let body = Msg::new().bytes(1, &a.ticket).0;
+    let (stream, _rx) = w.call(a.conn, TRACK, Some(&a.token), Some(&body), true);
+    track(&w, &mut b);
+    w.core.reset(a.conn, stream);
+    w.advance(1.0);
+    assert!(cancelled(&mut b) && gone(&w));
+    party_ticket(&w, &mut a, &mut b, "side", &token);
+    track(&w, &mut a);
+    let body = Msg::new().bytes(1, &b.ticket).0;
+    let (stream, _rx) = w.call(b.conn, TRACK, Some(&b.token), Some(&body), true);
+    w.core.reset(b.conn, stream);
+    assert_eq!(w.core.counts()["side"].players, 1);
+    assert!(drain(a.track.as_mut().unwrap()).is_empty());
+
+    // The leader is banned while they search.
+    let w = world(Policy::default());
+    let (mut a, mut b, token) = party_of_two(&w);
+    party_ticket(&w, &mut a, &mut b, "side", &token);
+    track(&w, &mut a);
+    track(&w, &mut b);
+    w.core.set_bans(&["ana".into()], &[]);
+    assert!(cancelled(&mut b) && !w.core.counts().contains_key("side"));
+}
+
+#[test]
+fn a_ticket_seats_nobody_who_did_not_agree() {
+    let w = world(Policy::default());
+    let (mut a, mut b, token) = party_of_two(&w);
+    let mut c = sign_in(&w, &dev_ticket("cris"));
+    let refused = |a: &mut Player, b: &mut Player, token: &str, why: &str| {
+        party_ticket(&w, a, b, "side", token);
+        track(&w, b);
+        assert!(matches!(drain(b.track.as_mut().unwrap())[..], [Out::End { grpc_status: 5, .. }]), "{why}");
+        w.unary(a.conn, CANCEL, Some(&a.token), &Msg::new().bytes(1, &a.ticket).0).unwrap();
+    };
+    refused(&mut a, &mut b, "made-up", "no token of ours");
+    refused(&mut a, &mut c, &token, "another player's token");
+    refused(&mut c, &mut b, &token, "a token given to someone else");
+    let hers = delegation_token(&w, &c, &a.user);
+    refused(&mut a, &mut c, &hers, "not in the party");
+    create_room(&w, &b, "party");
+    refused(&mut a, &mut b, &token, "left the party");
+}
+
 #[test]
 fn a_document_of_the_game_binds_and_unbinds_a_group() {
     let mut policy = Policy::default();

@@ -1,7 +1,8 @@
 //! Lobbies: any number per mode, created on demand and dropped when empty.
 //!
-//! A ticket is placed when its TrackMatchmakingTicket stream opens (so every seat of a
-//! gathering lobby has a tracker to receive its assignment):
+//! A ticket is placed when its TrackMatchmakingTicket stream opens (so a seat of a gathering lobby has a tracker to
+//! receive its assignment), together with the tickets of the companions it brings ([`Ticket::companions`]); a
+//! companion that tracks late gets its assignment then:
 //! - into the joinable lobby of its mode with the most players (oldest first on a tie), or
 //! - into a new GATHERING lobby when every lobby of the mode is full or past its join window.
 //!
@@ -111,9 +112,18 @@ pub struct Ticket {
     pub players: usize,
     pub lobby: Option<LobbyId>,
     pub trackers: HashSet<StreamKey>,
+    /// The leader's ticket this one came with: the game knows both by the leader's name.
+    pub leader: Option<TicketId>,
+    /// The tickets of the other users this one brings, each with a seat of its own.
+    pub companions: Vec<TicketId>,
 }
 
 impl Ticket {
+    /// The id the game knows this ticket by.
+    pub fn name_id(&self) -> TicketId {
+        self.leader.unwrap_or(self.id)
+    }
+
     pub fn uid(&self) -> &str {
         crate::users::tail(&self.user)
     }
@@ -267,6 +277,8 @@ impl Lobby {
             players: 1,
             lobby: Some(lobby.id),
             trackers: HashSet::new(),
+            leader: None,
+            companions: Vec::new(),
         };
         lobby.add_seat(&ticket, ussid);
         lobby.seats[0].assigned_at = Some(now);
@@ -447,16 +459,46 @@ impl Matchmaker {
             players: players.max(1),
             lobby: None,
             trackers: HashSet::new(),
+            leader: None,
+            companions: Vec::new(),
         };
         let id = ticket.id;
         self.tickets.insert(id, ticket);
         id
     }
 
-    /// A TrackMatchmakingTicket stream opened: place the ticket (first tracker) and return
-    /// what can be assigned now.
+    /// Add another user to the search of `leader`, before anyone tracks it: a ticket of its own, for a seat in the
+    /// same lobby.
+    pub fn add_companion(&mut self, leader: TicketId, user: &str, player: Vec<u8>, players: usize) -> Option<TicketId> {
+        let (mode, game) = self.tickets.get(&leader).map(|t| (t.mode.clone(), t.game))?;
+        let id = self.create(user, &mode, player, players);
+        let t = self.tickets.get_mut(&id).expect("created");
+        (t.leader, t.game) = (Some(leader), game);
+        self.tickets.get_mut(&leader).expect("exists").companions.push(id);
+        Some(id)
+    }
+
+    /// `user`'s own ticket of the search the game calls `name`.
+    pub fn ticket_named(&self, name: TicketId, user: &str) -> Option<&Ticket> {
+        self.tickets.values().find(|t| t.name_id() == name && t.user == user)
+    }
+
+    /// Whether the ticket has its match.
+    pub fn assigned(&self, id: TicketId) -> bool {
+        self.tickets.get(&id).and_then(|t| t.lobby).and_then(|l| self.lobbies.get(&l)).is_some_and(|l| l.state != State::Gathering)
+    }
+
+    /// The tickets that end when this one does: itself and, while it still searches, the companions it brings.
+    pub fn search_of(&self, id: TicketId) -> Vec<TicketId> {
+        let Some(t) = self.tickets.get(&id) else { return Vec::new() };
+        let with = if self.assigned(id) { &[][..] } else { &t.companions[..] };
+        std::iter::once(id).chain(with.iter().copied().filter(|c| self.tickets.contains_key(c))).collect()
+    }
+
+    /// A TrackMatchmakingTicket stream opened: place the ticket and those it searches with (first tracker) and
+    /// return what can be assigned now. `ussid`: a user id's number.
     /// `prefer`: a lobby to join when it can take the ticket (its group's).
-    pub fn track(&mut self, ticket_id: TicketId, stream: StreamKey, ussid: u32, now: f64, prefer: Option<LobbyId>) -> Option<Assignment> {
+    pub fn track(&mut self, ticket_id: TicketId, stream: StreamKey, mut ussid: impl FnMut(&str) -> u32, now: f64, prefer: Option<LobbyId>) -> Option<Assignment> {
         let ticket = self.tickets.get_mut(&ticket_id)?;
         ticket.trackers.insert(stream);
         if let Some(lobby_id) = ticket.lobby {
@@ -465,33 +507,37 @@ impl Matchmaker {
             return (lobby.state != State::Gathering)
                 .then(|| Assignment { lobby: lobby_id, recipients: vec![ticket_id], late: false });
         }
-        let ticket = ticket.clone();
-        let lobby_id = self.place(&ticket, now, prefer);
+        let first = Some(ticket.name_id()).filter(|l| self.tickets.contains_key(l)).unwrap_or(ticket_id);
+        let together: Vec<Ticket> = self.search_of(first).iter().map(|t| self.tickets[t].clone()).collect();
+        let lobby_id = self.place(&together[0], together.iter().map(|t| t.players).sum(), now, prefer);
         let lobby = self.lobbies.get_mut(&lobby_id).expect("placed");
-        lobby.add_seat(&ticket, ussid);
-        self.tickets.get_mut(&ticket_id).expect("exists").lobby = Some(lobby_id);
-        let lobby = self.lobbies.get_mut(&lobby_id).expect("placed");
+        for t in &together {
+            lobby.add_seat(t, ussid(t.uid()));
+            self.tickets.get_mut(&t.id).expect("exists").lobby = Some(lobby_id);
+        }
         if lobby.state == State::Gathering {
             if lobby.gather_since.is_none() && lobby.players() >= self.policy.min_start {
                 lobby.gather_since = Some(now);
             }
             return self.assign_if_ready(lobby_id, now);
         }
-        let seat = lobby.seat_mut(ticket.uid()).expect("seated");
-        seat.assigned_at = Some(now);
-        Some(Assignment { lobby: lobby_id, recipients: vec![ticket_id], late: true })
+        for t in &together {
+            lobby.seat_mut(t.uid()).expect("seated").assigned_at = Some(now);
+        }
+        Some(Assignment { lobby: lobby_id, recipients: together.iter().map(|t| t.id).collect(), late: true })
     }
 
-    fn place(&mut self, ticket: &Ticket, now: f64, prefer: Option<LobbyId>) -> LobbyId {
+    /// `players`: how many come with the ticket, it included.
+    fn place(&mut self, ticket: &Ticket, players: usize, now: f64, prefer: Option<LobbyId>) -> LobbyId {
         if let Some(l) = prefer.and_then(|id| self.lobbies.get(&id)) {
-            if l.mode == ticket.mode && l.game == ticket.game && l.joinable(&self.policy, ticket.players, now) {
+            if l.mode == ticket.mode && l.game == ticket.game && l.joinable(&self.policy, players, now) {
                 return l.id;
             }
         }
         let best = self
             .lobbies
             .values()
-            .filter(|l| l.mode == ticket.mode && l.game == ticket.game && l.joinable(&self.policy, ticket.players, now))
+            .filter(|l| l.mode == ticket.mode && l.game == ticket.game && l.joinable(&self.policy, players, now))
             .max_by(|a, b| a.players().cmp(&b.players()).then(b.created.total_cmp(&a.created)));
         if let Some(l) = best {
             return l.id;
@@ -567,22 +613,11 @@ impl Matchmaker {
         ids.into_iter().filter_map(|id| self.assign_if_ready(id, now)).collect()
     }
 
-    /// A tracker stream ended. Returns true when that was the last tracker of a ticket that
-    /// was never assigned (the search is over: the ticket is cancelled).
+    /// A tracker stream ended. Returns the tickets that lost their last tracker and were never assigned: their
+    /// search is over, and the caller cancels it ([`Self::search_of`]).
     pub fn untrack(&mut self, stream: StreamKey) -> Vec<TicketId> {
-        let mut dropped = Vec::new();
-        for t in self.tickets.values_mut() {
-            if t.trackers.remove(&stream) && t.trackers.is_empty() {
-                let assigned = t.lobby.and_then(|l| self.lobbies.get(&l)).is_some_and(|l| l.state != State::Gathering);
-                if !assigned {
-                    dropped.push(t.id);
-                }
-            }
-        }
-        for id in &dropped {
-            self.cancel(*id);
-        }
-        dropped
+        let lost: Vec<TicketId> = self.tickets.values_mut().filter_map(|t| (t.trackers.remove(&stream) && t.trackers.is_empty()).then_some(t.id)).collect();
+        lost.into_iter().filter(|id| !self.assigned(*id)).collect()
     }
 
     /// Cancel a ticket. A seat in a gathering lobby is removed; an assigned seat is left to
@@ -661,7 +696,7 @@ mod tests {
 
     fn join(m: &mut Matchmaker, name: &str, mode: &str, n: u64, now: f64) -> (TicketId, Option<Assignment>) {
         let t = m.create(&format!("tenants/t/users/{}", crate::users::ticket_user_id(name)), mode, vec![], 1);
-        let a = m.track(t, (n, 1), n as u32, now, None);
+        let a = m.track(t, (n, 1), |_| n as u32, now, None);
         (t, a)
     }
 
@@ -685,11 +720,11 @@ mod tests {
         assert_eq!(m.tickets[&t].lobby, Some(y));
         // A follower prefers its leader's lobby.
         let f = m.create(&format!("tenants/t/users/{}", crate::users::ticket_user_id("follower")), "versus", vec![], 1);
-        m.track(f, (21, 1), 21, 2.0, Some(x));
+        m.track(f, (21, 1), |_| 21, 2.0, Some(x));
         assert_eq!(m.tickets[&f].lobby, Some(x));
         // A preference that can't take the ticket (other mode) is ignored.
         let g = m.create(&format!("tenants/t/users/{}", crate::users::ticket_user_id("g")), "race", vec![], 1);
-        m.track(g, (22, 1), 22, 3.0, Some(x));
+        m.track(g, (22, 1), |_| 22, 3.0, Some(x));
         assert_ne!(m.tickets[&g].lobby, Some(x));
     }
 
@@ -727,7 +762,7 @@ mod tests {
         let mut m = mm();
         for (n, (name, ussid)) in [("a", 7u32), ("b", 2), ("c", 5)].into_iter().enumerate() {
             let t = m.create(&format!("tenants/t/users/{}", crate::users::ticket_user_id(name)), "race", vec![], 1);
-            m.track(t, (n as u64 + 1, 1), ussid, 0.0, None);
+            m.track(t, (n as u64 + 1, 1), |_| ussid, 0.0, None);
         }
         let l = m.lobbies.values().next().unwrap();
         let (by, join) = l.order();
@@ -764,6 +799,7 @@ mod tests {
         let mut m = mm();
         let (t, _) = join(&mut m, "a", "race", 1, 0.0);
         assert_eq!(m.untrack((1, 1)), vec![t]);
+        assert_eq!(m.cancel(t), None);
         assert!(m.tickets.is_empty());
         assert!(m.lobbies.is_empty());
     }
