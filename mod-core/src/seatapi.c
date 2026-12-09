@@ -160,13 +160,21 @@ int seatapi_json_span(const char *body, const char *key, const char **begin, con
 }
 
 // ---- calls
+int seatapi_url(const char *base, const char *path, char *out, size_t cap) {
+    if (!cap) return 0;
+    const char *tag = tag_of(base);
+    int w;
+    if (tag && !strncmp(path, "/seat/v1/", 9))   // an Identity Provider: the same account routes under its prefix
+        w = snprintf(out, cap, "%.*s/identity/v1/%s", (int)(tag - base), base, path + 9);
+    else w = snprintf(out, cap, "%.*s%s", (int)(tag ? (size_t)(tag - base) : strlen(base)), base, path);
+    if (w <= 0 || (size_t)w >= cap) return out[0] = 0, 0;
+    return 1;
+}
+
 static SeatApiResult call_t(const char *method, const char *base, const char *path, const char *bearer,
                             const char *json, char *out, size_t cap, int timeout_ms) {
     char url[600];
-    const char *tag = tag_of(base);
-    if (tag && !strncmp(path, "/seat/v1/", 9))   // an Identity Provider: the same account routes under its prefix
-        snprintf(url, sizeof url, "%.*s/identity/v1/%s", (int)(tag - base), base, path + 9);
-    else snprintf(url, sizeof url, "%.*s%s", (int)(tag ? (size_t)(tag - base) : strlen(base)), base, path);
+    seatapi_url(base, path, url, sizeof url);
     PlatHttpResult h = plat_http(method, url, bearer, json, out, cap, timeout_ms);
     SeatApiResult r = {0};
     r.status = h.status;

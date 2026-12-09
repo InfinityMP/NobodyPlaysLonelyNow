@@ -54,6 +54,9 @@ int seatapi_accounts_base(const char *server, const char *identity, char *out, s
 int seatapi_is_identity(const char *base);
 // The address without the tag: what a player reads, and what a token's audience or a key is made of.
 void seatapi_untag(const char *base, char *out, size_t cap);
+// The URL of path ("/seat/v1/...") at base, as every call here builds it: at an accounts address of an Identity
+// Provider, /seat/v1/x is its /identity/v1/x. For a caller with a route of its own (plat_http). 0 when it does not fit.
+int seatapi_url(const char *base, const char *path, char *out, size_t cap);
 
 // ---- flat JSON readers for the server's answers (no escapes in its keys; string values are unescaped)
 int seatapi_json_str(const char *body, const char *key, char *out, size_t cap);
