@@ -19,6 +19,7 @@ use lobby::{Core, CoreConfig, GameRules, GroupWrite, Out, Policy, SessionRules, 
 ///   `side-teams` beside `party`);
 /// - a match opens with `docs/Match/start` and ends with `docs/Match/end`, with `docs/Result/current` as the
 ///   server's word on it;
+/// - searches of `side-teams` and `side-teams-new` wait in one queue;
 /// - `teams` and `side-teams` sessions have two teams, "red" and "blue": a party stays on one, the smaller one takes the next.
 struct Example;
 
@@ -44,10 +45,13 @@ impl GameRules for Example {
         mode == "party" || self.side_session(mode)
     }
     fn side_session(&self, mode: &str) -> bool {
-        mode == "side" || mode == "side-teams"
+        mode == "side" || self.queue(mode) == "side-teams"
+    }
+    fn queue<'a>(&self, mode: &'a str) -> &'a str {
+        if mode == "side-teams-new" { "side-teams" } else { mode }
     }
     fn teams(&self, mode: &str, members: &[TeamMember]) -> Vec<Option<String>> {
-        if mode != "teams" && mode != "side-teams" {
+        if mode != "teams" && self.queue(mode) != "side-teams" {
             return Vec::new();
         }
         let mut out: Vec<Option<String>> = members.iter().map(|m| m.team.clone()).collect();
@@ -1468,6 +1472,36 @@ fn a_party_alone_waits_for_opponents() {
     track(&w, &mut b);
     w.advance(11.0);
     assert!(assignment(&mut a).is_some() && assignment(&mut b).is_some());
+}
+
+#[test]
+fn searches_of_one_queue_meet_whatever_their_mode() {
+    for party_first in [true, false] {
+        let w = world(Policy::default());
+        let (mut a, mut b, token) = party_of_two(&w);
+        let [mut c, mut d] = ["cris", "dan"].map(|n| sign_in(&w, &dev_ticket(n)));
+        if !party_first {
+            search(&w, &mut c, "side-teams-new");
+        }
+        party_ticket(&w, &mut a, &mut b, "side-teams", &token);
+        track(&w, &mut a);
+        track(&w, &mut b);
+        if party_first {
+            search(&w, &mut c, "side-teams-new");
+        }
+        search(&w, &mut d, "side"); // a queue of its own
+        w.advance(11.0);
+        // Each is told of the mode it searched, and of the same session.
+        let got = [&mut a, &mut b, &mut c].map(|p| {
+            let out = drain(p.track.as_mut().unwrap());
+            let Out::Message(m) = &out[0] else { panic!("{out:?}") };
+            let session = wire::str_field(wire::bytes_field(m, 7).unwrap().unwrap(), 1).unwrap().unwrap();
+            (wire::str_field(m, 2).unwrap().unwrap().rsplit('/').next().unwrap().to_owned(), session)
+        });
+        assert_eq!([&got[0].0, &got[1].0, &got[2].0], ["side-teams", "side-teams", "side-teams-new"]);
+        assert!(got.iter().all(|g| g.1 == got[0].1));
+        assert!(drain(d.track.as_mut().unwrap()).is_empty());
+    }
 }
 
 /// A game that keeps fewer characters of a user id: its players sign in under the start it keeps, and are the

@@ -69,6 +69,13 @@ pub trait GameRules: Send + Sync + 'static {
         false
     }
 
+    /// The queue a search of `mode` waits in: searches of one queue meet in one lobby, whose mode is the first one's,
+    /// and each player's assignment names the mode it searched. Modes of one queue must agree in everything else asked
+    /// here (capacity, teams, side session). By default a mode is a queue of its own.
+    fn queue<'a>(&self, mode: &'a str) -> &'a str {
+        mode
+    }
+
     /// The id a member's `docs/__us/<id>` document is listed under in the member collection.
     fn member_document_id(&self, mode: &str, ussid: u32) -> String {
         let _ = mode;

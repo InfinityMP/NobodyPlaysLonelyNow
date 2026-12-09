@@ -558,6 +558,9 @@ impl Matchmaker {
         let together: Vec<Ticket> = self.search_of(first).iter().map(|t| self.tickets[t].clone()).collect();
         let lobby_id = self.place(&together, now, prefer);
         let lobby = self.lobbies.get_mut(&lobby_id).expect("placed");
+        if lobby.mode != together[0].mode {
+            tracing::info!(lobby = %lobby_id, lobby_mode = %lobby.mode, user = %together[0].uid(), mode = %together[0].mode, "placed in a lobby of another mode (one queue)");
+        }
         for t in &together {
             lobby.add_seat(t, ussid(t.uid()));
             self.tickets.get_mut(&t.id).expect("exists").lobby = Some(lobby_id);
@@ -577,7 +580,7 @@ impl Matchmaker {
         let ticket = &together[0];
         let players = together.iter().map(|t| t.players).sum();
         let takes = |l: &Lobby| {
-            l.mode == ticket.mode && l.game == ticket.game && l.joinable(&self.policy, players, now) && together.iter().all(|t| l.seat(t.uid()).is_none())
+            self.rules.queue(&l.mode) == self.rules.queue(&ticket.mode) && l.game == ticket.game && l.joinable(&self.policy, players, now) && together.iter().all(|t| l.seat(t.uid()).is_none())
         };
         if let Some(l) = prefer.and_then(|id| self.lobbies.get(&id)).filter(|l| takes(l)) {
             return l.id;

@@ -994,7 +994,7 @@ impl State {
         }
         let party = self.main_session(uid)?.seats.iter().map(|s| s.uid()).filter(|o| *o != uid);
         // one `uid` still sits in is the session it leaves, not the one it looks for
-        let seated = |o: &str| self.mm.lobbies.values().find(|l| l.mode == mode && l.seat(o).is_some() && l.seat(uid).is_none());
+        let seated = |o: &str| self.mm.lobbies.values().find(|l| self.rules.queue(&l.mode) == self.rules.queue(mode) && l.seat(o).is_some() && l.seat(uid).is_none());
         party.into_iter().find_map(|o| seated(o).map(|l| (l.id, o.to_owned())))
     }
 
