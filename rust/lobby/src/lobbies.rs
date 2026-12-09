@@ -153,7 +153,8 @@ pub struct Seat {
     /// Seat has received its match assignment.
     pub assigned_at: Option<f64>,
     pub streams: HashSet<StreamKey>,
-    pub connected: bool,
+    /// When it opened its first KeepUserSession stream.
+    pub connected_at: Option<f64>,
     pub streamless_since: Option<f64>,
     /// Deferment name -> writes to run when the seat ends.
     pub deferments: BTreeMap<String, Vec<Write>>,
@@ -329,7 +330,7 @@ impl Lobby {
             team: None,
             assigned_at: None,
             streams: HashSet::new(),
-            connected: false,
+            connected_at: None,
             streamless_since: None,
             deferments: BTreeMap::new(),
         });
@@ -424,24 +425,47 @@ impl Matchmaker {
     }
 
     /// The lobby the user is seated in. A player of a game with two sessions at once
-    /// ([`GameRules::dual_sessions`]) may sit in two: the main one is the answer then; a Gamesync connection knows
-    /// its own (the core's `gs_conns`).
+    /// ([`GameRules::dual_sessions`]) may sit in several: the main one is the answer then, else the newest that has its
+    /// match; a Gamesync connection knows its own (the core's `gs_conns`).
     pub fn lobby_of(&self, uid: &str) -> Option<LobbyId> {
-        let mut seated = self.lobbies.values().filter(|l| l.seat(uid).is_some());
-        let first = seated.next()?;
-        if !self.rules.side_session(&first.mode) {
-            return Some(first.id);
-        }
-        Some(seated.find(|l| !self.rules.side_session(&l.mode)).unwrap_or(first).id)
+        let rank = |l: &Lobby| (!self.rules.side_session(&l.mode), l.state != State::Gathering);
+        let since = |l: &Lobby| l.seat(uid).and_then(|s| s.assigned_at).unwrap_or(l.created);
+        let seated = self.lobbies.values().filter(|l| l.seat(uid).is_some());
+        seated.max_by(|a, b| rank(a).cmp(&rank(b)).then(since(a).total_cmp(&since(b)))).map(|l| l.id)
     }
 
     /// Every lobby the user is seated in, with whether a KeepUserSession stream is open on the seat and when the
-    /// seat was made.
+    /// seat was made. A search that has no match yet counts only when there is nothing else: no game connects to it.
     pub fn seats_of(&self, uid: &str) -> Vec<(LobbyId, bool, f64)> {
-        self.lobbies
-            .values()
-            .filter_map(|l| l.seat(uid).map(|s| (l.id, !s.streams.is_empty(), s.assigned_at.unwrap_or(l.created))))
-            .collect()
+        let mut seated: Vec<&Lobby> = self.lobbies.values().filter(|l| l.seat(uid).is_some()).collect();
+        if seated.iter().any(|l| l.state != State::Gathering) {
+            seated.retain(|l| l.state != State::Gathering);
+        }
+        seated.iter().filter_map(|l| l.seat(uid).map(|s| (l.id, !s.streams.is_empty(), s.assigned_at.unwrap_or(l.created)))).collect()
+    }
+
+    /// Side seats a newer side session has replaced. A search leaves its player's side session alone: the players'
+    /// own connection to each other may belong to it, and a game that loses it gives the search up. The old seat ends
+    /// once the player has been in the new session for [`Policy::leave_grace_secs`], and everyone who moves there with
+    /// it has connected.
+    pub fn superseded(&self, now: f64) -> Vec<(LobbyId, String)> {
+        let mut seats: HashMap<&str, Vec<(&Lobby, &Seat)>> = HashMap::new();
+        for l in self.lobbies.values().filter(|l| l.state != State::Gathering && self.rules.side_session(&l.mode)) {
+            for s in &l.seats {
+                seats.entry(s.uid()).or_default().push((l, s));
+            }
+        }
+        let mut out = Vec::new();
+        for (uid, mut held) in seats.into_iter().filter(|(_, held)| held.len() > 1) {
+            held.sort_by(|a, b| a.1.assigned_at.unwrap_or(a.0.created).total_cmp(&b.1.assigned_at.unwrap_or(b.0.created)));
+            let (new, seat) = held.pop().expect("two or more");
+            if !seat.connected_at.is_some_and(|t| now - t >= self.policy.leave_grace_secs) {
+                continue;
+            }
+            let arrived = |old: &Lobby| old.seats.iter().filter_map(|s| new.seat(s.uid())).all(|s| s.connected_at.is_some());
+            out.extend(held.iter().filter(|(old, _)| arrived(old)).map(|(old, _)| (old.id, uid.to_owned())));
+        }
+        out
     }
 
     /// The user's tickets (a search, or one per seat).
@@ -509,7 +533,7 @@ impl Matchmaker {
         }
         let first = Some(ticket.name_id()).filter(|l| self.tickets.contains_key(l)).unwrap_or(ticket_id);
         let together: Vec<Ticket> = self.search_of(first).iter().map(|t| self.tickets[t].clone()).collect();
-        let lobby_id = self.place(&together[0], together.iter().map(|t| t.players).sum(), now, prefer);
+        let lobby_id = self.place(&together, now, prefer);
         let lobby = self.lobbies.get_mut(&lobby_id).expect("placed");
         for t in &together {
             lobby.add_seat(t, ussid(t.uid()));
@@ -527,17 +551,20 @@ impl Matchmaker {
         Some(Assignment { lobby: lobby_id, recipients: together.iter().map(|t| t.id).collect(), late: true })
     }
 
-    /// `players`: how many come with the ticket, it included.
-    fn place(&mut self, ticket: &Ticket, players: usize, now: f64, prefer: Option<LobbyId>) -> LobbyId {
-        if let Some(l) = prefer.and_then(|id| self.lobbies.get(&id)) {
-            if l.mode == ticket.mode && l.game == ticket.game && l.joinable(&self.policy, players, now) {
-                return l.id;
-            }
+    /// A lobby for tickets that search together (the leader's first). Never one where any of them still sits.
+    fn place(&mut self, together: &[Ticket], now: f64, prefer: Option<LobbyId>) -> LobbyId {
+        let ticket = &together[0];
+        let players = together.iter().map(|t| t.players).sum();
+        let takes = |l: &Lobby| {
+            l.mode == ticket.mode && l.game == ticket.game && l.joinable(&self.policy, players, now) && together.iter().all(|t| l.seat(t.uid()).is_none())
+        };
+        if let Some(l) = prefer.and_then(|id| self.lobbies.get(&id)).filter(|l| takes(l)) {
+            return l.id;
         }
         let best = self
             .lobbies
             .values()
-            .filter(|l| l.mode == ticket.mode && l.game == ticket.game && l.joinable(&self.policy, players, now))
+            .filter(|l| takes(l))
             .max_by(|a, b| a.players().cmp(&b.players()).then(b.created.total_cmp(&a.created)));
         if let Some(l) = best {
             return l.id;

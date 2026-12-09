@@ -1360,6 +1360,75 @@ fn members_of_a_main_session_also_sit_in_its_side_session() {
     assert_eq!((w.core.counts()["party"].lobbies, w.core.counts()["party"].players), (2, 2));
 }
 
+/// The players' own connection to each other may belong to the side session they sit in: a search leaves it alone, and
+/// it ends only once they are in the session they were matched into.
+#[test]
+fn a_search_keeps_the_side_session_until_the_match_is_joined() {
+    // Modes hold 3, so a match starts as soon as a third player comes; a lobby takes players for 10 minutes.
+    let mut policy = Policy { join_window_secs: 600.0, ..Policy::default() };
+    policy.capacity.insert("side-teams".into(), 3);
+    let w = world(policy);
+    let (mut a, mut b, token) = party_of_two(&w);
+    let _party = (open_gamesync(&w, &a), open_gamesync(&w, &b));
+    w.advance(1.0);
+    let (side, _) = create_room(&w, &a, "side");
+    let player = Msg::new().bytes(1, "tenants/current/users/current");
+    w.unary(b.conn, &format!("{GSS}JoinGameSession"), Some(&b.token), &Msg::new().bytes(1, &side).msg(3, &player).0).unwrap();
+    let (mut ana_side, mut bia_side) = (open_gamesync(&w, &a), open_gamesync(&w, &b));
+    for s in [&mut ana_side, &mut bia_side] {
+        let all = Msg::new().bytes(1, "userSessions/current").msg(3, &listen(2, true, "docs/__us"));
+        w.core.message(s.0, s.2, &all.0);
+    }
+    let quiet = |s: &mut (u64, String, u64, tokio::sync::mpsc::UnboundedReceiver<Out>)| drain(&mut s.3).is_empty();
+    let removed = |s: &mut (u64, String, u64, tokio::sync::mpsc::UnboundedReceiver<Out>)| changes(&messages(&mut s.3)).iter().filter(|c| c.1 == ChangeKind::Removed as u64).count();
+    let _ = (drain(&mut ana_side.3), drain(&mut bia_side.3));
+
+    // Searching, and giving the search up: nobody in the side session hears of it.
+    party_ticket(&w, &mut a, &mut b, "side-teams", &token);
+    track(&w, &mut a);
+    track(&w, &mut b);
+    assert_eq!((w.core.counts()["side"].players, w.core.counts()["side-teams"].players), (2, 2));
+    // A connection opened now is for a session they are in, not for the search.
+    let again = w.id();
+    w.unary(again, ISSUE, None, &Msg::new().bytes(1, format!("userSessions/{}", a.uid)).bytes(2, &a.uid).0).unwrap();
+    assert_eq!(gsid(&w, again, &a.token), gsid(&w, ana_side.0, &ana_side.1));
+    w.unary(b.conn, CANCEL, Some(&b.token), &Msg::new().bytes(1, &a.ticket).0).unwrap();
+    w.advance(30.0);
+    assert!(quiet(&mut ana_side) && quiet(&mut bia_side));
+    assert_eq!((w.core.counts()["side"].players, w.core.counts().contains_key("side-teams")), (2, false));
+
+    // Matched: the side session is still there, also when only one of them has arrived.
+    let mut c = sign_in(&w, &dev_ticket("cris"));
+    party_ticket(&w, &mut a, &mut b, "side-teams", &token);
+    track(&w, &mut a);
+    track(&w, &mut b);
+    search(&w, &mut c, "side-teams");
+    let (first, _) = assignment(&mut a).expect("matched");
+    assert_eq!(assignment(&mut b).expect("matched").0, first);
+    let ana_match = open_gamesync(&w, &a);
+    assert_eq!(gsid(&w, ana_match.0, &ana_match.1), format!("gs-{}", first.rsplit('/').next().unwrap()));
+    assert_eq!(gsid(&w, ana_side.0, &ana_side.1), format!("gs-{}", side.rsplit('/').next().unwrap()), "each connection keeps its session");
+    w.advance(20.0);
+    assert!(quiet(&mut ana_side) && quiet(&mut bia_side), "Bia is still on her way");
+    // Both are there: the old one ends after the grace, the party stays.
+    let bia_match = open_gamesync(&w, &b);
+    assert_eq!(gsid(&w, bia_match.0, &bia_match.1), gsid(&w, ana_match.0, &ana_match.1));
+    assert!(quiet(&mut bia_side));
+    w.advance(6.0);
+    assert!(removed(&mut bia_side) >= 1);
+    assert!(!w.core.counts().contains_key("side"));
+    assert_eq!((w.core.counts()["party"].players, w.core.counts()["side-teams"].players), (2, 3));
+
+    // The next match, in the same mode: another lobby, not the one they still sit in though it takes players.
+    party_ticket(&w, &mut a, &mut b, "side-teams", &token);
+    track(&w, &mut a);
+    track(&w, &mut b);
+    w.advance(11.0);
+    let (second, _) = assignment(&mut a).expect("matched again");
+    assert_eq!(assignment(&mut b).expect("matched again").0, second);
+    assert_ne!(second, first);
+}
+
 /// A game that keeps fewer characters of a user id: its players sign in under the start it keeps, and are the
 /// seat-ticket player everywhere (the roster's friends, messages, external ids).
 #[test]

@@ -502,13 +502,9 @@ impl Core {
                     info!(user = %uid, name = %e.name, "seat no longer alive");
                     // the player sits under the id it signed in with: the seat-ticket id, or its short form
                     for seated in s.seated_as(&uid) {
-                        s.release_companions(&seated, now, &mut sends);
-                        if let Some(lobby) = s.mm.lobby_of(&seated) {
-                            s.leave(lobby, &seated, "seat ended", now, &mut sends);
-                        }
-                        if let Some(t) = s.mm.ticket_of(&seated).map(|t| t.id) {
-                            s.cancel_trackers(t, &mut sends);
-                            s.mm.cancel(t);
+                        let held: Vec<uuid::Uuid> = s.mm.tickets_of(&seated).iter().map(|t| t.id).collect();
+                        for t in held {
+                            s.drop_search(t, "seat ended", now, &mut sends);
                         }
                     }
                     friends.remove(&uid);
@@ -997,7 +993,8 @@ impl State {
             return self.groups.others(uid, now).into_iter().find_map(|o| self.mm.lobby_of(&o).map(|l| (l, o)));
         }
         let party = self.main_session(uid)?.seats.iter().map(|s| s.uid()).filter(|o| *o != uid);
-        let seated = |o: &str| self.mm.lobbies.values().find(|l| l.mode == mode && l.seat(o).is_some());
+        // one `uid` still sits in is the session it leaves, not the one it looks for
+        let seated = |o: &str| self.mm.lobbies.values().find(|l| l.mode == mode && l.seat(o).is_some() && l.seat(uid).is_none());
         party.into_iter().find_map(|o| seated(o).map(|l| (l.id, o.to_owned())))
     }
 
@@ -1293,7 +1290,7 @@ impl State {
         let lobby = self.lobby_mut(&scope).expect("scope exists");
         if let Some(seat) = lobby.seat_mut(&uid) {
             seat.streams.insert(key);
-            seat.connected = true;
+            seat.connected_at.get_or_insert(now);
             seat.streamless_since = None;
         }
         for tid in &frame.removed {
@@ -1330,8 +1327,8 @@ impl State {
         self.group_strings(&uid, body, 3, "matchmaking ticket", now);
         // One search per player: a repeated request while still gathering is the same ticket;
         // anything else ends the previous search / session.
-        // A search for a side session is the player's second session: the main session's seat stays (as in
-        // `leave_current`).
+        // A search for a side session leaves every session alone, the side one too, until its match is joined
+        // ([`Matchmaker::superseded`]).
         let (own, companions) = self.split_players(&uid, &req, body, now);
         let players = own.len().max(1) + companions.iter().map(|(_, p)| p.len()).sum::<usize>();
         if !companions.is_empty() && players > self.mm.policy.capacity(&req.mode, &*self.rules) {
@@ -1364,10 +1361,10 @@ impl State {
         Ok(ticket_name(&tenant, &id.to_string()))
     }
 
-    /// The search or seat a new search of `uid` in `mode` replaces.
+    /// What a new search of `uid` in `mode` ends: its older search or, unless `mode` is a side session, its seat.
     fn previous_search(&self, uid: &str, mode: &str) -> Option<uuid::Uuid> {
         let side = self.rules.side_session(mode);
-        self.mm.tickets_of(uid).into_iter().find(|t| !side || self.rules.side_session(&t.mode)).map(|t| t.id)
+        self.mm.tickets_of(uid).into_iter().map(|t| (t.id, self.rules.side_session(&t.mode))).find(|(id, s)| !side || (*s && !self.mm.assigned(*id))).map(|(id, _)| id)
     }
 
     /// A ticket's Players: the caller's own (local players of one seat), and per companion (its user id) those that
@@ -2092,12 +2089,13 @@ impl State {
             lobby.refresh_state();
             for seat in &lobby.seats {
                 let streamless = seat.streamless_since.is_some_and(|t| now - t >= policy.leave_grace_secs);
-                let never = !seat.connected && seat.assigned_at.is_some_and(|t| now - t >= policy.connect_timeout_secs);
+                let never = seat.connected_at.is_none() && seat.assigned_at.is_some_and(|t| now - t >= policy.connect_timeout_secs);
                 if streamless || never {
                     leaving.push((lobby.id, seat.uid().to_owned(), if never { "never connected" } else { "session closed" }));
                 }
             }
         }
+        leaving.extend(self.mm.superseded(now).into_iter().map(|(lobby, uid)| (lobby, uid, "moved to its new session")));
         for (lobby, uid, reason) in leaving {
             self.leave(lobby, &uid, reason, now, &mut sends);
         }
