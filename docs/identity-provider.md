@@ -60,7 +60,7 @@ never goes to a server that didn't issue it. The only change is the key: **accou
 Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed25519, base64url.
 
 ```json
-{"v":1,"iss":"https://id.example.net","kid":"id1","sub":"<name key>","name":"Peppy",
+{"v":1,"iss":"https://id.example.net","kid":"id1","sub":"<name key>","uid":"<account id>","name":"Peppy",
  "aud":"https://play.example.net:8000","iat":1800000000,"exp":1800000600}
 ```
 
@@ -70,6 +70,11 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
   so no server can replay a player's token at another.
 - The game server checks the signature against `GET /identity/v1/keys`, which it fetches at start and again when it
   meets an unknown `kid`. **Taking a seat never waits on the Identity Provider.**
+- **`uid` is the account; `sub` and `name` are only its name.** The id is random (32 hex digits), made at
+  registration, the same for the account's whole life and never given to another. A gamertag unused for
+  `expire_days` (365 by default at an Identity Provider) or deleted can be registered by someone else, who gets a new
+  `uid`. A game server that keeps data for a player keeps it under (`iss`, `uid`). Nothing tells a server that an
+  account is gone: it needs its own rule for data nobody uses.
 - The token also lets its audience read that player's friend names (below), and nothing else.
 
 ## How a game server uses the Identity Provider
@@ -80,6 +85,9 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    once per seat with the player's token (`GET /identity/v1/friends/names`, bearer = the token, whose `aud` is this
    server), and again when the mod brings a fresh token (`PUT /seat/v1/sessions/:id/identity`). Which of those friends are seated here is the
    server's own knowledge, as today.
+   Besides `friends` (names), the answer has `friendAccounts`: `[{"name", "uid"}]`.
+   **Invitations** name their game: `POST invites {"to", "data", "game": "starfoxmp"}`, taken with
+   `GET invites?game=starfoxmp`. A game only takes its own; a client that names none only takes those sent without one.
 3. **Reports and bans:** players file reports with the Identity Provider (released launchers through the forwarded
    `/seat/v1/reports`), and its bans are network bans: a banned player gets no token, so within a token's lifetime
    no server seats them. The bans a game server's lobby makes (name spoofing) are the server's own, kept in its
@@ -102,6 +110,9 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 1. The Identity Provider starts from the MKWMP registry. Its tables are identical to NPLN's `seat/src/registry.rs`.
    Take a snapshot with SQLite's backup API (the WAL holds most recent data). On 2026-12-08 the registry held 398
    profiles and 105 friendships.
+   **Once only:** the account ids are made the first time the Identity Provider opens the snapshot. A second snapshot
+   would give every player a new `uid` and cut what game servers keep for them. After that, back up and restore the
+   Identity Provider's own database, and merge (keeping its ids) if accounts ever have to be imported again.
 2. Switch the MKWMP seat server to remote identity and announce `identity`, keeping its announce key
    (`beholder-ed25519.key`), so the Beholder refreshes the listing instead of adding a second one.
 3. The StarFoxMP server starts on remote identity from day one: no second registry, no name clashes.
@@ -119,7 +130,7 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    - `POST tokens {"aud"}` (bearer: the launcher's presence token): an identity token for that server
      (`identity::token`, prefix `nplnid1`);
    - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}]}`, what servers check tokens with;
-   - `GET friends/names` (bearer: an identity token): `{"name", "friends": [...]}`;
+   - `GET friends/names` (bearer: an identity token): `{"name", "uid", "friends": [...], "friendAccounts": [...]}`;
    - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.
 3. **Remote identity in `seat`:** *Done* (`seat::remote`, `config/server.toml` `[identity]`).
    - `[identity] url` (the issuer) and `internal_url` (where the server calls it: `http://127.0.0.1:7999` on the same
@@ -142,18 +153,18 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 4. **mod-core:** *Done* (the games call it next).
    - The server's identity comes with it: from its Beholder listing (when it names one: a v1 Beholder has no such
      field) and from its own status, which is authoritative both ways. Choosing a server writes server and
-     identity (ONLINE_IDENTITY_KEY); servers_on_selected(base, identity) and ccount_set_server(server,
-     identity) take both. The servers view shows each row's Identity Provider host and whether its accounts are
-     the ones in use (same_accounts).
-   - The **accounts address** (seatapi_accounts_base): the Identity Provider's base tagged #identity, or the
+     identity (`ONLINE_IDENTITY_KEY`); `servers_on_selected(base, identity)` and `account_set_server(server,
+     identity)` take both. The servers view shows each row's Identity Provider host and whether its accounts are
+     the ones in use (`same_accounts`).
+   - The **accounts address** (`seatapi_accounts_base`): the Identity Provider's base tagged `#identity`, or the
      server's own base. Every account call (register, sign-in, delete, consent, friends, presence, the policy) takes
-     it unchanged; seatapi sends a tagged address's /seat/v1/... routes to /identity/v1/....
-     online_core_accounts and OnlineSnapshot.accounts give the one in use.
-   - Profiles are kept per identity origin (cct.<key> of the accounts address): servers naming the same Identity
+     it unchanged; seatapi sends a tagged address's `/seat/v1/...` routes to `/identity/v1/...`.
+     `online_core_accounts` and `OnlineSnapshot.accounts` give the one in use.
+   - Profiles are kept per identity origin (`acct.<key>` of the accounts address): servers naming the same Identity
      Provider share one, with nothing asked again. A server that kept its own accounts and names an Identity
      Provider now carries its profile over the first time (its registry seeded the Identity Provider).
-   - A seat: seatapi_join_account(server, accounts, name, pin) (a token with ud the server, then
-     {identityToken}; {name, pin} for a server with its own accounts); seatapi_session_identity brings a fresh
-     token; seatapi_activity tells what the player plays.
+   - A seat: `seatapi_join_account(server, accounts, name, pin)` (a token with `aud` the server, then
+     `{identityToken}`; `{name, pin}` for a server with its own accounts); `seatapi_session_identity` brings a fresh
+     token; `seatapi_activity` tells what the player plays.
 5. **Deploy on one VM:** the Identity Provider seeded from the MKWMP snapshot; MKWMP (after it moves onto NPLN) and
    StarFoxMP both on remote identity; a port table, and `server host` able to set up all three.

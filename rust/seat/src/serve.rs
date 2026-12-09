@@ -63,7 +63,7 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
     let roster = Roster::new(rules, issuer);
     let boot = roster.boot_id().to_string();
     let reg = &cfg.registry;
-    let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days).map_err(|e| e.to_string())?;
+    let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days.unwrap_or(config::SERVER_EXPIRE_DAYS)).map_err(|e| e.to_string())?;
     let profiles = registry.count();
     let db = registry.path().map(|p| p.display().to_string());
     let admin_token = match &reg.admin_token_file {

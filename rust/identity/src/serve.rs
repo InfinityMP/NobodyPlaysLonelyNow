@@ -15,7 +15,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     let issuer = Issuer::from_seed_b64(&cfg.identity.public_url, &t.kid, &seed, t.ttl_secs)
         .map_err(|e| format!("{}: {e}", t.private_key_file.display()))?;
     let reg = &cfg.registry;
-    let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days).map_err(|e| e.to_string())?;
+    let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days.unwrap_or(config::IDENTITY_EXPIRE_DAYS)).map_err(|e| e.to_string())?;
     let (profiles, db) = (registry.count(), registry.path().map(|p| p.display().to_string()));
     let admin_token = match &reg.admin_token_file {
         Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()))?.trim().to_string()),

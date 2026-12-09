@@ -37,12 +37,15 @@ pub struct Activity {
     pub joinable: bool,
 }
 
+/// A game id (its product id, e.g. `starfoxmp`): 1-24 of `[a-z0-9-]`.
+pub fn valid_game(game: &str) -> bool {
+    (1..=24).contains(&game.len()) && game.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 impl Activity {
-    /// A game id is 1-24 of `[a-z0-9-]`; a server, a URL `crate::token::valid_audience` takes.
+    /// A game is a [`valid_game`]; a server, a URL `crate::token::valid_audience` takes.
     pub fn is_valid(&self) -> bool {
-        (1..=24).contains(&self.game.len())
-            && self.game.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && crate::token::valid_audience(&self.server)
+        valid_game(&self.game) && crate::token::valid_audience(&self.server)
     }
 }
 

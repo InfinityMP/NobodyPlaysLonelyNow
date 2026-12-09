@@ -230,19 +230,22 @@ pub struct RegistryCfg {
     /// Names only the admin can register (`server admin register <name>`).
     #[serde(default)]
     pub reserved_names: Vec<String>,
-    /// Unused names become free after this many days (0 = never).
-    #[serde(default = "d_expire")]
-    pub expire_days: u64,
+    /// Unused names become free after this many days (0 = never). Absent: [`SERVER_EXPIRE_DAYS`] for a game server's
+    /// own accounts, [`IDENTITY_EXPIRE_DAYS`] for an Identity Provider's.
+    #[serde(default)]
+    pub expire_days: Option<u64>,
     /// File with the token `server admin` sends (loopback only).
     #[serde(default)]
     pub admin_token_file: Option<PathBuf>,
 }
 
-fn d_expire() -> u64 { 30 }
+pub const SERVER_EXPIRE_DAYS: u64 = 30;
+/// Longer: an Identity Provider's account is the player's in every game, and what those games keep for them hangs on it.
+pub const IDENTITY_EXPIRE_DAYS: u64 = 365;
 
 impl Default for RegistryCfg {
     fn default() -> Self {
-        Self { file: None, reserved_names: vec![], expire_days: d_expire(), admin_token_file: None }
+        Self { file: None, reserved_names: vec![], expire_days: None, admin_token_file: None }
     }
 }
 
@@ -489,6 +492,7 @@ mod tests {
         assert_eq!((cfg.token.kid.as_str(), cfg.token.ttl_secs), ("id1", 600));
         assert!(cfg.token.private_key_file.ends_with("identity-ed25519.key"));
         assert!(cfg.registry.file.unwrap().ends_with("identity.db"));
+        assert_eq!(cfg.registry.expire_days, Some(IDENTITY_EXPIRE_DAYS));
         let p = std::env::temp_dir().join("npln_bad_identity.toml");
         std::fs::write(&p, "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net/v1\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n").unwrap();
         assert!(matches!(IdentityConfig::load(&p), Err(ConfigError::Invalid(_))));

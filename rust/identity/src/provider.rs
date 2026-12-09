@@ -5,7 +5,8 @@
 //!   (its public seat endpoint), which it hands that server to take a seat.
 //! - `GET /identity/v1/keys`: the keys tokens are signed with, for servers to check them.
 //! - `GET /identity/v1/friends/names` with `Authorization: Bearer <identity token>`: the token's player's friends,
-//!   for the server it was addressed to (the lobby gives the game its players' friends).
+//!   for the server it was addressed to (the lobby gives the game its players' friends): `friends` by name, and
+//!   `friendAccounts` the same with their account ids.
 //! - `GET /identity/v1/status`: who this Identity Provider is, for a launcher and a server checking an address.
 
 use std::net::SocketAddr;
@@ -110,7 +111,10 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
     if !valid_audience(&b.aud) {
         return error(StatusCode::BAD_REQUEST, "AUDIENCE_INVALID", "aud: the server's http(s)://host[:port]");
     }
-    let token = s.issuer.sign(&who.key, &who.name, &b.aud, now / 1000);
+    let Some(uid) = a.registry().uid_signed_in(&who.name, &who.pin_hash) else {
+        return error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"); // deleted since `member`
+    };
+    let token = s.issuer.sign(&who.key, &uid, &who.name, &b.aud, now / 1000);
     no_store(json!({"token": token, "name": who.name, "aud": b.aud, "expiresAt": now / 1000 + s.issuer.ttl_secs()}))
 }
 
@@ -129,8 +133,16 @@ async fn friend_names(State(s): State<Provider>, h: HeaderMap) -> Response {
     if a.registry().banned_name(&claims.name) {
         return registry_error(RegistryError::Banned);
     }
-    match a.registry().friend_lists(&claims.name) {
-        Ok(l) => no_store(json!({"name": claims.name, "friends": l.friends})),
+    // By account, not by name: a token outlives its profile by a few minutes, and the name may be someone else's.
+    let Some(uid) = claims.uid else { return unauthorized(TokenError::Malformed) };
+    match a.registry().friends_of_uid(&uid) {
+        Ok(Some(l)) => no_store(json!({
+            "name": claims.name,
+            "uid": uid,
+            "friends": l.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            "friendAccounts": l.iter().map(|(name, uid)| json!({"name": name, "uid": uid})).collect::<Vec<_>>(),
+        })),
+        Ok(None) => unauthorized(TokenError::Expired),
         Err(e) => registry_error(e),
     }
 }

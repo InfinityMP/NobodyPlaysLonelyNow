@@ -32,6 +32,11 @@ pub struct Claims {
     pub kid: String,
     /// The profile's name key (lower case): the same player whatever the name's spelling.
     pub sub: String,
+    /// The account id: the same for the profile's whole life, never another's, while a name can be freed and
+    /// registered by someone else. What a server keeps for a player, it keeps under (`iss`, `uid`). `None`: from an
+    /// Identity Provider older than account ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     /// The name as the player registered it.
     pub name: String,
     /// The public seat endpoint of the server the token is for.
@@ -114,13 +119,14 @@ impl Issuer {
         B64.encode(self.key.verifying_key().as_bytes())
     }
 
-    /// A token for the profile `name` (its key `sub`), addressed to the server `aud`. `now` in seconds.
-    pub fn sign(&self, sub: &str, name: &str, aud: &str, now: u64) -> String {
+    /// A token for the profile `name` (its key `sub`, its account id `uid`), addressed to the server `aud`. `now` in seconds.
+    pub fn sign(&self, sub: &str, uid: &str, name: &str, aud: &str, now: u64) -> String {
         let claims = Claims {
             v: 1,
             iss: self.iss.clone(),
             kid: self.kid.clone(),
             sub: sub.into(),
+            uid: Some(uid.into()),
             name: name.into(),
             aud: aud.into(),
             iat: now,
@@ -217,11 +223,11 @@ mod tests {
     #[test]
     fn a_token_is_good_only_at_its_server_while_fresh() {
         let i = issuer(1);
-        let t = i.sign("ana", "Ana", AUD, 1000);
+        let t = i.sign("ana", "u1", "Ana", AUD, 1000);
         assert!(t.starts_with("nplnid1.") && t.len() < MAX_LEN);
         let v = i.verifier();
         let c = v.verify(&t, Some(AUD), 1000).unwrap();
-        assert_eq!((c.sub.as_str(), c.name.as_str(), c.exp), ("ana", "Ana", 1600));
+        assert_eq!((c.sub.as_str(), c.uid.as_deref(), c.name.as_str(), c.exp), ("ana", Some("u1"), "Ana", 1600));
         assert_eq!(v.verify(&t, None, 1600 + SKEW_SECS).unwrap().aud, AUD);
         assert_eq!(v.verify(&t, Some("https://play.example.net:8001"), 1000), Err(TokenError::WrongAudience));
         assert_eq!(v.verify(&t, Some(AUD), 1601 + SKEW_SECS), Err(TokenError::Expired));
@@ -233,16 +239,16 @@ mod tests {
         let (i, other) = (issuer(1), issuer(2));
         let v = i.verifier();
         // Another key under the same kid: the signature fails.
-        assert_eq!(v.verify(&other.sign("ana", "Ana", AUD, 1000), Some(AUD), 1000), Err(TokenError::BadSignature));
+        assert_eq!(v.verify(&other.sign("ana", "u1", "Ana", AUD, 1000), Some(AUD), 1000), Err(TokenError::BadSignature));
         // A kid this verifier never saw: fetch the keys again.
         let stranger = Issuer::new(ISS, "id2", SigningKey::from_bytes(&[3; 32]), 600);
-        assert_eq!(v.verify(&stranger.sign("ana", "Ana", AUD, 1000), Some(AUD), 1000), Err(TokenError::UnknownKey));
+        assert_eq!(v.verify(&stranger.sign("ana", "u1", "Ana", AUD, 1000), Some(AUD), 1000), Err(TokenError::UnknownKey));
         // The same key under another issuer's URL.
         let mut elsewhere = Verifier::new("https://id.other.net");
         elsewhere.add("id1", &i.public_key_b64()).unwrap();
-        assert_eq!(elsewhere.verify(&i.sign("ana", "Ana", AUD, 1000), Some(AUD), 1000), Err(TokenError::WrongIssuer));
+        assert_eq!(elsewhere.verify(&i.sign("ana", "u1", "Ana", AUD, 1000), Some(AUD), 1000), Err(TokenError::WrongIssuer));
         // A changed payload.
-        let t = i.sign("ana", "Ana", AUD, 1000);
+        let t = i.sign("ana", "u1", "Ana", AUD, 1000);
         let mut parts: Vec<&str> = t.split('.').collect();
         let forged = B64.encode(br#"{"v":1,"iss":"https://id.example.net","kid":"id1","sub":"bia","name":"Bia","aud":"https://play.example.net:8000","iat":1000,"exp":1600}"#);
         parts[1] = &forged;
@@ -253,12 +259,24 @@ mod tests {
         assert_eq!(v.verify(&"a".repeat(MAX_LEN + 1), None, 0), Err(TokenError::TooLong));
     }
 
+    /// A token of an Identity Provider older than account ids is still good; one with claims added later is too.
+    #[test]
+    fn claims_may_be_missing_or_new() {
+        let i = issuer(1);
+        for (extra, uid) in [("", None), (r#","uid":"u1","later":[1]"#, Some("u1"))] {
+            let payload = format!(r#"{{"v":1,"iss":"{ISS}","kid":"id1","sub":"ana","name":"Ana","aud":"{AUD}","iat":1000,"exp":1600{extra}}}"#);
+            let input = format!("{PREFIX}.{}", B64.encode(payload));
+            let t = format!("{input}.{}", B64.encode(i.key.sign(input.as_bytes()).to_bytes()));
+            assert_eq!(i.verifier().verify(&t, Some(AUD), 1000).unwrap().uid.as_deref(), uid);
+        }
+    }
+
     #[test]
     fn keys_travel_as_base64url() {
         let i = issuer(4);
         let mut v = Verifier::new(ISS);
         v.add(i.kid(), &i.public_key_b64()).unwrap();
-        assert!(v.verify(&i.sign("ana", "Ana", AUD, 5), Some(AUD), 5).is_ok());
+        assert!(v.verify(&i.sign("ana", "u1", "Ana", AUD, 5), Some(AUD), 5).is_ok());
         assert_eq!(v.add("k", "not a key"), Err(TokenError::Malformed));
     }
 

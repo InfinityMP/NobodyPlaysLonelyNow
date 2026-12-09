@@ -19,9 +19,19 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::limits::{self, Limiter};
-use crate::presence::{Activity, Presence, Who};
+use crate::presence::{valid_game, Activity, Presence, Who};
 use crate::privacy::Policy;
 use crate::registry::{Registry, RegistryError};
+
+/// A game invitation waiting for its recipient.
+struct Invite {
+    from: String,
+    /// The game it is for. `None`: from a client that doesn't say (only such a client takes it).
+    game: Option<String>,
+    /// The game's own invitation data, hex.
+    data: String,
+    at: u64,
+}
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -67,8 +77,8 @@ pub struct Accounts {
     presence: Arc<Mutex<Presence>>,
     /// Bumped on every friendship change (the friends long-poll watches it).
     friend_changes: Arc<std::sync::atomic::AtomicU64>,
-    /// Game invitations waiting for their recipient (name key -> [(from, data hex, at ms)]), kept a few minutes.
-    invites: Arc<Mutex<std::collections::HashMap<String, Vec<(String, String, u64)>>>>,
+    /// Game invitations waiting, by the recipient's name key, kept a few minutes.
+    invites: Arc<Mutex<std::collections::HashMap<String, Vec<Invite>>>>,
     /// Argon2 hashes in flight (8 MiB each): a burst of registrations queues
     /// here instead of exhausting memory or the async workers.
     hashing: Arc<tokio::sync::Semaphore>,
@@ -839,11 +849,18 @@ struct FriendBody {
 
 /// A game invitation (the game's invitation data, hex) to some friends, or to every
 /// friend when `to` is empty. Only friends receive it; it waits for them up to `INVITE_TTL_MS`.
+/// `game` names the game it is for: only that game takes it ([`invites_take`]).
 #[derive(Deserialize)]
 struct InviteBody {
     #[serde(default)]
     to: Vec<String>,
     data: String,
+    #[serde(default)]
+    game: Option<String>,
+}
+
+fn game_invalid() -> Response {
+    error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: 1-24 of a-z 0-9 -")
 }
 const INVITE_TTL_MS: u64 = 5 * 60 * 1000;
 const INVITE_MAX_HEX: usize = 1024;
@@ -860,6 +877,9 @@ async fn invite_send(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<Invi
     if b.data.is_empty() || b.data.len() > INVITE_MAX_HEX || !b.data.bytes().all(|c| c.is_ascii_hexdigit()) {
         return (StatusCode::BAD_REQUEST, "data: hex, at most 512 bytes").into_response();
     }
+    if b.game.as_deref().is_some_and(|g| !valid_game(g)) {
+        return game_invalid();
+    }
     let friends = match s.registry.friend_lists(&who.name) {
         Ok(l) => l.friends,
         Err(e) => return registry_error(e),
@@ -872,27 +892,40 @@ async fn invite_send(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<Invi
     let mut inv = s.invites.lock().unwrap();
     for f in &wanted {
         let q = inv.entry(crate::names::key(f)).or_default();
-        q.retain(|(from, _, at)| *from != who.name && now.saturating_sub(*at) < INVITE_TTL_MS);
-        q.push((who.name.clone(), b.data.to_ascii_lowercase(), now));
+        // A new invitation replaces the sender's last one to the same game.
+        q.retain(|i| !(i.from == who.name && i.game == b.game) && now.saturating_sub(i.at) < INVITE_TTL_MS);
+        q.push(Invite { from: who.name.clone(), game: b.game.clone(), data: b.data.to_ascii_lowercase(), at: now });
         q.truncate(16);
     }
     s.friends_changed(); // wakes the recipients' friends long-poll
     no_store(json!({"sent": wanted}))
 }
 
-/// The invitations waiting for the caller (each given once).
-async fn invites_take(State(s): State<Accounts>, h: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct InvitesQuery {
+    game: Option<String>,
+}
+
+/// The invitations waiting for the caller in one game (`?game=starfoxmp`), each given once. Another game's stay for
+/// that game. Without `game`: those sent without one.
+async fn invites_take(State(s): State<Accounts>, Query(q): Query<InvitesQuery>, h: HeaderMap) -> Response {
     let (_, who) = match member(&s, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
     let now = s.now();
-    let list = s.invites.lock().unwrap().remove(&who.key).unwrap_or_default();
-    let list: Vec<_> = list
-        .into_iter()
-        .filter(|(_, _, at)| now.saturating_sub(*at) < INVITE_TTL_MS)
-        .map(|(from, data, at)| json!({"from": from, "data": data, "at": at}))
-        .collect();
+    if q.game.as_deref().is_some_and(|g| !valid_game(g)) {
+        return game_invalid();
+    }
+    let mut inv = s.invites.lock().unwrap();
+    let waiting: Vec<Invite> =
+        inv.remove(&who.key).unwrap_or_default().into_iter().filter(|i| now.saturating_sub(i.at) < INVITE_TTL_MS).collect();
+    let (mine, others): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|i| i.game == q.game);
+    if !others.is_empty() {
+        inv.insert(who.key.clone(), others);
+    }
+    drop(inv);
+    let list: Vec<_> = mine.into_iter().map(|i| json!({"from": i.from, "data": i.data, "at": i.at})).collect();
     no_store(json!({"invites": list}))
 }
 

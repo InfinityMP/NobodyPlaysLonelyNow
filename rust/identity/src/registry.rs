@@ -11,6 +11,10 @@
 //! An old `registry.json` (the previous format) next to the database, or
 //! configured as the file, is imported once and renamed `*.json.imported`.
 //!
+//! Every profile has an account id (`uid`): 128 random bits as hex, made when it is registered, kept for its life and
+//! never given to another. A name that was freed and registered again is a new profile with a new one, so a game server
+//! that keeps data for a player keeps it under the uid, not the name.
+//!
 //! Friendships live here too, one row per pair: `pending` (a request from
 //! `requester` to `addressee`) or `accepted` (mutual). Every way a profile
 //! goes away (owner delete, admin release, expiry sweep, takeover of an
@@ -305,6 +309,16 @@ impl Registry {
         if !has_privacy {
             conn.execute_batch("ALTER TABLE profiles ADD COLUMN privacy_version TEXT; ALTER TABLE profiles ADD COLUMN privacy_at INTEGER;")?;
         }
+        // The account id. Rows without one (older databases, or written by an older version since) get one now.
+        let has_uid: bool =
+            conn.query_row("SELECT COUNT(*) FROM pragma_table_info('profiles') WHERE name = 'uid'", [], |r| r.get::<_, i64>(0))? > 0;
+        if !has_uid {
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN uid TEXT;")?;
+        }
+        conn.execute_batch(
+            "UPDATE profiles SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS profiles_uid ON profiles(uid);",
+        )?;
         let r = Self {
             db: Mutex::new(conn),
             path: db_path,
@@ -330,7 +344,7 @@ impl Registry {
         let tx = db.transaction()?;
         for p in &f.profiles {
             tx.execute(
-                "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen, uid) VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(16))))",
                 params![names::key(&p.name), p.name, p.pin_hash, p.created as i64, p.last_seen as i64],
             )?;
         }
@@ -404,7 +418,7 @@ impl Registry {
         }
         // A row that's still here is live: another registration won the race.
         let n = tx.execute(
-            "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?4)",
+            "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen, uid) VALUES (?1, ?2, ?3, ?4, ?4, lower(hex(randomblob(16))))",
             params![key, name, hash, now as i64],
         )?;
         if n == 0 {
@@ -708,6 +722,37 @@ impl Registry {
             return Err(RegistryError::NotFound);
         }
         Ok(())
+    }
+
+    /// The account id of `name`'s current profile.
+    pub fn uid(&self, name: &str) -> Option<String> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT uid FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    /// The account id of `name` while its PIN hash is `pin_hash`: the profile that signed in, not a later owner of
+    /// the name.
+    pub fn uid_signed_in(&self, name: &str, pin_hash: &str) -> Option<String> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT uid FROM profiles WHERE key = ?1 AND pin_hash = ?2", params![names::key(name), pin_hash], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// The accepted friends of the account `uid`, as (name, uid), alphabetical. `None`: no such account (any more).
+    pub fn friends_of_uid(&self, uid: &str) -> Result<Option<Vec<(String, String)>>, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let Some(key) = db.query_row("SELECT key FROM profiles WHERE uid = ?1", [uid], |r| r.get::<_, String>(0)).optional()? else {
+            return Ok(None);
+        };
+        let mut st = db.prepare(
+            "SELECT p.name, p.uid FROM friendships f JOIN profiles p
+               ON p.key = CASE WHEN f.requester = ?1 THEN f.addressee ELSE f.requester END
+             WHERE f.status = 'accepted' AND (f.requester = ?1 OR f.addressee = ?1) ORDER BY p.key",
+        )?;
+        let rows = st.query_map([&key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(Some(rows.collect::<Result<_, _>>()?))
     }
 
     /// The PIN hash of a profile (tokens are bound to it).
@@ -1287,6 +1332,44 @@ mod tests {
         let r = setup();
         r.db.lock().unwrap().execute("UPDATE profiles SET last_seen = ?1 WHERE key != 'ana'", [later as i64]).unwrap();
         clean(&r, later);
+    }
+
+    #[test]
+    fn an_account_id_is_one_profile_s_for_its_life() {
+        let r = Registry::open(None, &[], 30).unwrap();
+        let pin = r.register("Ana", 0, false).unwrap();
+        r.register("Bia", 0, false).unwrap();
+        let ana = r.uid("ANA").unwrap();
+        assert!(ana.len() == 32 && ana.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(Some(&ana), r.uid("bia").as_ref());
+        let hash = r.pin_hash("ana").unwrap();
+        assert_eq!(r.uid_signed_in("ana", &hash).as_ref(), Some(&ana));
+        r.reset_pin("ana").unwrap();
+        assert_eq!(r.uid("ana").as_ref(), Some(&ana), "a new PIN keeps it");
+        assert_eq!(r.uid_signed_in("ana", &hash), None, "the old sign-in is over");
+        // The name expires and is registered again, with the same PIN: another account.
+        r.register_with("Ana", Some(&pin), 31 * DAY, false).unwrap();
+        assert_ne!(r.uid("ana").unwrap(), ana);
+        assert_eq!(r.friends_of_uid(&ana).unwrap(), None);
+    }
+
+    #[test]
+    fn an_older_database_gets_account_ids_once() {
+        let dir = temp("uid");
+        let path = dir.join("registry.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap(); // SCHEMA has no uid: that is the ALTER in open
+            c.execute_batch("INSERT INTO profiles VALUES ('ana', 'Ana', 'x', 1, 1), ('bia', 'Bia', 'x', 1, 1);").unwrap();
+        }
+        let ids = || {
+            let r = Registry::open(Some(&path), &[], 0).unwrap();
+            (r.uid("ana").unwrap(), r.uid("bia").unwrap())
+        };
+        let first = ids();
+        assert_ne!(first.0, first.1);
+        assert_eq!(ids(), first, "opening it again keeps them");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

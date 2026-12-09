@@ -18,7 +18,7 @@ ttl_secs = 600                        # a token's life; the launcher asks for an
 # registry file opens here unchanged (the same tables).
 file = "../scratch/identity.db"
 reserved_names = []                   # names only `server admin register <name>` can take
-expire_days = 30                      # unused gamertags (and their friends) are deleted after this (0 = never)
+expire_days = 365                     # unused gamertags (and their friends) are deleted after this (0 = never)
 # admin_token_file = "../scratch/keys/identity-admin-token.txt"  # enables `server admin --config identity.toml`
 
 [privacy]
