@@ -39,16 +39,19 @@ identity is its own Identity Provider, and the mod handles both cases the same w
 Today the mod keeps an account (name, PIN, consent) **per server** (`acct.<key>`, `account_server_key`), and a PIN
 never goes to a server that didn't issue it. The only change is the key: **accounts are kept per identity origin.**
 
-- The profile page creates and signs in to the account **at the Identity Provider**. Registering needs no server: it
-  can happen before the player has chosen one.
-- When a server is chosen, the mod checks its identity origin. If an account is kept for that origin, it is used with
-  no question. If not, the mod asks the player to register or sign in **there** (a self-hosted server with its own
-  accounts, say). A player who moves between Infinity Official's MKWMP and StarFoxMP servers, or any server that
-  trusts the same Identity Provider, is never asked again.
+- **The Identity Provider always comes from the server the player chose.** The mod has no Identity Provider of its
+  own and never asks the player to pick one: playing on a server means using the accounts that server trusts.
+- The flow: the mod asks the Beholder for its game's servers (`starfoxmp`, say). Each listing gives the server's
+  address, its seats (players, capacity, queue) and its `identity`. The player picks a server; the mod now knows
+  that server's Identity Provider and registers or signs in **there** (name and PIN). Then it connects to the game
+  server, which checks the token and gives a seat or a place in line. Registering needs no free seat.
+- If an account is already kept for that server's identity origin, it is used with no question. A player who moves
+  between Infinity Official's MKWMP and StarFoxMP servers, or any servers naming the same Identity Provider, is never
+  asked again. A self-hosted server with its own accounts is its own origin: the player registers there.
 - A PIN only goes to the identity origin it was issued for. A server that claims another network's Identity Provider
   as its own gets only an identity token addressed to it (below), never the PIN.
-- Friends, presence and invitations go to the Identity Provider, so they work before a server is chosen and across
-  games ("playing StarFoxMP").
+- Friends, presence and invitations go to the chosen server's Identity Provider, so they reach friends on every
+  server and game that trusts it ("playing StarFoxMP").
 - Existing settings migrate on their own: the official MKWMP server's `acct.<key>` entry becomes the Infinity
   Identity Provider's entry. Its registry seeds the Identity Provider, so the same name and PIN stay valid.
 
