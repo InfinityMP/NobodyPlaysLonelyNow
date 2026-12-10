@@ -76,6 +76,14 @@ pub trait GameRules: Send + Sync + 'static {
         mode
     }
 
+    /// The gRPC status that ends the Track stream of a search that ends without a match (cancelled, or replaced by
+    /// another). `None`: the ticket as CANCELLED and OK, sent after the Cancel's answer, as the contract says. `Some`
+    /// is for a game whose players were only ever served a status: no last state, and before the Cancel's answer. A
+    /// ban ends the stream with its own status in any case.
+    fn cancelled_search_status(&self) -> Option<u32> {
+        None
+    }
+
     /// The id a member's `docs/__us/<id>` document is listed under in the member collection.
     fn member_document_id(&self, mode: &str, ussid: u32) -> String {
         let _ = mode;

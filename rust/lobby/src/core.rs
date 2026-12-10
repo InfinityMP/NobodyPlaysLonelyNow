@@ -764,7 +764,8 @@ impl State {
             GS_WRITE_DOCUMENTS => self.write_documents(key, body, now, sends),
             MM_CREATE => self.create_ticket(key, body, now, sends),
             MM_CANCEL => {
-                self.cancel_ticket(key, body, now, &mut after);
+                let first = self.rules.cancelled_search_status().is_some();
+                self.cancel_ticket(key, body, now, if first { &mut *sends } else { &mut after });
                 Ok(Vec::new())
             }
             LATENCY_SERVERS => Ok(msgs::latency_servers(std::env::var(msgs::latency_server_env()).ok().as_deref())),
@@ -1467,8 +1468,12 @@ impl State {
     }
 
     /// A search ends without a match: its trackers get the ticket's last state, CANCELLED, and OK. Ended with a gRPC
-    /// status instead, the game reports an error and signs out (Star Fox, live 2026-12-09).
+    /// status instead, the game reports an error and signs out (Star Fox, live 2026-12-09), so only a game that asks
+    /// for one gets it ([`GameRules::cancelled_search_status`]).
     fn cancel_trackers(&mut self, id: uuid::Uuid, sends: &mut Sends) {
+        if let Some(status) = self.rules.cancelled_search_status() {
+            return self.refuse_trackers(id, status, sends);
+        }
         if let Some(t) = self.mm.tickets.get_mut(&id) {
             let last = msgs::ticket_cancelled(users::tenant(&t.user), &t.name_id().to_string(), &t.mode);
             for k in t.trackers.drain() {
@@ -1478,7 +1483,7 @@ impl State {
         }
     }
 
-    /// A search is refused: its trackers end with the gRPC status.
+    /// The trackers of a search end with the gRPC status alone: it is refused, or the game wants no last state.
     fn refuse_trackers(&mut self, id: uuid::Uuid, status: u32, sends: &mut Sends) {
         if let Some(t) = self.mm.tickets.get_mut(&id) {
             for k in t.trackers.drain() {

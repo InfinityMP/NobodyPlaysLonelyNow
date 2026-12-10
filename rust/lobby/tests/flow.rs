@@ -317,6 +317,27 @@ fn a_search_another_one_replaces_ends_as_cancelled() {
     assert_eq!(w.core.counts()["race"].players, 1);
 }
 
+/// A game that asks for a gRPC status gets that alone, for a cancelled search and for a replaced one.
+#[test]
+fn a_game_may_have_its_cancelled_searches_end_with_a_status() {
+    struct Status;
+    impl GameRules for Status {
+        fn cancelled_search_status(&self) -> Option<u32> {
+            Some(1)
+        }
+    }
+    let w = World::with_rules(CoreConfig::default(), Policy::default(), Arc::new(Status));
+    let ended = [Out::End { grpc_status: 1, message: None }];
+    let mut a = sign_in(&w, &dev_ticket("ana"));
+    search(&w, &mut a, "versus");
+    let mut replaced = a.track.take().unwrap();
+    search(&w, &mut a, "race");
+    assert_eq!(drain(&mut replaced), ended);
+    w.unary(a.conn, CANCEL, Some(&a.token), &Msg::new().bytes(1, &a.ticket).0).unwrap();
+    assert_eq!(drain(a.track.as_mut().unwrap()), ended);
+    assert!(w.core.counts().is_empty(), "{:?}", w.core.counts());
+}
+
 #[test]
 fn launcher_names_replace_in_game_names() {
     let w = world(Policy::default());
