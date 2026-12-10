@@ -174,6 +174,12 @@ void plat_allow_foreground(void);
 // Starts exe (a UTF-8 path) with the argument line args, detached, in exe's folder; 1 when it started. Windows only
 // (0 elsewhere).
 int plat_spawn(const char *exe, const char *args);
+// As plat_spawn, keeping a handle on the process in *proc (0 where none can be kept: elsewhere than Windows), for
+// plat_proc_ended; plat_proc_close lets it go. 1 when it started.
+int plat_spawn_proc(const char *exe, const char *args, uintptr_t *proc);
+// 1 when the process has ended (its exit code in *code), 0 while it runs, -1 when it cannot be told (no handle).
+int plat_proc_ended(uintptr_t proc, long *code);
+void plat_proc_close(uintptr_t proc);
 
 // ---- what the mod's own sign-in needs (plat_secret_win.c / plat_secret_posix.c; the plugin build only)
 // n bytes nobody can guess, from the system's generator. 1 on success; 0 leaves out untouched (never weaker bytes).

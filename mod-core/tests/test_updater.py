@@ -17,6 +17,9 @@ The rest runs the updater by itself: --rollback, and what it must refuse without
 after it was signed, another key's signature, the tests' key in a shipped build, an older version, a release host
 over plain http that is not this PC, a game that still runs), then an install from a folder (--source).
 
+Then Update from the start screen (Windows: --live), which must say at once how it went: installed, not verified, an
+updater that was stopped, a mod outside the game's mods folder, a game folder that cannot be written.
+
 The last part is a product without a release key (src/product.h): --unsigned-game and --unsigned-updater are built
 with none. Its release is the package and SHA256SUMS alone; the same whole path runs over it, no SHA256SUMS.sig is
 asked for, and a package or a list that is not the release's is still refused. A product WITH a key is never offered
@@ -263,6 +266,69 @@ def from_a_folder(c):
     print("--source: 0.2.0 installed from a folder")
 
 
+BY_HAND = f" Install it by hand: download {ID}-mod-{NEW}.zip from github.com/{REPO}/releases and import it in the Mods page."
+NO_GAME = "The mod is not in the game's mods folder, so it cannot update itself."
+NO_WRITE = "The game's folder cannot be written to, so the mod cannot update itself."
+
+
+def says_why(c, api):
+    """Every way an update ends without installing is told, at once and with the way by hand."""
+    def live(mod, at=api):
+        report = c.work / "report-live.txt"
+        report.unlink(missing_ok=True)
+        r = subprocess.run([str(c.runtime), str(mod), str(report), "--live"], env=dict(c.env, **{ENV + "_UPDATE_API": at}),
+                           cwd=c.runtime.parent, timeout=120)
+        lines = report.read_text().splitlines()
+        check(r.returncode == 0 and len(lines) == 2, f"--live: exit {r.returncode}, {lines}")
+        return lines[1]
+
+    # ---- said before anything is started (every system)
+    c.install_old()
+    before = tree(c.mod)
+    elsewhere = c.game / "elsewhere" / ID
+    shutil.copytree(c.mod, elsewhere)
+    got = live(elsewhere)
+    check(got == f"live started=0 state=available quick=1 error={NO_GAME}{BY_HAND}", got)
+    check(tree(elsewhere) == before and not (c.game / f".{ID}-update").exists(), "a mod outside mods/ was touched")
+    (c.game / f".{ID}-update").write_text("a file where the updater's folder goes\n")
+    got = live(c.mod)
+    check(got == f"live started=0 state=available quick=1 error={NO_WRITE}{BY_HAND}", got)
+    check(tree(c.mod) == before, "a game folder that cannot be written: the mod's files changed")
+
+    # ---- the updater by itself: its result in the mod's folder
+    fallback = c.mod / "updater-result.txt"
+    c.updater("--version", NEW, api=api, expect=6)
+    check(fallback.read_text().startswith(f"code=6\nversion={NEW}\nmessage=The update could not be written"), fallback.read_text())
+    fallback.unlink()
+    (c.game / f".{ID}-update").unlink()
+    nowhere = c.work / "nowhere"
+    nowhere.mkdir(exist_ok=True)
+    c.updater("--version", NEW, "--game-dir", str(nowhere), api=api, expect=1)
+    check(fallback.read_text().startswith(f"code=1\nversion={NEW}\nmessage=The mod is not in the game's mods folder."), fallback.read_text())
+    print("no game, no writable folder: said before the updater starts, and by the updater in the mod's folder")
+    if not WINDOWS:   # no --live elsewhere
+        return
+
+    # ---- --live: the process is watched (a stale updater-result.txt is still there: not this one's outcome)
+    (c.mod / UPDATER).write_bytes(pathlib.Path(c.game_exe).read_bytes())
+    got = live(c.mod)
+    check(got == "live started=1 state=available quick=1 error=The updater stopped without an answer (code 77): Windows Security or an "
+                 f"antivirus may have blocked or removed {ID}-updater.exe.{BY_HAND}", got)
+    check(not fallback.exists(), "the last updater's result was kept")
+
+    c.install_old()
+    tampered = fake_release.serve(c.release("tampered-live", tamper=True), REPO)
+    got = live(c.mod, f"http://127.0.0.1:{tampered.server_address[1]}")
+    tampered.shutdown()
+    check(got.startswith("live started=1 state=available ") and "Nothing was changed." in got and got.endswith(BY_HAND), got)
+    check(tree(c.mod) == before, "--live: a package that was changed was installed")
+
+    got = live(c.mod)
+    check(got.startswith("live started=1 state=installed ") and got.endswith("error="), got)
+    check((c.mod / "mod.json").read_bytes() == mod_json(NEW), "--live did not install 0.2.0")
+    print("--live: installed at once; a stopped updater and a package that does not verify are told at once, with the way by hand")
+
+
 def verify_sums(exe, *args):
     """<updater> --verify-sums ...: (exit code, what it said)."""
     r = subprocess.run([str(exe), "--verify-sums", *[str(a) for a in args]], timeout=60, capture_output=True, text=True, errors="replace")
@@ -328,6 +394,7 @@ def main():
     server, api = the_whole_path(c)
     refusals(c, api)
     from_a_folder(c)
+    says_why(c, api)
     server.shutdown()
     u = Case(args, signed=False)
     server, api = the_whole_path(u)

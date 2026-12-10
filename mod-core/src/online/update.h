@@ -16,8 +16,10 @@
 // starts the game again. In the runtime's start screen nothing can end the process (the "ui" extension has no quit, and
 // on Windows that process waits for every game it starts), so on Windows the updater runs there with --live --quiet:
 // it verifies and swaps the mod's files at once, the next Play (a new process) loads them, and the mod watches its
-// .<id>-update/result.txt to say how it went (UPDATE_INSTALLED, or the problem). The player does nothing but press
-// Update. A release is offered for that only when it carries <id>-mod-<version>.zip with SHA256SUMS and, for a
+// .<id>-update/result.txt (or updater-result.txt in the mod's folder, when the updater cannot use the game's) and the
+// updater's own end to say how it went (UPDATE_INSTALLED, or the problem). What would stop the updater before it could
+// say anything (no game two folders above the mod, a folder that cannot be written) is asked first, and it is not
+// started then. Every such problem ends with the way to install by hand. The player does nothing but press Update. A release is offered for that only when it carries <id>-mod-<version>.zip with SHA256SUMS and, for a
 // product whose releases are signed (NPLN_RELEASE_KEY, product.h), SHA256SUMS.sig.
 //
 // Required for online play (D6): a seat server may say the oldest mod it lets online, "minModVersion" in
@@ -43,7 +45,7 @@ typedef enum {
     UPDATE_INSTALLED,   // --live: `latest` is installed; the next Play runs it
 } UpdateState;
 
-enum { UPDATE_NOTES = 1500, UPDATE_CACHE_SECONDS = 6 * 3600 };
+enum { UPDATE_NOTES = 1500, UPDATE_ERROR = 1000, UPDATE_CACHE_SECONDS = 6 * 3600 };
 
 typedef struct UpdateView {
     int state;                  // UPDATE_*
@@ -55,7 +57,7 @@ typedef struct UpdateView {
     int has_package;            // the release carries the mod's package and its list (signed, for a product with a release key)
     int can_install;            // ... and the updater is in the mod's folder
     int live;                   // STARTED, INSTALLED: installed while the start screen runs (no restart)
-    char error[160];            // FAILED, or why the updater did not start
+    char error[UPDATE_ERROR];   // FAILED, or why the updater did not start or ended without installing, and the way by hand
     int64_t checked_at;         // seconds since 1970 of the last answer; 0: never
     // D6
     char min_version[48];       // the oldest mod the server lets online; "" when it asks for none

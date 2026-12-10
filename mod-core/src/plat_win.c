@@ -191,6 +191,26 @@ unsigned long plat_process_id(void) { return GetCurrentProcessId(); }
 void plat_allow_foreground(void) { AllowSetForegroundWindow(ASFW_ANY); }
 
 int plat_spawn(const char *exe, const char *args) {
+    uintptr_t proc;
+    int ok = plat_spawn_proc(exe, args, &proc);
+    plat_proc_close(proc);
+    return ok;
+}
+
+int plat_proc_ended(uintptr_t proc, long *code) {
+    DWORD c;
+    if (!proc) return -1;
+    if (WaitForSingleObject((HANDLE)proc, 0) != WAIT_OBJECT_0) return 0;
+    if (code) *code = GetExitCodeProcess((HANDLE)proc, &c) ? (long)c : -1;
+    return 1;
+}
+
+void plat_proc_close(uintptr_t proc) {
+    if (proc) CloseHandle((HANDLE)proc);
+}
+
+int plat_spawn_proc(const char *exe, const char *args, uintptr_t *proc) {
+    *proc = 0;
     wchar_t wexe[520], wdir[520], wline[1400], wargs[800];
     if (!MultiByteToWideChar(CP_UTF8, 0, exe, -1, wexe, 520) || !MultiByteToWideChar(CP_UTF8, 0, args ? args : "", -1, wargs, 800))
         return 0;
@@ -205,6 +225,6 @@ int plat_spawn(const char *exe, const char *args) {
     if (!CreateProcessW(wexe, wline, NULL, NULL, FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL, slash ? wdir : NULL, &si, &pi))
         return 0;
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    *proc = (uintptr_t)pi.hProcess;
     return 1;
 }

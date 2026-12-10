@@ -240,3 +240,6 @@ void plat_no_error_dialogs(void) {}
 unsigned long plat_process_id(void) { return (unsigned long)getpid(); }
 void plat_allow_foreground(void) {}
 int plat_spawn(const char *exe, const char *args) { (void)exe; (void)args; return 0; }
+int plat_spawn_proc(const char *exe, const char *args, uintptr_t *proc) { (void)exe; (void)args; *proc = 0; return 0; }
+int plat_proc_ended(uintptr_t proc, long *code) { (void)proc; (void)code; return -1; }
+void plat_proc_close(uintptr_t proc) { (void)proc; }

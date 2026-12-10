@@ -40,7 +40,8 @@
 // (127.0.0.1, localhost: the tests, a trial). The signature is checked all the same. A test build (UPDATER_TEST_KEY,
 // UPDATER_TESTING) opens no window with <ENV>_UPDATER_QUIET set.
 // The outcome is also written to .<id>-update/result.txt ("code=N", "version=X.Y.Z", "message=..."), which the mod
-// reads after a --live start (it shows no window then: --quiet).
+// reads after a --live start (it shows no window then: --quiet). Before that folder can be used (no game two folders above,
+// a game folder this user cannot write) it goes to updater-result.txt in the mod's own folder, which the mod reads too.
 // Exit: 0 updated (or nothing to do), 1 bad arguments, 2 the release did not verify, 3 the game is still running,
 // 4 the swap failed and everything was put back, 5 it failed and could NOT all be put back, 6 anything else
 // (download, disk, another updater running). The log is .<id>-update/updater.log.
@@ -952,9 +953,11 @@ static void stale_one(const char *rel, int is_dir, void *arg) {
 }
 
 // What the mod reads after it started this program with --live (update.c): the exit code, the version, the problem.
+// Without a work folder (no game, a game folder this user cannot write) in the mod's own, as RESULT_FALLBACK.
+#define RESULT_FALLBACK "updater-result.txt"
 static void write_result(int code, const char *problem) {
     Path path;
-    if (!C.work[0] || !join(path, C.work, "result.txt")) return;
+    if (!(C.work[0] ? join(path, C.work, "result.txt") : C.mod[0] && join(path, C.mod, RESULT_FALLBACK))) return;
     FILE *f = x_fopen(path, "wb");
     if (!f) return;
     fprintf(f, "code=%d\nversion=%s\nmessage=%s\n", code, C.version, problem ? problem : "");
@@ -1198,9 +1201,14 @@ static int updater_main(int argc, char **argv) {
     if (x_kind(path) != 2) {
         fprintf(stderr, NPLN_PRODUCT_ID "-updater: %s is not the game's folder (no mods folder)\n", C.game);
         C.game[0] = 0;
+        write_result(EXIT_USAGE, "The mod is not in the game's mods folder. Nothing was changed.");
         return EXIT_USAGE;
     }
-    if (!join(C.work, C.game, WORK_DIR) || !x_mkdirs(C.work)) return fprintf(stderr, NPLN_PRODUCT_ID "-updater: cannot write into %s\n", C.game), EXIT_OTHER;
+    if (!join(C.work, C.game, WORK_DIR) || !x_mkdirs(C.work)) {
+        C.work[0] = 0;
+        write_result(EXIT_OTHER, "The update could not be written into the game's folder.");
+        return fprintf(stderr, NPLN_PRODUCT_ID "-updater: cannot write into %s\n", C.game), EXIT_OTHER;
+    }
     join(path, C.work, "updater.log");
     C.log = x_fopen(path, "ab");
     logf_(NPLN_PRODUCT_ID "-updater: %s%s, mod %s, game %s", C.rollback ? "rollback" : "to ", C.rollback ? "" : C.version, C.mod, C.game);
