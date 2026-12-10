@@ -688,7 +688,9 @@ impl Matchmaker {
         };
         let takes = |l: &Lobby| l.joinable(&self.policy, players, now) && fits(l);
         let later = |l: &Lobby| l.worth_waiting(now) && fits(l);
-        if let Some(l) = prefer.and_then(|id| self.lobbies.get(&id)) {
+        // Its group's lobby, then the one it waits for: a seat is kept for it there, so it does not move into a lobby
+        // that opened since for someone who had no room.
+        for l in [prefer, ticket.waiting.map(|w| w.lobby)].into_iter().flatten().filter_map(|id| self.lobbies.get(&id)) {
             if takes(l) {
                 return Place::In(l.id);
             }
