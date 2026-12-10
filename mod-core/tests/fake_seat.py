@@ -7,8 +7,8 @@ A fake seat server for the account's tests (tests/test_account.c) and a mod's ow
 
 Only what src/online/account.c calls through src/seatapi.c, with the seat API's answers and error codes. Names that
 make the server answer what a test cannot provoke otherwise are in TRAPS. POST /test/v1/config {enforce?, text?,
-legacy?, identity?} changes the policy (legacy: a server that says nothing of privacy; identity: the Identity Provider
-its status names), POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other, and POST
+legacy?, identity?, lobbyCa?} changes the policy (legacy: a server that says nothing of privacy; identity: the Identity
+Provider its status names; lobbyCa: the certificate in its status, "" for none), POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other, and POST
 /test/v1/activity {name, activity} says what one plays (null: nothing); they are the fake's own, no server has them.
 
 It is an Identity Provider too (docs/identity-provider.md): the same account routes under /identity/v1, its status,
@@ -30,7 +30,9 @@ PROFILES = {"Rafa": "222222", "Luz": "333333"}   # name -> PIN; two players alre
 PRESENCE = {}    # token -> name
 SESSIONS = {}    # id -> {key, name}: the seats
 POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a PIN.\n", "enforce": False, "legacy": False,
-          "identity": ""}
+          "identity": "",
+          # what a mod must make its game trust; not a real certificate, only bytes a test can compare
+          "lobbyCa": "-----BEGIN CERTIFICATE-----\nMIIBC8r+AQIDBAUG\n-----END CERTIFICATE-----\n"}
 TOKENS = {}      # identity token -> (name, aud)
 CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0}   # what the tests look at
 ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invites)(/|\?|$)")
@@ -186,6 +188,8 @@ class Handler(BaseHTTPRequestHandler):
                     status["privacy"] = {"version": version(), "enforced": POLICY["enforce"]}
                 if POLICY["identity"]:
                     status["identity"] = POLICY["identity"]
+                if POLICY["lobbyCa"]:
+                    status["lobbyCa"] = POLICY["lobbyCa"]
                 return self.send(200, status)
             if p == "/ping":
                 return self.send(204)
@@ -215,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             p, b = self.route(), self.body()
             if p == "/test/v1/config":   # the fake's own: the tests set the policy
-                for k in ("text", "enforce", "legacy", "identity"):
+                for k in ("text", "enforce", "legacy", "identity", "lobbyCa"):
                     if k in b:
                         POLICY[k] = b[k]
                 return self.send(204)

@@ -59,6 +59,15 @@ updater program; `src/product.h` says which names a mod gives the compiler (`mod
 
 The tests reach no real server: fakes on 127.0.0.1 and files in a temporary folder.
 
+What a mod does itself, because nothing in the mod core does it:
+
+- **Trust the lobby's certificate.** A server's lobby usually has a self-signed certificate, and its
+  `/seat/v1/status` carries it (`lobbyCa`; `seatapi_status` gives it as `lobby_ca`). Read it from the chosen server and
+  add it to what the game trusts before the game connects to the lobby; until that has worked, the seat isn't usable.
+  Test it on a fresh install: a certificate file copied there by a script hides a missing step.
+- **Follow the server's Identity Provider.** Call `servers_follow()` once after `online_core_start()`
+  (`docs/identity-provider.md`).
+
 ## Rules
 
 - No game data, decompiler output, symbol tables or reverse-engineering notes in this repository: code only.

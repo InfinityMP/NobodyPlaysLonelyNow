@@ -1,7 +1,7 @@
 # The Identity Provider
 
-Status, 2026-12-09: steps 1 to 4 below are built (the `identity` crate, `server identity`, `[identity]` on a game
-server, mod-core); step 5 (the deploy) and the games' own wiring (StarFoxMP, MKWMP) are not.
+Status, 2026-12-10: built and live. The Identity Provider runs at https://id.anarqz.dev (shown to players as
+"Infinity"), and the official MKWMP and StarFoxMP servers trust it, since MKWMP 2.0.0 and StarFoxMP 0.3.0.
 
 ## Goal
 
@@ -11,8 +11,8 @@ run side by side on one machine:
 | Process | Port (example) | What it is |
 | --- | --- | --- |
 | Identity Provider | 7999 | gamertags, PINs, consent, friends, presence, invitations, reports, bans |
-| MKWMP server | 8000 (seat API) + its lobby ports | seats, queue, seat tickets, lobby, matches |
-| StarFoxMP server | 8001 (seat API) + its lobby ports | the same, with Star Fox's rules |
+| MKWMP server | 7000 (seat API) + its lobby ports | seats, queue, seat tickets, lobby, matches |
+| StarFoxMP server | 7001 (seat API) + its lobby ports | the same, with Star Fox's rules |
 
 All three run the NPLN server program. A game server either keeps its own accounts (**local identity**, as every
 server does today) or trusts an Identity Provider (**remote identity**). Each game server's lobby ports (NPLN, Gamesync,
@@ -55,7 +55,9 @@ never goes to a server that didn't issue it. The only change is the key: **accou
 - A server that adopts an Identity Provider later, or a mod updated from a version that knew none: `servers_follow`,
   which each mod calls once at its start, asks the chosen server's status and follows what it names.
 - Existing settings migrate on their own: the official MKWMP server's `acct.<key>` entry becomes the Infinity
-  Identity Provider's entry. Its registry seeds the Identity Provider, so the same name and PIN stay valid.
+  Identity Provider's entry. An Identity Provider that doesn't know the name answers `PROFILE_NOT_FOUND`, and the mod
+  registers it there again with the saved PIN (MKWMP 1.9.3 does the same through its server). Friends don't come along,
+  and someone else may have taken the name.
 
 ## Identity tokens
 
@@ -105,19 +107,23 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 - **Released mods** (MKWMP 1.9.x) send a name and PIN to the seat server. A server with remote identity keeps those
   routes and forwards them to its Identity Provider (register, sign-in, friends), so released mods keep working on
   Infinity Official. The forwarding goes away once those mod versions are gone.
+- **A server on another machine than its Identity Provider** forwards those released mods' calls from its own address,
+  because the Identity Provider believes a forwarded player address only from its own machine. All its released-mod
+  players then share one address's limits (5 registrations an hour). Mods that know Identity Providers call it
+  directly and aren't affected.
 - **The Beholder** already carries `identity` (InfinityMP/beholder f7f2af0, live).
 
-## Migrating the official MKWMP server
+## How the official MKWMP server moved (2026-12-10)
 
-1. The Identity Provider starts from the MKWMP registry. Its tables are identical to NPLN's `seat/src/registry.rs`.
-   Take a snapshot with SQLite's backup API (the WAL holds most recent data). On 2026-12-08 the registry held 398
-   profiles and 105 friendships.
-   **Once only:** the account ids are made the first time the Identity Provider opens the snapshot. A second snapshot
-   would give every player a new `uid` and cut what game servers keep for them. After that, back up and restore the
-   Identity Provider's own database, and merge (keeping its ids) if accounts ever have to be imported again.
-2. Switch the MKWMP seat server to remote identity and announce `identity`, keeping its announce key
-   (`beholder-ed25519.key`), so the Beholder refreshes the listing instead of adding a second one.
-3. The StarFoxMP server starts on remote identity from day one: no second registry, no name clashes.
+1. The Identity Provider started empty: the old accounts were not imported. The mods register a saved name again on their
+   own (above); reserved names are made with `server admin register`.
+   If accounts are ever imported, do it **once**, before the Identity Provider opens to players: the account ids are made
+   the first time it opens the database, and a second import would give every player a new `uid`. The tables are those of
+   a server with local identity; take the copy with SQLite's backup API (the WAL holds the most recent data).
+2. The MKWMP server got `[identity]` and nothing else in its config changed. It kept its announce key
+   (`beholder-ed25519.key`), so the Beholder refreshed the listing instead of adding a second one, and its `registry.db`,
+   now used only for that server's own bans (the old accounts are still in it).
+3. The StarFoxMP server started on remote identity from day one: no second registry, no name clashes.
 
 ## Building it, in order
 
@@ -166,9 +172,9 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
      `online_core_accounts` and `OnlineSnapshot.accounts` give the one in use.
    - Profiles are kept per identity origin (`acct.<key>` of the accounts address): servers naming the same Identity
      Provider share one, with nothing asked again. A server that kept its own accounts and names an Identity
-     Provider now carries its profile over the first time (its registry seeded the Identity Provider).
+     Provider now carries its profile over the first time, and registers it there if the name is free.
    - A seat: `seatapi_join_account(server, accounts, name, pin)` (a token with `aud` the server, then
      `{identityToken}`; `{name, pin}` for a server with its own accounts); `seatapi_session_identity` brings a fresh
      token; `seatapi_activity` tells what the player plays.
-5. **Deploy on one VM:** the Identity Provider seeded from the MKWMP snapshot; MKWMP (after it moves onto NPLN) and
-   StarFoxMP both on remote identity; a port table, and `server host` able to set up all three.
+5. **Deploy on one VM:** *Done*, one process each for the Identity Provider, every seat server and every lobby, and the
+   Beholder beside them. Not built: `server host` able to set up all three.

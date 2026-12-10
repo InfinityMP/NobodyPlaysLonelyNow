@@ -281,6 +281,14 @@ static void test_account(void) {
     assert(done(account_set_server(g_server, NULL)) == ACCOUNT_SERVER_SET);
     assert(setting_is("seat", g_server) && setting_is("server", "lobby.example:8905") && !strcmp(snap().server, g_server));
 
+    // its status: the lobby, and the certificate a mod makes its game trust there
+    SeatApiStatus st;
+    assert(seatapi_status(g_server, &st).status == 200 && !strcmp(st.lobby, "lobby.example:443"));
+    assert(st.lobby_ca && strstr(st.lobby_ca, "MIIBC8r+AQIDBAUG") && strstr(st.lobby_ca, "-----END CERTIFICATE-----"));
+    free(st.lobby_ca);
+    fake("POST", "/test/v1/config", "{\"lobbyCa\":\"\"}");
+    assert(seatapi_status(g_server, &st).status == 200 && !st.lobby_ca);   // a server without one
+
     // names the server does not give
     assert(done(account_register("ab")) == ACCOUNT_E_NAME_INVALID);
     assert(done(account_register("Rafa")) == ACCOUNT_E_NAME_TAKEN && !strcmp(snap().acct.about, "Rafa"));

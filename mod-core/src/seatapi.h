@@ -88,7 +88,9 @@ enum { SEATAPI_PRIVACY_VERSION_MAX = 64 };   // lower-case hex SHA-256 of the po
 typedef struct {
     char lobby[128];       // NPLN host:port
     int voice_port;        // 0: the server has voice off
-    char *lobby_ca;        // PEM, malloc'd (free it), NULL when the server has none
+    // The certificate the lobby's TLS answers with: PEM, malloc'd (free it), NULL when the server has none. The mod
+    // itself must make the game trust it before the game's first connection; nothing in the mod core does (README.md)
+    char *lobby_ca;
     int seats_total, seated, queued;
     int report_kinds;      // SEATAPI_KIND_* bits: the kinds of report the server takes a `kind` for (0: an older server)
     char name[64];         // the server's own name
