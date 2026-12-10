@@ -1959,7 +1959,7 @@ impl State {
         let rules = self.rules.clone();
         let Some(lobby) = self.mm.lobbies.get_mut(&lobby_id) else { return };
         let Some(seat) = lobby.seat(uid) else { return };
-        let (ussid, streams, assigned) = (seat.ussid, seat.streams.clone(), seat.assigned_at);
+        let (ussid, streams) = (seat.ussid, seat.streams.clone());
         let deferred: Vec<Write> = seat.deferments.values().flatten().cloned().collect();
         let t = now as u64;
         for w in deferred {
@@ -2003,11 +2003,8 @@ impl State {
             room_order(l, "leave");
         }
         if let Some(lobby) = self.mm.lobbies.get_mut(&lobby_id) {
-            if lobby.note_left(uid, assigned, now) {
-                warn!(lobby = %lobby_id, "nobody gets into this lobby since its first player left: it takes no more players");
-            }
             if was_host {
-                lobby.lost_host(now);
+                lobby.lost_host();
                 // `__gs/f` is not republished: `mcn` does not choose the mesh host, and a game's
                 // reaction to a changed fixed document mid-session is unknown.
             }

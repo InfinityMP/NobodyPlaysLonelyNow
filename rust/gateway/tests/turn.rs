@@ -100,7 +100,7 @@ async fn relays_both_ways() {
     let d = recv(&client).await;
     assert_eq!(&d[..4], &[0x40, 0x01, 0, 5]);
     assert_eq!(&d[4..9], b"12345");
-    assert_eq!(d.len() % 4, 0);
+    assert_eq!(d.len(), 9, "the datagram is the frame, with no padding");
 
     // Refresh with lifetime 0 releases it.
     let ok = request(&client, server, REFRESH, &[(A_LIFETIME, &0u32.to_be_bytes())], true).await;

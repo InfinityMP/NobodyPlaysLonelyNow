@@ -33,11 +33,6 @@ pub type StreamKey = (ConnId, StreamId);
 /// A match that runs longer than this is stuck: no search waits for it to end. The longest seen live, Mario Kart
 /// World's knockout tours, take about ten minutes.
 pub const STUCK_MATCH_SECS: f64 = 900.0;
-/// A newcomer who stayed this long got in.
-pub const ARRIVED_SECS: f64 = 60.0;
-/// Different newcomers in a row who left a lobby without its first player before [`ARRIVED_SECS`]: nobody gets in any
-/// more, so it stops taking players instead of catching every search.
-pub const FAILED_JOINS: usize = 3;
 
 /// Matchmaking rules. Defaults use only client behaviour seen working live.
 #[derive(Clone, Debug)]
@@ -218,10 +213,6 @@ pub struct Lobby {
     pub closed: bool,
     /// Fills up before another lobby opens ([`GameRules::fills_lobbies`]); never a room.
     pub fills: bool,
-    /// When its original host left.
-    pub host_left: Option<f64>,
-    /// Who left soon after joining since then, with nobody staying in between ([`FAILED_JOINS`]).
-    failed_joins: HashSet<String>,
     /// When the match being played started.
     event_since: Option<f64>,
     /// `__gs/f` `rs`.
@@ -283,8 +274,6 @@ impl Lobby {
             host: None,
             closed: false,
             fills: rules.fills_lobbies(mode),
-            host_left: None,
-            failed_joins: HashSet::new(),
             event_since: None,
             secret: rand::random(),
             docs: Store::default(),
@@ -373,32 +362,9 @@ impl Lobby {
 
     /// Its original host left. A lobby that fills goes on taking players: the members choose the host among
     /// themselves, the one who joined first of those still here. Any other stops.
-    pub fn lost_host(&mut self, now: f64) {
+    pub fn lost_host(&mut self) {
         self.host = self.seats.first().map(|s| s.uid().to_owned());
-        if self.fills {
-            self.host_left.get_or_insert(now);
-        } else {
-            self.closed = true;
-        }
-    }
-
-    /// `uid`, who got its assignment at `assigned`, left. True when that closes the lobby ([`FAILED_JOINS`]).
-    pub fn note_left(&mut self, uid: &str, assigned: Option<f64>, now: f64) -> bool {
-        let newcomer = self.host_left.zip(assigned).is_some_and(|(left, at)| at >= left && now - at < ARRIVED_SECS);
-        if !newcomer || self.closed {
-            return false;
-        }
-        self.failed_joins.insert(uid.to_owned());
-        self.closed = self.failed_joins.len() >= FAILED_JOINS;
-        self.closed
-    }
-
-    /// Someone who joined after the original host left is still here: joining works.
-    fn note_arrivals(&mut self, now: f64) {
-        let Some(left) = self.host_left.filter(|_| !self.failed_joins.is_empty()) else { return };
-        if self.seats.iter().any(|s| s.assigned_at.is_some_and(|at| at >= left && now - at >= ARRIVED_SECS)) {
-            self.failed_joins.clear();
-        }
+        self.closed |= !self.fills;
     }
 
     pub fn maxu(&self, policy: &Policy) -> u32 {
@@ -859,9 +825,6 @@ impl Matchmaker {
 
     /// Gathering lobbies whose wait is over.
     pub fn tick(&mut self, now: f64) -> Vec<Assignment> {
-        for l in self.lobbies.values_mut() {
-            l.note_arrivals(now);
-        }
         let mut ids: Vec<LobbyId> = Vec::new();
         for l in self.lobbies.values_mut().filter(|l| l.state == State::Gathering) {
             l.gather(&self.policy, &*self.rules, now);
