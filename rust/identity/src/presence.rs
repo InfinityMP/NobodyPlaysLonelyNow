@@ -8,7 +8,7 @@
 //! keeps it fresh), and is bound to the PIN hash it was made with: a new
 //! PIN, a deleted or released profile, or a name taken over all end it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rand::RngCore;
 
@@ -143,6 +143,27 @@ impl Presence {
         self.tokens.values().any(|e| e.key == key && now.saturating_sub(e.last_seen) <= TTL_MS)
     }
 
+    /// How many profiles are online, and the [`names::initials`] of each one playing, by game, in alphabetical
+    /// order (a profile counts once, by its [`Self::activity`], however many devices it is signed in on).
+    pub fn totals(&self, now: u64) -> (usize, BTreeMap<String, Vec<String>>) {
+        let mut latest: HashMap<&str, Option<&Entry>> = HashMap::new();
+        for e in self.tokens.values().filter(|e| now.saturating_sub(e.last_seen) <= TTL_MS) {
+            let best = latest.entry(&e.key).or_default();
+            if e.activity.is_some() && best.is_none_or(|b| e.last_seen > b.last_seen) {
+                *best = Some(e);
+            }
+        }
+        let mut games: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in latest.values().flatten() {
+            if let Some(a) = &e.activity {
+                games.entry(a.game.clone()).or_default().push(names::initials(&e.name));
+            }
+        }
+        // Sorted: the order tells nothing about who is who from one reading to the next.
+        games.values_mut().for_each(|initials| initials.sort_unstable());
+        (latest.len(), games)
+    }
+
     pub fn sweep(&mut self, now: u64) {
         let before = self.tokens.len();
         self.tokens.retain(|_, e| now.saturating_sub(e.last_seen) <= TTL_MS);
@@ -195,6 +216,20 @@ mod tests {
         assert!(sf.is_valid() && mk.is_valid());
         assert!(!Activity { game: "Star Fox".into(), ..sf.clone() }.is_valid());
         assert!(!Activity { server: "play.example.net".into(), ..sf }.is_valid());
+    }
+
+    #[test]
+    fn totals_count_a_profile_once_by_its_latest_activity() {
+        let mut p = Presence::default();
+        let play = |game: &str| Some(Activity { game: game.into(), server: "https://play.example.net".into(), joinable: false });
+        let (pc, deck) = (p.sign_in("Ana", "h", 0), p.sign_in("ana", "h", 5));
+        p.sign_in("Bia", "h", 5);
+        p.set_activity(&pc, play("mkwmp"));
+        p.set_activity(&deck, play("starfoxmp"));
+        assert_eq!(p.totals(5), (2, BTreeMap::from([("starfoxmp".to_string(), vec!["A".to_string()])])));
+        p.set_activity(&deck, None);
+        assert_eq!(p.totals(5), (2, BTreeMap::from([("mkwmp".to_string(), vec!["A".to_string()])])));
+        assert_eq!(p.totals(6 + TTL_MS), (0, BTreeMap::new()), "lapsed, not swept yet");
     }
 
     #[test]

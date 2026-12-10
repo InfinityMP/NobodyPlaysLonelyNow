@@ -41,6 +41,16 @@ pub fn key(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// The one or two letters an avatar shows: the name's first two capitals (`DarzyKong`: DK), or its first character in
+/// upper case when it has fewer.
+pub fn initials(name: &str) -> String {
+    let capitals: String = name.chars().filter(char::is_ascii_uppercase).take(2).collect();
+    if capitals.len() == 2 {
+        return capitals;
+    }
+    name.chars().take(1).map(|c| c.to_ascii_uppercase()).collect()
+}
+
 /// Validate a friend list: every entry valid, at most 8 after dropping
 /// duplicates (case-insensitive) and the player's own name. Keeps first-seen
 /// spelling and order.
@@ -63,6 +73,13 @@ pub fn friends(own: &str, list: &[String]) -> Result<Vec<String>, NameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initials_are_two_capitals_or_the_first_letter() {
+        for (name, want) in [("DarzyKong", "DK"), ("Kzinho_Foll", "KF"), ("ANARQZ", "AN"), ("Mazino", "M"), ("skandu", "S"), ("xKong", "X"), ("7up", "7")] {
+            assert_eq!(initials(name), want, "{name}");
+        }
+    }
 
     #[test]
     fn rules() {

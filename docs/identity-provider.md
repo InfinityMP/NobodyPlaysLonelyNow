@@ -133,6 +133,8 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 2. **The Identity Provider program:** *Done.* `server identity [config/identity.toml]` serves under `/identity/v1`:
    - the accounts, as a seat server serves them under `/seat/v1`: `profiles`, `presence`, `privacy`, `friends`,
      `invites`, `reports` and their admin calls (`server admin ... --config identity.toml`);
+   - `GET admin/stats` `{"registered", "online", "playing", "games": {id: {"playing", "initials"}}, "otherGames"}`: counts for a
+     public status page, with one or two initials of each gamertag playing, never a name. Loopback only, with its own token (`[identity] stats_token_file`), which opens nothing else;
    - `PUT|DELETE presence/activity` `{"game", "server", "joinable"}`: what the player plays and where; friends see
      `"state": "playing"` with those three fields (a seat server serves it too), and `"gameName"` when the Identity
      Provider's `[games]` table names that game (`starfoxmp = "Star Fox"`): the operator's name, never the player's.

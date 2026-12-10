@@ -84,6 +84,8 @@ pub struct Accounts {
     hashing: Arc<tokio::sync::Semaphore>,
     limiter: Arc<Mutex<Limiter>>,
     admin_token: Arc<Option<String>>,
+    /// Reads `/admin/stats` and nothing else.
+    stats_token: Arc<Option<String>>,
     privacy: Arc<Policy>,
     /// The names of the games, by id.
     games: Arc<std::collections::BTreeMap<String, String>>,
@@ -101,6 +103,7 @@ impl Accounts {
             hashing: Arc::new(tokio::sync::Semaphore::new(HASH_SLOTS)),
             limiter: Arc::new(Mutex::new(Limiter::default())),
             admin_token: Arc::new(admin_token),
+            stats_token: Arc::default(),
             privacy: Arc::new(Policy::default()),
             games: Arc::default(),
             seats,
@@ -117,6 +120,12 @@ impl Accounts {
     /// Name these games (id to name) in friends lists (default: none, a game is told by its id alone).
     pub fn with_games(mut self, games: std::collections::BTreeMap<String, String>) -> Self {
         self.games = Arc::new(games);
+        self
+    }
+
+    /// Let this token read `/admin/stats` (default: only the admin token does). An empty one lets nobody in.
+    pub fn with_stats_token(mut self, token: Option<String>) -> Self {
+        self.stats_token = Arc::new(token.filter(|t| !t.is_empty()));
         self
     }
 
@@ -288,6 +297,7 @@ pub fn admin_router(accounts: Accounts, prefix: &str) -> Router {
     Router::new()
         .route(&p("/admin/profiles"), get(admin_list).post(admin_action))
         .route(&p("/admin/bans"), get(admin_bans).post(admin_ban_action))
+        .route(&p("/admin/stats"), get(admin_stats))
         .route(&p("/admin/reports"), get(admin_reports).post(admin_report_action))
         .with_state(accounts)
 }
@@ -519,9 +529,36 @@ async fn profile(
 /// Admin calls: only from this machine (loopback, not through the tunnel)
 /// and with the admin token.
 fn admin_ok(s: &Accounts, peer: SocketAddr, h: &HeaderMap) -> bool {
-    let local = peer.ip().is_loopback() && !h.contains_key("cf-connecting-ip");
-    let token = s.admin_token.as_ref().as_ref();
-    local && token.is_some_and(|t| bearer(h) == Some(t.as_str()))
+    from_here(peer, h) && s.admin_token.as_ref().as_ref().is_some_and(|t| bearer(h) == Some(t.as_str()))
+}
+
+fn from_here(peer: SocketAddr, h: &HeaderMap) -> bool {
+    peer.ip().is_loopback() && !h.contains_key("cf-connecting-ip")
+}
+
+/// Initials `/admin/stats` gives for one game, at most; the count is always whole.
+pub const MAX_INITIALS: usize = 60;
+
+/// How many are registered, online and playing, for a public status page, with the initials of each gamertag playing
+/// (its avatar there): never a name, an account id or a server. A game is told only if the operator named it
+/// (`[games]`), since its id is what a player's launcher sent; the rest are `otherGames`.
+async fn admin_stats(State(s): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    let reader = from_here(peer, &h) && s.stats_token.as_ref().as_ref().is_some_and(|t| bearer(&h) == Some(t.as_str()));
+    if !reader && !admin_ok(&s, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "stats token only");
+    }
+    let (online, playing) = s.presence.lock().unwrap().totals(s.now());
+    let total: usize = playing.values().map(Vec::len).sum();
+    let games: std::collections::BTreeMap<&String, serde_json::Value> = s
+        .games
+        .keys()
+        .map(|id| (id, playing.get(id).map_or(&[][..], Vec::as_slice)))
+        .map(|(id, initials)| (id, json!({"playing": initials.len(), "initials": &initials[..initials.len().min(MAX_INITIALS)]})))
+        .collect();
+    let other: usize = playing.iter().filter(|(id, _)| !s.games.contains_key(*id)).map(|(_, initials)| initials.len()).sum();
+    no_store(json!({
+        "registered": s.registry.count(), "online": online, "playing": total, "games": games, "otherGames": other,
+    }))
 }
 
 async fn admin_list(State(s): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {

@@ -7,6 +7,7 @@
 name = "npln"                         # the name players read, e.g. "Infinity Official"
 bind = "127.0.0.1:7999"               # HTTP (point the Cloudflare tunnel or the reverse proxy here)
 public_url = "http://127.0.0.1:7999"  # what players and game servers reach it at; the tokens' issuer
+# stats_token_file = "../scratch/keys/identity-stats-token.txt"  # lets a status page on this machine read the counts
 
 [token]
 kid = "id1"

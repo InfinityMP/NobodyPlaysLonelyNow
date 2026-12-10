@@ -17,12 +17,13 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     let reg = &cfg.registry;
     let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days.unwrap_or(config::IDENTITY_EXPIRE_DAYS)).map_err(|e| e.to_string())?;
     let (profiles, db) = (registry.count(), registry.path().map(|p| p.display().to_string()));
-    let admin_token = match &reg.admin_token_file {
-        Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()))?.trim().to_string()),
-        None => None,
+    let token_in = |file: &Option<std::path::PathBuf>| match file {
+        Some(p) => std::fs::read_to_string(p).map(|t| Some(t.trim().to_string())).map_err(|e| format!("reading {}: {e}", p.display())),
+        None => Ok(None),
     };
+    let (admin_token, stats_token) = (token_in(&reg.admin_token_file)?, token_in(&cfg.identity.stats_token_file)?);
     let policy = crate::privacy::Policy::load(&cfg.privacy)?;
-    let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats)).with_privacy(policy).with_games(cfg.games.clone());
+    let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats)).with_privacy(policy).with_games(cfg.games.clone()).with_stats_token(stats_token);
     let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
     let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone());
 

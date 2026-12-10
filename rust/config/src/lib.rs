@@ -157,6 +157,10 @@ pub struct Identity {
     /// The public URL players and game servers reach this Identity Provider at (http(s)://host[:port], no path).
     /// Every token names it as its issuer; game servers trust that URL.
     pub public_url: String,
+    /// File with the token of `GET /identity/v1/admin/stats` (loopback only): how many are registered, online and in
+    /// which game, no names. It opens nothing else, so a status page needs no admin token. Absent: only the admin token reads it.
+    #[serde(default)]
+    pub stats_token_file: Option<PathBuf>,
 }
 
 fn d_identity_bind() -> String { "127.0.0.1:7999".into() }
@@ -180,6 +184,7 @@ impl IdentityConfig {
         let mut cfg: IdentityConfig = parse(path)?;
         let base = path.parent().unwrap_or(Path::new("."));
         cfg.token.private_key_file = resolve(base, &cfg.token.private_key_file);
+        cfg.identity.stats_token_file = cfg.identity.stats_token_file.map(|p| resolve(base, &p));
         cfg.registry.file = cfg.registry.file.map(|p| resolve(base, &p));
         cfg.registry.admin_token_file = cfg.registry.admin_token_file.map(|p| resolve(base, &p));
         cfg.privacy.file = cfg.privacy.file.map(|p| resolve(base, &p));
