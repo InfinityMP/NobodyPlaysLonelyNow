@@ -6,6 +6,11 @@
 //! - into the joinable lobby of its mode with the most players (oldest first on a tie), or
 //! - into a new GATHERING lobby when every lobby of the mode is full or past its join window.
 //!
+//! Where the game fills its lobbies ([`GameRules::fills_lobbies`]), a new lobby opens only when every other one is
+//! full. An assigned lobby takes players whenever no match is played, also after its first player left; a search that
+//! finds only lobbies in a match waits, with its seat kept, for the fullest of them; and a lobby still gathering
+//! folds into one that has room again.
+//!
 //! A gathering lobby is assigned (one match assignment to every seat) when it reaches its
 //! capacity, or [`Policy::min_start`] players and [`Policy::gather_secs`] have passed since. Where the game gives
 //! its members teams, those players must also be on two of them: a party alone waits for opponents.
@@ -25,6 +30,15 @@ pub type LobbyId = Uuid;
 pub type TicketId = Uuid;
 pub type StreamKey = (ConnId, StreamId);
 
+/// A match that runs longer than this is stuck: no search waits for it to end. The longest seen live, Mario Kart
+/// World's knockout tours, take about ten minutes.
+pub const STUCK_MATCH_SECS: f64 = 900.0;
+/// A newcomer who stayed this long got in.
+pub const ARRIVED_SECS: f64 = 60.0;
+/// Different newcomers in a row who left a lobby without its first player before [`ARRIVED_SECS`]: nobody gets in any
+/// more, so it stops taking players instead of catching every search.
+pub const FAILED_JOINS: usize = 3;
+
 /// Matchmaking rules. Defaults use only client behaviour seen working live.
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -38,7 +52,7 @@ pub struct Policy {
     pub gather_secs: f64,
     /// Seconds after assignment during which an OPEN lobby still takes players (0 = never).
     pub join_window_secs: f64,
-    /// Lobbies between events take players.
+    /// Lobbies between events take players (always, where the game fills its lobbies).
     pub rejoin: bool,
     /// `__gs/f` `maxu`; `None` = the lobby capacity.
     pub maxu: Option<u32>,
@@ -119,6 +133,20 @@ pub struct Ticket {
     pub leader: Option<TicketId>,
     /// The tickets of the other users this one brings, each with a seat of its own.
     pub companions: Vec<TicketId>,
+    /// It waits for a lobby's match to end (on the leader's ticket, for everyone it brings).
+    pub waiting: Option<Waiting>,
+    /// When its trackers last got a message (or opened).
+    pub told: f64,
+}
+
+/// A search that waits for the match of a lobby with room to end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waiting {
+    /// Its place in the line: the lowest is seated first.
+    pub turn: u64,
+    pub lobby: LobbyId,
+    /// The seats it keeps there.
+    pub players: usize,
 }
 
 impl Ticket {
@@ -186,8 +214,16 @@ pub struct Lobby {
     next_seq: u64,
     /// `__gs/f` `mcn` (Pia mesh creator): user id of the first seat.
     pub host: Option<String>,
-    /// The original host left: stop taking players.
+    /// Takes no more players.
     pub closed: bool,
+    /// Fills up before another lobby opens ([`GameRules::fills_lobbies`]); never a room.
+    pub fills: bool,
+    /// When its original host left.
+    pub host_left: Option<f64>,
+    /// Who left soon after joining since then, with nobody staying in between ([`FAILED_JOINS`]).
+    failed_joins: HashSet<String>,
+    /// When the match being played started.
+    event_since: Option<f64>,
     /// `__gs/f` `rs`.
     pub secret: [u8; 32],
     pub docs: Store,
@@ -246,6 +282,10 @@ impl Lobby {
             next_seq: 0,
             host: None,
             closed: false,
+            fills: rules.fills_lobbies(mode),
+            host_left: None,
+            failed_joins: HashSet::new(),
+            event_since: None,
             secret: rand::random(),
             docs: Store::default(),
             rules: rules.session(&id.to_string(), mode, game),
@@ -286,6 +326,8 @@ impl Lobby {
             party: String::new(),
             leader: None,
             companions: Vec::new(),
+            waiting: None,
+            told: now,
         };
         lobby.add_seat(&ticket, ussid);
         lobby.seats[0].assigned_at = Some(now);
@@ -315,9 +357,47 @@ impl Lobby {
         }
         match self.state {
             State::Gathering => true,
-            State::Open => self.assigned_at.is_some_and(|t| now - t < policy.join_window_secs),
-            State::Intermission => policy.rejoin,
+            State::Open => self.fills || self.assigned_at.is_some_and(|t| now - t < policy.join_window_secs),
+            State::Intermission => self.fills || policy.rejoin,
             State::InEvent => false,
+        }
+    }
+
+    /// Whether a search may wait for this lobby: it takes players again once its match is over.
+    fn worth_waiting(&self, now: f64) -> bool {
+        self.fills
+            && !self.closed
+            && self.state == State::InEvent
+            && self.event_since.map_or(true, |t| now - t < STUCK_MATCH_SECS)
+    }
+
+    /// Its original host left. A lobby that fills goes on taking players: the members choose the host among
+    /// themselves, the one who joined first of those still here. Any other stops.
+    pub fn lost_host(&mut self, now: f64) {
+        self.host = self.seats.first().map(|s| s.uid().to_owned());
+        if self.fills {
+            self.host_left.get_or_insert(now);
+        } else {
+            self.closed = true;
+        }
+    }
+
+    /// `uid`, who got its assignment at `assigned`, left. True when that closes the lobby ([`FAILED_JOINS`]).
+    pub fn note_left(&mut self, uid: &str, assigned: Option<f64>, now: f64) -> bool {
+        let newcomer = self.host_left.zip(assigned).is_some_and(|(left, at)| at >= left && now - at < ARRIVED_SECS);
+        if !newcomer || self.closed {
+            return false;
+        }
+        self.failed_joins.insert(uid.to_owned());
+        self.closed = self.failed_joins.len() >= FAILED_JOINS;
+        self.closed
+    }
+
+    /// Someone who joined after the original host left is still here: joining works.
+    fn note_arrivals(&mut self, now: f64) {
+        let Some(left) = self.host_left.filter(|_| !self.failed_joins.is_empty()) else { return };
+        if self.seats.iter().any(|s| s.assigned_at.is_some_and(|at| at >= left && now - at >= ARRIVED_SECS)) {
+            self.failed_joins.clear();
         }
     }
 
@@ -393,13 +473,17 @@ impl Lobby {
     }
 
     /// Track the event state from the game's session rules.
-    pub fn refresh_state(&mut self) {
+    pub fn refresh_state(&mut self, now: f64) {
         if self.state == State::Gathering {
             return;
         }
         self.state = if self.rules.in_event() {
+            if self.state != State::InEvent {
+                self.event_since = Some(now);
+            }
             State::InEvent
         } else if self.state == State::InEvent {
+            self.event_since = None;
             State::Intermission
         } else {
             self.state
@@ -417,12 +501,21 @@ pub struct Assignment {
     pub late: bool,
 }
 
+/// Where a search goes.
+enum Place {
+    In(LobbyId),
+    /// Nowhere yet: this lobby has room, and a match to finish.
+    Wait(LobbyId),
+}
+
 /// All tickets and lobbies.
 pub struct Matchmaker {
     pub policy: Policy,
     pub rules: Arc<dyn GameRules>,
     pub tickets: HashMap<TicketId, Ticket>,
     pub lobbies: HashMap<LobbyId, Lobby>,
+    /// The last [`Waiting::turn`] given.
+    turns: u64,
 }
 
 impl Default for Matchmaker {
@@ -438,7 +531,7 @@ impl Matchmaker {
     }
 
     pub fn with_rules(policy: Policy, rules: Arc<dyn GameRules>) -> Self {
-        Self { policy, rules, tickets: HashMap::new(), lobbies: HashMap::new() }
+        Self { policy, rules, tickets: HashMap::new(), lobbies: HashMap::new(), turns: 0 }
     }
 
     /// The user's ticket, if any (one search per user).
@@ -508,6 +601,8 @@ impl Matchmaker {
             party: crate::users::tail(user).to_owned(),
             leader: None,
             companions: Vec::new(),
+            waiting: None,
+            told: 0.0,
         };
         let id = ticket.id;
         self.tickets.insert(id, ticket);
@@ -543,11 +638,12 @@ impl Matchmaker {
     }
 
     /// A TrackMatchmakingTicket stream opened: place the ticket and those it searches with (first tracker) and
-    /// return what can be assigned now. `ussid`: a user id's number.
+    /// return what can be assigned now (`None` also when it has to wait: [`Self::waiting`]). `ussid`: a user id's number.
     /// `prefer`: a lobby to join when it can take the ticket (its group's).
-    pub fn track(&mut self, ticket_id: TicketId, stream: StreamKey, mut ussid: impl FnMut(&str) -> u32, now: f64, prefer: Option<LobbyId>) -> Option<Assignment> {
+    pub fn track(&mut self, ticket_id: TicketId, stream: StreamKey, ussid: impl FnMut(&str) -> u32, now: f64, prefer: Option<LobbyId>) -> Option<Assignment> {
         let ticket = self.tickets.get_mut(&ticket_id)?;
         ticket.trackers.insert(stream);
+        ticket.told = now;
         if let Some(lobby_id) = ticket.lobby {
             // A reconnecting tracker of an assigned seat would wait forever; re-send.
             let lobby = self.lobbies.get(&lobby_id)?;
@@ -555,8 +651,31 @@ impl Matchmaker {
                 .then(|| Assignment { lobby: lobby_id, recipients: vec![ticket_id], late: false });
         }
         let first = Some(ticket.name_id()).filter(|l| self.tickets.contains_key(l)).unwrap_or(ticket_id);
+        self.seat(first, ussid, now, prefer)
+    }
+
+    /// The searches that wait for a match to end, first come first.
+    pub fn waiting(&self) -> Vec<TicketId> {
+        let mut line: Vec<(u64, TicketId)> = self.tickets.values().filter_map(|t| t.waiting.map(|w| (w.turn, t.id))).collect();
+        line.sort_unstable();
+        line.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Seat the search of the ticket `first` (its leader's), or leave it waiting.
+    pub fn seat(&mut self, first: TicketId, mut ussid: impl FnMut(&str) -> u32, now: f64, prefer: Option<LobbyId>) -> Option<Assignment> {
         let together: Vec<Ticket> = self.search_of(first).iter().map(|t| self.tickets[t].clone()).collect();
-        let lobby_id = self.place(&together, now, prefer);
+        let before = together.first()?.waiting;
+        let lobby_id = match self.place(&together, now, prefer) {
+            Place::In(lobby) => lobby,
+            Place::Wait(lobby) => {
+                if before.map(|w| w.lobby) != Some(lobby) {
+                    tracing::info!(user = %together[0].uid(), %lobby, "search waits for the lobby's match to end");
+                }
+                self.wait(first, lobby, together.iter().map(|t| t.players).sum());
+                return None;
+            }
+        };
+        self.tickets.get_mut(&first).expect("exists").waiting = None;
         let lobby = self.lobbies.get_mut(&lobby_id).expect("placed");
         if lobby.mode != together[0].mode {
             tracing::info!(lobby = %lobby_id, lobby_mode = %lobby.mode, user = %together[0].uid(), mode = %together[0].mode, "placed in a lobby of another mode (one queue)");
@@ -575,29 +694,108 @@ impl Matchmaker {
         Some(Assignment { lobby: lobby_id, recipients: together.iter().map(|t| t.id).collect(), late: true })
     }
 
+    /// Keep `players` seats of `lobby` for the search of `first`, at its place in the line.
+    fn wait(&mut self, first: TicketId, lobby: LobbyId, players: usize) {
+        let Some(t) = self.tickets.get_mut(&first) else { return };
+        let turn = t.waiting.map(|w| w.turn).unwrap_or_else(|| {
+            self.turns += 1;
+            self.turns
+        });
+        t.waiting = Some(Waiting { turn, lobby, players });
+    }
+
+    /// The seats of `lobby` kept for searches ahead of `turn` in the line.
+    fn kept(&self, lobby: LobbyId, turn: u64) -> usize {
+        self.tickets.values().filter_map(|t| t.waiting).filter(|w| w.lobby == lobby && w.turn < turn).map(|w| w.players).sum()
+    }
+
     /// A lobby for tickets that search together (the leader's first). Never one where any of them still sits.
-    fn place(&mut self, together: &[Ticket], now: f64, prefer: Option<LobbyId>) -> LobbyId {
+    fn place(&mut self, together: &[Ticket], now: f64, prefer: Option<LobbyId>) -> Place {
         let ticket = &together[0];
-        let players = together.iter().map(|t| t.players).sum();
-        let takes = |l: &Lobby| {
-            self.rules.queue(&l.mode) == self.rules.queue(&ticket.mode) && l.game == ticket.game && l.joinable(&self.policy, players, now) && together.iter().all(|t| l.seat(t.uid()).is_none())
+        let players: usize = together.iter().map(|t| t.players).sum();
+        let turn = ticket.waiting.map_or(u64::MAX, |w| w.turn);
+        let fits = |l: &Lobby| {
+            self.rules.queue(&l.mode) == self.rules.queue(&ticket.mode)
+                && l.game == ticket.game
+                && l.players() + self.kept(l.id, turn) + players <= l.capacity
+                && together.iter().all(|t| l.seat(t.uid()).is_none())
         };
-        if let Some(l) = prefer.and_then(|id| self.lobbies.get(&id)).filter(|l| takes(l)) {
-            return l.id;
+        let takes = |l: &Lobby| l.joinable(&self.policy, players, now) && fits(l);
+        let later = |l: &Lobby| l.worth_waiting(now) && fits(l);
+        if let Some(l) = prefer.and_then(|id| self.lobbies.get(&id)) {
+            if takes(l) {
+                return Place::In(l.id);
+            }
+            if later(l) {
+                return Place::Wait(l.id);
+            }
         }
-        let best = self
-            .lobbies
-            .values()
-            .filter(|l| takes(l))
-            .max_by(|a, b| a.players().cmp(&b.players()).then(b.created.total_cmp(&a.created)));
-        if let Some(l) = best {
-            return l.id;
+        let fullest = |a: &&Lobby, b: &&Lobby| a.players().cmp(&b.players()).then(b.created.total_cmp(&a.created));
+        if let Some(l) = self.lobbies.values().filter(|l| takes(l)).max_by(fullest) {
+            return Place::In(l.id);
+        }
+        if let Some(l) = self.lobbies.values().filter(|l| later(l)).max_by(fullest) {
+            return Place::Wait(l.id);
         }
         let lobby = Lobby::new(&ticket.mode, ticket.game, self.policy.capacity(&ticket.mode, &*self.rules), &*self.rules, now);
         let id = lobby.id;
         tracing::info!(lobby = %id, mode = %ticket.mode, game = ticket.game.unwrap_or("unknown"), "lobby created");
         self.lobbies.insert(id, lobby);
-        id
+        Place::In(id)
+    }
+
+    /// Gathering lobbies whose players all fit in an assigned lobby that takes players again: nothing was sent to
+    /// them yet, so they go back to the line, for that lobby.
+    pub fn fold(&mut self, now: f64) {
+        let gathering: Vec<LobbyId> = self.lobbies.values().filter(|l| l.state == State::Gathering && l.fills).map(|l| l.id).collect();
+        for id in gathering {
+            let from = &self.lobbies[&id];
+            let players = from.players();
+            let to = self
+                .lobbies
+                .values()
+                .filter(|l| {
+                    l.state != State::Gathering
+                        && l.fills
+                        && self.rules.queue(&l.mode) == self.rules.queue(&from.mode)
+                        && l.game == from.game
+                        && l.joinable(&self.policy, players + self.kept(l.id, u64::MAX), now)
+                        && from.seats.iter().all(|s| l.seat(s.uid()).is_none())
+                })
+                .max_by_key(|l| l.players())
+                .map(|l| l.id);
+            let Some(to) = to else { continue };
+            let from = self.lobbies.remove(&id).expect("exists");
+            tracing::info!(lobby = %id, into = %to, players, "gathering lobby folded into one with room");
+            let tickets: Vec<TicketId> = from.seats.iter().map(|s| s.ticket).collect();
+            for t in &tickets {
+                if let Some(t) = self.tickets.get_mut(t) {
+                    t.lobby = None;
+                }
+            }
+            for t in tickets {
+                // a companion goes with its leader
+                if self.tickets.get(&t).is_some_and(|t| !t.leader.is_some_and(|l| self.tickets.contains_key(&l))) {
+                    let seats = self.search_of(t).iter().map(|t| self.tickets[t].players).sum();
+                    self.wait(t, to, seats);
+                }
+            }
+        }
+    }
+
+    /// The tickets still searching whose trackers got nothing for `secs`, where the game fills its lobbies (a
+    /// search may then be long): they are told now.
+    pub fn silent(&mut self, secs: f64, now: f64) -> Vec<TicketId> {
+        let due: Vec<TicketId> = self
+            .tickets
+            .values()
+            .filter(|t| now - t.told >= secs && !t.trackers.is_empty() && self.rules.fills_lobbies(&t.mode) && !self.assigned(t.id))
+            .map(|t| t.id)
+            .collect();
+        for id in &due {
+            self.tickets.get_mut(id).expect("exists").told = now;
+        }
+        due
     }
 
     fn assign_if_ready(&mut self, lobby_id: LobbyId, now: f64) -> Option<Assignment> {
@@ -622,6 +820,7 @@ impl Matchmaker {
         lobby.state = State::Open;
         lobby.assigned_at = Some(now);
         lobby.room = Some(room);
+        lobby.fills = false;
         let id = lobby.id;
         let ticket = self.create(user, mode, player, players);
         let t = self.tickets.get_mut(&ticket).expect("created");
@@ -660,6 +859,9 @@ impl Matchmaker {
 
     /// Gathering lobbies whose wait is over.
     pub fn tick(&mut self, now: f64) -> Vec<Assignment> {
+        for l in self.lobbies.values_mut() {
+            l.note_arrivals(now);
+        }
         let mut ids: Vec<LobbyId> = Vec::new();
         for l in self.lobbies.values_mut().filter(|l| l.state == State::Gathering) {
             l.gather(&self.policy, &*self.rules, now);

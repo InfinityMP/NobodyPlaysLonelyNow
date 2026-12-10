@@ -76,6 +76,15 @@ pub trait GameRules: Send + Sync + 'static {
         mode
     }
 
+    /// Whether matchmade lobbies of `mode` fill up before another one opens: one takes players in every state but a
+    /// match, whoever left it, and a search that finds it in a match waits for the match to end. By default a lobby
+    /// takes players as the server's policy says, and a search that finds none open opens another. Where this is true
+    /// the server's policy has no say in it: its `rejoin`, `join_window_secs`, `capacity` and `maxu` are ignored.
+    fn fills_lobbies(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
     /// The gRPC status that ends the Track stream of a search that ends without a match (cancelled, or replaced by
     /// another). `None`: the ticket as CANCELLED and OK, sent after the Cancel's answer, as the contract says. `Some`
     /// is for a game whose players were only ever served a status: no last state, and before the Cancel's answer. A

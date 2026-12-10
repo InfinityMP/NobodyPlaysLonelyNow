@@ -80,6 +80,9 @@ pub const STUBS: [&str; 6] = [
 pub const SUBSCRIPTIONS: [&str; 1] = ["/nn.npln.maintenance.v1.MaintenanceScheduleService/SubscribeMaintenanceSchedules"];
 /// Seconds between refreshes of the friends/presence streams (client watchdog: 60 s).
 const SOCIAL_REFRESH_SECS: f64 = 20.0;
+/// Seconds between messages to a search that goes on, where the game fills its lobbies (the client gives a search
+/// up after 150 s of silence).
+const SEARCH_REFRESH_SECS: f64 = 45.0;
 /// Longest a first SubscribeFriendUsers answer waits for the caller's seat-roster entry.
 const FRIEND_WAIT_SECS: f64 = 20.0;
 
@@ -1235,7 +1238,7 @@ impl State {
                     let made = lobby.rules.on_write(name, &fields, &members, now);
                     if !made.is_empty() {
                         info!(lobby = %lobby.id, documents = made.len(), after = %name, "the game's rules answered a write");
-                        publish_made(lobby, made, sends);
+                        publish_made(lobby, made, now, sends);
                     }
                 }
                 Write::Delete { name } => {
@@ -1255,7 +1258,7 @@ impl State {
                 }
             }
         }
-        lobby.refresh_state();
+        lobby.refresh_state(now);
         release_pending(lobby, sends);
         debug!(lobby = %lobby.id, writes = req.writes.len(), stored = lobby.docs.len(), "WriteDocuments");
         Ok(response)
@@ -1956,7 +1959,7 @@ impl State {
         let rules = self.rules.clone();
         let Some(lobby) = self.mm.lobbies.get_mut(&lobby_id) else { return };
         let Some(seat) = lobby.seat(uid) else { return };
-        let (ussid, streams) = (seat.ussid, seat.streams.clone());
+        let (ussid, streams, assigned) = (seat.ussid, seat.streams.clone(), seat.assigned_at);
         let deferred: Vec<Write> = seat.deferments.values().flatten().cloned().collect();
         let t = now as u64;
         for w in deferred {
@@ -1989,7 +1992,7 @@ impl State {
         let gone = Document::new(us_name(&*rules, &lobby.mode, ussid), Fields::new(), t);
         publish(lobby, &gone, ChangeKind::Removed, sends);
         let made = lobby.rules.on_leave(ussid, now);
-        publish_made(lobby, made, sends);
+        publish_made(lobby, made, now, sends);
         lobby.watchers.retain(|w| !streams.contains(&w.stream));
         lobby.pending.retain(|w| !streams.contains(&w.stream));
         let was_host = lobby.host.as_deref() == Some(uid);
@@ -2000,14 +2003,34 @@ impl State {
             room_order(l, "leave");
         }
         if let Some(lobby) = self.mm.lobbies.get_mut(&lobby_id) {
+            if lobby.note_left(uid, assigned, now) {
+                warn!(lobby = %lobby_id, "nobody gets into this lobby since its first player left: it takes no more players");
+            }
             if was_host {
-                lobby.host = lobby.seats.first().map(|s| s.uid().to_owned());
-                lobby.closed = true;
+                lobby.lost_host(now);
                 // `__gs/f` is not republished: `mcn` does not choose the mesh host, and a game's
                 // reaction to a changed fixed document mid-session is unknown.
             }
-            lobby.refresh_state();
+            lobby.refresh_state(now);
             release_pending(lobby, sends);
+        }
+    }
+
+    /// Searches that wait for a match to end: seat those whose turn came, and tell the rest that the search goes on.
+    fn serve_waiting(&mut self, now: f64, sends: &mut Sends) {
+        self.mm.fold(now);
+        for id in self.mm.waiting() {
+            let Some((uid, mode)) = self.mm.tickets.get(&id).map(|t| (t.uid().to_owned(), t.mode.clone())) else { continue };
+            let prefer = self.group_lobby(&uid, &mode, now).map(|(l, _)| l);
+            let numbers = &mut self.users;
+            if let Some(a) = self.mm.seat(id, |u| numbers.number(u), now, prefer) {
+                self.assign(a, now, sends);
+            }
+        }
+        for id in self.mm.silent(SEARCH_REFRESH_SECS, now) {
+            let Some(t) = self.mm.tickets.get(&id) else { continue };
+            let msg = msgs::ticket_searching(users::tenant(&t.user), &t.name_id().to_string(), &t.mode);
+            sends.extend(t.trackers.iter().map(|k| (*k, Out::Message(msg.clone()))));
         }
     }
 
@@ -2108,8 +2131,8 @@ impl State {
         let mut leaving = Vec::new();
         for lobby in self.mm.lobbies.values_mut() {
             let made = lobby.rules.tick(now);
-            publish_made(lobby, made, &mut sends);
-            lobby.refresh_state();
+            publish_made(lobby, made, now, &mut sends);
+            lobby.refresh_state(now);
             for seat in &lobby.seats {
                 let streamless = seat.streamless_since.is_some_and(|t| now - t >= policy.leave_grace_secs);
                 let never = seat.connected_at.is_none() && seat.assigned_at.is_some_and(|t| now - t >= policy.connect_timeout_secs);
@@ -2122,6 +2145,7 @@ impl State {
         for (lobby, uid, reason) in leaving {
             self.leave(lobby, &uid, reason, now, &mut sends);
         }
+        self.serve_waiting(now, &mut sends);
         if now - self.swept >= 60.0 {
             self.swept = now;
             self.limiter.sweep(now);
@@ -2170,12 +2194,12 @@ fn publish(lobby: &Lobby, doc: &Document, kind: ChangeKind, sends: &mut Sends) {
 }
 
 /// Store the documents the game's session rules made, as the server's, and tell the listeners.
-fn publish_made(lobby: &mut Lobby, made: Vec<Document>, sends: &mut Sends) {
+fn publish_made(lobby: &mut Lobby, made: Vec<Document>, now: f64, sends: &mut Sends) {
     for doc in made {
         let kind = lobby.docs.put(doc.clone());
         publish(lobby, &doc, kind, sends);
     }
-    lobby.refresh_state();
+    lobby.refresh_state(now);
 }
 
 /// Every member with a lower user-session number (`upcsid` = ussid) than `uid` (and still here) has
