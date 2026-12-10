@@ -52,6 +52,8 @@ never goes to a server that didn't issue it. The only change is the key: **accou
   as its own gets only an identity token addressed to it (below), never the PIN.
 - Friends, presence and invitations go to the chosen server's Identity Provider, so they reach friends on every
   server and game that trusts it ("playing StarFoxMP").
+- A server that adopts an Identity Provider later, or a mod updated from a version that knew none: `servers_follow`,
+  which each mod calls once at its start, asks the chosen server's status and follows what it names.
 - Existing settings migrate on their own: the official MKWMP server's `acct.<key>` entry becomes the Infinity
   Identity Provider's entry. Its registry seeds the Identity Provider, so the same name and PIN stay valid.
 

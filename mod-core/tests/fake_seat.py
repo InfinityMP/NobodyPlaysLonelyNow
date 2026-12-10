@@ -32,7 +32,7 @@ SESSIONS = {}    # id -> {key, name}: the seats
 POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a PIN.\n", "enforce": False, "legacy": False,
           "identity": ""}
 TOKENS = {}      # identity token -> (name, aud)
-CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": ""}   # what the tests look at
+CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0}   # what the tests look at
 ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invites)(/|\?|$)")
 ACCEPTED = {}    # name -> the policy version it accepted
 FRIENDS = set()  # frozenset({a, b}): two names that are friends
@@ -179,6 +179,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error(404, "SESSION_NOT_FOUND")
                 return self.send(200, self.view(m.group(1)))
             if p == "/seat/v1/status":
+                CALLS["status"] += 1
                 status = {"bootId": "boot", "name": "fake", "lobbyEndpoint": "lobby.example:443", "seatsTotal": 24,
                           "seated": 0, "queued": 0, "lobbies": {}}
                 if not POLICY["legacy"]:

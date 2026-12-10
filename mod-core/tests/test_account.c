@@ -10,6 +10,7 @@
 //     never in the snapshot and never in the log), the check, a PIN typed (wrong, right, a purged profile restored,
 //     one someone else took), each refusal of the server, a server that does not answer (the PIN kept), the PIN per
 //     server, the consent, signing out, deleting, and a game that went online (nothing changes);
+//   - an Identity Provider: the profile goes along, also when the server is found to name one at a start (servers_follow);
 //   - the providers: the setting read and written, and the announcer the server list asks by default.
 // The server's setting is `seat` here, as a mod sets it whose `server` is something else.
 #undef NDEBUG
@@ -426,6 +427,88 @@ static void test_identity(void) {
     online_core_stop();
 }
 
+// ---- servers_follow: the settings of a version that knew no Identity Provider, and a server that names one by now
+static int calls_status(void) {
+    const char *s = strstr(fake("GET", "/test/v1/state", NULL), "\"status\": ");
+    return s ? atoi(s + 10) : -1;
+}
+static void old_settings(const char *server) {
+    plat_lock(&G.lock);
+    G.n = 0, G.log[0] = 0;
+    plat_unlock(&G.lock);
+    h_set(NULL, "server", "lobby.example:8905");   // the mod's own: the account's is `seat`
+    h_set(NULL, "seat", server);
+    h_set(NULL, "pin_name", "Rafa");
+    h_set(NULL, "pin", "222222");
+    h_set(NULL, "consent18", "1");
+}
+static void test_follow(void) {
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    char idp[160], json[200];
+    snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);
+    snprintf(json, sizeof json, "{\"identity\":\"%s\"}", idp);
+    online_core_set_server_key("seat");
+    servers_on_selected = account_server_selected;
+    servers_reset();
+    assert(!servers_follow());                     // no core: nothing queued
+
+    // the server keeps its own accounts: nothing changes
+    old_settings(g_server);
+    assert(online_core_start(&host) && servers_follow());   // right after the start: the settings not read yet
+    on_worker(job_nothing, NULL);
+    assert(setting_none("identity") && setting_is("pin", "222222") && !logged("servers: the server in use names"));
+    online_core_stop();
+
+    // it names one: found at the start with one request, the account goes along, the server stays as it was
+    fake("POST", "/test/v1/config", json);
+    old_settings(g_server);
+    int before = calls_status();
+    assert(online_core_start(&host) && servers_follow());
+    on_worker(job_nothing, NULL);
+    assert(setting_is("identity", idp) && setting_is("seat", g_server) && setting_is("server", "lobby.example:8905"));
+    assert(setting_is("pin_name", "Rafa") && setting_is("pin", "222222") && setting_is("consent18", "1"));
+    assert(logged("account: the server's accounts moved to its Identity Provider"));
+    on_worker(job_nothing, NULL);                  // (the reload it queued)
+    assert(snap().has_pin && seatapi_is_identity(snap().accounts) && done(account_check()) == ACCOUNT_SIGNED_IN);
+    assert(before >= 0 && calls_status() - before <= 2);   // the server's, and the Identity Provider's own for its name
+    // asked again: nothing more to follow
+    plat_lock(&G.lock);
+    G.log[0] = 0;
+    plat_unlock(&G.lock);
+    assert(servers_follow());
+    on_worker(job_nothing, NULL);
+    assert(setting_is("identity", idp) && !logged("servers: the server in use names"));
+    online_core_stop();
+
+    // the game went online with the account: fixed for this run, and nobody is asked
+    old_settings(g_server);
+    assert(online_core_start(&host));
+    wait_read();
+    online_core_mark_online();
+    before = calls_status();
+    assert(servers_follow());
+    on_worker(job_nothing, NULL);
+    assert(setting_none("identity") && calls_status() == before);
+    online_core_stop();
+
+    // a server that does not answer, and none chosen: the settings stay, an Identity Provider known before too
+    old_settings(DEAD);
+    h_set(NULL, "identity", idp);
+    assert(online_core_start(&host) && servers_follow());
+    on_worker(job_nothing, NULL);
+    assert(setting_is("identity", idp) && setting_is("seat", DEAD) && setting_is("pin", "222222"));
+    online_core_stop();
+    old_settings("");
+    assert(online_core_start(&host) && servers_follow());
+    on_worker(job_nothing, NULL);
+    assert(setting_none("identity") && setting_is("seat", ""));
+    online_core_stop();
+
+    fake("POST", "/test/v1/config", "{\"identity\":\"\"}");
+    servers_on_selected = NULL;
+    online_core_set_server_key(NULL);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     char text[32];
@@ -438,6 +521,7 @@ int main(int argc, char **argv) {
     test_providers();
     test_account();
     test_identity();
+    test_follow();
     printf("test_account: ok\n");
     return 0;
 }

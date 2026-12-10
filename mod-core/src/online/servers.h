@@ -179,6 +179,13 @@ int servers_check(const char *address);
 // Asks the server in use who it is and how far (its status, then the timed pings): servers_view's current_*. For a
 // page about the connection; 1 queued, 0 without a server in use or a running core.
 int servers_probe(void);
+// Asks the server in use whose accounts it takes, and follows it: a server that names an Identity Provider the settings
+// do not have (it adopted one since, or the mod was updated from a version that knew none) gets it, and the account
+// kept for the server goes along; one that keeps its own accounts again, the same. Call it once after
+// online_core_start (right after is fine), in the start screen and in the game, when the player plays on this network:
+// the mod's own choice, nothing calls it here. One request on the worker, at most SERVERS_PING_TIMEOUT_MS; no answer,
+// or not a server of the product's: the settings stay. Nothing once the game went online. 1 queued.
+int servers_follow(void);
 // The addresses of the servers the player has a profile on: they are measured wherever they are in a long list (the
 // one in use always is). Copied; at most 16.
 void servers_set_used(const char *const *addresses, int n);

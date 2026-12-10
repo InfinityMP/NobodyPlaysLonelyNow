@@ -589,7 +589,7 @@ void servers_row_id(const char *entry_id, char out[16]) {
 #define MAX_USED 16
 
 enum { W_LOAD = 1, W_USE = 2, W_SAVE_HIDDEN = 4, W_SAVE_SETTINGS = 8, W_CHECK = 16, W_REFRESH = 32, W_MEASURE = 64,
-       W_MEASURE_NEW = 128, W_PROBE = 256, W_QUICK = W_USE | W_SAVE_HIDDEN | W_SAVE_SETTINGS | W_CHECK | W_LOAD | W_PROBE };
+       W_MEASURE_NEW = 128, W_PROBE = 256, W_FOLLOW = 512, W_QUICK = W_USE | W_SAVE_HIDDEN | W_SAVE_SETTINGS | W_CHECK | W_LOAD | W_PROBE };
 
 static struct {
     ServerEntry list[SERVERS_MAX_LIST];
@@ -866,15 +866,19 @@ static void do_use(void) {
 
 // The server in use names this Identity Provider (its status: always; a listing: only when it names one, as a beholder
 // that does not carry the field says nothing). One that differs from the settings' takes their place, with the account
-// kept for it. The worker's.
+// kept for it: the server itself stays as the settings have it. Not once the game went online with that account (core.h
+// online_core_setup_locked): the next start asks again. The worker's.
 static void follow_identity(const char *base, const char *identity) {
     char server[256] = "", had[256] = "", was[300] = "";
-    online_core_setting_get(SETTING_SERVER, server, sizeof server);
+    if (online_core_setup_locked()) return;
+    online_core_setting_get(online_core_server_key(), server, sizeof server);
     online_core_setting_get(ONLINE_IDENTITY_KEY, had, sizeof had);
     if (!server[0] || !servers_same(server, base)) return;
     if (had[0] && !servers_base(had, was, sizeof was)) was[0] = 0;
     if (servers_same(was, identity) || (!was[0] && !identity[0])) return;
-    select_now(server, identity);
+    if (servers_on_selected) servers_on_selected(server, identity);
+    online_core_setting_set(ONLINE_IDENTITY_KEY, identity[0] ? identity : NULL);
+    online_core_reload();
     online_core_log("servers: the server in use names %s for its accounts now", identity[0] ? "an Identity Provider" : "its own");
 }
 
@@ -1199,6 +1203,18 @@ static void do_probe(void) {
     changed();
 }
 
+// servers_follow: the server as the settings have it now (the core may not have read them yet), one request, no page.
+static void do_follow(void) {
+    char server[256] = "", base[256];
+    Url u;
+    Status st;
+    memset(&st, 0, sizeof st);
+    if (online_core_setup_locked()) return;
+    online_core_setting_get(online_core_server_key(), server, sizeof server);
+    if (!servers_base(server, base, sizeof base) || !base[0] || !url_split(base, &u)) return;
+    if (status_get(base, SERVERS_PING_TIMEOUT_MS, &st) == STATUS_OK && st.has_lobby) follow_identity(base, st.identity);
+}
+
 static void job_run(void *arg) {
     (void)arg;
     for (;;) {
@@ -1212,6 +1228,7 @@ static void job_run(void *arg) {
         if (w & W_SAVE_HIDDEN) do_save_hidden();
         if (w & W_SAVE_SETTINGS) do_save_settings();
         if (w & W_CHECK) do_check();
+        if (w & W_FOLLOW) do_follow();
         if (w & W_PROBE) do_probe();
         if (w & W_REFRESH) {
             do_load();
@@ -1469,6 +1486,8 @@ int servers_check(const char *address) {
     if (state != SERVERS_TYPED_CHECKING) return state == SERVERS_TYPED_NONE ? SERVERS_OK : SERVERS_BAD_ADDRESS;
     return ask(W_CHECK) ? SERVERS_OK : SERVERS_LOCKED;
 }
+
+int servers_follow(void) { return ask(W_FOLLOW); }
 
 int servers_probe(void) {
     OnlineSnapshot core;
