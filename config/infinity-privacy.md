@@ -72,7 +72,7 @@ You can withdraw a report while it waits for review. You can **withdraw your acc
 
 ## Who else is involved
 
-Infinity and the official game servers run on a virtual machine at **Vultr** in São Paulo, Brazil. The server list runs on the host's own machine in Brazil, and is reached through **Cloudflare**, which handles that connection. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
+Infinity, the official game servers and the server list run on a virtual machine at **Vultr** in São Paulo, Brazil. **Cloudflare** only looks after their web addresses (DNS); your connection doesn't go through it. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
 
 ## Bug reports
 
