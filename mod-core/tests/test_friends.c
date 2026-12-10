@@ -6,7 +6,7 @@
 // Parts:
 //   - pure: every answer of the friends routes to its note;
 //   - the service against the fake: no account, no consent, the list (friends with their state, requests both ways),
-//     a request sent, one accepted (their request first: friends at once), declined, a friend removed, the refusals,
+//     the game a friend plays, a request sent, one accepted (their request first: friends at once), declined, a friend removed, the refusals,
 //     another account in the settings, and the stop (no thread left, the presence ended);
 //   - the policy: its text and version, a server without one, a server that does not answer.
 #undef NDEBUG
@@ -141,6 +141,32 @@ static void test_service(void) {
     account(g_server, "Rafa", "222222", "1");
     WAIT(V.state == FRIENDS_ON && V.loaded && V.list.nfriends == 1);
     assert(!strcmp(V.list.friends[0].name, "Luz") && !strcmp(V.list.friends[0].state, "offline") && V.online == 0);
+    assert(!V.list.friends[0].game[0] && !V.list.friends[0].game_name[0]);
+
+    // what a friend plays: a game with a name, another one (the list is another: redrawn), one without a name, names
+    // that do not fit or are not plain, the longest address a server may have, and a server that says no game
+#define PLAYS(activity) post("/test/v1/activity", "{\"name\":\"Luz\",\"activity\":" activity "}")
+#define LUZ V.list.friends[0]
+#define X50 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    PLAYS("{\"game\":\"starfoxmp\",\"gameName\":\"Star Fox\",\"server\":\"https://play.example.net:8001\",\"joinable\":true}");
+    WAIT(!strcmp(LUZ.game, "starfoxmp"));
+    assert(!strcmp(LUZ.name, "Luz") && !strcmp(LUZ.state, "playing") && !strcmp(LUZ.game_name, "Star Fox") && V.online == 1);
+    uint32_t drawn = V.rev;
+    PLAYS("{\"game\":\"mkwmp\",\"gameName\":\"MKW\",\"server\":\"http://" X50 X50 X50 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}");
+    WAIT(!strcmp(LUZ.game, "mkwmp"));
+    assert(V.rev != drawn && !strcmp(LUZ.state, "playing") && !strcmp(LUZ.game_name, "MKW"));
+    PLAYS("{\"game\":\"forzamp\",\"server\":\"https://play.example.net:8002\"}");
+    WAIT(!strcmp(LUZ.game, "forzamp") && !LUZ.game_name[0]);
+    // 47 bytes and a character of two: cut before it, never through it; a tab, a C1 control: left out
+    PLAYS("{\"game\":\"a\",\"gameName\":\"\\t\xc2\x85xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\xc3\xa7z\"}");
+    WAIT(!strcmp(LUZ.game, "a"));
+    assert(strlen(LUZ.game_name) == 47 && strspn(LUZ.game_name, "x") == 47);
+    PLAYS("{\"game\":\"b\",\"gameName\":\"For\xc3\xa7" "a\"}");
+    WAIT(!strcmp(LUZ.game, "b") && !strcmp(LUZ.game_name, "For\xc3\xa7" "a"));
+    PLAYS("{\"game\":\"Not An Id\",\"gameName\":\"x\"}");
+    WAIT(!LUZ.game[0] && !LUZ.game_name[0] && !strcmp(LUZ.state, "playing"));
+    PLAYS("null");
+    WAIT(!strcmp(LUZ.state, "offline"));
     char base[256], token[160];
     assert(friends_presence(base, sizeof base, token, sizeof token) && !strcmp(base, g_server) && token[0]);
     int online = -1, requests = -1;

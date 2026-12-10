@@ -25,7 +25,9 @@ const NOW_MS: u64 = 1_800_000_000_000;
 
 fn app(policy: Policy) -> Router {
     let registry = Registry::open(None, &[], 30).unwrap();
-    let accounts = Accounts::new(registry, None, Arc::new(|| NOW_MS), Arc::new(NoSeats)).with_privacy(policy);
+    let accounts = Accounts::new(registry, None, Arc::new(|| NOW_MS), Arc::new(NoSeats))
+        .with_privacy(policy)
+        .with_games([("starfoxmp", "Star Fox"), ("mkwmp", "MKW")].map(|(k, v)| (k.into(), v.into())).into());
     let issuer = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600);
     router(Provider::new(accounts, issuer, "Infinity Official"))
         .layer(MockConnectInfo("198.51.100.7:4000".parse::<SocketAddr>().unwrap()))
@@ -115,10 +117,17 @@ async fn friends_see_what_a_friend_plays_and_where() {
     let (ana, bia) = (sign_up(&app, "Ana").await, sign_up(&app, "Bia").await);
     befriend(&app, &ana, &bia, "Bia", "Ana").await;
 
-    let playing = json!({"game": "starfoxmp", "server": SF, "joinable": true});
+    // A name the player sends is not taken.
+    let playing = json!({"game": "starfoxmp", "gameName": "Not Star Fox", "server": SF, "joinable": true});
     assert_eq!(call(&app, "PUT", "/identity/v1/presence/activity", Some(&ana), Some(playing)).await.0, StatusCode::NO_CONTENT);
     let (_, r) = call(&app, "GET", "/identity/v1/friends", Some(&bia), None).await;
-    assert_eq!(r["friends"], json!([{"name": "Ana", "state": "playing", "game": "starfoxmp", "server": SF, "joinable": true}]));
+    assert_eq!(r["friends"], json!([{"name": "Ana", "state": "playing", "game": "starfoxmp", "gameName": "Star Fox", "server": SF, "joinable": true}]));
+
+    // A game the Identity Provider has no name for: its id alone.
+    let other = json!({"game": "forzamp", "server": SF});
+    assert_eq!(call(&app, "PUT", "/identity/v1/presence/activity", Some(&ana), Some(other)).await.0, StatusCode::NO_CONTENT);
+    let (_, r) = call(&app, "GET", "/identity/v1/friends", Some(&bia), None).await;
+    assert_eq!(r["friends"], json!([{"name": "Ana", "state": "playing", "game": "forzamp", "server": SF, "joinable": false}]));
 
     // Back at the menu: online again.
     assert_eq!(call(&app, "DELETE", "/identity/v1/presence/activity", Some(&ana), None).await.0, StatusCode::NO_CONTENT);
@@ -128,6 +137,34 @@ async fn friends_see_what_a_friend_plays_and_where() {
     let bad = json!({"game": "Star Fox", "server": SF});
     let (st, r) = call(&app, "PUT", "/identity/v1/presence/activity", Some(&ana), Some(bad)).await;
     assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("ACTIVITY_INVALID")));
+}
+
+#[tokio::test]
+async fn a_friend_who_changes_games_ends_the_wait_for_a_change() {
+    let app = app(Policy::default());
+    let (ana, bia) = (sign_up(&app, "Ana").await, sign_up(&app, "Bia").await);
+    befriend(&app, &ana, &bia, "Bia", "Ana").await;
+    let play = |game: &'static str, server: &'static str| {
+        let (app, ana) = (&app, &ana);
+        async move {
+            let body = json!({"game": game, "server": server});
+            assert_eq!(call(app, "PUT", "/identity/v1/presence/activity", Some(ana), Some(body)).await.0, StatusCode::NO_CONTENT);
+        }
+    };
+    play("starfoxmp", SF).await;
+    let (_, r) = call(&app, "GET", "/identity/v1/friends", Some(&bia), None).await;
+    let uri = format!("/identity/v1/friends?since={}", r["cursor"]);
+
+    // The clock stands still here, so only a change can answer.
+    let held = tokio::spawn({
+        let (app, bia) = (app.clone(), bia.clone());
+        async move { call(&app, "GET", &uri, Some(&bia), None).await.1 }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!held.is_finished(), "nothing changed yet");
+    play("mkwmp", MKW).await;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), held).await.expect("the change answers").unwrap();
+    assert_eq!((r["friends"][0]["game"].as_str(), r["friends"][0]["gameName"].as_str()), (Some("mkwmp"), Some("MKW")));
 }
 
 /// A token lasts a few minutes past its profile: it never opens the next owner of the name's friends.

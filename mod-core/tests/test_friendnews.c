@@ -14,6 +14,10 @@ static void friend_(const char *name, const char *state) {
     snprintf(L.friends[L.nfriends++].state, sizeof L.friends[0].state, "%s", state);
 }
 static void set(int i, const char *state) { snprintf(L.friends[i].state, sizeof L.friends[0].state, "%s", state); }
+static void game(int i, const char *id, const char *name) {
+    snprintf(L.friends[i].game, sizeof L.friends[0].game, "%s", id);
+    snprintf(L.friends[i].game_name, sizeof L.friends[0].game_name, "%s", name);
+}
 static void incoming(const char *name) { snprintf(L.incoming[L.nincoming++].name, sizeof L.incoming[0].name, "%s", name); }
 static void outgoing(const char *name) { snprintf(L.outgoing[L.noutgoing++].name, sizeof L.outgoing[0].name, "%s", name); }
 
@@ -76,6 +80,30 @@ int main(void) {
     friendnews_step(&d, "Me", &L, t, out, 8);
     clear();
     CHECK(friendnews_step(&d, "Me", &L, t + 1, out, 8) == 0);
+    // a friend's game: told with it; another game is news at once, the same one again only after the quiet time
+    clear();
+    friend_("Ana", "online");
+    static FriendNews g;
+    CHECK(friendnews_step(&g, "Me", &L, t, out, 8) == 0);
+    set(0, "playing"), game(0, "starfoxmp", "Star Fox");
+    CHECK(friendnews_step(&g, "Me", &L, t + 1, out, 8) == 1);
+    CHECK(out[0].kind == FRIENDNEWS_PLAYING && !strcmp(out[0].game, "starfoxmp") && !strcmp(out[0].game_name, "Star Fox"));
+    game(0, "mkwmp", "MKW");   // straight from one to the other
+    CHECK(friendnews_step(&g, "Me", &L, t + 2, out, 8) == 1);
+    CHECK(!strcmp(out[0].name, "Ana") && !strcmp(out[0].game, "mkwmp") && !strcmp(out[0].game_name, "MKW"));
+    CHECK(friendnews_step(&g, "Me", &L, t + 3, out, 8) == 0);
+    game(0, "starfoxmp", "Star Fox");       // and back: told a moment ago
+    CHECK(friendnews_step(&g, "Me", &L, t + 4, out, 8) == 0);
+    set(0, "offline"), game(0, "", "");     // a game closed and a third one opened
+    CHECK(friendnews_step(&g, "Me", &L, t + 5, out, 8) == 0);
+    set(0, "playing"), game(0, "forzamp", "");
+    CHECK(friendnews_step(&g, "Me", &L, t + 6, out, 8) == 1 && !strcmp(out[0].game, "forzamp") && !out[0].game_name[0]);
+    game(0, "", "");                        // a server that stops saying the game: no news
+    CHECK(friendnews_step(&g, "Me", &L, t + 7, out, 8) == 0);
+    set(0, "online");
+    CHECK(friendnews_step(&g, "Me", &L, t + 8, out, 8) == 0);
+    set(0, "playing"), game(0, "starfoxmp", "Star Fox");
+    CHECK(friendnews_step(&g, "Me", &L, t + 1 + FRIENDNEWS_QUIET_MS, out, 8) == 1 && !strcmp(out[0].game, "starfoxmp"));
     // the output's room is kept
     clear();
     incoming("A1"), incoming("A2"), incoming("A3");

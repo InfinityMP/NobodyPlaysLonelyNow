@@ -8,8 +8,8 @@ A fake seat server for the account's tests (tests/test_account.c) and a mod's ow
 Only what src/online/account.c calls through src/seatapi.c, with the seat API's answers and error codes. Names that
 make the server answer what a test cannot provoke otherwise are in TRAPS. POST /test/v1/config {enforce?, text?,
 legacy?, identity?} changes the policy (legacy: a server that says nothing of privacy; identity: the Identity Provider
-its status names) and POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other; they are the
-fake's own, no server has them.
+its status names), POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other, and POST
+/test/v1/activity {name, activity} says what one plays (null: nothing); they are the fake's own, no server has them.
 
 It is an Identity Provider too (docs/identity-provider.md): the same account routes under /identity/v1, its status,
 and POST /identity/v1/tokens {aud}; a seat takes {identityToken} as well as {name, pin}. A test reaches it under
@@ -37,6 +37,7 @@ ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invit
 ACCEPTED = {}    # name -> the policy version it accepted
 FRIENDS = set()  # frozenset({a, b}): two names that are friends
 REQUESTS = set() # (from, to): a friend request waiting
+ACTIVITY = {}    # name -> what an Identity Provider's list says of a friend who plays: {game, gameName?, server, joinable}
 CHANGES = [0]    # counts the changes of the two above: the friends list's cursor
 RESERVED = {"admin"}
 # name (lower case) -> what every profile and sign-in call about it answers: (status, code, headers)
@@ -65,6 +66,12 @@ def touch():
     CHANGES[0] += 1
 
 
+def friend_entry(name):
+    if name in ACTIVITY:
+        return dict(ACTIVITY[name], name=name, state="playing")
+    return {"name": name, "state": friend_state(name)}
+
+
 def friend_state(name):
     if any(s["name"] == name for s in SESSIONS.values()):
         return "playing"
@@ -91,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send(self, status, body=None, headers=None):
-        data = b"" if body is None else json.dumps(body).encode()
+        data = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()   # raw UTF-8, as the real server
         self.send_response(status)
         for k, v in (headers or {}).items():
             self.send_header(k, v)
@@ -189,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 friends = sorted(n for pair in FRIENDS if me in pair for n in pair if n != me)
                 return self.send(200, {"cursor": str(CHANGES[0]),
-                                       "friends": [{"name": n, "state": friend_state(n)} for n in friends],
+                                       "friends": [friend_entry(n) for n in friends],
                                        "incoming": [{"name": a} for a, b in sorted(REQUESTS) if b == me],
                                        "outgoing": [{"name": b} for a, b in sorted(REQUESTS) if a == me]})
             if p == "/test/v1/state":   # the fake's own: what the tests look at
@@ -222,6 +229,12 @@ class Handler(BaseHTTPRequestHandler):
                     FRIENDS.add(frozenset((a, c)))
                 elif b.get("kind") == "request":
                     REQUESTS.add((a, c))
+                touch()
+                return self.send(204)
+            if p == "/test/v1/activity":
+                ACTIVITY.pop(b["name"], None)
+                if b.get("activity"):
+                    ACTIVITY[b["name"]] = b["activity"]
                 touch()
                 return self.send(204)
             if p == "/seat/v1/friends":

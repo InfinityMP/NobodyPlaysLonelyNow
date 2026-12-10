@@ -77,7 +77,7 @@ typedef struct FriendsView {
     SeatApiFriends list;    // as the server orders it
 } FriendsView;
 
-void friends_view(FriendsView *out);                    // any thread; waits for nothing but a copy (some 6 KB)
+void friends_view(FriendsView *out);                    // any thread; waits for nothing but a copy (some 21 KB: keep it off small stacks)
 uint32_t friends_rev(void);
 void friends_counts(int *online, int *requests);        // for a badge
 // What the player asks for: 1 queued on the core's worker; 0 when another action runs or the core does not. How it

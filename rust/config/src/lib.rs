@@ -133,6 +133,18 @@ pub struct IdentityConfig {
     pub registry: RegistryCfg,
     #[serde(default)]
     pub privacy: PrivacyCfg,
+    /// The names players read of the network's games, by game id: `starfoxmp = "Star Fox"`. Friends lists carry them,
+    /// so a mod can name a game it has never heard of. A game left out is told by its id alone.
+    #[serde(default)]
+    pub games: std::collections::BTreeMap<String, String>,
+}
+
+/// A game's name, at most this many bytes (the mods keep it in a fixed buffer).
+pub const GAME_NAME_MAX: usize = 48;
+
+/// Plain text: released mods read a friends list without a full JSON parser, so nothing that JSON escapes and no brace.
+fn game_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= GAME_NAME_MAX && name.trim() == name && !name.chars().any(|c| c.is_control() || "\"\\{}".contains(c))
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,6 +191,12 @@ impl IdentityConfig {
         }
         if !(60..=86_400).contains(&cfg.token.ttl_secs) {
             return Err(ConfigError::Invalid("token.ttl_secs must be 60..86400"));
+        }
+        let id_ok = |id: &str| (1..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !cfg.games.iter().all(|(id, name)| id_ok(id) && game_name_ok(name)) {
+            return Err(ConfigError::Invalid(
+                "games: id (1-24 of a-z 0-9 -) = \"name\" (1-48 bytes, no quotes, backslashes, braces or spaces around it)",
+            ));
         }
         Ok(cfg)
     }
@@ -500,9 +518,28 @@ mod tests {
         assert!(cfg.token.private_key_file.ends_with("identity-ed25519.key"));
         assert!(cfg.registry.file.unwrap().ends_with("identity.db"));
         assert_eq!(cfg.registry.expire_days, Some(IDENTITY_EXPIRE_DAYS));
+        assert_eq!(cfg.games["starfoxmp"], "Star Fox");
         let p = std::env::temp_dir().join("npln_bad_identity.toml");
         std::fs::write(&p, "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net/v1\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n").unwrap();
         assert!(matches!(IdentityConfig::load(&p), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn games_have_ids_and_plain_names() {
+        let load = |games: &str| {
+            let p = std::env::temp_dir().join("npln_identity_games.toml");
+            let base = "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n";
+            std::fs::write(&p, format!("{base}{games}")).unwrap();
+            IdentityConfig::load(&p)
+        };
+        assert!(load("").unwrap().games.is_empty());
+        assert_eq!(load("[games]\nforzamp = \"Força\"\n").unwrap().games["forzamp"], "Força");
+        let long = format!("[games]\na = \"{}\"\n", "x".repeat(GAME_NAME_MAX + 1));
+        let bad = ["[games]\nForza = \"x\"\n", "[games]\na = \"\"\n", "[games]\na = \" x\"\n", "[games]\na = \"x}\"\n",
+            "[games]\na = 'say \"x\"'\n", "[games]\na = \"x\\ny\"\n", &long];
+        for b in bad {
+            assert!(matches!(load(b), Err(ConfigError::Invalid(_))), "{b}");
+        }
     }
 
     #[test]

@@ -440,13 +440,18 @@ SeatApiResult seatapi_session_identity(const char *base, const char *session_id,
     return call("PUT", base, path, session_key, json, out, sizeof out);
 }
 
+static int game_ok(const char *game) {
+    size_t n = strlen(game);
+    for (const char *c = game; *c; c++)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-')) return 0;
+    return n >= 1 && n <= SEATAPI_GAME_MAX;
+}
+
 SeatApiResult seatapi_activity(const char *accounts, const char *token, const char *game, const char *server, int joinable) {
     char json[400], out[512], where[300];
     if (!game) return call("DELETE", accounts, "/seat/v1/presence/activity", token, NULL, out, sizeof out);
     seatapi_untag(server, where, sizeof where);
-    for (const char *c = game; *c; c++)
-        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-')) game = "";
-    if (!*game || strlen(game) > 24 || !where[0] || strchr(where, '"') || strchr(where, '\\')) {
+    if (!game_ok(game) || !where[0] || strchr(where, '"') || strchr(where, '\\')) {
         SeatApiResult r = {400, 0, "ACTIVITY_INVALID", "a game id and a server's address"};
         return r;
     }
@@ -528,7 +533,30 @@ SeatApiResult seatapi_presence_end(const char *base, const char *token) {
     return call("DELETE", base, "/seat/v1/presence", token, NULL, out, sizeof out);
 }
 
-// The objects of an array span, each with a "name": into list (state from key state_key, when given).
+// s into out: what fits, never half a UTF-8 character; control characters and bytes that are no UTF-8 left out.
+static void plain_text(const char *s, char *out, size_t cap) {
+    size_t k = 0;
+    while (*s) {
+        unsigned char c = (unsigned char)*s;
+        size_t n = c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 0;
+        for (size_t j = 1; j < n; j++)
+            if (((unsigned char)s[j] & 0xc0) != 0x80) n = 0;   // (the NUL too: never read past it)
+        if (!n) {
+            s++;
+            continue;
+        }
+        int control = c < 0x20 || c == 0x7f || (c == 0xc2 && (unsigned char)s[1] < 0xa0);
+        if (!control) {
+            if (k + n >= cap) break;
+            memcpy(out + k, s, n);
+            k += n;
+        }
+        s += n;
+    }
+    out[k] = 0;
+}
+
+// The objects of an array span, each with a "name": into list (state from key state_key, and the game, when given).
 static int read_list(const char *b, const char *e, const char *state_key, SeatApiFriend *list, int max) {
     int n = 0;
     for (const char *p = b; p && p < e && n < max;) {
@@ -536,14 +564,20 @@ static int read_list(const char *b, const char *e, const char *state_key, SeatAp
         if (!o || o >= e) break;
         const char *c = strchr(o, '}');
         if (!c || c > e) break;
-        char obj[200];
+        char obj[600];   // a friend who plays: the server's address may have 200 characters
         size_t len = (size_t)(c - o + 1);
         if (len < sizeof obj) {
             memcpy(obj, o, len);
             obj[len] = 0;
-            SeatApiFriend f = {{0}, {0}};
+            SeatApiFriend f;
+            memset(&f, 0, sizeof f);   // lists are compared with memcmp
             if (seatapi_json_str(obj, "name", f.name, sizeof f.name) && seatapi_name_ok(f.name)) {
+                char game[SEATAPI_GAME_MAX + 2], text[256];
                 if (state_key) seatapi_json_str(obj, state_key, f.state, sizeof f.state);
+                if (state_key && seatapi_json_str(obj, "game", game, sizeof game) && game_ok(game)) {
+                    memcpy(f.game, game, strlen(game));
+                    if (seatapi_json_str(obj, "gameName", text, sizeof text)) plain_text(text, f.game_name, sizeof f.game_name);
+                }
                 list[n++] = f;
             }
         }
@@ -558,15 +592,23 @@ SeatApiResult seatapi_friends(const char *base, const char *token, SeatApiFriend
 
 SeatApiResult seatapi_friends_wait(const char *base, const char *token, const char *since, char *cursor,
                                    size_t cursor_cap, SeatApiFriends *f) {
-    char out[32768];   // 100 friends and 100 requests
+    enum { CAP = 65536 };   // 100 friends who play (up to some 450 bytes each) and 100 requests
     char path[160];
     memset(f, 0, sizeof *f);
+    char *out = malloc(CAP);
+    if (!out) {
+        SeatApiResult r = {0, 0, "NO_MEMORY", "out of memory"};
+        return r;
+    }
     int wait = since && *since;
     if (wait) snprintf(path, sizeof path, "/seat/v1/friends?since=%s", since);
     else snprintf(path, sizeof path, "/seat/v1/friends");
     // the server holds a request with since up to 25 s
-    SeatApiResult r = call_t("GET", base, path, token, NULL, out, sizeof out, wait ? 35000 : g_timeout_ms);
-    if (r.status != 200) return r;
+    SeatApiResult r = call_t("GET", base, path, token, NULL, out, CAP, wait ? 35000 : g_timeout_ms);
+    if (r.status != 200) {
+        free(out);
+        return r;
+    }
     if (cursor && cursor_cap) {
         long long c;
         if (!seatapi_json_str(out, "cursor", cursor, cursor_cap)) {
@@ -582,6 +624,7 @@ SeatApiResult seatapi_friends_wait(const char *base, const char *token, const ch
     if (seatapi_json_span(out, "friends", &b, &e)) f->nfriends = read_list(b, e, "state", f->friends, SEATAPI_FRIENDS_MAX);
     if (seatapi_json_span(out, "incoming", &b, &e)) f->nincoming = read_list(b, e, NULL, f->incoming, SEATAPI_REQUESTS_MAX);
     if (seatapi_json_span(out, "outgoing", &b, &e)) f->noutgoing = read_list(b, e, NULL, f->outgoing, SEATAPI_REQUESTS_MAX);
+    free(out);
     return r;
 }
 

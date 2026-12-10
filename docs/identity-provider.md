@@ -126,7 +126,9 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    - the accounts, as a seat server serves them under `/seat/v1`: `profiles`, `presence`, `privacy`, `friends`,
      `invites`, `reports` and their admin calls (`server admin ... --config identity.toml`);
    - `PUT|DELETE presence/activity` `{"game", "server", "joinable"}`: what the player plays and where; friends see
-     `"state": "playing"` with those three fields (a seat server serves it too);
+     `"state": "playing"` with those three fields (a seat server serves it too), and `"gameName"` when the Identity
+     Provider's `[games]` table names that game (`starfoxmp = "Star Fox"`): the operator's name, never the player's.
+     A new game is named there, with no update of the other games' mods;
    - `POST tokens {"aud"}` (bearer: the launcher's presence token): an identity token for that server
      (`identity::token`, prefix `nplnid1`);
    - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}]}`, what servers check tokens with;

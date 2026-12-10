@@ -21,6 +21,12 @@ reserved_names = []                   # names only `server admin register <name>
 expire_days = 365                     # unused gamertags (and their friends) are deleted after this (0 = never)
 # admin_token_file = "../scratch/keys/identity-admin-token.txt"  # enables `server admin --config identity.toml`
 
+[games]
+# The names of the network's games, as friends read them ("Playing Star Fox"), by game id. The friends list carries
+# them, so a new game needs no update of the other games' mods. One left out is told by its id alone.
+starfoxmp = "Star Fox"
+mkwmp = "MKW"
+
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.
 # file = "privacy.md"                 # absent: the built-in policy

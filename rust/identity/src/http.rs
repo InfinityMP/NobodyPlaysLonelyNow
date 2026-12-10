@@ -85,6 +85,8 @@ pub struct Accounts {
     limiter: Arc<Mutex<Limiter>>,
     admin_token: Arc<Option<String>>,
     privacy: Arc<Policy>,
+    /// The names of the games, by id.
+    games: Arc<std::collections::BTreeMap<String, String>>,
     seats: Arc<dyn Seats>,
     clock: Clock,
 }
@@ -100,6 +102,7 @@ impl Accounts {
             limiter: Arc::new(Mutex::new(Limiter::default())),
             admin_token: Arc::new(admin_token),
             privacy: Arc::new(Policy::default()),
+            games: Arc::default(),
             seats,
             clock,
         }
@@ -108,6 +111,12 @@ impl Accounts {
     /// Serve this privacy policy (default: the built-in one, not enforced).
     pub fn with_privacy(mut self, policy: Policy) -> Self {
         self.privacy = Arc::new(policy);
+        self
+    }
+
+    /// Name these games (id to name) in friends lists (default: none, a game is told by its id alone).
+    pub fn with_games(mut self, games: std::collections::BTreeMap<String, String>) -> Self {
+        self.games = Arc::new(games);
         self
     }
 
@@ -824,6 +833,10 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
             let mut v = json!({"name": name, "state": state});
             if let (Some(a), true) = (activity, seat != Some("seated")) {
                 v["game"] = json!(a.game);
+                // The operator's name for it, never one the player sent.
+                if let Some(name) = s.games.get(&a.game) {
+                    v["gameName"] = json!(name);
+                }
                 v["server"] = json!(a.server);
                 v["joinable"] = json!(a.joinable);
             }
