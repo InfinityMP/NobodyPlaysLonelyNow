@@ -65,7 +65,8 @@ impl RemoteIdentity {
     }
 }
 
-fn base_url(url: &str) -> bool {
+/// `http(s)://host[:port]`, no path.
+pub fn base_url(url: &str) -> bool {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
     !rest.is_empty() && !rest.contains('/') && !rest.contains('@')
 }

@@ -21,7 +21,8 @@ pub fn usage() -> String {
     format!(
         "\
 usage: server host [--public-ip IPV4] [--name NAME] [--capacity N] [--turn-port PORT]
-                  [--seat-bind ADDR:PORT] [--data DIR] [--init-only]
+                  [--seat-bind ADDR:PORT] [--endpoint URL] [--identity URL]
+                  [--data DIR] [--init-only]
 
   --public-ip   the IPv4 address players reach this machine at (asked on the
                 first run when omitted); env {e}_PUBLIC_IP
@@ -29,6 +30,12 @@ usage: server host [--public-ip IPV4] [--name NAME] [--capacity N] [--turn-port 
   --capacity    players seated at once; the rest queue ({e}_CAPACITY, 50)
   --turn-port   UDP port of the TURN relay ({e}_TURN_PORT, 3478)
   --seat-bind   where the seat API listens ({e}_SEAT_BIND, 0.0.0.0:7000)
+  --endpoint    the address players add in the mod ({e}_ENDPOINT, default
+                http://<public ip>:<seat port>), e.g. https://play.example.net behind
+                a proxy; none: the default again
+  --identity    use the accounts of this Identity Provider (https://...) instead
+                of this server's own ({e}_IDENTITY); none: its own again. Players
+                must then add this server by exactly the --endpoint address
   --data        data folder ({e}_DATA; default: {id}-data next to this program)
   --init-only   create the data folder and config, then exit
 Settings are remembered in <data>/host.toml.",
@@ -44,11 +51,15 @@ struct Host {
     capacity: u32,
     turn_port: u16,
     seat_bind: String,
+    /// The address players add in the mod; empty: `http://<public ip>:<seat port>`.
+    endpoint: String,
+    /// The Identity Provider whose accounts the players use; empty: this server's own.
+    identity: String,
 }
 
 impl Default for Host {
     fn default() -> Self {
-        Self { public_ip: None, name: product::get().id.into(), capacity: 50, turn_port: 3478, seat_bind: "0.0.0.0:7000".into() }
+        Self { public_ip: None, name: product::get().id.into(), capacity: 50, turn_port: 3478, seat_bind: "0.0.0.0:7000".into(), endpoint: String::new(), identity: String::new() }
     }
 }
 
@@ -65,6 +76,8 @@ impl Host {
                 "capacity" => h.capacity = v.parse().map_err(|_| format!("{}: bad capacity", path.display()))?,
                 "turn_port" => h.turn_port = v.parse().map_err(|_| format!("{}: bad turn_port", path.display()))?,
                 "seat_bind" => h.seat_bind = v.into(),
+                "endpoint" => h.endpoint = v.into(),
+                "identity" => h.identity = v.into(),
                 _ => {}
             }
         }
@@ -75,9 +88,9 @@ impl Host {
         let ip = self.public_ip.map(|i| i.to_string()).unwrap_or_default();
         let text = format!(
             "# {} host settings (`server host --help`). server.toml is written from these on every start.\n\
-             public_ip = \"{ip}\"\nname = \"{}\"\ncapacity = {}\nturn_port = {}\nseat_bind = \"{}\"\n",
+             public_ip = \"{ip}\"\nname = \"{}\"\ncapacity = {}\nturn_port = {}\nseat_bind = \"{}\"\nendpoint = \"{}\"\nidentity = \"{}\"\n",
             product::get().name,
-            self.name, self.capacity, self.turn_port, self.seat_bind
+            self.name, self.capacity, self.turn_port, self.seat_bind, self.endpoint, self.identity
         );
         std::fs::write(path, text)?;
         Ok(())
@@ -97,7 +110,22 @@ impl Host {
             return Err("turn-port must be a UDP port number".into());
         }
         self.seat_bind.parse::<std::net::SocketAddr>().map_err(|_| "seat-bind must look like 0.0.0.0:7000")?;
+        let plain = |c: char| c.is_ascii_alphanumeric() || ":/.-_[]".contains(c);
+        for (what, url) in [("endpoint", &self.endpoint), ("identity", &self.identity)] {
+            if !url.is_empty() && !(config::base_url(url) && url.chars().all(plain)) {
+                return Err(format!("{what} must look like https://play.example.net, without a path").into());
+            }
+        }
         Ok(())
+    }
+
+    fn port(&self) -> &str {
+        self.seat_bind.rsplit(':').next().unwrap_or("7000")
+    }
+
+    /// What players add in the mod. Identity tokens are addressed to it.
+    fn endpoint(&self, ip: Ipv4Addr) -> String {
+        if self.endpoint.is_empty() { format!("http://{ip}:{}", self.port()) } else { self.endpoint.clone() }
     }
 }
 
@@ -110,7 +138,7 @@ struct Opts {
 fn parse(args: &[String]) -> Res<Opts> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let mut flags: Vec<(String, String)> = Vec::new();
-    for k in ["PUBLIC_IP", "NAME", "CAPACITY", "TURN_PORT", "SEAT_BIND"] {
+    for k in ["PUBLIC_IP", "NAME", "CAPACITY", "TURN_PORT", "SEAT_BIND", "ENDPOINT", "IDENTITY"] {
         if let Some(v) = env(&product::get().env(k)) {
             flags.push((k.to_lowercase().replace('_', "-"), v));
         }
@@ -121,7 +149,7 @@ fn parse(args: &[String]) -> Res<Opts> {
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{a} needs a value\n\n{}", usage()));
         match a.as_str() {
-            "--public-ip" | "--name" | "--capacity" | "--turn-port" | "--seat-bind" => {
+            "--public-ip" | "--name" | "--capacity" | "--turn-port" | "--seat-bind" | "--endpoint" | "--identity" => {
                 flags.push((a[2..].to_string(), value()?))
             }
             "--data" => data = Some(PathBuf::from(value()?)),
@@ -146,6 +174,11 @@ fn parse(args: &[String]) -> Res<Opts> {
             "capacity" => host.capacity = v.trim().parse().map_err(|_| format!("--capacity: {v:?} is not a number"))?,
             "turn-port" => host.turn_port = v.trim().parse().map_err(|_| format!("--turn-port: {v:?} is not a port"))?,
             "seat-bind" => host.seat_bind = v.trim().to_string(),
+            "endpoint" | "identity" => {
+                let url = v.trim().trim_end_matches('/');
+                let url = if url.eq_ignore_ascii_case("none") { String::new() } else { url.to_string() };
+                *(if k == "endpoint" { &mut host.endpoint } else { &mut host.identity }) = url;
+            }
             _ => unreachable!(),
         }
     }
@@ -266,7 +299,7 @@ fn ensure_keys(data: &Path, server_name: &str) -> Res<String> {
 }
 
 fn server_toml(h: &Host, ip: Ipv4Addr, public_key: &str) -> String {
-    format!(
+    let mut toml = format!(
         r#"## Written by `server host` on every start, from host.toml: edit that (or
 ## pass flags), not this file. Paths are relative to this file.
 [server]
@@ -312,8 +345,14 @@ key = "keys/lobby-key.pem"
         seat_bind = h.seat_bind,
         turn_port = h.turn_port,
         // The lobby asks the seat server over loopback.
-        roster = format!("127.0.0.1:{}", h.seat_bind.rsplit(':').next().unwrap_or("7000")),
-    )
+        roster = format!("127.0.0.1:{}", h.port()),
+    );
+    if !h.identity.is_empty() {
+        // Without a beholder_url this announces nothing: it is what players' identity tokens are addressed to.
+        // [announce] stays the last table, so that an install script can append `beholder_url = ...` after --init-only.
+        toml += &format!("\n[identity]\nurl = \"{}\"\n\n[announce]\nendpoint = \"{}\"\n", h.identity, h.endpoint(ip));
+    }
+    toml
 }
 
 /// Prepare the data folder; returns the config path and the settings.
@@ -334,9 +373,12 @@ pub async fn run(args: &[String], rules: Arc<dyn lobby::GameRules>) -> Res<()> {
     let cfg_path = prepare(&mut opts)?;
     let h = &opts.host;
     let ip = h.public_ip.unwrap();
-    let port = h.seat_bind.rsplit(':').next().unwrap_or("7000");
+    let port = h.port();
     println!("data folder: {}", opts.data.display());
-    println!("players add this server in the {} mod: http://{ip}:{port}", product::get().name);
+    println!("players add this server in the {} mod: {}", product::get().name, h.endpoint(ip));
+    if !h.identity.is_empty() {
+        println!("players' accounts are {}'s: the server only works by exactly that address", h.identity);
+    }
     println!(
         "open (and on a home router, forward to this machine): TCP {port}, 8905, 8906; UDP {}, 8907, 10025, 49152-49407",
         h.turn_port
@@ -361,7 +403,7 @@ mod tests {
     fn host_settings_round_trip() {
         let dir = std::env::temp_dir().join(format!("npln-host-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let h = Host { public_ip: Some("203.0.113.7".parse().unwrap()), name: "LAN party".into(), capacity: 8, turn_port: 3479, seat_bind: "127.0.0.1:7100".into() };
+        let h = Host { public_ip: Some("203.0.113.7".parse().unwrap()), name: "LAN party".into(), capacity: 8, turn_port: 3479, seat_bind: "127.0.0.1:7100".into(), endpoint: "https://play.example.net".into(), identity: "https://id.example.net".into() };
         h.save(&dir.join("host.toml")).unwrap();
         assert_eq!(Host::load(&dir.join("host.toml")).unwrap(), h);
         let toml = server_toml(&h, "203.0.113.7".parse().unwrap(), "k1:abc");
@@ -375,6 +417,39 @@ mod tests {
         assert!(h.validate().is_ok());
         h.name = "a\"b".into();
         assert!(h.validate().is_err());
+    }
+
+    #[test]
+    fn identity_is_kept_across_starts_until_none() {
+        let dir = std::env::temp_dir().join(format!("npln-host-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = |extra: &[&str]| {
+            let args = ["--data", dir.to_str().unwrap(), "--public-ip", "198.51.100.4", "--seat-bind", "0.0.0.0:7001"];
+            let args: Vec<String> = args.iter().chain(extra).map(|a| a.to_string()).collect();
+            config::ServerConfig::load(prepare(&mut parse(&args).unwrap()).unwrap()).unwrap()
+        };
+        assert!(!start(&[]).identity.is_remote());
+        for extra in [&["--identity", "https://id.example.net/"][..], &[]] {
+            let cfg = start(extra);
+            assert_eq!(cfg.identity.url, "https://id.example.net");
+            assert_eq!(cfg.announce.endpoint, "http://198.51.100.4:7001", "what tokens are addressed to");
+            assert!(cfg.announce.beholder_url.is_empty(), "listed nowhere");
+        }
+        assert_eq!(start(&["--endpoint", "https://play.example.net/"]).announce.endpoint, "https://play.example.net");
+        assert_eq!(start(&[]).announce.endpoint, "https://play.example.net");
+        let text = std::fs::read_to_string(dir.join("server.toml")).unwrap();
+        std::fs::write(dir.join("server.toml"), text + "beholder_url = \"https://beholder.example.net\"\n").unwrap();
+        let listed = config::ServerConfig::load(dir.join("server.toml")).unwrap();
+        assert_eq!(listed.announce.beholder_url, "https://beholder.example.net", "[announce] is the last table");
+        assert_eq!(start(&["--endpoint", "none"]).announce.endpoint, "http://198.51.100.4:7001");
+        let own = start(&["--identity", "none"]);
+        assert!(!own.identity.is_remote() && own.announce.endpoint.is_empty());
+        assert!(!start(&[]).identity.is_remote());
+        for bad in ["id.example.net", "https://id.example.net/v1", "https://", "https://a\"b"] {
+            assert!(Host { identity: bad.into(), ..Host::default() }.validate().is_err(), "{bad}");
+            assert!(Host { endpoint: bad.into(), ..Host::default() }.validate().is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

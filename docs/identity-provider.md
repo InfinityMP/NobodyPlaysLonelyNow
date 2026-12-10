@@ -133,8 +133,9 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 2. **The Identity Provider program:** *Done.* `server identity [config/identity.toml]` serves under `/identity/v1`:
    - the accounts, as a seat server serves them under `/seat/v1`: `profiles`, `presence`, `privacy`, `friends`,
      `invites`, `reports` and their admin calls (`server admin ... --config identity.toml`);
-   - `GET admin/stats` `{"registered", "online", "playing", "games": {id: {"playing", "initials"}}, "otherGames"}`: counts for a
-     public status page, with one or two initials of each gamertag playing, never a name. Loopback only, with its own token (`[identity] stats_token_file`), which opens nothing else;
+   - `GET admin/stats` `{"registered", "online", "playing", "games": {id: {"playing", "initials"}}, "otherGames"}`:
+     counts for a public status page, with one or two initials of each gamertag playing, never a name. Loopback only,
+     with its own token (`[identity] stats_token_file`), which opens nothing else;
    - `PUT|DELETE presence/activity` `{"game", "server", "joinable"}`: what the player plays and where; friends see
      `"state": "playing"` with those three fields (a seat server serves it too), and `"gameName"` when the Identity
      Provider's `[games]` table names that game (`starfoxmp = "Star Fox"`): the operator's name, never the player's.
@@ -161,6 +162,10 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
      fresh token.
    - `/seat/v1/status` has `"identity": "<url>"` and the Identity Provider's privacy version; the v2 announcement
      carries `identity`. The admin routes stay the server's own (its bans).
+   - `server host --identity <url>` (or the product's `_IDENTITY` variable) sets this up for a self-hosted server;
+     `--identity none` goes back to its own accounts. Tokens are addressed to `--endpoint` (by default
+     `http://<public ip>:<seat port>`), so players must add the server by exactly that address: another host name, a LAN
+     address or 127.0.0.1 gets 401 `TOKEN_INVALID`.
    - Not built: forwarding the lobby's bans to the Identity Provider (above).
 4. **mod-core:** *Done* (the games call it next).
    - The server's identity comes with it: from its Beholder listing (when it names one: a v1 Beholder has no such
