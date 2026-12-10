@@ -1,5 +1,10 @@
+// Wire contract for NPLN services, written by NPLN contributors so that an independent server can interoperate with
+// the game client. It was worked out in two ways: by analysing the game program, for the message formats, and by
+// observing what the client sends to a local test server and which replies it accepts. It is a description, not a copy:
+// it contains no game code. The package, service and method names, and some field names, are the ones the client uses,
+// because the protocol needs them.
+//
 // There is no Leave or Update RPC: a player leaves by ending the Gamesync
-// Wire contract for NPLN services.
 // KeepUserSession stream.
 syntax = "proto3";
 
@@ -131,18 +136,17 @@ enum MatchmakingTicketState {
   MATCHMAKING_TICKET_STATE_PENDING_2 = 2;
   // Success: game_session and matched_players are converted.
   MATCHMAKING_TICKET_STATE_MATCHED = 3;
-  // "The request has been timed out." Result code 4.
+  // Timed out. Result code 4.
   MATCHMAKING_TICKET_STATE_TIMED_OUT = 4;
-  // "The request has failed. cause message: <failure.message>". Result code
-  // = failure.code.
+  // Failed, shown with failure.message. Result code = failure.code.
   MATCHMAKING_TICKET_STATE_FAILED = 5;
-  // "The request has been cancelled." Result code 1; treated as a user cancel.
+  // Cancelled. Result code 1; treated as a user cancel.
   MATCHMAKING_TICKET_STATE_CANCELLED = 6;
   // Not final. The client answers with CreateAcceptance (accepted = true
   // when the game installed no handler). Do not send unless CreateAcceptance
   // is implemented.
   MATCHMAKING_TICKET_STATE_ACCEPTANCE_REQUIRED = 7;
-  // "The match has been declined." Result code 10.
+  // Declined. Result code 10.
   MATCHMAKING_TICKET_STATE_DECLINED = 8;
 }
 
@@ -263,11 +267,11 @@ enum GameSessionCreationTicketState {
   GAME_SESSION_CREATION_TICKET_STATE_PENDING_1 = 1;
   // Success.
   GAME_SESSION_CREATION_TICKET_STATE_CREATED = 2;
-  // "The request has been cancelled." Result code 1.
+  // Cancelled. Result code 1.
   GAME_SESSION_CREATION_TICKET_STATE_CANCELLED = 3;
-  // "The request has been timed out." Result code 4.
+  // Timed out. Result code 4.
   GAME_SESSION_CREATION_TICKET_STATE_TIMED_OUT = 4;
-  // "The request has failed." Result code 13.
+  // Failed. Result code 13.
   GAME_SESSION_CREATION_TICKET_STATE_FAILED = 5;
 }
 
