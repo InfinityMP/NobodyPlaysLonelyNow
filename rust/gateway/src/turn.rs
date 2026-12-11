@@ -177,12 +177,12 @@ fn error_code(class: u8, number: u8, reason: &str) -> Vec<u8> {
     v
 }
 
+/// Not padded: over UDP the datagram ends the frame (RFC 5766 11.5), and a client may take its length from there.
 fn channel_data(channel: u16, data: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(4 + data.len() + 3);
+    let mut f = Vec::with_capacity(4 + data.len());
     f.extend(channel.to_be_bytes());
     f.extend((data.len() as u16).to_be_bytes());
     f.extend_from_slice(data);
-    f.resize(f.len() + (4 - data.len() % 4) % 4, 0);
     f
 }
 

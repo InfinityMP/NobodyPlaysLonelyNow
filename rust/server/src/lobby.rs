@@ -72,9 +72,16 @@ impl gateway::voice::Rooms for VoiceRooms {
     }
 }
 
-fn policy(p: &config::LobbyPolicy) -> lobby::Policy {
+/// The config's policy, without what the game's rules fix: the size of lobbies that fill before another opens.
+fn policy(p: &config::LobbyPolicy, rules: &dyn lobby::GameRules) -> lobby::Policy {
     let mut out = lobby::Policy::default();
-    out.capacity.extend(p.capacity.iter().map(|(k, v)| (k.clone(), *v)));
+    for (mode, players) in &p.capacity {
+        if rules.fills_lobbies(mode) {
+            eprintln!("[lobby.policy] capacity of {mode} ignored: the game's lobbies have a fixed size");
+        } else {
+            out.capacity.insert(mode.clone(), *players);
+        }
+    }
     if let Some(v) = p.default_capacity {
         out.default_capacity = v;
     }
@@ -90,7 +97,7 @@ fn policy(p: &config::LobbyPolicy) -> lobby::Policy {
     if let Some(v) = p.connect_timeout_secs {
         out.connect_timeout_secs = v;
     }
-    if p.maxu.is_some() {
+    if p.maxu.is_some() && !rules.fills_lobbies(rules.default_room_mode()) {
         out.maxu = p.maxu;
     }
     if let Some(v) = p.friend_join_public {
@@ -138,7 +145,7 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
             require_ticket: l.require_ticket,
             ban_enforce: l.ban_enforce,
         },
-        policy(&l.policy),
+        policy(&l.policy, &*rules),
         rules,
     );
     if l.require_ticket && cfg.ticket.public_keys.is_empty() {
@@ -418,6 +425,24 @@ impl Seen {
 mod tests {
     use super::Seen;
     use serde_json::json;
+
+    #[test]
+    fn a_game_that_fills_its_lobbies_fixes_their_size() {
+        struct Fills;
+        impl lobby::GameRules for Fills {
+            fn fills_lobbies(&self, _mode: &str) -> bool {
+                true
+            }
+            fn capacity(&self, _mode: &str) -> Option<usize> {
+                Some(24)
+            }
+        }
+        let p = config::LobbyPolicy { capacity: [("race".to_owned(), 8)].into(), default_capacity: Some(8), maxu: Some(2), ..Default::default() };
+        let fixed = super::policy(&p, &Fills);
+        assert_eq!((fixed.capacity("race", &Fills), fixed.maxu), (24, None));
+        let free = super::policy(&p, &lobby::NoRules);
+        assert_eq!((free.capacity("race", &lobby::NoRules), free.maxu), (8, Some(2)));
+    }
 
     #[test]
     fn dead_only_when_the_same_boot_saw_it_alive() {

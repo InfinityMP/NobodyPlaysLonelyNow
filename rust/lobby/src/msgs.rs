@@ -314,10 +314,20 @@ pub fn assignment(
 /// The last `TrackMatchmakingTicket` message of a search that ends without a match: 1 ticket, 2 config, 5 state
 /// (6 = cancelled).
 pub fn ticket_cancelled(tenant: &str, ticket: &str, mode: &str) -> Vec<u8> {
+    ticket_state(tenant, ticket, mode, 6)
+}
+
+/// A `TrackMatchmakingTicket` message of a search that goes on (state 1, not final): every message restarts the
+/// time after which the client gives a silent search up.
+pub fn ticket_searching(tenant: &str, ticket: &str, mode: &str) -> Vec<u8> {
+    ticket_state(tenant, ticket, mode, 1)
+}
+
+fn ticket_state(tenant: &str, ticket: &str, mode: &str, state: u64) -> Vec<u8> {
     Msg::new()
         .bytes(1, format!("{tenant}/matchmakingTickets/{ticket}"))
         .bytes(2, format!("{tenant}/matchmakingConfigs/{mode}"))
-        .varint(5, 6)
+        .varint(5, state)
         .into_bytes()
 }
 

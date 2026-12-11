@@ -1,5 +1,10 @@
+// Wire contract for NPLN services, written by NPLN contributors so that an independent server can interoperate with
+// the game client. It was worked out in two ways: by analysing the game program, for the message formats, and by
+// observing what the client sends to a local test server and which replies it accepts. It is a description, not a copy:
+// it contains no game code. The package, service and method names, and some field names, are the ones the client uses,
+// because the protocol needs them.
+//
 // nn.npln.leaderboard.v1: only what the game calls during sign-in. The binary keeps 11 leaderboard message
-// Wire contract for NPLN services.
 // classes; only the two used by UpdateHolder are declared here.
 syntax = "proto3";
 
