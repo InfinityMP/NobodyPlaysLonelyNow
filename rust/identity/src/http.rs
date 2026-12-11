@@ -89,6 +89,8 @@ pub struct Accounts {
     privacy: Arc<Policy>,
     /// The names of the games, by id.
     games: Arc<std::collections::BTreeMap<String, String>>,
+    /// Other ids of the games: to the id that is kept.
+    game_aliases: Arc<std::collections::BTreeMap<String, String>>,
     seats: Arc<dyn Seats>,
     clock: Clock,
 }
@@ -106,6 +108,7 @@ impl Accounts {
             stats_token: Arc::default(),
             privacy: Arc::new(Policy::default()),
             games: Arc::default(),
+            game_aliases: Arc::default(),
             seats,
             clock,
         }
@@ -115,6 +118,17 @@ impl Accounts {
     pub fn with_privacy(mut self, policy: Policy) -> Self {
         self.privacy = Arc::new(policy);
         self
+    }
+
+    /// Take these other ids (other id to id) for the same game (default: none).
+    pub fn with_game_aliases(mut self, aliases: std::collections::BTreeMap<String, String>) -> Self {
+        self.game_aliases = Arc::new(aliases);
+        self
+    }
+
+    /// The id a game is kept under: the one sent, unless that is another id of a game.
+    fn game_id(&self, sent: String) -> String {
+        self.game_aliases.get(&sent).cloned().unwrap_or(sent)
     }
 
     /// Name these games (id to name) in friends lists (default: none, a game is told by its id alone).
@@ -766,7 +780,7 @@ async fn presence_end(State(s): State<Accounts>, h: HeaderMap) -> StatusCode {
 }
 
 /// What the player is doing: the game, the server and whether friends may join. Friends see "playing".
-async fn activity_set(State(s): State<Accounts>, h: HeaderMap, Json(a): Json<Activity>) -> Response {
+async fn activity_set(State(s): State<Accounts>, h: HeaderMap, Json(mut a): Json<Activity>) -> Response {
     let (token, _) = match member(&s, &h) {
         Ok(x) => x,
         Err(r) => return r,
@@ -777,6 +791,7 @@ async fn activity_set(State(s): State<Accounts>, h: HeaderMap, Json(a): Json<Act
     if !a.is_valid() {
         return error(StatusCode::BAD_REQUEST, "ACTIVITY_INVALID", "game: 1-24 of a-z 0-9 -; server: http(s)://host[:port]");
     }
+    a.game = s.game_id(a.game);
     s.presence.lock().unwrap().set_activity(&token, Some(a));
     StatusCode::NO_CONTENT.into_response()
 }
@@ -930,6 +945,7 @@ async fn invite_send(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<Invi
     if b.game.as_deref().is_some_and(|g| !valid_game(g)) {
         return game_invalid();
     }
+    let game = b.game.map(|g| s.game_id(g));
     let friends = match s.registry.friend_lists(&who.name) {
         Ok(l) => l.friends,
         Err(e) => return registry_error(e),
@@ -943,8 +959,8 @@ async fn invite_send(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<Invi
     for f in &wanted {
         let q = inv.entry(crate::names::key(f)).or_default();
         // A new invitation replaces the sender's last one to the same game.
-        q.retain(|i| !(i.from == who.name && i.game == b.game) && now.saturating_sub(i.at) < INVITE_TTL_MS);
-        q.push(Invite { from: who.name.clone(), game: b.game.clone(), data: b.data.to_ascii_lowercase(), at: now });
+        q.retain(|i| !(i.from == who.name && i.game == game) && now.saturating_sub(i.at) < INVITE_TTL_MS);
+        q.push(Invite { from: who.name.clone(), game: game.clone(), data: b.data.to_ascii_lowercase(), at: now });
         q.truncate(16);
     }
     s.friends_changed(); // wakes the recipients' friends long-poll
@@ -967,10 +983,11 @@ async fn invites_take(State(s): State<Accounts>, Query(q): Query<InvitesQuery>, 
     if q.game.as_deref().is_some_and(|g| !valid_game(g)) {
         return game_invalid();
     }
+    let game = q.game.map(|g| s.game_id(g));
     let mut inv = s.invites.lock().unwrap();
     let waiting: Vec<Invite> =
         inv.remove(&who.key).unwrap_or_default().into_iter().filter(|i| now.saturating_sub(i.at) < INVITE_TTL_MS).collect();
-    let (mine, others): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|i| i.game == q.game);
+    let (mine, others): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|i| i.game == game);
     if !others.is_empty() {
         inv.insert(who.key.clone(), others);
     }

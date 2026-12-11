@@ -1086,7 +1086,7 @@ static void do_refresh(void) {
         note = SERVERS_NOTE_UNREACHABLE;
     } else {
         // Beholder v2 (one directory for several products); a beholder that only knows v1 (rust/beholder) says 404
-        PlatHttpResult h = get(base, "/v2/" NPLN_PRODUCT_ID "/listings", body, SERVERS_MAX_BYTES + 2, SERVERS_LIST_TIMEOUT_MS);
+        PlatHttpResult h = get(base, "/v2/" NPLN_PRODUCT_GAME "/listings", body, SERVERS_MAX_BYTES + 2, SERVERS_LIST_TIMEOUT_MS);
         if (h.status == 404) h = get(base, "/beholder/v1/servers", body, SERVERS_MAX_BYTES + 2, SERVERS_LIST_TIMEOUT_MS);
         if (h.status == 0) {
             note = SERVERS_NOTE_UNREACHABLE;

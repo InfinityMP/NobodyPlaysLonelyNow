@@ -134,10 +134,14 @@ pub struct IdentityConfig {
     pub registry: RegistryCfg,
     #[serde(default)]
     pub privacy: PrivacyCfg,
-    /// The names players read of the network's games, by game id: `starfoxmp = "Star Fox"`. Friends lists carry them,
+    /// The names players read of the network's games, by game id: `starfoxmp = "SpaceAnimalsMP"`. Friends lists carry them,
     /// so a mod can name a game it has never heard of. A game left out is told by its id alone.
     #[serde(default)]
     pub games: std::collections::BTreeMap<String, String>,
+    /// Other ids of those games: `spaceanimalsmp = "starfoxmp"`. A game that changes its id stays one game for friends and
+    /// invitations, whichever id a player's mod sends; what the Identity Provider keeps and tells is the id on the right.
+    #[serde(default)]
+    pub game_aliases: std::collections::BTreeMap<String, String>,
 }
 
 /// A game's name, at most this many bytes (the mods keep it in a fixed buffer).
@@ -203,6 +207,9 @@ impl IdentityConfig {
             return Err(ConfigError::Invalid(
                 "games: id (1-24 of a-z 0-9 -) = \"name\" (1-48 bytes, no quotes, backslashes, braces or spaces around it)",
             ));
+        }
+        if !cfg.game_aliases.iter().all(|(alias, id)| id_ok(alias) && id_ok(id) && !cfg.game_aliases.contains_key(id)) {
+            return Err(ConfigError::Invalid("game_aliases: other id = \"id\" (both 1-24 of a-z 0-9 -, and the id is no alias itself)"));
         }
         Ok(cfg)
     }
@@ -524,7 +531,8 @@ mod tests {
         assert!(cfg.token.private_key_file.ends_with("identity-ed25519.key"));
         assert!(cfg.registry.file.unwrap().ends_with("identity.db"));
         assert_eq!(cfg.registry.expire_days, Some(IDENTITY_EXPIRE_DAYS));
-        assert_eq!(cfg.games["starfoxmp"], "Star Fox");
+        assert_eq!(cfg.games["starfoxmp"], "SpaceAnimalsMP");
+        assert_eq!(cfg.game_aliases["spaceanimalsmp"], "starfoxmp");
         let p = std::env::temp_dir().join("npln_bad_identity.toml");
         std::fs::write(&p, "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net/v1\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n").unwrap();
         assert!(matches!(IdentityConfig::load(&p), Err(ConfigError::Invalid(_))));
@@ -542,7 +550,9 @@ mod tests {
         assert_eq!(load("[games]\nforzamp = \"Força\"\n").unwrap().games["forzamp"], "Força");
         let long = format!("[games]\na = \"{}\"\n", "x".repeat(GAME_NAME_MAX + 1));
         let bad = ["[games]\nForza = \"x\"\n", "[games]\na = \"\"\n", "[games]\na = \" x\"\n", "[games]\na = \"x}\"\n",
-            "[games]\na = 'say \"x\"'\n", "[games]\na = \"x\\ny\"\n", &long];
+            "[games]\na = 'say \"x\"'\n", "[games]\na = \"x\\ny\"\n", &long,
+            "[game_aliases]\nNew = \"old\"\n", "[game_aliases]\nnew = \"Old\"\n",
+            "[game_aliases]\nnew = \"new\"\n", "[game_aliases]\na = \"b\"\nb = \"c\"\n"];
         for b in bad {
             assert!(matches!(load(b), Err(ConfigError::Invalid(_))), "{b}");
         }

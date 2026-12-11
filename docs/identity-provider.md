@@ -92,6 +92,8 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    Besides `friends` (names), the answer has `friendAccounts`: `[{"name", "uid"}]`.
    **Invitations** name their game: `POST invites {"to", "data", "game": "starfoxmp"}`, taken with
    `GET invites?game=starfoxmp`. A game only takes its own; a client that names none only takes those sent without one.
+   A game that changed its id has the new one in the Identity Provider's `[game_aliases]` (`spaceanimalsmp =
+   "starfoxmp"`): both ids are then one game, for invitations and for what friends see.
 3. **Reports and bans:** players file reports with the Identity Provider (released launchers through the forwarded
    `/seat/v1/reports`), and its bans are network bans: a banned player gets no token, so within a token's lifetime
    no server seats them. The bans a game server's lobby makes (name spoofing) are the server's own, kept in its
@@ -138,7 +140,7 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
      with its own token (`[identity] stats_token_file`), which opens nothing else;
    - `PUT|DELETE presence/activity` `{"game", "server", "joinable"}`: what the player plays and where; friends see
      `"state": "playing"` with those three fields (a seat server serves it too), and `"gameName"` when the Identity
-     Provider's `[games]` table names that game (`starfoxmp = "Star Fox"`): the operator's name, never the player's.
+     Provider's `[games]` table names that game (`starfoxmp = "SpaceAnimalsMP"`): the operator's name, never the player's.
      A new game is named there, with no update of the other games' mods;
    - `POST tokens {"aud"}` (bearer: the launcher's presence token): an identity token for that server
      (`identity::token`, prefix `nplnid1`);

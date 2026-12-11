@@ -4,10 +4,15 @@
 #ifndef NPLN_PRODUCT_H
 #define NPLN_PRODUCT_H
 
-// Lowercase id: <id>.log, <id>.toml, mods/<id>, <id>-updater, <id>-mod-<version>.zip, .<id>-update, the directory's
-// /v2/<id>/listings, the HTTP user agent, the first line of SHA256SUMS.
+// Lowercase id: <id>.log, <id>.toml, mods/<id>, <id>-updater, <id>-mod-<version>.zip, .<id>-update, the HTTP
+// user agent, the first line of SHA256SUMS.
 #ifndef NPLN_PRODUCT_ID
 #define NPLN_PRODUCT_ID "npln"
+#endif
+// The game's id at the directory (/v2/<id>/listings) and the Identity Provider (presence, invitations): the product's
+// id, unless the product is known there under another one.
+#ifndef NPLN_PRODUCT_GAME
+#define NPLN_PRODUCT_GAME NPLN_PRODUCT_ID
 #endif
 // The name players read.
 #ifndef NPLN_PRODUCT_NAME

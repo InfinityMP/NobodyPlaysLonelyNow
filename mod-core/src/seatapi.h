@@ -183,7 +183,7 @@ typedef struct {
     char name[SEATAPI_NAME_MAX + 1];
     char state[12];   // friends: "playing", "online", "offline"; requests: ""
     // What a friend plays, when the server says (an Identity Provider; a server's own accounts and older servers: both
-    // "", and the friend plays on this server). The id is the game's NPLN_PRODUCT_ID. The name is the Identity
+    // "", and the friend plays on this server). The id is the game's NPLN_PRODUCT_GAME. The name is the Identity
     // Provider's, for the player to read: "" when it has none for that game. UTF-8, no control characters.
     char game[SEATAPI_GAME_MAX + 1];
     char game_name[SEATAPI_GAME_NAME_MAX + 1];

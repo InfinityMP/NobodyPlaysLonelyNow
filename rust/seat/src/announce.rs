@@ -1,5 +1,5 @@
 //! Announcing this seat server to a beholder: a signed announce at start, then every 30 s ± 3 s.
-//! Beholder v2 first (`POST /v2/<product id>/announce`: one directory for several
+//! Beholder v2 first (`POST /v2/<product game>/announce`: one directory for several
 //! products); a beholder that answers 404 only knows v1
 //! (`/beholder/v1/announce`, rust/beholder), which is used from
 //! then on. A 429 waits its Retry-After (default 60 s, at most
@@ -96,7 +96,7 @@ impl Settings {
     }
 
     /// The v2 announce: its body and the `Beholder-Signature` over
-    /// "beholder-v2\nannounce\n<product id>\n\n" + body (the key is standard base64 there).
+    /// "beholder-v2\nannounce\n<product game>\n\n" + body (the key is standard base64 there).
     pub fn v2(&self, seated: usize, queued: usize, issued_at: u64) -> (Vec<u8>, String) {
         let f = self.fields(seated, queued);
         let mut body = serde_json::json!({
@@ -115,7 +115,7 @@ impl Settings {
             body["identity"] = serde_json::json!(id);
         }
         let body = serde_json::to_vec(&body).expect("plain JSON");
-        let mut msg = format!("beholder-v2\nannounce\n{}\n\n", product::get().id).into_bytes();
+        let mut msg = format!("beholder-v2\nannounce\n{}\n\n", product::get().game).into_bytes();
         msg.extend_from_slice(&body);
         let sig = B64STD.encode(self.key.sign(&msg).to_bytes());
         (body, sig)
@@ -170,7 +170,7 @@ pub async fn once(http: &reqwest::Client, s: &Settings, state: &AppState) -> (St
     if !s.v1_only.load(Ordering::Relaxed) {
         let (body, sig) = s.v2(seated, queued, now);
         let r = http
-            .post(format!("{}/v2/{}/announce", s.beholder, product::get().id))
+            .post(format!("{}/v2/{}/announce", s.beholder, product::get().game))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header("Beholder-Signature", sig)
             .body(body)

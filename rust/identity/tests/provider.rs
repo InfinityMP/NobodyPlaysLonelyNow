@@ -27,7 +27,8 @@ fn app(policy: Policy) -> Router {
     let registry = Registry::open(None, &[], 30).unwrap();
     let accounts = Accounts::new(registry, None, Arc::new(|| NOW_MS), Arc::new(NoSeats))
         .with_privacy(policy)
-        .with_games([("starfoxmp", "Star Fox"), ("mkwmp", "MKW")].map(|(k, v)| (k.into(), v.into())).into());
+        .with_games([("starfoxmp", "Star Fox"), ("mkwmp", "MKW")].map(|(k, v)| (k.into(), v.into())).into())
+        .with_game_aliases([("spaceanimalsmp".to_string(), "starfoxmp".to_string())].into());
     let issuer = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600);
     router(Provider::new(accounts, issuer, "Infinity Official"))
         .layer(MockConnectInfo("198.51.100.7:4000".parse::<SocketAddr>().unwrap()))
@@ -212,6 +213,30 @@ async fn an_invitation_waits_for_its_own_game() {
 
     let (st, r) = send(json!({"data": "01", "game": "Star Fox"})).await;
     assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("GAME_INVALID")));
+}
+
+#[tokio::test]
+async fn a_game_s_two_ids_are_one_game() {
+    let app = app(Policy::default());
+    let (ana, bia) = (sign_up(&app, "Ana").await, sign_up(&app, "Bia").await);
+    befriend(&app, &ana, &bia, "Bia", "Ana").await;
+
+    let playing = json!({"game": "spaceanimalsmp", "server": SF, "joinable": true});
+    assert_eq!(call(&app, "PUT", "/identity/v1/presence/activity", Some(&ana), Some(playing)).await.0, StatusCode::NO_CONTENT);
+    let (_, r) = call(&app, "GET", "/identity/v1/friends", Some(&bia), None).await;
+    assert_eq!(r["friends"], json!([{"name": "Ana", "state": "playing", "game": "starfoxmp", "gameName": "Star Fox", "server": SF, "joinable": true}]));
+
+    // sent under one id, taken under the other, both ways
+    for (sent, asked) in [("spaceanimalsmp", "starfoxmp"), ("starfoxmp", "spaceanimalsmp")] {
+        for data in ["01", "02"] {   // the second replaces the first
+            let game = if data == "01" { asked } else { sent };
+            assert_eq!(call(&app, "POST", "/identity/v1/invites", Some(&ana), Some(json!({"data": data, "game": game}))).await.0, StatusCode::OK);
+        }
+        let (_, r) = call(&app, "GET", "/identity/v1/invites?game=mkwmp", Some(&bia), None).await;
+        assert_eq!(r["invites"], json!([]));
+        let (_, r) = call(&app, "GET", &format!("/identity/v1/invites?game={asked}"), Some(&bia), None).await;
+        assert_eq!(r["invites"].as_array().unwrap().iter().map(|i| i["data"].as_str().unwrap()).collect::<Vec<_>>(), ["02"]);
+    }
 }
 
 #[tokio::test]

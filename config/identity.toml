@@ -23,10 +23,14 @@ expire_days = 365                     # unused gamertags (and their friends) are
 # admin_token_file = "../scratch/keys/identity-admin-token.txt"  # enables `server admin --config identity.toml`
 
 [games]
-# The names of the network's games, as friends read them ("Playing Star Fox"), by game id. The friends list carries
+# The names of the network's games, as friends read them ("Playing MKW"), by game id. The friends list carries
 # them, so a new game needs no update of the other games' mods. One left out is told by its id alone.
-starfoxmp = "Star Fox"
+starfoxmp = "SpaceAnimalsMP"
 mkwmp = "MKW"
+
+[game_aliases]
+# Other ids of those games: a game that changed its id stays one game, whichever id a player's mod sends.
+spaceanimalsmp = "starfoxmp"
 
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.

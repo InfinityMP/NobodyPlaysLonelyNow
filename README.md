@@ -19,7 +19,7 @@ Nothing here names a game or a product.
 
 | Crate | What it is |
 | --- | --- |
-| `product` | the product identity (`Product`: name, id, ticket prefix, environment prefix, version), installed once per process |
+| `product` | the product identity (`Product`: name, id, the directory's game id, ticket prefix, environment prefix, version), installed once per process |
 | `config` | the server's config files (`config/server.toml`, `config/beholder.toml` are examples) |
 | `contracts` | the protocol's messages, generated from `contracts/` |
 | `ticket` | seat tickets (Ed25519) |
@@ -35,7 +35,7 @@ A game's server is a small binary:
 ```rust
 #[tokio::main]
 async fn main() {
-    let product = product::Product { name: "ExampleMP", id: "examplemp", ticket_prefix: "exmp1", env_prefix: "EXAMPLEMP", version: env!("CARGO_PKG_VERSION") };
+    let product = product::Product { name: "ExampleMP", id: "examplemp", game: "examplemp", ticket_prefix: "exmp1", env_prefix: "EXAMPLEMP", version: env!("CARGO_PKG_VERSION") };
     npln_server::run(product, std::sync::Arc::new(MyRules)).await
 }
 ```

@@ -23,7 +23,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     };
     let (admin_token, stats_token) = (token_in(&reg.admin_token_file)?, token_in(&cfg.identity.stats_token_file)?);
     let policy = crate::privacy::Policy::load(&cfg.privacy)?;
-    let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats)).with_privacy(policy).with_games(cfg.games.clone()).with_stats_token(stats_token);
+    let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats)).with_privacy(policy).with_games(cfg.games.clone()).with_game_aliases(cfg.game_aliases.clone()).with_stats_token(stats_token);
     let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
     let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone());
 
