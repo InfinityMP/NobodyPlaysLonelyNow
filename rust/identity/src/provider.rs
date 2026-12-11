@@ -2,7 +2,8 @@
 //! need from it.
 //!
 //! - `POST /identity/v1/tokens {"aud"}`: a signed-in launcher asks for an identity token addressed to one server
-//!   (its public seat endpoint), which it hands that server to take a seat.
+//!   (its public seat endpoint), which it hands that server to take a seat. With `[token] audiences`, only those
+//!   servers: any other gets `403 AUDIENCE_NOT_ALLOWED` and keeps its own accounts.
 //! - `GET /identity/v1/keys`: the keys tokens are signed with, for servers to check them.
 //! - `GET /identity/v1/friends/names` with `Authorization: Bearer <identity token>`: the token's player's friends,
 //!   for the server it was addressed to (the lobby gives the game its players' friends): `friends` by name, and
@@ -34,11 +35,19 @@ pub struct Provider {
     issuer: Arc<Issuer>,
     /// The name players read ("Infinity Official").
     name: Arc<String>,
+    /// The only servers tokens are signed for (empty: any).
+    audiences: Arc<Vec<String>>,
 }
 
 impl Provider {
     pub fn new(accounts: Accounts, issuer: Issuer, name: impl Into<String>) -> Self {
-        Self { accounts, issuer: Arc::new(issuer), name: Arc::new(name.into()) }
+        Self { accounts, issuer: Arc::new(issuer), name: Arc::new(name.into()), audiences: Arc::new(Vec::new()) }
+    }
+
+    /// Sign tokens only for these servers' public seat endpoints (`[token] audiences`); empty keeps any server.
+    pub fn with_audiences(mut self, audiences: Vec<String>) -> Self {
+        self.audiences = Arc::new(audiences);
+        self
     }
 
     pub fn accounts(&self) -> &Accounts {
@@ -110,6 +119,13 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
     }
     if !valid_audience(&b.aud) {
         return error(StatusCode::BAD_REQUEST, "AUDIENCE_INVALID", "aud: the server's http(s)://host[:port]");
+    }
+    if !s.audiences.is_empty() && !s.audiences.contains(&b.aud) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "AUDIENCE_NOT_ALLOWED",
+            "this Identity Provider's accounts play only on its own servers; this server keeps its own accounts",
+        );
     }
     let Some(uid) = a.registry().uid_signed_in(&who.name, &who.pin_hash) else {
         return error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"); // deleted since `member`

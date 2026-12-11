@@ -24,13 +24,18 @@ const SF: &str = "https://play.example.net:8001";
 const NOW_MS: u64 = 1_800_000_000_000;
 
 fn app(policy: Policy) -> Router {
+    app_for(policy, vec![])
+}
+
+/// An Identity Provider that signs tokens only for `audiences` (empty: any server).
+fn app_for(policy: Policy, audiences: Vec<String>) -> Router {
     let registry = Registry::open(None, &[], 30).unwrap();
     let accounts = Accounts::new(registry, None, Arc::new(|| NOW_MS), Arc::new(NoSeats))
         .with_privacy(policy)
         .with_games([("starfoxmp", "Star Fox"), ("mkwmp", "MKW")].map(|(k, v)| (k.into(), v.into())).into())
         .with_game_aliases([("spaceanimalsmp".to_string(), "starfoxmp".to_string())].into());
     let issuer = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600);
-    router(Provider::new(accounts, issuer, "Infinity Official"))
+    router(Provider::new(accounts, issuer, "Infinity Official").with_audiences(audiences))
         .layer(MockConnectInfo("198.51.100.7:4000".parse::<SocketAddr>().unwrap()))
 }
 
@@ -250,4 +255,24 @@ async fn enforced_consent_comes_before_a_token() {
     let (st, _) = call(&app, "PUT", "/identity/v1/privacy", Some(&ana), Some(json!({"accepted": true, "version": version}))).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     assert_eq!(call(&app, "POST", "/identity/v1/tokens", Some(&ana), Some(json!({"aud": SF}))).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn with_audiences_only_its_own_servers_get_tokens() {
+    let only = app_for(Policy::default(), vec![MKW.to_string(), SF.to_string()]);
+    let ana = sign_up(&only, "Ana").await;
+    for aud in [MKW, SF] {
+        let (st, r) = call(&only, "POST", "/identity/v1/tokens", Some(&ana), Some(json!({"aud": aud}))).await;
+        assert_eq!((st, r["aud"].as_str()), (StatusCode::OK, Some(aud)));
+    }
+    // A community server, another port of the same host, or the same address spelled otherwise: no token.
+    for aud in ["https://community.example.org:7000", "https://play.example.net:8002", "http://play.example.net:8000"] {
+        let (st, r) = call(&only, "POST", "/identity/v1/tokens", Some(&ana), Some(json!({"aud": aud}))).await;
+        assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("AUDIENCE_NOT_ALLOWED")), "{aud}");
+    }
+    // Without the list, any server does.
+    let open = app(Policy::default());
+    let bia = sign_up(&open, "Bia").await;
+    let (st, _) = call(&open, "POST", "/identity/v1/tokens", Some(&bia), Some(json!({"aud": "https://community.example.org:7000"}))).await;
+    assert_eq!(st, StatusCode::OK);
 }
