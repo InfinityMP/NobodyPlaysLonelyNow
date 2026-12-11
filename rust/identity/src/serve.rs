@@ -25,7 +25,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     let policy = crate::privacy::Policy::load(&cfg.privacy)?;
     let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats)).with_privacy(policy).with_games(cfg.games.clone()).with_game_aliases(cfg.game_aliases.clone()).with_stats_token(stats_token);
     let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
-    let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone());
+    let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone()).with_audiences(cfg.token.audiences.clone());
 
     // Sweep lapsed sign-ins, rate limits and unused profiles even when no request arrives.
     tokio::spawn(async move {
@@ -48,6 +48,10 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     let listener = tokio::net::TcpListener::bind(&cfg.identity.bind).await?;
     println!("Identity Provider '{}' on http://{}, issuer {}", cfg.identity.name, cfg.identity.bind, cfg.identity.public_url);
     println!("token key {key}; tokens last {} s", cfg.token.ttl_secs);
+    match cfg.token.audiences.as_slice() {
+        [] => println!("tokens for any server"),
+        only => println!("tokens only for {}", only.join(", ")),
+    }
     println!("registry: {profiles} profiles in {}", db.unwrap_or_else(|| "memory (no [registry] file!)".to_string()));
     let p = provider.accounts().privacy();
     println!(

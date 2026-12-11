@@ -179,6 +179,10 @@ pub struct IdentityToken {
     /// How long a token lasts; the launcher asks for a new one as needed.
     #[serde(default = "d_identity_ttl")]
     pub ttl_secs: u64,
+    /// The only servers players get tokens for: each one's public seat endpoint, exactly as its `[beholder] endpoint`
+    /// (the audience its tokens must name). Empty: any server may take this Identity Provider's accounts.
+    #[serde(default)]
+    pub audiences: Vec<String>,
 }
 
 fn d_identity_ttl() -> u64 { 600 }
@@ -201,6 +205,9 @@ impl IdentityConfig {
         }
         if !(60..=86_400).contains(&cfg.token.ttl_secs) {
             return Err(ConfigError::Invalid("token.ttl_secs must be 60..86400"));
+        }
+        if !cfg.token.audiences.iter().all(|a| base_url(a)) {
+            return Err(ConfigError::Invalid("token.audiences: each one http(s)://host[:port], no path, as the server's endpoint"));
         }
         let id_ok = |id: &str| (1..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         if !cfg.games.iter().all(|(id, name)| id_ok(id) && game_name_ok(name)) {
@@ -555,6 +562,22 @@ mod tests {
             "[game_aliases]\nnew = \"new\"\n", "[game_aliases]\na = \"b\"\nb = \"c\"\n"];
         for b in bad {
             assert!(matches!(load(b), Err(ConfigError::Invalid(_))), "{b}");
+        }
+    }
+
+    #[test]
+    fn token_audiences_are_server_endpoints() {
+        let load = |audiences: &str| {
+            let p = std::env::temp_dir().join("npln_identity_audiences.toml");
+            let base = "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n";
+            std::fs::write(&p, format!("{base}{audiences}")).unwrap();
+            IdentityConfig::load(&p)
+        };
+        assert!(load("").unwrap().token.audiences.is_empty(), "absent: any server");
+        let only = load("audiences = [\"http://203.0.113.5:7000\", \"https://play.example.net\"]\n").unwrap();
+        assert_eq!(only.token.audiences, ["http://203.0.113.5:7000", "https://play.example.net"]);
+        for bad in ["audiences = [\"203.0.113.5:7000\"]\n", "audiences = [\"http://203.0.113.5:7000/\"]\n", "audiences = [\"\"]\n"] {
+            assert!(matches!(load(bad), Err(ConfigError::Invalid(_))), "{bad}");
         }
     }
 
