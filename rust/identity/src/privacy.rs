@@ -3,9 +3,10 @@
 
 use sha2::{Digest, Sha256};
 
-/// The policy served when the config names no file: `privacy-default.md` with the product's name in it.
+/// The policy served when the config names no file. It names no mod and no game, so a new name never asks players to
+/// accept it again.
 pub fn default_text() -> String {
-    include_str!("privacy-default.md").replace("{product}", product::get().name)
+    include_str!("privacy-default.md").into()
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +45,16 @@ impl Default for Policy {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_policies_name_no_mod_and_no_game() {
+        for text in [super::default_text(), include_str!("../../../config/infinity-privacy.md").into()] {
+            let text = text.to_lowercase();
+            for name in ["{", "mkw", "mario", "kart", "starfox", "star fox", "spaceanimals", "space animals", "nintendo", "nextendo", "recomp"] {
+                assert!(!text.contains(name), "a policy says {name:?}");
+            }
+        }
+    }
+
     #[test]
     fn version_is_the_sha256_of_the_text() {
         let p = super::Policy::new("abc", false);

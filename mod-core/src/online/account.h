@@ -139,6 +139,12 @@ int account_sync(void);   // queues the telling; 1 queued
 // the consent to the server's privacy policy: stored on the server first when there is a profile and the server keeps
 // consent, then here (consent18).
 int account_set_consent(int accepted, const char *version);
+// Asks whether the consent given here still holds: a new privacy policy has to be accepted again. Called at each start
+// (refused 0: no sign-in while the policy is the one accepted on this device) and when a server refused a seat for it
+// (refused 1: what the server holds is asked for whatever is kept here). When the server has no consent to its policy
+// of today, consent18 goes to 0, as after account_check, and the pages ask again. It is no action of the player's:
+// acct.busy, result and seq stay. A server that cannot be asked changes nothing. 1 queued. Any thread.
+int account_consent_sync(int refused);
 
 // ---- the PIN on screen. It is never part of the snapshot: the page reads it here, and only while it is shown.
 // on: reads the saved PIN on the worker and sets acct.pin_shown; off: forgets it at once. 1 done or queued.

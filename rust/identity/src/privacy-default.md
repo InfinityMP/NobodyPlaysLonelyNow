@@ -1,7 +1,7 @@
 # Privacy policy
 
-This is the default policy of an {product} server. The person who hosts this server runs it, not the game's publisher
-and not the {product} project, and should replace this text with their own (`[privacy] file` in the
+This is the default policy of a community game server. The person who hosts this server runs it, not the game's
+publisher and not the project that makes the mod, and should replace this text with their own (`[privacy] file` in the
 server's config).
 
 ## Who can use it

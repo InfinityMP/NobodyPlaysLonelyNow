@@ -1,6 +1,6 @@
 # Infinity privacy policy
 
-This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official": MKWMP and StarFoxMP). They are run as a hobby by the maintainer of those mods, not by Nintendo. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 10 December 2026.
+This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 11 December 2026.
 
 ## Who can use it
 
@@ -8,7 +8,7 @@ Only people **18 or older**. The mod asks you to confirm it before it registers 
 
 ## One account for several games
 
-Your gamertag, PIN and friends are kept in one place, Infinity, and work in every game that uses it. Infinity started empty: accounts from the official MKWMP server were not copied here. If the mod has your MKWMP gamertag and PIN saved on your computer, it registers them here for you the first time it uses Infinity, unless someone else has taken the name. Friends, friend requests and reports don't come along.
+Your gamertag, PIN and friends are kept in one place, Infinity, and work in every game that uses it. Infinity started empty: accounts made on an official server before Infinity were not copied here. If the mod has the gamertag and PIN of such an account saved on your computer, it registers them here for you the first time it uses Infinity, unless someone else has taken the name. Friends, friend requests and reports don't come along.
 
 ## What Infinity keeps
 
@@ -28,9 +28,9 @@ We don't ask for your email, real name, age or any payment details, and there ar
 
 When you play on a server that uses Infinity, official or not, the mod gives it a pass for that server only, which says your **gamertag** and **account number**. The pass lasts a few minutes and also lets that server read your **friends' gamertags and account numbers**, so the game can show them. The mod never gives a game server your PIN.
 
-The one exception: older MKWMP versions send your gamertag and PIN to the official MKWMP server, which passes them to Infinity and doesn't keep them.
+The one exception: versions of a mod from before Infinity send your gamertag and PIN to the official game server, which passes them to Infinity and doesn't keep them.
 
-A game server may keep its own data about you, such as progress or things you made, under your account number. The official servers for MKWMP and StarFoxMP don't: they keep only their own bans, and the MKWMP server's old accounts described under "How long it's kept".
+A game server may keep its own data about you, such as progress or things you made, under your account number. The official servers don't: they keep only their own bans, and the old accounts from before Infinity described under "How long it's kept".
 
 ## What is only held while it runs
 
@@ -62,11 +62,11 @@ The official servers list themselves in the Beholder, the public server director
 - Reports are deleted **90 days** after they're filed, reviewed or not.
 - A banned gamertag stays banned until the host lifts it, even if the account is deleted. A banned IP address is deleted after **14 days**.
 - Logs are kept **about 7 days**. So are backup copies of Infinity's database, on the server and on the host's own computer; a copy can last a little longer if that machine is switched off.
-- Accounts made on the official MKWMP server **before Infinity** (gamertag, PIN hash, friends, requests, reports and policy acceptance) are still in that server's old database and its backups. Infinity doesn't use them. They have no deletion date yet: the host keeps them until the move to Infinity is settled, and this policy will say when they're deleted.
+- Accounts made on an official server **before Infinity** (gamertag, PIN hash, friends, requests, reports and policy acceptance) are still in that server's old database and its backups. Infinity doesn't use them. They have no deletion date yet: the host keeps them until the move to Infinity is settled, and this policy will say when they're deleted.
 
 ## Your choices
 
-Deleting your account in the mod's settings deletes your gamertag, PIN, account number, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old MKWMP account from before Infinity (see above). It needs your PIN, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
+Deleting your account in the mod's settings deletes your gamertag, PIN, account number, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old account from before Infinity (see above). It needs your PIN, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
 
 You can withdraw a report while it waits for review. You can **withdraw your acceptance of this policy** in the mod; the server may then stop giving you a seat until you accept again. Reports other players filed about you are kept until they expire, so the host can review them.
 
@@ -80,4 +80,4 @@ A bug or crash report made in the mod is a file on your computer (your PIN is le
 
 ## Changes and questions
 
-When this policy changes, the mod asks you to accept it again. Changes are dated here and kept in the project's history on GitHub. For questions, open an issue at https://github.com/InfinityMP/mkwmp/issues/new/choose, without personal details in it.
+When this policy changes, the mod asks you to accept it again. Changes are dated here and kept in the project's history on GitHub. For questions, open an issue in one of the projects at https://github.com/InfinityMP, without personal details in it.

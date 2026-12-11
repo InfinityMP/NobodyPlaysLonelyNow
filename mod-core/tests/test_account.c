@@ -334,6 +334,22 @@ static void test_account(void) {
     assert(done(account_set_consent(1, NULL)) == ACCOUNT_CONSENT_STORED && setting_is("consent18", "1") && snap().consent);
     assert(strstr(fake("GET", "/test/v1/state", NULL), "\"accepted\": [\"Nobody\"]"));
     assert(done(account_set_consent(1, "00000000000000000000000000000000000000000000000000000000000000aa")) == ACCOUNT_E_PRIVACY_VERSION && setting_is("consent18", "1"));
+    // a new policy has to be accepted again: the mod asks at its start, and no action of the player's is needed
+    uint32_t said = snap().acct.seq;
+    assert(account_consent_sync(0));
+    on_worker(job_nothing, NULL);
+    assert(setting_is("consent18", "1") && snap().consent);   // still the one accepted
+    fake("POST", "/test/v1/config", "{\"text\":\"# Privacy\\n\\nA new policy.\\n\"}");
+    assert(account_consent_sync(0));
+    on_worker(job_nothing, NULL);
+    s = snap();
+    assert(setting_is("consent18", "0") && !s.consent && s.acct.privacy_known && !s.acct.privacy_accepted);
+    assert(s.acct.seq == said && !s.acct.busy && logged("it has to be accepted again"));
+    assert(!strstr(fake("GET", "/test/v1/state", NULL), "\"presences\": [\"Nobody\"]"));   // its sign-in was ended
+    assert(done(account_set_consent(1, s.acct.privacy_version)) == ACCOUNT_CONSENT_STORED && setting_is("consent18", "1"));
+    assert(account_consent_sync(0) && account_consent_sync(1));
+    on_worker(job_nothing, NULL);
+    assert(setting_is("consent18", "1") && snap().consent);
     assert(done(account_set_consent(0, NULL)) == ACCOUNT_CONSENT_WITHDRAWN && setting_is("consent18", "0"));
 
     // the PIN per server: another server gets none of it, and it is back with the server

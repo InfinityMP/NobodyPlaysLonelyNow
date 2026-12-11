@@ -565,6 +565,37 @@ static void run_consent(const Request *q, Finish *f, int enforced_before) {
     if (saved) online_core_log("account: consent %s%s", q->accepted ? "given" : "withdrawn", stored ? ", stored on the server" : "");
 }
 
+// The consent here against the policy of today (account_consent_sync). arg: not NULL after a refusal.
+static void run_consent_sync(void *arg) {
+    Saved a;
+    saved_read(&a);
+    if (!a.has || !a.base[0] || !a.consent) return;   // nothing to ask about, or the pages ask already
+    char slot[17], had[SEATAPI_PRIVACY_VERSION_MAX + 1] = "";
+    if (!slot_of(a.base, slot)) return;
+    slot_get(slot, "privacy", had, sizeof had);
+    if (!arg) {
+        SeatApiStatus st;
+        SeatApiResult r = seatapi_status(a.base, &st);
+        if (r.status != 200) return;
+        free(st.lobby_ca);
+        if (!st.privacy_version[0] || !strcmp(st.privacy_version, had)) return;
+    }
+    SeatApiPresence p;
+    SeatApiResult r = seatapi_sign_in(a.base, a.name, a.pin, &p);
+    memset(a.pin, 0, sizeof a.pin);
+    if (r.status != 200 && r.status != 201) return;
+    Finish f = {.quiet = 1, .checked = -1, .pin_shown = -1, .pin_new = -1};
+    consent_from(a.base, &p, &f);
+    seatapi_presence_end(a.base, p.token);
+    if (p.privacy_known && p.privacy_accepted) slot_put(slot, "privacy", p.privacy_version);   // no sign-in at the next start
+    else if (p.privacy_known) online_core_log("account: the privacy policy is a new one: it has to be accepted again");
+    saved_read(&f.now);
+    memset(f.now.pin + 1, 0, sizeof f.now.pin - 1);
+    online_core_edit(finish_apply, &f);
+    online_core_reload();
+}
+int account_consent_sync(int refused) { return online_core_post(run_consent_sync, refused ? &g_alock : NULL); }
+
 static void run(void *arg) {
     (void)arg;
     Request q;

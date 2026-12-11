@@ -2183,7 +2183,7 @@ impl State {
 /// matched to its room with it.
 fn room_order(lobby: &Lobby, after: &str) {
     let (by_ussid, join_order) = lobby.order();
-    info!(lobby = %lobby.id, mode = %lobby.mode, after, players = lobby.seats.len(), by_ussid = %by_ussid, join_order = %join_order, "room order");
+    info!(lobby = %lobby.id, mode = %lobby.mode, after, seats = lobby.seats.len(), players = lobby.players(), by_ussid = %by_ussid, join_order = %join_order, "room order");
 }
 
 /// Queue a change to every listener of `lobby` whose target covers the document.
