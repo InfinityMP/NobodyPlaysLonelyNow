@@ -17,7 +17,10 @@ const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2
 #include <string.h>
 #include <time.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -48,6 +51,8 @@ static int32_t g_watching;   // a --live updater's result.txt is watched (watch_
 void update_on_found(void (*found)(const char *latest)) { g_found = found; }
 
 void update_set_quit(void (*fn)(void)) { g_quit = fn; }
+static int32_t g_restart;   // update_set_restart
+void update_set_restart(int on) { plat_store(&g_restart, on != 0); }
 void update_set_spawn(int (*fn)(const char *exe, const char *args)) { g_spawn = fn; }
 void update_set_api(const char *base) { snprintf(g_api, sizeof g_api, "%s", base ? base : ""); }
 void update_set_data_dir(const char *dir) { snprintf(g_data_dir, sizeof g_data_dir, "%s", dir ? dir : ""); }
@@ -476,6 +481,35 @@ static void live_failed(const char *error) {
     plat_unlock(&g_lock);
 }
 
+// The start screen again, with the mod just installed (update_set_restart). 1 when its window was asked to close and the
+// updater waits to start it.
+#ifdef _WIN32
+static BOOL CALLBACK host_window(HWND w, LPARAM out) {
+    DWORD pid = 0;
+    wchar_t name[32] = L"";
+    GetWindowThreadProcessId(w, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(w) || GetWindow(w, GW_OWNER)) return TRUE;
+    if (!GetClassNameW(w, name, 32) || wcscmp(name, L"SDL_app")) return TRUE;   // the runtime's own, not a message box
+    *(HWND *)out = w;
+    return FALSE;
+}
+static int restart_host(void) {
+    char exe[800], args[120];
+    HWND w = NULL;
+    if (!plat_load(&g_restart)) return 0;
+    EnumWindows(host_window, (LPARAM)&w);
+    if (!w || snprintf(exe, sizeof exe, "%s" SEP UPDATER_FILE, g_mod_dir) >= (int)sizeof exe) return 0;
+    snprintf(args, sizeof args, "--relaunch --wait-pid %lu --wait-seconds 60 --quiet", plat_process_id());
+    int started = g_spawn ? g_spawn(exe, args) : plat_spawn(exe, args);
+    online_core_log("update: %s %s: %s", UPDATER_FILE, args, started ? "started, the start screen closes" : "did not start");
+    if (!started) return 0;
+    AllowSetForegroundWindow(ASFW_ANY);   // the new window comes to the front
+    return PostMessageW(w, WM_CLOSE, 0, 0) != 0;
+}
+#else
+static int restart_host(void) { return 0; }
+#endif
+
 // A --live updater's end, on a thread of its own: its result, read every half second for up to ten minutes (a download
 // of the package; the updater writes it whatever happens, also when another one is at work). An updater that ends
 // without one is told at once, with what its end says, not after the ten minutes.
@@ -493,6 +527,8 @@ static void watch_live(void *arg) {
         if (read_results(code, value)) {
             done = 1;
             if (!strcmp(code, "0")) {
+                // closing: the page keeps "Updating" until the process ends; one that stays says "installed" after all
+                if (restart_host()) plat_sleep_ms(10000);
                 plat_lock(&g_lock);
                 S.state = UPDATE_INSTALLED, S.error[0] = 0;
                 plat_unlock(&g_lock);
