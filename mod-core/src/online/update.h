@@ -97,6 +97,11 @@ int update_online_gate(const char *base, char *why, size_t cap);
 
 // ---- the host and the tests
 void update_set_quit(void (*fn)(void));   // how the host is asked to quit (the game: its plugin API's quit); NULL: it is not
+// 1: an update installed in the runtime's start screen (Windows, --live) ends with that start screen started again, so
+// that it shows and runs the new version: its window is closed as its X does, and the updater (--relaunch) waits for
+// the process and starts it. No window any more (Play, or the player closed it): nothing is started. 0 (as it begins):
+// the start screen stays, with the old version loaded until it is closed. Only for a host that is the start screen.
+void update_set_restart(int on);
 void update_set_spawn(int (*fn)(const char *exe, const char *args));   // NULL: a detached process
 void update_set_api(const char *base);        // NULL: <ENV>_UPDATE_API, else https://api.github.com
 void update_set_data_dir(const char *dir);    // NULL: <ENV>_DATA_DIR, else the user's data folder

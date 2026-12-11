@@ -114,7 +114,7 @@ static struct {
     Path mod, game, work, source;
     char version[UPD_SEMVER_TEXT], tag[64];
     unsigned long wait_pid;
-    int wait_seconds, keep_runtime, restart, quiet, rollback, live;
+    int wait_seconds, keep_runtime, restart, quiet, rollback, live, relaunch;
     FILE *log;
 } C;
 
@@ -1150,6 +1150,25 @@ static int run(void) {
                             : "The update could not be installed (a file could not be replaced). Everything was put back.");
 }
 
+// --relaunch --wait-pid PID: the update in the runtime's start screen is in place and that start screen closes
+// (online/update.c): waits for the process and starts it again as it was started. Nothing is changed here, so no lock
+// and no result.txt; a process still there after --wait-seconds: nothing is started.
+static int relaunch(void) {
+    time_t until = time(NULL) + C.wait_seconds;
+    C.restart = 1;
+    upd_rt_remember_game();   // while it still runs
+    while (x_pid_alive(C.wait_pid)) {
+        if (time(NULL) >= until) {
+            logf_("--relaunch: process %lu is still there after %d s: nothing is started", C.wait_pid, C.wait_seconds);
+            return EXIT_RUNNING;
+        }
+        x_sleep(100);
+    }
+    x_sleep(500);   // the files of a process that just ended are let go a moment later
+    upd_rt_restart();
+    return EXIT_OK;
+}
+
 static int usage(void) {
     fprintf(stderr, "usage: " NPLN_PRODUCT_ID "-updater --version X.Y.Z [--tag TAG] [--source DIR|https://...] [--mod-dir DIR] [--game-dir DIR]\n"
                     "                     [--wait-pid PID] [--wait-seconds N] [--keep-runtime] [--restart] [--live] [--quiet]\n"
@@ -1172,6 +1191,7 @@ static int updater_main(int argc, char **argv) {
         else if (!strcmp(a, "--quiet")) C.quiet = 1;
         else if (!strcmp(a, "--rollback")) C.rollback = 1;
         else if (!strcmp(a, "--live")) C.live = 1;
+        else if (!strcmp(a, "--relaunch")) C.relaunch = 1;
         else if (!v) return usage();
         else if (!strcmp(a, "--version")) snprintf(C.version, sizeof C.version, "%s", v), i++;
         else if (!strcmp(a, "--tag")) snprintf(C.tag, sizeof C.tag, "%s", v), i++;
@@ -1183,7 +1203,8 @@ static int updater_main(int argc, char **argv) {
         else return usage();
     }
     UpdSemVer version;
-    if (!C.rollback) {
+    if (C.relaunch && (!C.wait_pid || C.rollback || C.version[0])) return usage();
+    if (!C.rollback && !C.relaunch) {
         if (!upd_semver_parse(C.version, &version)) return usage();
         if (!C.tag[0]) snprintf(C.tag, sizeof C.tag, "%s%s", upd_semver_is_rc(&version) ? "alpha-v" : "v", C.version);
         if (!charset_ok(C.tag, "._-")) return usage();
@@ -1211,6 +1232,11 @@ static int updater_main(int argc, char **argv) {
     }
     join(path, C.work, "updater.log");
     C.log = x_fopen(path, "ab");
+    if (C.relaunch) {
+        int code = relaunch();
+        if (C.log) fclose(C.log);
+        return code;
+    }
     logf_(NPLN_PRODUCT_ID "-updater: %s%s, mod %s, game %s", C.rollback ? "rollback" : "to ", C.rollback ? "" : C.version, C.mod, C.game);
     if (!lock()) {
         logf_("another " NPLN_PRODUCT_ID "-updater is at work here");
