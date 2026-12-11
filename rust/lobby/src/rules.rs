@@ -85,6 +85,23 @@ pub trait GameRules: Send + Sync + 'static {
         false
     }
 
+    /// Whether a matchmade lobby of `mode` is one match, played on the console of its first player: it takes no more
+    /// players once that one left, and a search never goes back to a lobby its player has just left (everyone leaves
+    /// when the match ends, not all at the same moment). By default a lobby goes on to the next match, and who hosts
+    /// is the members' to settle.
+    fn one_match(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
+    /// Whether the members of a session of `mode` are numbered 1, 2, 3... in it, in join order, for a game that makes
+    /// the lowest number its host or its leader, or that takes only small numbers. By default a player has one number
+    /// in every session, for as long as the server runs: it only grows, and a later member's can be the lower one.
+    fn numbers_by_session(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
     /// The gRPC status that ends the Track stream of a search that ends without a match (cancelled, or replaced by
     /// another). `None`: the ticket as CANCELLED and OK, sent after the Cancel's answer, as the contract says. `Some`
     /// is for a game whose players were only ever served a status: no last state, and before the Cancel's answer. A

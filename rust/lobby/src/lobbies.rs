@@ -9,7 +9,8 @@
 //! Where the game fills its lobbies ([`GameRules::fills_lobbies`]), a new lobby opens only when every other one is
 //! full. An assigned lobby takes players whenever no match is played, also after its first player left; a search that
 //! finds only lobbies in a match waits, with its seat kept, for the fullest of them; and a lobby still gathering
-//! folds into one that has room again.
+//! folds into one that has room again. Where a lobby is one match ([`GameRules::one_match`]), that match is joined
+//! while it is played, until its first player leaves.
 //!
 //! A gathering lobby is assigned (one match assignment to every seat) when it reaches its
 //! capacity, or [`Policy::min_start`] players and [`Policy::gather_secs`] have passed since. Where the game gives
@@ -33,6 +34,9 @@ pub type StreamKey = (ConnId, StreamId);
 /// A match that runs longer than this is stuck: no search waits for it to end. The longest seen live, Mario Kart
 /// World's knockout tours, take about ten minutes.
 pub const STUCK_MATCH_SECS: f64 = 900.0;
+/// A search does not go back to a lobby its player left less than this ago, where a lobby is one match
+/// ([`GameRules::one_match`]): the players of a match that ended leave it within seconds of each other.
+pub const RETURN_SECS: f64 = 30.0;
 
 /// Matchmaking rules. Defaults use only client behaviour seen working live.
 #[derive(Clone, Debug)]
@@ -213,6 +217,12 @@ pub struct Lobby {
     pub closed: bool,
     /// Fills up before another lobby opens ([`GameRules::fills_lobbies`]); never a room.
     pub fills: bool,
+    /// One match, on its first player's console ([`GameRules::one_match`]); never a room.
+    pub one_match: bool,
+    /// Who left it, and when (kept where `one_match`).
+    left: HashMap<String, f64>,
+    /// Its members are numbered in it, in join order ([`GameRules::numbers_by_session`]).
+    own_numbers: bool,
     /// When the match being played started.
     event_since: Option<f64>,
     /// `__gs/f` `rs`.
@@ -274,6 +284,9 @@ impl Lobby {
             host: None,
             closed: false,
             fills: rules.fills_lobbies(mode),
+            one_match: rules.one_match(mode),
+            left: HashMap::new(),
+            own_numbers: rules.numbers_by_session(mode),
             event_since: None,
             secret: rand::random(),
             docs: Store::default(),
@@ -361,18 +374,46 @@ impl Lobby {
     }
 
     /// Its original host left. A lobby that fills goes on taking players: the members choose the host among
-    /// themselves, the one who joined first of those still here. Any other stops.
+    /// themselves, the one who joined first of those still here. Any other stops, and so does one whose match was
+    /// played on that host.
     pub fn lost_host(&mut self) {
         self.host = self.seats.first().map(|s| s.uid().to_owned());
-        self.closed |= !self.fills;
+        self.closed |= !self.fills || (self.one_match && self.state != State::Gathering);
+    }
+
+    /// `uid` left its assigned seat.
+    pub fn note_left(&mut self, uid: &str, now: f64) {
+        if self.one_match {
+            self.left.insert(uid.to_owned(), now);
+        }
+    }
+
+    /// Whether `uid` left this lobby moments ago ([`RETURN_SECS`]).
+    fn just_left(&self, uid: &str, now: f64) -> bool {
+        self.left.get(uid).is_some_and(|t| now - t < RETURN_SECS)
+    }
+
+    /// Someone left before the assignment: nobody was told a number yet, so they start at 1 again.
+    fn renumber(&mut self) {
+        if !self.own_numbers || self.state != State::Gathering {
+            return;
+        }
+        self.next_seq = 0;
+        for s in &mut self.seats {
+            self.next_seq += 1;
+            s.join_seq = self.next_seq;
+            s.ussid = self.next_seq as u32;
+        }
     }
 
     pub fn maxu(&self, policy: &Policy) -> u32 {
         policy.maxu.unwrap_or(self.capacity as u32)
     }
 
-    fn add_seat(&mut self, ticket: &Ticket, ussid: u32) {
+    /// `number`: the user's own, for a session that does not number its members.
+    fn add_seat(&mut self, ticket: &Ticket, number: u32) {
         self.next_seq += 1;
+        let ussid = if self.own_numbers { self.next_seq as u32 } else { number };
         self.seats.push(Seat {
             ticket: ticket.id,
             user: ticket.user.clone(),
@@ -684,7 +725,7 @@ impl Matchmaker {
             self.rules.queue(&l.mode) == self.rules.queue(&ticket.mode)
                 && l.game == ticket.game
                 && l.players() + self.kept(l.id, turn) + players <= l.capacity
-                && together.iter().all(|t| l.seat(t.uid()).is_none())
+                && together.iter().all(|t| l.seat(t.uid()).is_none() && !l.just_left(t.uid(), now))
         };
         let takes = |l: &Lobby| l.joinable(&self.policy, players, now) && fits(l);
         let later = |l: &Lobby| l.worth_waiting(now) && fits(l);
@@ -726,7 +767,7 @@ impl Matchmaker {
                         && self.rules.queue(&l.mode) == self.rules.queue(&from.mode)
                         && l.game == from.game
                         && l.joinable(&self.policy, players + self.kept(l.id, u64::MAX), now)
-                        && from.seats.iter().all(|s| l.seat(s.uid()).is_none())
+                        && from.seats.iter().all(|s| l.seat(s.uid()).is_none() && !l.just_left(s.uid(), now))
                 })
                 .max_by_key(|l| l.players())
                 .map(|l| l.id);
@@ -787,6 +828,7 @@ impl Matchmaker {
         lobby.assigned_at = Some(now);
         lobby.room = Some(room);
         lobby.fills = false;
+        lobby.one_match = false;
         let id = lobby.id;
         let ticket = self.create(user, mode, player, players);
         let t = self.tickets.get_mut(&ticket).expect("created");
@@ -848,6 +890,7 @@ impl Matchmaker {
         let lobby = self.lobbies.get_mut(&lobby_id)?;
         if lobby.state == State::Gathering {
             lobby.seats.retain(|s| s.ticket != ticket_id);
+            lobby.renumber();
             let since = lobby.gather_since.unwrap_or_default();
             lobby.gather(&self.policy, &*self.rules, since);
             if lobby.host.as_deref() == Some(ticket.uid()) {
@@ -867,6 +910,7 @@ impl Matchmaker {
         let lobby = self.lobbies.get_mut(&lobby_id)?;
         let pos = lobby.seats.iter().position(|s| s.uid() == uid)?;
         let seat = lobby.seats.remove(pos);
+        lobby.renumber();
         self.tickets.remove(&seat.ticket);
         if lobby.seats.is_empty() {
             self.lobbies.remove(&lobby_id);
@@ -974,6 +1018,98 @@ mod tests {
         assert_ne!(m.lobby_of(&crate::users::ticket_user_id("d")), Some(first));
         let c = m.counts()["versus"];
         assert_eq!((c.lobbies, c.players, c.open, c.gathering), (2, 4, 1, 1));
+    }
+
+    /// Lobbies of three that fill, each one match on its first player's console, with their own member numbers.
+    #[derive(Debug)]
+    struct OneMatch;
+
+    impl GameRules for OneMatch {
+        fn capacity(&self, _mode: &str) -> Option<usize> {
+            Some(3)
+        }
+        fn fills_lobbies(&self, _mode: &str) -> bool {
+            true
+        }
+        fn one_match(&self, _mode: &str) -> bool {
+            true
+        }
+        fn numbers_by_session(&self, _mode: &str) -> bool {
+            true
+        }
+    }
+
+    fn uid(name: &str) -> String {
+        crate::users::ticket_user_id(name)
+    }
+
+    /// The core's part of a leave, as the matchmaker sees it.
+    fn leaves(m: &mut Matchmaker, lobby: LobbyId, name: &str, now: f64) {
+        let l = m.lobbies.get_mut(&lobby).unwrap();
+        let host = l.host.as_deref() == Some(&uid(name));
+        l.note_left(&uid(name), now);
+        m.remove_seat(lobby, &uid(name));
+        if let Some(l) = m.lobbies.get_mut(&lobby).filter(|_| host) {
+            l.lost_host();
+        }
+    }
+
+    #[test]
+    fn a_lobby_that_is_one_match_fills_until_its_host_leaves() {
+        let mut m = Matchmaker::with_rules(Policy::default(), Arc::new(OneMatch));
+        // Users 40 and 41 of the server are 1 and 2 of the session.
+        join(&mut m, "ana", "race", 40, 0.0);
+        join(&mut m, "bia", "race", 41, 0.0);
+        let first = m.tick(11.0)[0].lobby;
+        assert_eq!(m.lobbies[&first].ussids(), [1, 2]);
+        // The match runs: a newcomer gets in, also one the server knew first, and is never the lowest number.
+        let (_, a) = join(&mut m, "cris", "race", 3, 100.0);
+        assert_eq!(a.map(|a| (a.lobby, a.late)), Some((first, true)));
+        assert_eq!(m.lobbies[&first].ussids(), [1, 2, 3]);
+        // Full: the next opens another. A seat that frees up is taken before that one starts (it folds).
+        let (_, a) = join(&mut m, "dan", "race", 4, 101.0);
+        assert!(a.is_none() && m.lobbies.len() == 2);
+        leaves(&mut m, first, "bia", 102.0);
+        m.fold(102.0);
+        assert_eq!((m.lobbies.len(), m.waiting().len()), (1, 1));
+        let dan = m.waiting()[0];
+        assert_eq!(m.seat(dan, |_| 4, 102.0, None).map(|a| a.lobby), Some(first));
+        assert_eq!(m.lobbies[&first].ussids(), [1, 3, 4], "a number is not given twice");
+        // The host leaves: nobody else is sent there.
+        leaves(&mut m, first, "ana", 300.0);
+        let (_, a) = join(&mut m, "eva", "race", 5, 301.0);
+        assert!(a.is_none());
+        assert_ne!(m.lobby_of(&uid("eva")), Some(first));
+        assert_eq!(m.lobbies[&m.lobby_of(&uid("eva")).unwrap()].ussids(), [1]);
+    }
+
+    #[test]
+    fn a_search_does_not_return_to_the_match_its_player_just_left() {
+        let mut m = Matchmaker::with_rules(Policy::default(), Arc::new(OneMatch));
+        join(&mut m, "ana", "race", 1, 0.0);
+        join(&mut m, "bia", "race", 2, 0.0);
+        let first = m.tick(11.0)[0].lobby;
+        leaves(&mut m, first, "bia", 300.0);
+        join(&mut m, "bia", "race", 2, 303.0);
+        let next = m.lobby_of(&uid("bia")).unwrap();
+        assert_ne!(next, first, "its match is ending");
+        m.fold(304.0);
+        assert_eq!(m.lobby_of(&uid("bia")), Some(next), "nor by folding");
+        // The old match goes on after all: she may go back.
+        m.fold(300.0 + RETURN_SECS);
+        assert!(m.lobby_of(&uid("bia")).is_none() && m.waiting().len() == 1);
+    }
+
+    #[test]
+    fn own_numbers_start_at_one_again_when_a_search_ends_before_the_match() {
+        let mut m = Matchmaker::with_rules(Policy::default(), Arc::new(OneMatch));
+        let (ana, _) = join(&mut m, "ana", "race", 1, 0.0);
+        join(&mut m, "bia", "race", 2, 0.0);
+        m.cancel(ana);
+        join(&mut m, "cris", "race", 3, 1.0);
+        let lobby = m.tick(12.0)[0].lobby;
+        assert_eq!(m.lobbies[&lobby].ussids(), [1, 2]);
+        assert_eq!(m.lobbies[&lobby].host, Some(uid("bia")));
     }
 
     #[test]

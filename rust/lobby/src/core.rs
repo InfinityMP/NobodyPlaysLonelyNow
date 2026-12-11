@@ -1137,7 +1137,10 @@ impl State {
             return Err(exhausted("writes per request"));
         }
         let writer = self.caller(key).map(|u| users::tail(&u).to_owned());
-        let writer_number = writer.as_deref().map_or(1, |w| self.users.number(w));
+        let scope = if writer.is_some() { self.caller_scope(key, now) } else { None };
+        // Its number where it writes: a session may number its members itself.
+        let seated = scope.as_ref().and_then(|s| self.lobby_mut(s)).and_then(|l| writer.as_deref().and_then(|w| l.seat(w)).map(|s| s.ussid));
+        let writer_number = seated.unwrap_or_else(|| writer.as_deref().map_or(1, |w| self.users.number(w)));
         let writer_name = writer.as_deref().and_then(|w| self.users.name(w)).map(str::to_owned);
         // The name a game writes for itself ([`GameRules::name_field`]) is its seat ticket's (the profile the player
         // signed in with; both local players of a split-screen game write that one name into the seat's one
@@ -1174,7 +1177,6 @@ impl State {
                 w => (w.name().to_owned(), 0),
             })
             .collect();
-        let scope = if writer.is_some() { self.caller_scope(key, now) } else { None };
         // Transform results are stored in the document they belong to (`upcsid`).
         let mut transformed: HashMap<String, i64> = HashMap::new();
         for (name, count) in &summary {
@@ -2003,6 +2005,7 @@ impl State {
             room_order(l, "leave");
         }
         if let Some(lobby) = self.mm.lobbies.get_mut(&lobby_id) {
+            lobby.note_left(uid, now);
             if was_host {
                 lobby.lost_host();
                 // `__gs/f` is not republished: `mcn` does not choose the mesh host, and a game's
@@ -2203,8 +2206,8 @@ fn publish_made(lobby: &mut Lobby, made: Vec<Document>, now: f64, sends: &mut Se
 /// its document in `collection`, so the newcomer's snapshot contains them. The game makes the lowest
 /// `upcsid` among the `__pus` documents it holds the mesh host: ordering by join order instead let two
 /// players both see themselves as the lowest and both host (deadlock: "waiting for other players").
-/// A late joiner with a lower number than the host would still elect itself; the full fix is a
-/// per-lobby number.
+/// A late joiner with a lower number than the host would still elect itself, unless the session numbers its
+/// members ([`GameRules::numbers_by_session`]).
 fn earlier_members_present(lobby: &Lobby, uid: &str, collection: &str) -> bool {
     let Some(me) = lobby.seat(uid) else { return true };
     let have = lobby.docs.ids_in(collection);
