@@ -102,7 +102,19 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    no server seats them. The bans a game server's lobby makes (name spoofing) are the server's own, kept in its
    `[registry]`. *Not built:* a server with a key the Identity Provider trusts (`[identity] server_token_file`)
    forwarding those bans to it, to make them network bans.
-4. **If the Identity Provider is down,** seated players keep playing and tokens already issued still seat players
+4. **Seated players who no longer play** (`seat::recheck`): a token is checked once, at the seat, and the seat then
+   lives on heartbeats. So every 30 s the server sends the Identity Provider each session's identity token (the one
+   it sat down with, or the mod's fresher one), `POST /identity/v1/seats/check {"aud", "tokens"}`, and it answers
+   which of those players are gone: account deleted (`PROFILE_NOT_FOUND`) or banned (`BANNED`). A token it signed
+   for that server, however old,
+   proves the player sat there, so nobody can ask about a name they hold no token of; a privacy policy not yet
+   accepted ends no seat. The server ends those sessions, and the lobby, which sees the seat dead at its next roster
+   call, also gets the names with the ban list (in memory only, never stored as bans): it expels them and refuses the
+   seat ticket they still hold, good for hours. A new seat (the Identity Provider gave a token, so they play), a
+   check that finds them playing again, or the end of their last ticket lifts that. Nobody's seat ends when the
+   Identity Provider can't be reached or has no seat check, nor when it says more than half the seats at once (and
+   more than 5) are gone.
+5. **If the Identity Provider is down,** seated players keep playing and tokens already issued still seat players
    until they expire. New sign-ins and friends wait.
 
 ## Discord links (`[discord]`)
@@ -186,6 +198,8 @@ holds no Discord token or secret.
      (`identity::token`, prefix `nplnid1`);
    - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}]}`, what servers check tokens with;
    - `GET friends/names` (bearer: an identity token): `{"name", "uid", "friends": [...], "friendAccounts": [...]}`;
+   - `POST seats/check {"aud", "tokens"}` (at most 32 tokens, all for `aud`; 30 a minute per address):
+     `{"gone": [{"index", "name", "reason"}], "unread": [index]}`, see "How a game server uses the Identity Provider";
    - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.
 3. **Remote identity in `seat`:** *Done* (`seat::remote`, `config/server.toml` `[identity]`).
    - `[identity] url` (the issuer) and `internal_url` (where the server calls it: `http://127.0.0.1:7999` on the same

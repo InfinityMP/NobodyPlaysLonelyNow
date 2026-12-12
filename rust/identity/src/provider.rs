@@ -9,6 +9,8 @@
 //!   for the server it was addressed to (the lobby gives the game its players' friends): `friends` by name, and
 //!   `friendAccounts` the same with their account ids.
 //! - `GET /identity/v1/status`: who this Identity Provider is, for a launcher and a server checking an address.
+//! - `POST /identity/v1/seats/check {"aud", "tokens"}`: a game server asks which of its seated players no longer play
+//!   (see [`seats_check`]), every 30 s, and ends their seats.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -67,6 +69,7 @@ pub fn router(provider: Provider) -> Router {
         .route(&p("/keys"), get(keys))
         .route(&p("/tokens"), post(token))
         .route(&p("/friends/names"), get(friend_names))
+        .route(&p("/seats/check"), post(seats_check))
         .with_state(provider.clone());
     crate::http::router(provider.accounts.clone(), PREFIX)
         .merge(own)
@@ -165,4 +168,60 @@ async fn friend_names(State(s): State<Provider>, h: HeaderMap) -> Response {
         Ok(None) => unauthorized(TokenError::Expired),
         Err(e) => registry_error(e),
     }
+}
+
+/// Identity tokens one seat check may carry (the 16 KiB body limit holds about 40).
+pub const MAX_SEAT_CHECK: usize = 32;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeatsCheckBody {
+    /// The asking server's public seat endpoint: every token must be addressed to it.
+    aud: String,
+    /// The identity token each seated player took their seat with (or a heartbeat's fresher one).
+    tokens: Vec<String>,
+}
+
+/// `POST /identity/v1/seats/check {"aud", "tokens"}`: which of a server's seated players no longer play. The server
+/// sends the identity token each of them gave it; one this Identity Provider signed for `aud`, however old, proves
+/// the player sat there, so nobody can ask about a name they hold no token of. Answers `{"gone": [{"index", "name",
+/// "reason"}], "unread": [index]}` for those whose account is gone (`PROFILE_NOT_FOUND`), is banned (`BANNED`), or may
+/// otherwise take no token now ([`gone_reason`]); a token it cannot read (`unread`) is no one's. A new privacy policy
+/// not yet accepted ends no seat: it is asked about at the next token. 400 `TOO_MANY_TOKENS` past
+/// [`MAX_SEAT_CHECK`]; 403 `AUDIENCE_NOT_ALLOWED` for a server outside `[token] audiences`.
+async fn seats_check(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Json(b): Json<SeatsCheckBody>) -> Response {
+    let a = &s.accounts;
+    if let Err(w) = a.limiter().lock().unwrap().take(&format!("seatcheck:{}", client_ip(peer, &h)), limits::SEAT_CHECKS_PER_IP, a.now()) {
+        return too_many(w);
+    }
+    if !valid_audience(&b.aud) {
+        return error(StatusCode::BAD_REQUEST, "AUDIENCE_INVALID", "aud: the server's http(s)://host[:port]");
+    }
+    if !s.audiences.is_empty() && !s.audiences.contains(&b.aud) {
+        return error(StatusCode::FORBIDDEN, "AUDIENCE_NOT_ALLOWED", "this Identity Provider's accounts play only on its own servers");
+    }
+    if b.tokens.len() > MAX_SEAT_CHECK {
+        return error(StatusCode::BAD_REQUEST, "TOO_MANY_TOKENS", format!("at most {MAX_SEAT_CHECK} tokens a check"));
+    }
+    let verifier = s.issuer.verifier();
+    let (mut gone, mut unread) = (Vec::new(), Vec::new());
+    for (index, t) in b.tokens.iter().enumerate() {
+        let Some((claims, uid)) = verifier.verify_signed(t, Some(&b.aud)).ok().and_then(|c| c.uid.clone().map(|u| (c, u))) else {
+            unread.push(index);
+            continue;
+        };
+        if let Some(reason) = gone_reason(a, &uid) {
+            gone.push(json!({"index": index, "name": claims.name, "reason": reason}));
+        }
+    }
+    no_store(json!({"gone": gone, "unread": unread}))
+}
+
+/// Why the account `uid` may no longer play, if it may not: the refusals a token would get now, but consent.
+fn gone_reason(a: &Accounts, uid: &str) -> Option<&'static str> {
+    let Some(key) = a.registry().key_of_uid(uid) else { return Some("PROFILE_NOT_FOUND") };
+    if a.registry().banned_name(&key) {
+        return Some("BANNED");
+    }
+    None
 }

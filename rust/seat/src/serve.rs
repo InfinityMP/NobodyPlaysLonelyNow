@@ -102,7 +102,9 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
                 }
             }
         });
-        state = state.with_remote(remote);
+        state = state.with_remote(remote.clone());
+        // Seated players the Identity Provider no longer lets play lose their seat.
+        crate::recheck::spawn(state.clone(), remote);
     }
 
     // Sweep silent sessions even when no request arrives.
