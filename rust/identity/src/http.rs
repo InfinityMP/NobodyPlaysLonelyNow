@@ -229,9 +229,11 @@ impl Accounts {
         (self.clock)()
     }
 
-    /// Whether `name` accepted the current policy.
+    /// Whether `name` accepted the policy. Enforced: the current text. Not enforced: any text, ever (the operator
+    /// changes the policy often and enforces it now and then to have everyone accept the latest at once), so a new text
+    /// asks only those who never accepted one. A withdrawal clears it either way.
     pub fn privacy_accepted(&self, name: &str) -> bool {
-        self.registry.privacy(name).is_some_and(|(v, _)| v == self.privacy.version)
+        self.registry.privacy(name).is_some_and(|(v, _)| !self.privacy.enforce || v == self.privacy.version)
     }
 
     /// 403 PRIVACY_REQUIRED while consent is enforced and `name` hasn't accepted the current policy.
