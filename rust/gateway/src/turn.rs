@@ -199,6 +199,25 @@ pub struct Options {
     pub password: String,
 }
 
+/// A globally routable IPv4 address: none of loopback, private (10/8, 172.16/12, 192.168/16), link-local, shared
+/// (100.64/10), "this network" (0/8), IETF protocol (192.0.0/24), documentation, benchmarking (198.18/15), reserved
+/// (240/4), multicast or broadcast.
+pub fn is_public(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
 /// Packets and bytes an allocation relayed: `up` client -> peers, `down` peers -> client.
 #[derive(Default)]
 struct Traffic {
@@ -334,6 +353,20 @@ impl Relay {
         r
     }
 
+    /// Whether the relay may send to `peer`. 2026-12-11: the official server's TURN was probed as an open relay (a
+    /// channel to a DNS server on port 53). Game traffic goes to the players' addresses and to the relays, all on
+    /// high ports; so: never a port under 1024, and on a server that advertises a public address only public peers
+    /// (no loopback, private, link-local, shared, reserved or multicast address, which would reach the VM's own
+    /// network) besides the server's own address. A server that advertises a private one (a LAN server, the tests)
+    /// relays within its network.
+    fn peer_allowed(&self, peer: SocketAddrV4) -> bool {
+        let ip = *peer.ip();
+        if peer.port() < 1024 || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+            return false;
+        }
+        ip == self.opts.public_host || !is_public(self.opts.public_host) || is_public(ip)
+    }
+
     /// One datagram from a client; returns what to send where.
     async fn handle(self: &Arc<Self>, data: &[u8], client: SocketAddr) -> Vec<(Dest, Vec<u8>)> {
         // ChannelData: 0x4000..=0x7FFF channel numbers.
@@ -358,6 +391,9 @@ impl Relay {
             if let (Some(alloc), Some(peer), Some(d)) =
                 (a.get(&client), msg.get(A_PEER).and_then(unxor_addr), msg.get(A_DATA))
             {
+                if !self.peer_allowed(peer) {
+                    return vec![];
+                }
                 if alloc.bytes.lock().unwrap().take(d.len() as f64) {
                     alloc.traffic.up(d.len());
                     return vec![(Dest::Peer(alloc.relay.clone(), SocketAddr::V4(peer)), d.to_vec())];
@@ -424,6 +460,12 @@ impl Relay {
                 }
                 drop(a);
                 ok(REFRESH, &[(A_LIFETIME, &lifetime.to_be_bytes())])
+            }
+            CREATE_PERMISSION | CHANNEL_BIND if msg.get(A_PEER).and_then(unxor_addr).is_some_and(|p| !self.peer_allowed(p)) => {
+                let peer = msg.get(A_PEER).and_then(unxor_addr).map(|p| p.to_string()).unwrap_or_default();
+                line(format!("TURN {client}: peer {peer} refused (not a game peer)"));
+                let err = error_code(4, 3, "Forbidden");
+                vec![(Dest::Client, build(msg_type(msg.method, ERROR), &tid, &[(A_ERROR, &err)], Some(&key)))]
             }
             CREATE_PERMISSION => ok(CREATE_PERMISSION, &[]),
             CHANNEL_BIND => {

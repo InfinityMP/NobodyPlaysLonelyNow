@@ -3,7 +3,12 @@
 //! (repeated Entry{1 key, 2 Value}) and `Document`.
 //! Value kinds we don't model are kept verbatim so client documents round-trip.
 
-use crate::wire::{self, Field, Msg, Result};
+use crate::wire::{self, Field, Msg, Result, WireError};
+
+/// How deep values may nest (a List or Map in a List or Map...). The games' documents go 3 levels at most; a deeper
+/// one is refused before it is read, not recursed into: on 2026-12-11 a WriteDocuments nested about 2 300 levels deep
+/// overflowed a worker's stack and took the lobby down. Dropping or encoding such a value would recurse as deep.
+pub const MAX_DEPTH: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -68,11 +73,16 @@ impl Fields {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
+        Self::decode_at(buf, 0)
+    }
+
+    /// `depth`: how many Lists and Maps hold these fields.
+    fn decode_at(buf: &[u8], depth: usize) -> Result<Self> {
         let mut out = Fields::new();
         for entry in wire::repeated_bytes(buf, 1)? {
             let key = wire::str_field(entry, 1)?.unwrap_or_default();
             let value = match wire::bytes_field(entry, 2)? {
-                Some(v) => Value::decode(v)?,
+                Some(v) => Value::decode_at(v, depth)?,
                 None => Value::Raw(Vec::new()),
             };
             out.0.push((key, value));
@@ -134,6 +144,14 @@ impl Value {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
+        Self::decode_at(buf, 0)
+    }
+
+    /// `depth`: how many Lists and Maps hold this value. Past MAX_DEPTH, an error.
+    fn decode_at(buf: &[u8], depth: usize) -> Result<Self> {
+        if depth > MAX_DEPTH {
+            return Err(WireError("values nested too deep"));
+        }
         let Some(first) = wire::fields(buf).next() else {
             return Ok(Value::Raw(Vec::new()));
         };
@@ -146,9 +164,9 @@ impl Value {
             (7, Field::Bytes(b)) => Value::Str(String::from_utf8_lossy(b).into_owned()),
             (8, Field::Bytes(b)) => Value::Bytes(b.to_vec()),
             (9, Field::Bytes(b)) => Value::List(
-                wire::repeated_bytes(b, 1)?.into_iter().map(Value::decode).collect::<Result<_>>()?,
+                wire::repeated_bytes(b, 1)?.into_iter().map(|v| Value::decode_at(v, depth + 1)).collect::<Result<_>>()?,
             ),
-            (10, Field::Bytes(b)) => Value::Map(Fields::decode(b)?),
+            (10, Field::Bytes(b)) => Value::Map(Fields::decode_at(b, depth + 1)?),
             _ => Value::Raw(buf.to_vec()),
         })
     }
@@ -225,6 +243,30 @@ mod tests {
         }
         // gs_list([gs_int(1), gs_int(0)]) in the reference server.
         assert_eq!(Value::List(vec![Value::Int(1), Value::Int(0)]).encode().0, hex("4a080a0218010a021800"));
+    }
+
+    /// 2026-12-11: a WriteDocuments value nested ~2 300 deep overflowed the lobby's stack. Now an error, at any depth.
+    #[test]
+    fn values_nested_too_deep_are_refused_not_recursed() {
+        fn nested(levels: usize, map: bool) -> Vec<u8> {
+            let mut v = Value::Int(1).encode().0;
+            for _ in 0..levels {
+                v = if map {
+                    Msg::new().msg(10, &Msg::new().msg(1, &Msg::new().bytes(1, "k").msg(2, &Msg(v)))).0
+                } else {
+                    Msg::new().msg(9, &Msg::new().msg(1, &Msg(v))).0
+                };
+            }
+            v
+        }
+        for map in [false, true] {
+            assert!(Value::decode(&nested(MAX_DEPTH, map)).is_ok(), "MAX_DEPTH levels are read");
+            assert_eq!(Value::decode(&nested(MAX_DEPTH + 1, map)), Err(WireError("values nested too deep")));
+            // as deep as the attack (~2 300 levels): refused at MAX_DEPTH + 1, not recursed into
+            assert!(Value::decode(&nested(3_000, map)).is_err());
+        }
+        let doc = Msg::new().bytes(1, "docs/x").msg(2, &Msg::new().msg(1, &Msg::new().bytes(1, "k").msg(2, &Msg(nested(3_000, true)))));
+        assert!(Document::decode_written(&doc.0).is_err());
     }
 
     #[test]
