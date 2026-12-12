@@ -56,6 +56,23 @@ pub struct Remote {
 /// Why a seat could not be had through the Identity Provider: an answer to relay as is.
 pub type Refusal = Response;
 
+/// The Identity Provider's answer to a seat check, by index in the tokens sent.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SeatsCheck {
+    /// Players who no longer play, and why (`BANNED`, `PROFILE_NOT_FOUND`, `DISCORD_REQUIRED`, ...).
+    pub gone: Vec<(usize, String)>,
+    /// Tokens it could not read (another key, no account id): nothing is known of those players.
+    pub unread: Vec<usize>,
+}
+
+/// Why a seat check could not be had: either way, nobody's seat ends.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SeatsCheckError {
+    /// The Identity Provider has no seat check (older than it).
+    Unsupported,
+    Failed(String),
+}
+
 impl Remote {
     pub fn new(url: &str, internal_url: &str, aud: &str) -> Self {
         let base = if internal_url.is_empty() { url } else { internal_url };
@@ -147,6 +164,32 @@ impl Remote {
         }
         let v: Value = r.json().await.map_err(|e| format!("{url}: {e}"))?;
         Ok(v["friends"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect())
+    }
+
+    /// Which of these identity tokens' players no longer play (`POST /identity/v1/seats/check`). At most
+    /// `identity::provider::MAX_SEAT_CHECK` tokens.
+    pub async fn seats_check(&self, tokens: &[String]) -> Result<SeatsCheck, SeatsCheckError> {
+        let url = format!("{}{ID_PREFIX}/seats/check", self.base);
+        let r = self
+            .http
+            .post(&url)
+            .json(&json!({"aud": self.aud, "tokens": tokens}))
+            .timeout(TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| SeatsCheckError::Failed(format!("{url}: {e}")))?;
+        match r.status().as_u16() {
+            200 => {}
+            404 | 405 => return Err(SeatsCheckError::Unsupported),
+            s => return Err(SeatsCheckError::Failed(format!("{url}: HTTP {s}"))),
+        }
+        let v: Value = r.json().await.map_err(|e| SeatsCheckError::Failed(format!("{url}: {e}")))?;
+        let gone = v["gone"].as_array().ok_or_else(|| SeatsCheckError::Failed(format!("{url}: no gone list")))?;
+        let index = |i: &Value| i.as_u64().map(|i| i as usize).filter(|i| *i < tokens.len());
+        Ok(SeatsCheck {
+            gone: gone.iter().filter_map(|g| Some((index(&g["index"])?, g["reason"].as_str().unwrap_or("GONE").to_string()))).collect(),
+            unread: v["unread"].as_array().into_iter().flatten().filter_map(index).collect(),
+        })
     }
 
     /// A released launcher's name and PIN: sign in at the Identity Provider (as the player's address `ip`), take a

@@ -174,6 +174,17 @@ impl Verifier {
     /// The claims of `token`, signed by a known key of this Identity Provider, not expired (`now` in seconds), and
     /// addressed to `aud` (`None`: to any server; the Identity Provider itself reads its tokens so).
     pub fn verify(&self, token: &str, aud: Option<&str>, now: u64) -> Result<Claims, TokenError> {
+        let claims = self.verify_signed(token, aud)?;
+        if now > claims.exp + SKEW_SECS || claims.iat > now + SKEW_SECS {
+            return Err(TokenError::Expired);
+        }
+        Ok(claims)
+    }
+
+    /// The claims of `token`, signed by a known key of this Identity Provider and addressed to `aud`, however old:
+    /// proof that the player gave it to that server once (the Identity Provider asks no more when a server checks
+    /// whether its seated players still play, [`crate::provider`]).
+    pub fn verify_signed(&self, token: &str, aud: Option<&str>) -> Result<Claims, TokenError> {
         if token.len() > MAX_LEN {
             return Err(TokenError::TooLong);
         }
@@ -202,9 +213,6 @@ impl Verifier {
         if aud.is_some_and(|a| a != claims.aud) {
             return Err(TokenError::WrongAudience);
         }
-        if now > claims.exp + SKEW_SECS || claims.iat > now + SKEW_SECS {
-            return Err(TokenError::Expired);
-        }
         Ok(claims)
     }
 }
@@ -232,6 +240,17 @@ mod tests {
         assert_eq!(v.verify(&t, Some("https://play.example.net:8001"), 1000), Err(TokenError::WrongAudience));
         assert_eq!(v.verify(&t, Some(AUD), 1601 + SKEW_SECS), Err(TokenError::Expired));
         assert_eq!(v.verify(&t, Some(AUD), 1000 - SKEW_SECS - 1), Err(TokenError::Expired));
+    }
+
+    #[test]
+    fn an_old_token_still_proves_whose_it_is_but_only_for_its_server() {
+        let (i, other) = (issuer(1), issuer(2));
+        let v = i.verifier();
+        let old = i.sign("ana", "u1", "Ana", AUD, 1000);
+        assert_eq!(v.verify(&old, Some(AUD), 1_000_000), Err(TokenError::Expired));
+        assert_eq!(v.verify_signed(&old, Some(AUD)).unwrap().uid.as_deref(), Some("u1"));
+        assert_eq!(v.verify_signed(&old, Some("https://play.example.net:8001")), Err(TokenError::WrongAudience));
+        assert_eq!(v.verify_signed(&other.sign("ana", "u1", "Ana", AUD, 1000), Some(AUD)), Err(TokenError::BadSignature));
     }
 
     #[test]

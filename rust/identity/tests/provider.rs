@@ -276,3 +276,58 @@ async fn with_audiences_only_its_own_servers_get_tokens() {
     let (st, _) = call(&open, "POST", "/identity/v1/tokens", Some(&bia), Some(json!({"aud": "https://community.example.org:7000"}))).await;
     assert_eq!(st, StatusCode::OK);
 }
+
+/// An Identity Provider and its accounts, for what only an admin does (bans).
+fn app_and_accounts(audiences: Vec<String>) -> (Router, Accounts) {
+    let registry = Registry::open(None, &[], 30).unwrap();
+    let accounts = Accounts::new(registry, None, Arc::new(|| NOW_MS), Arc::new(NoSeats));
+    let issuer = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600);
+    let app = router(Provider::new(accounts.clone(), issuer, "Infinity Official").with_audiences(audiences))
+        .layer(MockConnectInfo("198.51.100.7:4000".parse::<SocketAddr>().unwrap()));
+    (app, accounts)
+}
+
+/// A game server asks which of its seated players no longer play, with the tokens they sat down with: a banned or
+/// deleted account is gone, an old token still counts, and a token for another server (or none of this Identity
+/// Provider's) tells nothing.
+#[tokio::test]
+async fn a_server_learns_which_of_its_seated_players_no_longer_play() {
+    let (app, accounts) = app_and_accounts(vec![MKW.to_string(), SF.to_string()]);
+    let mut tokens = vec![];
+    let mut pins = vec![];
+    for name in ["Ana", "Bia", "Cia"] {
+        let (_, r) = call(&app, "POST", "/identity/v1/profiles", None, Some(json!({"name": name}))).await;
+        pins.push(r["pin"].clone());
+        let (_, r) = call(&app, "POST", "/identity/v1/presence", None, Some(json!({"name": name, "pin": r["pin"]}))).await;
+        let signed_in = r["token"].as_str().unwrap().to_string();
+        let (_, r) = call(&app, "POST", "/identity/v1/tokens", Some(&signed_in), Some(json!({"aud": MKW}))).await;
+        tokens.push(r["token"].as_str().unwrap().to_string());
+    }
+    let issuer = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600);
+    let ana = issuer.verifier().verify(&tokens[0], Some(MKW), NOW_MS / 1000).unwrap();
+    // Ana's token from a day ago: long expired, still hers.
+    let old = issuer.sign(&ana.sub, ana.uid.as_deref().unwrap(), &ana.name, MKW, NOW_MS / 1000 - 86_400);
+    let for_sf = issuer.sign(&ana.sub, ana.uid.as_deref().unwrap(), &ana.name, SF, NOW_MS / 1000);
+    accounts.apply_ban("Bia", None, "cheating", "").unwrap();
+    assert_eq!(call(&app, "DELETE", "/identity/v1/profiles/Cia", None, Some(json!({"pin": pins[2]}))).await.0, StatusCode::NO_CONTENT);
+
+    let sent = json!({"aud": MKW, "tokens": [tokens[0], tokens[1], tokens[2], old, for_sf, "nplnid1.junk.junk"]});
+    let (st, r) = call(&app, "POST", "/identity/v1/seats/check", None, Some(sent)).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(
+        r,
+        json!({"gone": [{"index": 1, "name": "Bia", "reason": "BANNED"}, {"index": 2, "name": "Cia", "reason": "PROFILE_NOT_FOUND"}], "unread": [4, 5]})
+    );
+
+    // Unbanned: Bia plays again.
+    accounts.registry().unban("Bia").unwrap();
+    let (_, r) = call(&app, "POST", "/identity/v1/seats/check", None, Some(json!({"aud": MKW, "tokens": [tokens[1]]}))).await;
+    assert_eq!(r["gone"], json!([]));
+
+    // Only its own servers ask, and only so many at once.
+    let (st, r) = call(&app, "POST", "/identity/v1/seats/check", None, Some(json!({"aud": "https://community.example.org:7000", "tokens": []}))).await;
+    assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("AUDIENCE_NOT_ALLOWED")));
+    let many = vec![tokens[0].clone(); identity::provider::MAX_SEAT_CHECK + 1];
+    let (st, r) = call(&app, "POST", "/identity/v1/seats/check", None, Some(json!({"aud": MKW, "tokens": many}))).await;
+    assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("TOO_MANY_TOKENS")));
+}
