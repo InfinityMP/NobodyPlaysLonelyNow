@@ -60,6 +60,7 @@ FriendsNote friends_note_of(int action, const SeatApiResult *r, int accepted) {
         {"PRIVACY_REQUIRED", FRIENDS_E_PRIVACY},    {"PIN_WRONG", FRIENDS_E_PIN_WRONG},
         {"PROFILE_NOT_FOUND", FRIENDS_E_NOT_REGISTERED}, {"NAME_REGISTERED", FRIENDS_E_NOT_REGISTERED},
         {"BANNED", FRIENDS_E_BANNED},               {"PRESENCE_NOT_FOUND", FRIENDS_E_UNREACHABLE},
+        {"DISCORD_REQUIRED", FRIENDS_E_DISCORD_REQUIRED},
     };
     if (r->status == 429) return FRIENDS_E_RATE_LIMITED;
     for (size_t i = 0; i < sizeof kCodes / sizeof kCodes[0]; i++)
@@ -207,6 +208,7 @@ static void job_act(void *arg) {
     g_view.busy = 0;
     note_set(note, &r, name, 0);
     plat_unlock(&g_lock);
+    if (note == FRIENDS_E_DISCORD_REQUIRED) online_core_discord_required();
     if (friends_note_failed(note) && note != FRIENDS_E_UNREACHABLE)
         online_core_log("friends: an action was refused: %d %s", r.status, r.code);   // never who
     changed();
@@ -265,6 +267,7 @@ static uint64_t seconds_from(uint64_t now, int seconds) { return now + (uint64_t
 // A sign-in or a list that failed: the note, and when it is tried again.
 static uint64_t failed(const SeatApiResult *r, int *fails) {
     FriendsNote note = friends_note_of(0, r, 0);
+    if (note == FRIENDS_E_DISCORD_REQUIRED) online_core_discord_required();
     int wait;
     if (note == FRIENDS_E_RATE_LIMITED) wait = r->retry_after > 900 ? 900 : r->retry_after > 0 ? r->retry_after : 60;
     else if (note == FRIENDS_E_UNREACHABLE) {

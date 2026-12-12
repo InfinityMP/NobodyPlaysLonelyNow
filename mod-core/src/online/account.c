@@ -40,6 +40,7 @@ AccountResult account_result_of(AccountOp op, const SeatApiResult *r) {
     if (!strcmp(c, "NAME_TAKEN")) return ACCOUNT_E_NAME_IN_USE;
     if (!strcmp(c, "PRIVACY_REQUIRED")) return ACCOUNT_E_PRIVACY_REQUIRED;
     if (!strcmp(c, "PRIVACY_VERSION")) return ACCOUNT_E_PRIVACY_VERSION;
+    if (!strcmp(c, "DISCORD_REQUIRED")) return ACCOUNT_E_DISCORD_REQUIRED;
     if (!strcmp(c, "PRESENCE_NOT_FOUND")) return ACCOUNT_E_SIGNED_OUT;
     if (!strcmp(c, "QUEUE_FULL") || !strcmp(c, "REGISTRY_ERROR") || r->status >= 500) return ACCOUNT_E_SERVER;
     // a gateway in front of the server that answers 401 / 403 to a delete without the server's code: the PIN
@@ -619,6 +620,7 @@ static void run(void *arg) {
     default: break;
     }
     memset(&q, 0, sizeof q);
+    if (f.result == ACCOUNT_E_DISCORD_REQUIRED) online_core_discord_required();
     if (account_failed(f.result))
         online_core_log("account: action %d ended with %d (%s)", f.op, f.result, f.detail[0] ? f.detail : "-");
     saved_read(&f.now);

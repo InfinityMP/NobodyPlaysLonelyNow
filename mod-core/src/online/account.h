@@ -76,6 +76,8 @@ typedef enum AccountResult {
     ACCOUNT_E_NAME_IN_USE,      // NAME_TAKEN: the name is online from somewhere else
     ACCOUNT_E_PRIVACY_REQUIRED, // PRIVACY_REQUIRED: the server wants the consent to its policy first
     ACCOUNT_E_PRIVACY_VERSION,  // PRIVACY_VERSION: the policy changed since it was shown
+    ACCOUNT_E_DISCORD_REQUIRED, // DISCORD_REQUIRED: the Identity Provider wants the gamertag tied to a Discord account
+                                // first (done in its Discord server); online_core_on_discord_required is told
     ACCOUNT_E_SIGNED_OUT,       // PRESENCE_NOT_FOUND: the sign-in lapsed
     ACCOUNT_E_UNREACHABLE,      // no answer (offline, DNS, TLS, timeout)
     ACCOUNT_E_BAD_ANSWER,       // an answer that is not a seat server's
