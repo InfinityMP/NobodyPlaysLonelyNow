@@ -5,6 +5,8 @@
 //! A seat server with its own accounts embeds this crate; an Identity Provider serves it to the game servers that
 //! trust it (docs/identity-provider.md).
 
+pub mod discord;
+pub mod guessing;
 pub mod http;
 pub mod limits;
 pub mod names;

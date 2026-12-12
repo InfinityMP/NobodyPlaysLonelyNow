@@ -167,6 +167,39 @@ static void test_service(void) {
     WAIT(!LUZ.game[0] && !LUZ.game_name[0] && !strcmp(LUZ.state, "playing"));
     PLAYS("null");
     WAIT(!strcmp(LUZ.state, "offline"));
+
+    // a friend's Discord avatar: Discord's CDN only (kept, the list redrawn when it changes), anything else left out,
+    // and a playing friend with the longest address and the longest avatar still fits
+#define AVATAR(url) post("/test/v1/avatar", "{\"name\":\"Luz\",\"avatarUrl\":" url "}")
+#define CDN "https://cdn.discordapp.com/"
+    assert(!LUZ.avatar_url[0]);
+    AVATAR("\"" CDN "avatars/175928847299117063/1269e74af4df7417b13759eae50c83dc.png?size=64\"");
+    WAIT(LUZ.avatar_url[0]);
+    assert(!strcmp(LUZ.avatar_url, CDN "avatars/175928847299117063/1269e74af4df7417b13759eae50c83dc.png?size=64"));
+    drawn = V.rev;
+    AVATAR("\"https:\\/\\/cdn.discordapp.com\\/embed\\/avatars\\/3.png\"");   // escaped slashes are slashes
+    WAIT(!strcmp(LUZ.avatar_url, CDN "embed/avatars/3.png"));
+    assert(V.rev != drawn);
+    const char *refused[] = {"\"https://evil.example/a.png\"", "\"http://cdn.discordapp.com/a.png\"",
+                             "\"https://cdn.discordapp.com.evil.example/a.png\"", "\"" CDN "\"",
+                             "\"" CDN "a/../../x.png\"", "\"" CDN "a b.png\"", "\"" CDN "a\\\"b.png\"", "7"};
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+        char body[400];
+        snprintf(body, sizeof body, "{\"name\":\"Luz\",\"avatarUrl\":%s}", refused[i]);
+        post("/test/v1/avatar", body);
+        WAIT(!LUZ.avatar_url[0]);
+        AVATAR("\"" CDN "embed/avatars/1.png\"");
+        WAIT(!strcmp(LUZ.avatar_url, CDN "embed/avatars/1.png"));
+    }
+#define LONGEST CDN "guilds/1561214669320880210/users/17592884729911706312/avatars/a_1269e74af4df7417b13759eae50c83dc.png?size=64"
+    AVATAR("\"" LONGEST "\"");
+    PLAYS("{\"game\":\"mkwmp\",\"gameName\":\"MKW\",\"server\":\"http://" X50 X50 X50 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}");
+    WAIT(!strcmp(LUZ.game, "mkwmp") && !strcmp(LUZ.avatar_url, LONGEST));
+    AVATAR("\"" LONGEST "xxxxxxxxx\"");   // 144: more than SEATAPI_AVATAR_URL_MAX, cut, so refused
+    WAIT(!LUZ.avatar_url[0]);
+    AVATAR("null");
+    PLAYS("null");
+    WAIT(!strcmp(LUZ.state, "offline"));
     char base[256], token[160];
     assert(friends_presence(base, sizeof base, token, sizeof token) && !strcmp(base, g_server) && token[0]);
     int online = -1, requests = -1;

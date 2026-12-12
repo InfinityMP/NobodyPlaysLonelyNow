@@ -39,6 +39,7 @@ ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invit
 ACCEPTED = {}    # name -> the policy version it accepted
 FRIENDS = set()  # frozenset({a, b}): two names that are friends
 REQUESTS = set() # (from, to): a friend request waiting
+AVATAR = {}      # name -> the avatarUrl an Identity Provider's list gives a friend tied to Discord
 ACTIVITY = {}    # name -> what an Identity Provider's list says of a friend who plays: {game, gameName?, server, joinable}
 CHANGES = [0]    # counts the changes of the two above: the friends list's cursor
 RESERVED = {"admin"}
@@ -70,8 +71,12 @@ def touch():
 
 def friend_entry(name):
     if name in ACTIVITY:
-        return dict(ACTIVITY[name], name=name, state="playing")
-    return {"name": name, "state": friend_state(name)}
+        e = dict(ACTIVITY[name], name=name, state="playing")
+    else:
+        e = {"name": name, "state": friend_state(name)}
+    if name in AVATAR:
+        e["avatarUrl"] = AVATAR[name]
+    return e
 
 
 def friend_state(name):
@@ -234,6 +239,12 @@ class Handler(BaseHTTPRequestHandler):
                     FRIENDS.add(frozenset((a, c)))
                 elif b.get("kind") == "request":
                     REQUESTS.add((a, c))
+                touch()
+                return self.send(204)
+            if p == "/test/v1/avatar":
+                AVATAR.pop(b["name"], None)
+                if b.get("avatarUrl") is not None:
+                    AVATAR[b["name"]] = b["avatarUrl"]
                 touch()
                 return self.send(204)
             if p == "/test/v1/activity":

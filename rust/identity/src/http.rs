@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::discord::DiscordLinks;
 use crate::limits::{self, Limiter};
 use crate::presence::{valid_game, Activity, Presence, Who};
 use crate::privacy::Policy;
@@ -83,6 +84,8 @@ pub struct Accounts {
     /// here instead of exhausting memory or the async workers.
     hashing: Arc<tokio::sync::Semaphore>,
     limiter: Arc<Mutex<Limiter>>,
+    /// Wrong PINs per Discord account (backoff, then a ban) and per address (many gamertags: a ban).
+    guesses: Arc<Mutex<crate::guessing::Guesses>>,
     admin_token: Arc<Option<String>>,
     /// Reads `/admin/stats` and nothing else.
     stats_token: Arc<Option<String>>,
@@ -92,6 +95,8 @@ pub struct Accounts {
     /// Other ids of the games: to the id that is kept.
     game_aliases: Arc<std::collections::BTreeMap<String, String>>,
     seats: Arc<dyn Seats>,
+    /// `[discord]`: gamertags play once the Discord bot has tied them to a Discord account in the server.
+    discord: Option<Arc<DiscordLinks>>,
     clock: Clock,
 }
 
@@ -104,14 +109,54 @@ impl Accounts {
             invites: Arc::new(Mutex::new(std::collections::HashMap::new())),
             hashing: Arc::new(tokio::sync::Semaphore::new(HASH_SLOTS)),
             limiter: Arc::new(Mutex::new(Limiter::default())),
+            guesses: Arc::default(),
             admin_token: Arc::new(admin_token),
             stats_token: Arc::default(),
             privacy: Arc::new(Policy::default()),
             games: Arc::default(),
             game_aliases: Arc::default(),
             seats,
+            discord: None,
             clock,
         }
+    }
+
+    /// Take Discord links from the bot, and let only tied gamertags play while `required` (default: no Discord).
+    pub fn with_discord(mut self, discord: Option<Arc<DiscordLinks>>) -> Self {
+        self.discord = discord;
+        self
+    }
+
+    pub fn discord(&self) -> Option<&Arc<DiscordLinks>> {
+        self.discord.as_ref()
+    }
+
+    /// With `[discord]`: `403 BANNED` for a gamertag whose Discord account is banned, and while `required`, `403
+    /// DISCORD_REQUIRED` for one not tied to a Discord account (the bot unties those that leave the server). The message
+    /// says where to go, within the mods' 200 characters.
+    #[allow(clippy::result_large_err)]
+    pub fn discord_gate(&self, name: &str) -> Result<(), Response> {
+        match self.discord_refusal(name) {
+            None => Ok(()),
+            Some("BANNED") => Err(registry_error(RegistryError::Banned)),
+            Some(code) => {
+                let message = self.discord.as_ref().map(|d| d.required_message()).unwrap_or_default();
+                let mut r = error(StatusCode::FORBIDDEN, code, message);
+                r.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+                Err(r)
+            }
+        }
+    }
+
+    /// The code [`Self::discord_gate`] refuses `name` with (`BANNED`, `DISCORD_REQUIRED`), if it does: what a game
+    /// server's seat check hears too (`crate::provider`).
+    pub fn discord_refusal(&self, name: &str) -> Option<&'static str> {
+        let d = self.discord.as_ref()?;
+        let id = self.registry.discord_of(name);
+        if id.as_deref().is_some_and(|id| self.registry.banned_discord(id)) {
+            return Some("BANNED");
+        }
+        (d.required && id.is_none()).then_some("DISCORD_REQUIRED")
     }
 
     /// Serve this privacy policy (default: the built-in one, not enforced).
@@ -226,11 +271,37 @@ impl Accounts {
         Ok(())
     }
 
-    /// Count a wrong PIN against the caller and the name.
+    /// A new PIN for `name`: its wrong tries (per name) no longer count.
+    pub fn pin_failures_forget(&self, name: &str) {
+        self.limiter.lock().unwrap().forget(&pin_fail_key(name));
+    }
+
+    /// Count a wrong PIN against the caller and the name. An address (not a Discord account: `discord:<id>`) that has
+    /// now had wrong PINs for [`crate::guessing::IP_NAMES`] gamertags within a day is banned for the address-ban days.
     pub fn pin_failed(&self, ip: &str, name: &str, now: u64) {
-        let mut l = self.limiter.lock().unwrap();
-        l.record(&format!("pinfail:{ip}"), limits::PIN_FAIL_PER_IP, now);
-        l.record(&pin_fail_key(name), limits::PIN_FAIL_PER_NAME, now);
+        {
+            let mut l = self.limiter.lock().unwrap();
+            l.record(&format!("pinfail:{ip}"), limits::PIN_FAIL_PER_IP, now);
+            l.record(&pin_fail_key(name), limits::PIN_FAIL_PER_NAME, now);
+        }
+        if ip.starts_with("discord:") || crate::registry::ip_key(ip).is_none() {
+            return;
+        }
+        let guessing = self.guesses.lock().unwrap().ip_failed(ip, &crate::names::key(name), now);
+        if guessing {
+            let detail = format!("wrong PINs for {} gamertags within 24 h", crate::guessing::IP_NAMES);
+            match self.registry.ban_ip(ip, "", "pin-guessing", &detail, now / 1000) {
+                Ok(_) => {
+                    self.guesses.lock().unwrap().forget_ip(ip);
+                    eprintln!("identity: banned address {ip} ({detail})");
+                }
+                Err(e) => eprintln!("identity: could not ban address {ip}: {e}"),
+            }
+        }
+    }
+
+    pub fn guesses(&self) -> &Mutex<crate::guessing::Guesses> {
+        &self.guesses
     }
 
     /// Ban a profile name for good, and for 14 days the address the lobby saw its game at and the
@@ -375,6 +446,7 @@ pub fn registry_error(e: RegistryError) -> Response {
             };
             (status, *code)
         }
+        RegistryError::Discord(code, _) => (StatusCode::CONFLICT, *code),
         RegistryError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "REGISTRY_ERROR"),
     };
     error(status, code, e)
@@ -609,7 +681,8 @@ async fn admin_action(
         "register" => s.hashing(move |r| r.register(&name, now, true).map(Some)).await,
         "reset-pin" => s.hashing(move |r| r.reset_pin(&name).map(Some)).await,
         "release" => s.registry.release(&b.name).map(|_| None),
-        _ => return error(StatusCode::BAD_REQUEST, "BAD_ACTION", "action: register | reset-pin | release"),
+        "unlink-discord" => s.registry.unlink_discord(&b.name, s.now() / 1000).map(|_| None),
+        _ => return error(StatusCode::BAD_REQUEST, "BAD_ACTION", "action: register | reset-pin | release | unlink-discord"),
     };
     match result {
         Ok(pin) => {
@@ -752,6 +825,9 @@ async fn presence_sign_in(
     let login = s.hashing(move |r| r.login(&name, &pin, now / 1000).map(|n| (r.pin_hash(&n), n))).await;
     match login {
         Ok((Some(hash), display)) => {
+            if let Err(r) = s.discord_gate(&display) {
+                return r;
+            }
             let token = s.presence.lock().unwrap().sign_in(&display, &hash, now);
             no_store(json!({
                 "token": token,
@@ -883,6 +959,10 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
                 (None, None) => "offline",
             };
             let mut v = json!({"name": name, "state": state});
+            // Their Discord avatar, on Discord's CDN (the mod loads it from there; we keep only the hash).
+            if let Some((id, avatar)) = lists.discord.get(&name) {
+                v["avatarUrl"] = json!(crate::discord::avatar_url(id, avatar.as_deref()));
+            }
             if let (Some(a), true) = (activity, seat != Some("seated")) {
                 v["game"] = json!(a.game);
                 // The operator's name for it, never one the player sent.

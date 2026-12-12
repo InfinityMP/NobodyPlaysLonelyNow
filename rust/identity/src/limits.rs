@@ -20,6 +20,12 @@
 //! | privacy text       | ip         | (status bucket)|
 //! | activity updates   | presence   | 30 per minute  |
 //! | identity tokens    | presence   | 30 per minute  |
+//! | Discord links      | Discord id | 10 per hour    |
+//! | /link wrong PINs   | Discord id | 3 free, then waits doubling 1 min → 1 h; the 20th in 48 h bans it (guessing.rs) |
+//! | wrong PINs, names  | ip         | 5 different gamertags in 24 h ban the address (guessing.rs) |
+//! | seat checks        | ip         | 30 per minute  |
+//! | PIN resets (bot)   | Discord id | 1 per 30 min   |
+//! | gamertags made (bot) | Discord id | 10 tries per hour; none for 30 min after deleting or untying one |
 //!
 //! Every refusal is a 429 with Retry-After.
 //!
@@ -53,6 +59,15 @@ pub const PRIVACY_PER_TOKEN: Limit = Limit { max: 10, window_ms: 60_000 };
 pub const REPORT_GET_PER_TOKEN: Limit = Limit { max: 60, window_ms: 60_000 };
 pub const ACTIVITY_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
 pub const ID_TOKENS_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
+pub const LINK_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
+/// A Discord account's PIN resets (only the resets that happen count): one, then 30 minutes.
+pub const PIN_RESET_PER_DISCORD: Limit = Limit { max: 1, window_ms: 30 * 60_000 };
+/// A Discord account's tries to make a gamertag through the bot (taken names count).
+pub const REGISTER_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
+/// After a Discord account deletes or unties its gamertag, it makes no new one for 30 minutes (recorded on the delete).
+pub const CREATE_AFTER_DROP: Limit = Limit { max: 1, window_ms: 30 * 60_000 };
+/// A game server asking whether its seated players still play (every 30 s, in batches).
+pub const SEAT_CHECKS_PER_IP: Limit = Limit { max: 30, window_ms: 60_000 };
 
 #[derive(Default)]
 pub struct Limiter {
@@ -94,6 +109,11 @@ impl Limiter {
         }
     }
 
+    /// Forget `key`'s count (a new PIN: the old one's wrong tries no longer hold the new one back).
+    pub fn forget(&mut self, key: &str) {
+        self.hits.remove(key);
+    }
+
     /// Forget idle keys (memory bound).
     pub fn sweep(&mut self, now: u64) {
         self.hits.retain(|_, q| q.back().is_some_and(|&t| now.saturating_sub(t) < 3_600_000));
@@ -103,6 +123,17 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forgotten_key_starts_over() {
+        let mut l = Limiter::default();
+        let lim = Limit { max: 2, window_ms: 1000 };
+        l.record("k", lim, 0);
+        l.record("k", lim, 1);
+        assert!(l.wait_ms("k", lim, 2) > 0);
+        l.forget("k");
+        assert_eq!(l.wait_ms("k", lim, 2), 0);
+    }
 
     #[test]
     fn window_slides() {

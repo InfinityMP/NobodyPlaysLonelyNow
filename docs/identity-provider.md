@@ -102,8 +102,96 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    no server seats them. The bans a game server's lobby makes (name spoofing) are the server's own, kept in its
    `[registry]`. *Not built:* a server with a key the Identity Provider trusts (`[identity] server_token_file`)
    forwarding those bans to it, to make them network bans.
-4. **If the Identity Provider is down,** seated players keep playing and tokens already issued still seat players
+4. **Seated players who no longer play** (`seat::recheck`): a token is checked once, at the seat, and the seat then
+   lives on heartbeats. So every 30 s the server sends the Identity Provider each session's identity token (the one
+   it sat down with, or the mod's fresher one), `POST /identity/v1/seats/check {"aud", "tokens"}`, and it answers
+   which of those players are gone: account deleted (`PROFILE_NOT_FOUND`), banned (`BANNED`, their Discord account's
+   ban too), or under `[discord] required` no longer tied to a Discord account (`DISCORD_REQUIRED`: the bot unties
+   those who leave the Discord server, are banned there or lose the Member role). A token it signed for that server,
+   however old,
+   proves the player sat there, so nobody can ask about a name they hold no token of; a privacy policy not yet
+   accepted ends no seat. The server ends those sessions, and the lobby, which sees the seat dead at its next roster
+   call, also gets the names with the ban list (in memory only, never stored as bans): it expels them and refuses the
+   seat ticket they still hold, good for hours. A new seat (the Identity Provider gave a token, so they play), a
+   check that finds them playing again, or the end of their last ticket lifts that. Nobody's seat ends when the
+   Identity Provider can't be reached or has no seat check, nor when it says more than half the seats at once (and
+   more than 5) are gone.
+5. **If the Identity Provider is down,** seated players keep playing and tokens already issued still seat players
    until they expire. New sign-ins and friends wait.
+
+## Discord links (`[discord]`)
+
+Optional, off by default: an Identity Provider without `[discord]` keeps gamertag and PIN alone, exactly as before, and
+so does every game server with its own accounts. It is there to keep cheaters out, not to make another network: no
+web page, no sign-in in a browser, and the Identity Provider never calls Discord.
+
+- **Linking is a command in the network's Discord server.** The player types `/link gamertag pin` there (only they see
+  the answer). The Discord bot checks the account is a member with the server's role (the one its rules give) and at
+  least `min_account_age_days` old (7; a Discord id holds its creation time), then calls
+  `POST /identity/v1/discord/link {"discordId", "name", "pin"}` with the link token. The Identity Provider checks the age
+  again, that the Discord account is not banned, that neither already has a tie (before the PIN, so `/link` never says
+  whether a PIN is right for a tied gamertag), and the PIN, and ties them: one gamertag per Discord account
+  (`profiles.discord_id`, unique). Ten tries per Discord account per hour; wrong PINs count against the account and the
+  gamertag (10 an hour), as sign-ins count them against the address.
+- **Guessing PINs is banned.** A Discord account's first 3 wrong PINs are free; after each next one it waits twice as
+  long (1 min, 2, 4, … up to an hour; `429 PIN_WAIT` with `retryAfter` seconds), and a wrong PIN's answer says
+  `triesLeft`. The 20th wrong PIN within 48 hours bans that Discord account for good (`403 PIN_GUESSING_BANNED`; a
+  name ban on `discord:<id>`, lifted with `admin unban discord:<id>`), and the bot bans it from the server. Without
+  Discord too: an address that gets wrong PINs for 5 different gamertags within 24 hours is banned for the address-ban
+  days. The counts are in memory, like the other limits; the bans are in the registry. A verified email is the Discord server's own setting
+  (verification level), which Discord enforces before anyone takes part there.
+- **A forgotten PIN is reset by the Discord account.** Whoever holds the Discord account a gamertag is tied to owns
+  it, so no moderator is needed: the player types `/reset-pin gamertag` in the Discord server, and the bot calls
+  `POST /identity/v1/discord/reset-pin {"discordId", "name"}`. The name must be the gamertag tied to that account
+  (`409 GAMERTAG_MISMATCH` says which is, so a typo resets nothing); the answer `{"name", "pin"}` is shown to the
+  player only, and only the new PIN's hash is kept. The old PIN stops working and its sign-ins end; its wrong tries
+  no longer hold the new one back. One reset per Discord account every 30 minutes (`429 PIN_RESET_WAIT`,
+  `retryAfter`). A gamertag not tied yet still needs the operator (`server admin reset-pin`).
+- **A gamertag can be made in the Discord server, tied at once.** The bot's account wizard asks
+  `GET /identity/v1/discord/account?discordId=` what to show a member: `name` (their gamertag, or null), `banned`, and as
+  Unix seconds `createAfter`, `resetAfter` and `tieFrom` (null when they may now), and `deleteUntiedHours`. A member with
+  no gamertag picks a name, and the bot calls `POST /identity/v1/discord/register {"discordId", "name"}`: the gamertag is
+  registered already tied to that Discord account (`{"name", "pin"}`, the PIN shown to them only), so it plays at once;
+  the player puts the gamertag and PIN in the mod. The same checks as a link apply (the account's age and bans, one
+  gamertag per Discord account) and the name rules of any registration (`NAME_INVALID`, `NAME_REGISTERED`,
+  `NAME_RESERVED`, a banned name). Ten tries an hour per Discord account.
+- **A member deletes their gamertag in the Discord server.** `POST /identity/v1/discord/delete {"discordId", "name"}`,
+  the name typed again (`409 GAMERTAG_MISMATCH` otherwise): the profile goes (the name is free, its friends, sign-ins and
+  the reports it filed go with it). A banned gamertag or account is not deleted (`403 BANNED`). After a delete, and after
+  any untie, that Discord account makes no new gamertag for 30 minutes (`429 CREATE_WAIT`, `retryAfter`), so names
+  aren't collected by making and dropping them.
+- **Untied gamertags don't last** (`delete_untied_after_hours`, 0 by default: they do). While `required = true`, a
+  gamertag that no Discord account has had for that many hours is deleted, checked once a minute: one registered in the
+  game and never tied, or one untied since (`profiles.untied_since`; for a database from before the column, counted from
+  when this version first opened it). Reserved names stay; a name ban stays in its own table, so a banned name is still
+  refused. The log names each deleted gamertag.
+- **Leaving unties.** The bot calls `POST /identity/v1/discord/unlink {"discordId"}` when a member leaves, is banned or
+  loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once, and within 30 s its seat on
+  every server too (the seat check, "How a game server uses the Identity Provider"). After being away, the bot reads
+  `GET /identity/v1/discord/links` and unties every account no longer in the server with the role.
+- **In the game nothing changes:** gamertags are registered in the mod as before, and signed in with gamertag and PIN.
+  While `required = true`, a sign-in (`POST /presence`) and an identity token (`POST /tokens`) need the gamertag tied:
+  `403 DISCORD_REQUIRED`, whose message says to type `/link` in the Discord server (and its invite, `invite_url`),
+  within the mods' 200 characters; `required_message` replaces that text (at most 200 characters). A game server with remote identity relays it as is, so released mods show it.
+- **Bans follow the Discord account:** a name ban records the gamertag's Discord id (`bans.discord_id`); that account
+  then ties no other gamertag, even after the banned profile is gone, until the ban is lifted. A gamertag whose Discord
+  account is banned is refused even while not `required`. `server admin unlink-discord <name>` unties a gamertag.
+- `required = false` is the grace period: links are taken and bans follow them, but untied gamertags still play.
+  Switching it on is a restart.
+- **Avatars in friends lists.** The bot sends Discord accounts' avatars, `POST /identity/v1/discord/avatars
+  {"avatars": [{"discordId", "avatar"}]}` (at most 100 a call; `{"changed"}`), after a tie, when a member's avatar
+  changes, and in its sweep. `avatar` is the user's avatar hash (`a_…` when animated), `<guild id>/<hash>` for an
+  avatar set for that server only, or null for Discord's default. Only the hash is kept (`profiles.discord_avatar`),
+  never a picture, and it goes when the gamertag is untied. Accounts with no gamertag are ignored. In
+  `GET /friends`, each friend tied to Discord gets `avatarUrl`: a 64-pixel PNG on `https://cdn.discordapp.com/`
+  (`/avatars/<id>/<hash>.png?size=64`, `/guilds/<guild>/users/<id>/avatars/<hash>.png?size=64`, or
+  `/embed/avatars/<n>.png`), at most 143 characters. Requests carry none, and neither does `/friends/names` (game
+  servers). A change wakes the long poll. The mod loads the picture from Discord itself, with no bearer, and keeps it
+  by its URL (mod-core: `SeatApiFriend.avatar_url`, kept only when it is that CDN). A friend not tied has none: show
+  initials.
+
+The link token (`link_token_file`, 32+ characters) is the only secret: the bot has the same one. The Identity Provider
+holds no Discord token or secret.
 
 ## Compatibility
 
@@ -149,6 +237,8 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
      (`identity::token`, prefix `nplnid1`);
    - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}]}`, what servers check tokens with;
    - `GET friends/names` (bearer: an identity token): `{"name", "uid", "friends": [...], "friendAccounts": [...]}`;
+   - `POST seats/check {"aud", "tokens"}` (at most 32 tokens, all for `aud`; 30 a minute per address):
+     `{"gone": [{"index", "name", "reason"}], "unread": [index]}`, see "How a game server uses the Identity Provider";
    - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.
 3. **Remote identity in `seat`:** *Done* (`seat::remote`, `config/server.toml` `[identity]`).
    - `[identity] url` (the issuer) and `internal_url` (where the server calls it: `http://127.0.0.1:7999` on the same

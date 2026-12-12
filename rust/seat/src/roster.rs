@@ -104,6 +104,9 @@ struct Session {
     ip: Option<String>,
     /// The player's friends as the Identity Provider last said, and when (remote identity only).
     friends: Option<(Vec<String>, u64)>,
+    /// The identity token the player took the seat with, or a heartbeat's fresher one (remote identity only): what
+    /// the server shows the Identity Provider to ask whether they still play ([`crate::recheck`]).
+    identity: Option<String>,
 }
 
 /// A seat's room as the lobby knows it (sent with the roster call). Shown to that seat's own
@@ -224,6 +227,20 @@ pub struct Roster {
     lobbies_at: u64,
     /// The latest `now` seen (rooms go stale against it).
     now: u64,
+    /// Players whose session ended because the Identity Provider said they no longer play, by name key: the lobby
+    /// refuses them like banned names until they sit down again ([`Roster::ended_names`]).
+    ended: HashMap<String, Ended>,
+    /// Moves whenever `ended` changes (the lobby's ban list revision carries it).
+    ended_rev: u64,
+}
+
+/// A player the Identity Provider said no longer plays.
+struct Ended {
+    name: String,
+    /// The identity token that was asked about: asked again, it tells when they play again.
+    token: String,
+    /// When their last seat ticket has expired for sure (ms): nothing left to refuse after it.
+    until: u64,
 }
 
 pub struct Created {
@@ -255,6 +272,8 @@ impl Roster {
             lobbies: BTreeMap::new(),
             lobbies_at: 0,
             now: 0,
+            ended: HashMap::new(),
+            ended_rev: 0,
         }
     }
 
@@ -278,6 +297,10 @@ impl Roster {
     pub fn join(&mut self, name: &str, now: u64) -> Result<Created, RosterError> {
         self.sweep(now);
         names::validate(name)?;
+        // A seat again (the Identity Provider gave a token for it): no longer refused at the lobby.
+        if self.ended.remove(&names::key(name)).is_some() {
+            self.ended_rev += 1;
+        }
         if let Some(old) = self.by_name.get(&names::key(name)).cloned() {
             let s = &self.sessions[&old];
             let poll = if s.seat.is_some() { self.rules.heartbeat_ms } else { self.rules.queue_poll_ms };
@@ -293,7 +316,7 @@ impl Roster {
         let key = random_hex(32);
         self.sessions.insert(
             sid.clone(),
-            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None },
+            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, identity: None },
         );
         self.by_name.insert(names::key(name), sid.clone());
         self.queue.push_back(sid.clone());
@@ -309,7 +332,7 @@ impl Roster {
         let sid = random_hex(16);
         let key = random_hex(32);
         let seated = prev.seat.is_some();
-        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None });
+        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, identity: None });
         self.by_name.insert(names::key(name), sid.clone());
         if seated {
             let seat = self.sign(&sid, now); // the ticket names the new session
@@ -383,6 +406,62 @@ impl Roster {
     }
 
     /// The name a session plays as.
+    /// Keep the player's latest identity token (remote identity).
+    pub fn set_identity(&mut self, sid: &str, token: &str) {
+        if let Some(s) = self.sessions.get_mut(sid) {
+            s.identity = Some(token.to_string());
+        }
+    }
+
+    /// Every session's (id, identity token), seated or queued.
+    pub fn identities(&self) -> Vec<(String, String)> {
+        self.sessions.iter().filter_map(|(sid, s)| s.identity.clone().map(|t| (sid.clone(), t))).collect()
+    }
+
+    /// End the session `sid` (seated or queued) if it still holds `token`, as the Identity Provider was asked about:
+    /// its player no longer plays. Its name, if it was ended. The lobby sees the seat dead at its next roster call.
+    pub fn drop_if_identity(&mut self, sid: &str, token: &str, now: u64) -> Option<String> {
+        let s = self.sessions.get(sid).filter(|s| s.identity.as_deref() == Some(token))?;
+        let name = s.name.clone();
+        self.remove(sid);
+        self.promote(now);
+        let until = now + self.rules.ticket_ttl_secs * 1000;
+        self.ended.insert(names::key(&name), Ended { name: name.clone(), token: token.to_string(), until });
+        self.ended_rev += 1;
+        Some(name)
+    }
+
+    /// Players ended by [`Self::drop_if_identity`], refused at the lobby until they sit down again, the Identity
+    /// Provider says they play again ([`Self::forgive`]), or their last seat ticket has expired.
+    pub fn ended_names(&mut self, now: u64) -> Vec<String> {
+        let before = self.ended.len();
+        self.ended.retain(|_, e| now < e.until);
+        if self.ended.len() != before {
+            self.ended_rev += 1;
+        }
+        let mut names: Vec<String> = self.ended.values().map(|e| e.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// A number that moves whenever [`Self::ended_names`] does.
+    pub fn ended_rev(&self) -> u64 {
+        self.ended_rev
+    }
+
+    /// Every ended player's (name key, identity token), to ask the Identity Provider whether they play again.
+    pub fn ended_identities(&self) -> Vec<(String, String)> {
+        self.ended.iter().map(|(k, e)| (k.clone(), e.token.clone())).collect()
+    }
+
+    /// The Identity Provider says this ended player plays again (asked with `token`): no longer refused.
+    pub fn forgive(&mut self, key: &str, token: &str) -> Option<String> {
+        let name = self.ended.get(key).filter(|e| e.token == token)?.name.clone();
+        self.ended.remove(key);
+        self.ended_rev += 1;
+        Some(name)
+    }
+
     pub fn name_of(&self, sid: &str) -> Option<&str> {
         self.sessions.get(sid).map(|s| s.name.as_str())
     }
@@ -609,6 +688,30 @@ mod tests {
         let b2 = r.touch(&b.view.session_id, &b.session_key, 2).unwrap();
         assert_eq!(b2.state, "seated");
         assert_eq!(r.touch(&c.view.session_id, &c.session_key, 2).unwrap().position, Some(1));
+    }
+
+    #[test]
+    fn a_player_who_no_longer_plays_is_refused_until_their_ticket_is_over() {
+        let mut r = roster(1);
+        let a = r.join("Ana", 0).unwrap();
+        let bia = r.join("Bia", 0).unwrap();
+        let sid = a.view.session_id.clone();
+        r.set_identity(&sid, "t1");
+        // Asked with an older token than the session holds now: not this session's answer.
+        r.set_identity(&sid, "t2");
+        assert_eq!(r.drop_if_identity(&sid, "t1", 1), None);
+        let rev = r.ended_rev();
+        assert_eq!(r.drop_if_identity(&sid, "t2", 1).as_deref(), Some("Ana"));
+        assert!(r.ended_rev() > rev);
+        // The queue moves up; the name is refused at the lobby.
+        assert_eq!(r.touch(&bia.view.session_id, &bia.session_key, 2).unwrap().state, "seated");
+        assert_eq!(r.ended_names(2), vec!["Ana"]);
+        assert_eq!(r.ended_identities(), vec![("ana".to_string(), "t2".to_string())]);
+        assert_eq!(r.forgive("ana", "t1"), None);
+        // Every ticket Ana held is over 12 h later.
+        let ttl = r.rules.ticket_ttl_secs * 1000;
+        assert_eq!(r.ended_names(ttl), vec!["Ana"]);
+        assert_eq!(r.ended_names(ttl + 1), Vec::<String>::new());
     }
 
     #[test]
