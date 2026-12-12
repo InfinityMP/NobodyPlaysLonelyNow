@@ -730,6 +730,12 @@ impl Registry {
         db.query_row("SELECT uid FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get(0)).optional().ok().flatten()
     }
 
+    /// The name key of the account `uid`'s profile. `None`: no such account (any more: deleted, expired, released).
+    pub fn key_of_uid(&self, uid: &str) -> Option<String> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT key FROM profiles WHERE uid = ?1", [uid], |r| r.get(0)).optional().ok().flatten()
+    }
+
     /// The account id of `name` while its PIN hash is `pin_hash`: the profile that signed in, not a later owner of
     /// the name.
     pub fn uid_signed_in(&self, name: &str, pin_hash: &str) -> Option<String> {

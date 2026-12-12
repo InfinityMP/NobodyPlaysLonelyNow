@@ -16,7 +16,8 @@ use identity::privacy::Policy;
 use identity::provider::{self, Provider};
 use seat::http::{router, AppState};
 use seat::registry::Registry;
-use seat::remote::Remote;
+use seat::recheck;
+use seat::remote::{Remote, SeatsCheckError};
 use seat::roster::{Roster, Rules};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -29,6 +30,11 @@ struct H {
     idp: String,
     http: reqwest::Client,
     clock: Arc<AtomicU64>,
+    /// The Identity Provider's accounts (an admin's bans), the seat server's state and its client of the Identity
+    /// Provider (the seat check).
+    idp_accounts: Accounts,
+    state: AppState,
+    remote: Arc<Remote>,
 }
 
 fn now_ms() -> u64 {
@@ -42,6 +48,7 @@ impl H {
         let idp = format!("http://{}", listener.local_addr().unwrap());
         let accounts = Accounts::new(Registry::open(None, &[], 30).unwrap(), None, system_clock(), Arc::new(NoSeats)).with_privacy(policy);
         let issuer = identity::token::Issuer::new(&idp, "id1", SigningKey::from_bytes(&[5; 32]), 600);
+        let idp_accounts = accounts.clone();
         let app = provider::router(Provider::new(accounts, issuer, "Infinity Official"));
         tokio::spawn(async move {
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
@@ -54,9 +61,9 @@ impl H {
         let roster = Roster::new(rules, ticket::Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
         let c = clock.clone();
         let state = AppState::new(roster, Registry::open(None, &[], 30).unwrap(), vec![LOBBY.into()], None, Arc::new(move || c.load(Ordering::SeqCst)))
-            .with_remote(remote);
-        let seat = router(state).layer(MockConnectInfo("198.51.100.7:4000".parse::<SocketAddr>().unwrap()));
-        Self { seat, idp, http: reqwest::Client::new(), clock }
+            .with_remote(remote.clone());
+        let seat = router(state.clone()).layer(MockConnectInfo("198.51.100.7:4000".parse::<SocketAddr>().unwrap()));
+        Self { seat, idp, http: reqwest::Client::new(), clock, idp_accounts, state, remote }
     }
 
     async fn seat(&self, method: &str, uri: &str, bearer: Option<&str>, body: Option<Value>, extra: &[(&str, &str)]) -> (StatusCode, Value) {
@@ -266,4 +273,93 @@ fn the_announcement_carries_the_identity_provider() {
     s.identity = None;
     let body: Value = serde_json::from_slice(&s.v2(0, 0, 1_800_000_000).0).unwrap();
     assert!(body.get("identity").is_none());
+}
+
+/// Who the lobby's roster call says is alive, by session id.
+async fn alive(h: &H, sids: &[&str]) -> Vec<bool> {
+    let (st, v) = h.seat("POST", "/seat/v1/lobby/roster", Some(LOBBY), Some(json!({"sessionIds": sids})), &[]).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["sessions"].as_array().unwrap().iter().map(|e| e["alive"].as_bool().unwrap()).collect()
+}
+
+/// The names the lobby refuses (its ban list).
+async fn refused(h: &H) -> Vec<String> {
+    let (st, v) = h.seat("POST", "/seat/v1/lobby/bans", Some(LOBBY), Some(json!({})), &[]).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect()
+}
+
+/// Banned at the Identity Provider while seated: the next seat check ends the seat, the lobby sees it dead and
+/// refuses the name (its seat ticket is still good for hours) until the Identity Provider lets them play again.
+#[tokio::test]
+async fn a_seated_player_the_identity_provider_bans_loses_the_seat() {
+    let h = H::new(Policy::default()).await;
+    let (ana, bia) = (h.sign_up("Ana").await, h.sign_up("Bia").await);
+    let (ana_sid, ana_key) = h.seat_with(&h.token(&ana, AUD).await).await;
+    let (bia_sid, _) = h.seat_with(&h.token(&bia, AUD).await).await;
+    let none = recheck::once(&h.state, &h.remote).await.unwrap();
+    assert_eq!((none.asked, none.ended.len()), (2, 0));
+
+    h.idp_accounts.apply_ban("Ana", None, "cheating", "").unwrap();
+    let o = recheck::once(&h.state, &h.remote).await.unwrap();
+    assert_eq!(o.ended, vec![("Ana".to_string(), "BANNED".to_string())]);
+    assert_eq!(h.seat("GET", &format!("/seat/v1/sessions/{ana_sid}"), Some(&ana_key), None, &[]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(alive(&h, &[&ana_sid, &bia_sid]).await, vec![false, true]);
+    assert_eq!(refused(&h).await, vec!["Ana"]);
+    // Asked again, still gone: nothing more happens.
+    assert_eq!(recheck::once(&h.state, &h.remote).await.unwrap(), recheck::Outcome { asked: 1, ..Default::default() });
+
+    h.idp_accounts.registry().unban("Ana").unwrap();
+    let o = recheck::once(&h.state, &h.remote).await.unwrap();
+    assert_eq!(o.forgiven, vec!["Ana"]);
+    assert!(refused(&h).await.is_empty());
+}
+
+/// Taking a seat again with a new token (the Identity Provider gave it, so they play) lifts the refusal at once.
+#[tokio::test]
+async fn a_new_seat_lifts_the_refusal() {
+    let h = H::new(Policy::default()).await;
+    let (_, r) = h.idp("POST", "/identity/v1/profiles", None, Some(json!({"name": "Ana"}))).await;
+    let pin = r["pin"].clone();
+    let sign_in = || async {
+        let (_, r) = h.idp("POST", "/identity/v1/presence", None, Some(json!({"name": "Ana", "pin": pin}))).await;
+        r["token"].as_str().unwrap().to_string()
+    };
+    h.seat_with(&h.token(&sign_in().await, AUD).await).await;
+    h.idp_accounts.apply_ban("Ana", None, "cheating", "").unwrap();
+    recheck::once(&h.state, &h.remote).await.unwrap();
+    assert_eq!(refused(&h).await, vec!["Ana"]);
+    // Unbanned, signed in again (the ban ended the sign-in), seated again before any check.
+    h.idp_accounts.registry().unban("Ana").unwrap();
+    h.seat_with(&h.token(&sign_in().await, AUD).await).await;
+    assert!(refused(&h).await.is_empty());
+}
+
+/// A deleted profile's seat ends too; the token checked is the latest one a heartbeat brought.
+#[tokio::test]
+async fn a_deleted_profile_loses_the_seat_by_its_latest_token() {
+    let h = H::new(Policy::default()).await;
+    let (st, r) = h.idp("POST", "/identity/v1/profiles", None, Some(json!({"name": "Ana"}))).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pin = r["pin"].clone();
+    let (_, r) = h.idp("POST", "/identity/v1/presence", None, Some(json!({"name": "Ana", "pin": pin}))).await;
+    let ana = r["token"].as_str().unwrap().to_string();
+    let (sid, key) = h.seat_with(&h.token(&ana, AUD).await).await;
+    let fresh = h.token(&ana, AUD).await;
+    let (st, _) = h.seat("PUT", &format!("/seat/v1/sessions/{sid}/identity"), Some(&key), Some(json!({"identityToken": fresh})), &[]).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.idp("DELETE", "/identity/v1/profiles/Ana", None, Some(json!({"pin": pin}))).await.0, StatusCode::NO_CONTENT);
+    let o = recheck::once(&h.state, &h.remote).await.unwrap();
+    assert_eq!(o.ended, vec![("Ana".to_string(), "PROFILE_NOT_FOUND".to_string())]);
+}
+
+/// An Identity Provider without the seat check, or none at all: nobody's seat ends.
+#[tokio::test]
+async fn without_an_answer_nobody_s_seat_ends() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
+    let t = ["nplnid1.a.b".to_string()];
+    assert_eq!(Remote::new(&old, "", AUD).seats_check(&t).await, Err(SeatsCheckError::Unsupported));
+    assert!(matches!(Remote::new("http://127.0.0.1:9", "", AUD).seats_check(&t).await, Err(SeatsCheckError::Failed(_))));
 }

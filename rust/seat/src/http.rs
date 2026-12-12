@@ -249,7 +249,11 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, now
         Err(e) => return e.into_response(),
     };
     let sid = c.view.session_id.clone();
-    s.roster.lock().unwrap().set_ip(&sid, ip);
+    {
+        let mut r = s.roster.lock().unwrap();
+        r.set_ip(&sid, ip);
+        r.set_identity(&sid, &token);
+    }
     // The lobby gives the game its players' friends. Without them the seat still stands; a heartbeat's token tries
     // again.
     match remote.friend_names(&token).await {
@@ -339,6 +343,7 @@ async fn session_identity(State(s): State<AppState>, Path(id): Path<String>, h: 
         Ok(_) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", "identity token of another player"),
         Err(e) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", e),
     };
+    s.roster.lock().unwrap().set_identity(&id, &b.identity_token);
     if due {
         match remote.friend_names(&b.identity_token).await {
             Ok(friends) => s.roster.lock().unwrap().set_friends(&id, friends, now),
@@ -409,7 +414,8 @@ struct LobbyBansBody {
     rev: Option<String>,
 }
 
-/// The lobby reports the players it banned (name spoofing) and learns every ban in force.
+/// The lobby reports the players it banned (name spoofing) and learns every ban in force, and the players the
+/// Identity Provider said no longer play ([`crate::recheck`]).
 async fn lobby_bans(State(s): State<AppState>, h: HeaderMap, Json(b): Json<LobbyBansBody>) -> Response {
     if let Err(r) = lobby_auth(&s, &h, "bans") {
         return r;
@@ -427,9 +433,18 @@ async fn lobby_bans(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Lobby
             return registry_error(e);
         }
     }
+    let (ended, ended_rev) = {
+        let mut r = s.roster.lock().unwrap();
+        (r.ended_names(s.now()), format!("{}.{}", r.boot_id(), r.ended_rev()))
+    };
     match s.accounts.ban_view() {
-        Ok((rev, _, _)) if b.rev.as_deref() == Some(rev.as_str()) => no_store(json!({"rev": rev})),
-        Ok((rev, names, ips)) => no_store(json!({"rev": rev, "names": names, "ips": ips})),
+        // Players the Identity Provider said no longer play are refused like banned names (never stored as bans):
+        // their seat tickets stay good for hours.
+        Ok((rev, _, _)) if b.rev.as_deref() == Some(format!("{rev}+{ended_rev}").as_str()) => no_store(json!({"rev": b.rev})),
+        Ok((rev, mut names, ips)) => {
+            names.extend(ended);
+            no_store(json!({"rev": format!("{rev}+{ended_rev}"), "names": names, "ips": ips}))
+        }
         Err(e) => registry_error(e),
     }
 }
