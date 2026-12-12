@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::http::{bearer, error, no_store, registry_error, too_many, Accounts};
-use crate::limits;
+use crate::{guessing, limits};
 use crate::registry::RegistryError;
 
 /// Discord's epoch (2015-01-01), in ms: a Discord id holds its creation time past it, in its top 42 bits.
@@ -124,6 +124,10 @@ async fn link(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<LinkBody>) 
     if let Err(r) = a.pin_wait(&who, &b.name, now) {
         return r;
     }
+    let wait = a.guesses().lock().unwrap().discord_wait(&b.discord_id, now);
+    if wait > 0 {
+        return pin_wait(wait);
+    }
     let from_ms = created_ms(&b.discord_id).unwrap_or(u64::MAX).saturating_add(d.min_account_age_days * DAY_MS);
     if now < from_ms {
         let body = json!({"error": {
@@ -141,10 +145,42 @@ async fn link(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<LinkBody>) 
         }
         Err(RegistryError::WrongPin) => {
             a.pin_failed(&who, &b.name, now);
-            registry_error(RegistryError::WrongPin)
+            let f = a.guesses().lock().unwrap().discord_failed(&b.discord_id, now);
+            if !f.ban {
+                let body = json!({"error": {
+                    "code": "PIN_WRONG",
+                    "message": "wrong PIN",
+                    "triesLeft": guessing::BAN_AFTER - f.count,
+                    "retryAfter": f.wait_ms.div_ceil(1000),
+                }});
+                return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+            }
+            let detail = format!("{} wrong PINs with /link within 48 h", guessing::BAN_AFTER);
+            if let Err(e) = a.registry().ban_discord(&b.discord_id, "pin-guessing", &detail, now / 1000) {
+                eprintln!("identity: could not ban a Discord account: {e}");
+            }
+            eprintln!("identity: banned a Discord account ({detail})");
+            let body = json!({"error": {
+                "code": "PIN_GUESSING_BANNED",
+                "message": format!("{detail}: this Discord account is banned and can't tie a gamertag"),
+            }});
+            (StatusCode::FORBIDDEN, Json(body)).into_response()
         }
         Err(e) => registry_error(e),
     }
+}
+
+/// A Discord account still waiting after wrong PINs: 429, with the seconds in the body for the bot.
+fn pin_wait(wait_ms: u64) -> Response {
+    let secs = wait_ms.div_ceil(1000).max(1);
+    let body = json!({"error": {
+        "code": "PIN_WAIT",
+        "message": format!("wrong PINs: wait {} min before the next try", secs.div_ceil(60)),
+        "retryAfter": secs,
+    }});
+    let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    r.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.to_string().parse().unwrap());
+    r
 }
 
 #[derive(Deserialize)]

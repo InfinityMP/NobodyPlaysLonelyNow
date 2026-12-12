@@ -21,6 +21,8 @@
 //! | activity updates   | presence   | 30 per minute  |
 //! | identity tokens    | presence   | 30 per minute  |
 //! | Discord links      | Discord id | 10 per hour    |
+//! | /link wrong PINs   | Discord id | 3 free, then waits doubling 1 min → 1 h; the 20th in 48 h bans it (guessing.rs) |
+//! | wrong PINs, names  | ip         | 5 different gamertags in 24 h ban the address (guessing.rs) |
 //!
 //! Every refusal is a 429 with Retry-After.
 //!

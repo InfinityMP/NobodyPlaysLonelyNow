@@ -115,9 +115,16 @@ web page, no sign-in in a browser, and the Identity Provider never calls Discord
   the answer). The Discord bot checks the account is a member with the server's role (the one its rules give) and at
   least `min_account_age_days` old (7; a Discord id holds its creation time), then calls
   `POST /identity/v1/discord/link {"discordId", "name", "pin"}` with the link token. The Identity Provider checks the age
-  again, that the Discord account is not banned, and the PIN, and ties them: one gamertag per Discord account
+  again, that the Discord account is not banned, that neither already has a tie (before the PIN, so `/link` never says
+  whether a PIN is right for a tied gamertag), and the PIN, and ties them: one gamertag per Discord account
   (`profiles.discord_id`, unique). Ten tries per Discord account per hour; wrong PINs count against the account and the
-  gamertag, as sign-ins count them against the address. A verified email is the Discord server's own setting
+  gamertag (10 an hour), as sign-ins count them against the address.
+- **Guessing PINs is banned.** A Discord account's first 3 wrong PINs are free; after each next one it waits twice as
+  long (1 min, 2, 4, … up to an hour; `429 PIN_WAIT` with `retryAfter` seconds), and a wrong PIN's answer says
+  `triesLeft`. The 20th wrong PIN within 48 hours bans that Discord account for good (`403 PIN_GUESSING_BANNED`; a
+  name ban on `discord:<id>`, lifted with `admin unban discord:<id>`), and the bot bans it from the server. Without
+  Discord too: an address that gets wrong PINs for 5 different gamertags within 24 hours is banned for the address-ban
+  days. The counts are in memory, like the other limits; the bans are in the registry. A verified email is the Discord server's own setting
   (verification level), which Discord enforces before anyone takes part there.
 - **Leaving unties.** The bot calls `POST /identity/v1/discord/unlink {"discordId"}` when a member leaves, is banned or
   loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once. After being away, the bot

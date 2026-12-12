@@ -84,6 +84,8 @@ pub struct Accounts {
     /// here instead of exhausting memory or the async workers.
     hashing: Arc<tokio::sync::Semaphore>,
     limiter: Arc<Mutex<Limiter>>,
+    /// Wrong PINs per Discord account (backoff, then a ban) and per address (many gamertags: a ban).
+    guesses: Arc<Mutex<crate::guessing::Guesses>>,
     admin_token: Arc<Option<String>>,
     /// Reads `/admin/stats` and nothing else.
     stats_token: Arc<Option<String>>,
@@ -107,6 +109,7 @@ impl Accounts {
             invites: Arc::new(Mutex::new(std::collections::HashMap::new())),
             hashing: Arc::new(tokio::sync::Semaphore::new(HASH_SLOTS)),
             limiter: Arc::new(Mutex::new(Limiter::default())),
+            guesses: Arc::default(),
             admin_token: Arc::new(admin_token),
             stats_token: Arc::default(),
             privacy: Arc::new(Policy::default()),
@@ -258,11 +261,32 @@ impl Accounts {
         Ok(())
     }
 
-    /// Count a wrong PIN against the caller and the name.
+    /// Count a wrong PIN against the caller and the name. An address (not a Discord account: `discord:<id>`) that has
+    /// now had wrong PINs for [`crate::guessing::IP_NAMES`] gamertags within a day is banned for the address-ban days.
     pub fn pin_failed(&self, ip: &str, name: &str, now: u64) {
-        let mut l = self.limiter.lock().unwrap();
-        l.record(&format!("pinfail:{ip}"), limits::PIN_FAIL_PER_IP, now);
-        l.record(&pin_fail_key(name), limits::PIN_FAIL_PER_NAME, now);
+        {
+            let mut l = self.limiter.lock().unwrap();
+            l.record(&format!("pinfail:{ip}"), limits::PIN_FAIL_PER_IP, now);
+            l.record(&pin_fail_key(name), limits::PIN_FAIL_PER_NAME, now);
+        }
+        if ip.starts_with("discord:") || crate::registry::ip_key(ip).is_none() {
+            return;
+        }
+        let guessing = self.guesses.lock().unwrap().ip_failed(ip, &crate::names::key(name), now);
+        if guessing {
+            let detail = format!("wrong PINs for {} gamertags within 24 h", crate::guessing::IP_NAMES);
+            match self.registry.ban_ip(ip, "", "pin-guessing", &detail, now / 1000) {
+                Ok(_) => {
+                    self.guesses.lock().unwrap().forget_ip(ip);
+                    eprintln!("identity: banned address {ip} ({detail})");
+                }
+                Err(e) => eprintln!("identity: could not ban address {ip}: {e}"),
+            }
+        }
+    }
+
+    pub fn guesses(&self) -> &Mutex<crate::guessing::Guesses> {
+        &self.guesses
     }
 
     /// Ban a profile name for good, and for 14 days the address the lobby saw its game at and the

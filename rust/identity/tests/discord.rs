@@ -2,6 +2,7 @@
 //! (`/identity/v1/discord/*`), and the gate on sign-ins and identity tokens.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -32,8 +33,13 @@ fn made(days_ago: u64) -> String {
 }
 
 fn idp(required: bool) -> (Router, Arc<Registry>) {
+    idp_at(required, Arc::new(AtomicU64::new(NOW_MS)))
+}
+
+/// With a clock the test moves.
+fn idp_at(required: bool, clock: Arc<AtomicU64>) -> (Router, Arc<Registry>) {
     let links = DiscordLinks { token: BOT.into(), invite_url: Some("https://discord.gg/example".into()), min_account_age_days: 7, required };
-    let accounts = Accounts::new(Registry::open(None, &[], 365).unwrap(), None, Arc::new(|| NOW_MS), Arc::new(NoSeats))
+    let accounts = Accounts::new(Registry::open(None, &[], 365).unwrap(), None, Arc::new(move || clock.load(Ordering::SeqCst)), Arc::new(NoSeats))
         .with_discord(Some(Arc::new(links)));
     let registry = accounts.registry().clone();
     let issuer = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600);
@@ -141,15 +147,76 @@ async fn wrong_pins_and_tries_are_limited_per_discord_account() {
     let (app, _) = idp(true);
     let pin = register(&app, "Dee").await;
     let wrong = if pin == "000000" { "000001" } else { "000000" };
-    let mut last = StatusCode::OK;
-    for _ in 0..11 {
-        last = link(&app, OLD, "Dee", wrong).await.0;
+    // Three free tries, each telling what is left; then a wait.
+    for left in [19, 18, 17] {
+        let (st, r) = link(&app, OLD, "Dee", wrong).await;
+        assert_eq!((st, code(&r), r["error"]["triesLeft"].as_u64()), (StatusCode::UNAUTHORIZED, "PIN_WRONG", Some(left)), "{r}");
     }
-    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
-    // Another Discord account is not held back by those (only the gamertag's own wrong-PIN count is shared).
-    assert_eq!(link(&app, &made(100), "Dee", &pin).await.0, StatusCode::TOO_MANY_REQUESTS, "the gamertag's 10 wrong PINs");
+    let (st, r) = link(&app, OLD, "Dee", &pin).await;
+    assert_eq!((st, code(&r), r["error"]["retryAfter"].as_u64()), (StatusCode::TOO_MANY_REQUESTS, "PIN_WAIT", Some(60)), "{r}");
+    // The gamertag's own 10 wrong PINs an hour hold every Discord account back, the right PIN too.
+    for i in 0..7 {
+        link(&app, &made(100 + i), "Dee", wrong).await;
+    }
+    assert_eq!(code(&link(&app, &made(200), "Dee", &pin).await.1), "RATE_LIMITED", "the gamertag's 10 wrong PINs");
     let pin2 = register(&app, "Eli").await;
-    assert_eq!(link(&app, &made(100), "Eli", &pin2).await.0, StatusCode::OK);
+    assert_eq!(link(&app, &made(200), "Eli", &pin2).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn twenty_wrong_pins_in_two_days_ban_the_discord_account() {
+    let clock = Arc::new(AtomicU64::new(NOW_MS));
+    let (app, registry) = idp_at(true, clock.clone());
+    // A guesser at many gamertags, waiting each time as long as it is told to.
+    for n in 0..30 {
+        registry.register_with(&format!("Tag{n}"), Some("123456"), NOW_MS / 1000, false).unwrap();
+    }
+    let mut last = Value::Null;
+    for n in 0..20 {
+        let (st, r) = link(&app, OLD, &format!("Tag{n}"), "654321").await;
+        assert_ne!(st, StatusCode::TOO_MANY_REQUESTS, "try {n}: {r}");
+        clock.fetch_add(r["error"]["retryAfter"].as_u64().unwrap_or(0) * 1000, Ordering::SeqCst);
+        last = r;
+    }
+    assert_eq!(code(&last), "PIN_GUESSING_BANNED", "{last}");
+    assert!(clock.load(Ordering::SeqCst) - NOW_MS < 2 * DAY_MS);
+    assert!(registry.banned_discord(OLD));
+    // For good: the right PIN of a free gamertag, days later.
+    clock.fetch_add(5 * DAY_MS, Ordering::SeqCst);
+    assert_eq!(code(&link(&app, OLD, "Tag25", "123456").await.1), "BANNED");
+}
+
+#[tokio::test]
+async fn a_tied_gamertag_is_refused_before_its_pin_is_checked() {
+    let (app, _) = idp(true);
+    let pin = register(&app, "Ivy").await;
+    assert_eq!(link(&app, OLD, "Ivy", &pin).await.0, StatusCode::OK);
+    let wrong = if pin == "000000" { "000001" } else { "000000" };
+    // Right or wrong, the same answer: /link says nothing of a tied gamertag's PIN, and counts no try.
+    for p in [wrong, pin.as_str()] {
+        assert_eq!(code(&link(&app, &made(100), "Ivy", p).await.1), "GAMERTAG_HAS_DISCORD");
+    }
+    assert_eq!(sign_in(&app, "Ivy", &pin).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_address_guessing_at_five_gamertags_is_banned() {
+    let (app, registry) = idp(false);
+    for n in ["Pa", "Pb", "Pc", "Pd", "Pe", "Mine"].map(|n| format!("{n}x")) {
+        registry.register_with(&n, Some("123456"), NOW_MS / 1000, false).unwrap();
+    }
+    // Typos on one gamertag are not guessing.
+    for _ in 0..3 {
+        assert_eq!(code(&sign_in(&app, "Minex", "000000").await.1), "PIN_WRONG");
+    }
+    for n in ["Pax", "Pbx", "Pcx"] {
+        assert_eq!(code(&sign_in(&app, n, "000000").await.1), "PIN_WRONG");
+    }
+    assert!(!registry.banned_ip("198.51.100.7", NOW_MS / 1000));
+    assert_eq!(code(&sign_in(&app, "Pdx", "000000").await.1), "PIN_WRONG", "the fifth gamertag");
+    assert!(registry.banned_ip("198.51.100.7", NOW_MS / 1000));
+    // From that address nothing signs in now, not even with the right PIN.
+    assert_eq!(code(&sign_in(&app, "Minex", "123456").await.1), "BANNED");
 }
 
 #[tokio::test]

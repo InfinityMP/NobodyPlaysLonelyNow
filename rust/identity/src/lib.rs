@@ -6,6 +6,7 @@
 //! trust it (docs/identity-provider.md).
 
 pub mod discord;
+pub mod guessing;
 pub mod http;
 pub mod limits;
 pub mod names;

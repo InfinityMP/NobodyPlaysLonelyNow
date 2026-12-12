@@ -518,9 +518,7 @@ impl Registry {
             return Err(RegistryError::Banned);
         }
         let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
-        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
-            return Err(RegistryError::WrongPin);
-        }
+        // Before the PIN: a tied gamertag can't be tied again, so /link never tells whether a PIN is right for one.
         match (self.discord_of(name), self.name_of_discord(discord)) {
             (Some(d), _) if d == discord => return Ok(row.name),
             (Some(_), _) => {
@@ -528,6 +526,9 @@ impl Registry {
             }
             (None, Some(has)) => return Err(discord_has(&has)),
             (None, None) => {}
+        }
+        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
+            return Err(RegistryError::WrongPin);
         }
         let db = self.db.lock().unwrap();
         // Only the row whose PIN was checked, and only if nobody tied it since.
@@ -1030,6 +1031,19 @@ impl Registry {
             "INSERT OR IGNORE INTO bans (kind, value, name, reason, detail, created, discord_id)
              VALUES ('name', ?1, ?2, ?3, ?4, ?5, (SELECT discord_id FROM profiles WHERE key = ?1))",
             params![key, spelling.as_deref().unwrap_or(name.trim()), clean_text(reason, 100), clean_text(detail, 300), now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Ban a Discord account for good, with no gamertag (it guessed PINs with /link): it ties nothing, as a banned
+    /// gamertag's account. Its row is a name ban on `discord:<id>`, which no gamertag can be; `admin unban
+    /// discord:<id>` lifts it. `false`: already banned.
+    pub fn ban_discord(&self, discord: &str, reason: &str, detail: &str, now: u64) -> Result<bool, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let value = format!("discord:{discord}");
+        let n = db.execute(
+            "INSERT OR IGNORE INTO bans (kind, value, name, reason, detail, created, discord_id) VALUES ('name', ?1, ?1, ?2, ?3, ?4, ?5)",
+            params![value, clean_text(reason, 100), clean_text(detail, 300), now as i64, discord],
         )?;
         Ok(n > 0)
     }
