@@ -476,6 +476,12 @@ async fn friends_see_each_others_discord_avatar_from_discord() {
     // Bia sees Ana's; Ana sees Bia's default.
     let r = friends_of(&app, &ana).await;
     assert!(r["friends"][0]["avatarUrl"].as_str().unwrap().starts_with("https://cdn.discordapp.com/embed/avatars/"), "{r}");
+    // Each sees their own under its own key.
+    assert_eq!(
+        r["myAvatarUrl"],
+        format!("https://cdn.discordapp.com/guilds/1561214669320880210/users/{OLD}/avatars/a_{HASH}.png?size=64")
+    );
+    assert!(friends_of(&app, &bia).await["myAvatarUrl"].as_str().unwrap().starts_with("https://cdn.discordapp.com/embed/avatars/"));
 
     // Only the bot, only hashes, and never too many at once.
     let (st, _) = call(&app, "POST", "/identity/v1/discord/avatars", Some(&ana), Some(json!({"avatars": []}))).await;
@@ -489,7 +495,9 @@ async fn friends_see_each_others_discord_avatar_from_discord() {
 
     // Untied: the hash goes with the tie, so tied again it starts from the default picture.
     assert_eq!(call(&app, "POST", "/identity/v1/discord/unlink", Some(BOT), Some(json!({"discordId": OLD}))).await.0, StatusCode::OK);
-    assert_eq!(friends_of(&app, &bia).await["friends"][0].get("avatarUrl"), None);
+    let r = friends_of(&app, &bia).await;
+    assert_eq!(r["friends"][0].get("avatarUrl"), None);
+    assert!(r.get("myAvatarUrl").is_some(), "Bia is still tied");
     assert_eq!(link(&app, OLD, "Ana", &ana_pin).await.0, StatusCode::OK);
     assert_eq!(friends_of(&app, &bia).await["friends"][0]["avatarUrl"], default.as_str());
     assert!(registry.discord_of("Ana").is_some());
