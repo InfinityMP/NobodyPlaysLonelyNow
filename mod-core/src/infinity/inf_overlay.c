@@ -1,14 +1,14 @@
-// The Infinity overlay: see overlay.h. Immediate mode: each frame lays the modal out twice, once to measure its height
+// The Infinity overlay: see inf_overlay.h. Immediate mode: each frame lays the modal out twice, once to measure its height
 // and once to draw it centered; the widgets keep no state but the focus and the text being typed.
-#include "overlay.h"
+#include "inf_overlay.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-// TR(key, English): the mod's catalogs, or the English text.
+// INF_TR(key, English): the mod's catalogs, or the English text.
 const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2)));
-#define TR(key, en) npln_tr(key, en)
+#define INF_TR(key, en) npln_tr(key, en)
 
 #define LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
@@ -238,9 +238,9 @@ static void scr_loading(void) {
 
 static void scr_no_server(const InfAccountActions *a) {
     brand();
-    label(TR("inf.no_server", "Choose a server to play online."), C_DIM);
+    label(INF_TR("inf.no_server", "Choose a server to play online."), C_DIM);
     gap(16);
-    if (button("go.adv", TR("inf.choose_server", "Choose a server"), BTN_PRIMARY, 0)) {
+    if (button("go.adv", INF_TR("inf.choose_server", "Choose a server"), BTN_PRIMARY, 0)) {
         g_screen = SCR_ADVANCED, g_focus = 0;
         if (a->refresh_servers) a->refresh_servers(a->ctx);
     }
@@ -248,34 +248,34 @@ static void scr_no_server(const InfAccountActions *a) {
 
 static void scr_welcome(const InfAccountView *v, const InfAccountActions *a) {
     brand();
-    label(TR("inf.pick_name", "Pick a gamertag to play online."), C_DIM);
+    label(INF_TR("inf.pick_name", "Pick a gamertag to play online."), C_DIM);
     gap(14);
-    field("f.name", g_name, sizeof g_name, FIELD_NAME, TR("inf.gamertag", "Gamertag"));
+    field("f.name", g_name, sizeof g_name, FIELD_NAME, INF_TR("inf.gamertag", "Gamertag"));
     gap(12);
     error_line(v);
-    if (button("b.create", TR("inf.create", "Create"), BTN_PRIMARY, v->busy) && g_name[0] && a->create) a->create(a->ctx, g_name);
+    if (button("b.create", INF_TR("inf.create", "Create"), BTN_PRIMARY, v->busy) && g_name[0] && a->create) a->create(a->ctx, g_name);
     gap(8);
-    if (button("go.pin", TR("inf.have_pin", "I already have a PIN"), BTN_LINK, 0)) g_screen = SCR_PIN, g_focus = 0;
+    if (button("go.pin", INF_TR("inf.have_pin", "I already have a PIN"), BTN_LINK, 0)) g_screen = SCR_PIN, g_focus = 0;
 }
 
 static void scr_pin(const InfAccountView *v, const InfAccountActions *a) {
     brand();
-    label(TR("inf.sign_in_with_pin", "Sign in with your gamertag and PIN."), C_DIM);
+    label(INF_TR("inf.sign_in_with_pin", "Sign in with your gamertag and PIN."), C_DIM);
     gap(14);
-    field("f.name", g_name, sizeof g_name, FIELD_NAME, TR("inf.gamertag", "Gamertag"));
+    field("f.name", g_name, sizeof g_name, FIELD_NAME, INF_TR("inf.gamertag", "Gamertag"));
     gap(10);
-    field("f.pin", g_pin, sizeof g_pin, FIELD_PIN, TR("inf.pin", "PIN"));
+    field("f.pin", g_pin, sizeof g_pin, FIELD_PIN, INF_TR("inf.pin", "PIN"));
     gap(12);
     error_line(v);
-    if (button("b.signin", TR("inf.sign_in", "Sign in"), BTN_PRIMARY, v->busy) && g_name[0] && strlen(g_pin) == INF_PIN_LEN && a->sign_in)
+    if (button("b.signin", INF_TR("inf.sign_in", "Sign in"), BTN_PRIMARY, v->busy) && g_name[0] && strlen(g_pin) == INF_PIN_LEN && a->sign_in)
         a->sign_in(a->ctx, g_name, g_pin);
     gap(8);
-    if (button("go.new", TR("inf.new_gamertag", "Make a new gamertag"), BTN_LINK, 0)) g_screen = SCR_MAIN, g_focus = 0;
+    if (button("go.new", INF_TR("inf.new_gamertag", "Make a new gamertag"), BTN_LINK, 0)) g_screen = SCR_MAIN, g_focus = 0;
 }
 
 static void scr_new_pin(const InfAccountView *v, const InfAccountActions *a) {
     brand();
-    label(TR("inf.your_pin", "Your PIN"), C_DIM);
+    label(INF_TR("inf.your_pin", "Your PIN"), C_DIM);
     gap(6);
     // the digits apart, in a box: what the player copies
     char spaced[2 * INF_PIN_LEN] = "";
@@ -290,35 +290,35 @@ static void scr_new_pin(const InfAccountView *v, const InfAccountActions *a) {
     gap(12);
     label(spaced, C_ACCENT);
     gap(18);
-    label(TR("inf.keep_pin", "Keep it: it signs you in on another PC."), C_DIM);
+    label(INF_TR("inf.keep_pin", "Keep it: it signs you in on another PC."), C_DIM);
     gap(16);
-    if (button("b.gotit", TR("inf.got_it", "Got it"), BTN_PRIMARY, 0) && a->pin_seen) a->pin_seen(a->ctx);
+    if (button("b.gotit", INF_TR("inf.got_it", "Got it"), BTN_PRIMARY, 0) && a->pin_seen) a->pin_seen(a->ctx);
 }
 
 static void scr_discord(const InfAccountView *v, const InfAccountActions *a) {
     brand();
     label(v->name, C_TEXT);
     gap(4);
-    label(TR("inf.link_discord_why", "Link your Discord account to start playing."), C_DIM);
+    label(INF_TR("inf.link_discord_why", "Link your Discord account to start playing."), C_DIM);
     gap(16);
     error_line(v);
     int can = v->can_link_discord && a->link_discord;
-    if (can && button("b.discord", TR("inf.link_discord", "Link Discord"), BTN_PRIMARY, 0)) a->link_discord(a->ctx);
+    if (can && button("b.discord", INF_TR("inf.link_discord", "Link Discord"), BTN_PRIMARY, 0)) a->link_discord(a->ctx);
     gap(8);
-    if (button("b.check", TR("inf.linked_check", "I linked it"), can ? BTN_LINK : BTN_PRIMARY, v->busy) && a->check) a->check(a->ctx);
+    if (button("b.check", INF_TR("inf.linked_check", "I linked it"), can ? BTN_LINK : BTN_PRIMARY, v->busy) && a->check) a->check(a->ctx);
 }
 
 static void scr_privacy(const InfAccountView *v, const InfAccountActions *a) {
     brand();
     label(v->name, C_TEXT);
     gap(4);
-    label(TR("inf.privacy_why", "Accept the privacy policy to play online."), C_DIM);
+    label(INF_TR("inf.privacy_why", "Accept the privacy policy to play online."), C_DIM);
     gap(16);
     error_line(v);
-    if (button("b.accept", TR("inf.accept", "Accept"), BTN_PRIMARY, v->busy) && a->accept_privacy) a->accept_privacy(a->ctx);
+    if (button("b.accept", INF_TR("inf.accept", "Accept"), BTN_PRIMARY, v->busy) && a->accept_privacy) a->accept_privacy(a->ctx);
     if (v->can_read_privacy && a->open_privacy) {
         gap(8);
-        if (button("b.read", TR("inf.read_policy", "Read it"), BTN_LINK, 0)) a->open_privacy(a->ctx);
+        if (button("b.read", INF_TR("inf.read_policy", "Read it"), BTN_LINK, 0)) a->open_privacy(a->ctx);
     }
 }
 
@@ -333,27 +333,27 @@ static void scr_ready(const InfAccountView *v, const InfAccountActions *a) {
     gap(60 + 12);
     label(v->name, C_TEXT);
     char where[160];
-    snprintf(where, sizeof where, TR("inf.on_server", "Online on %s"), v->server_name);
+    snprintf(where, sizeof where, INF_TR("inf.on_server", "Online on %s"), v->server_name);
     label(where, C_DIM);
     gap(18);
     error_line(v);
-    if (button("b.play", TR("inf.play", "Play"), BTN_PRIMARY, 0)) {
+    if (button("b.play", INF_TR("inf.play", "Play"), BTN_PRIMARY, 0)) {
         if (a->play) a->play(a->ctx);
         inf_overlay_close();
     }
     gap(8);
-    if (button("b.signout", TR("inf.sign_out", "Sign out"), BTN_LINK, v->busy) && a->sign_out) a->sign_out(a->ctx);
+    if (button("b.signout", INF_TR("inf.sign_out", "Sign out"), BTN_LINK, v->busy) && a->sign_out) a->sign_out(a->ctx);
 }
 
 static void scr_advanced(const InfAccountView *v, const InfAccountActions *a) {
     float top = L.y;
-    label(TR("inf.connection", "Connection"), C_TEXT);
+    label(INF_TR("inf.connection", "Connection"), C_TEXT);
     // back, at the left of the title
     if (!L.measure) {
         float save = L.y, sx0 = L.x0, sx1 = L.x1;
-        L.y = top - 4 * L.s, L.x1 = L.x0 + text_w(TR("inf.back", "Back")) + 16 * L.s + 16 * L.s;
+        L.y = top - 4 * L.s, L.x1 = L.x0 + text_w(INF_TR("inf.back", "Back")) + 16 * L.s + 16 * L.s;
         L.x0 -= 8 * L.s;
-        int back = button("adv.back", TR("inf.back", "Back"), BTN_LINK, 0);
+        int back = button("adv.back", INF_TR("inf.back", "Back"), BTN_LINK, 0);
         L.y = save, L.x0 = sx0, L.x1 = sx1;
         if (back) g_screen = SCR_MAIN, g_focus = 0;
     }
@@ -382,22 +382,22 @@ static void scr_advanced(const InfAccountView *v, const InfAccountActions *a) {
     if (v->list_busy && !L.measure) dots((L.x0 + L.x1) * 0.5f, L.y + 8 * L.s, C_DIM);
     if (v->list_busy) gap(18);
     if (v->list_note[0]) label(v->list_note, C_DIM);
-    if (button("adv.refresh", TR("inf.refresh", "Refresh"), BTN_LINK, v->list_busy) && a->refresh_servers) a->refresh_servers(a->ctx);
+    if (button("adv.refresh", INF_TR("inf.refresh", "Refresh"), BTN_LINK, v->list_busy) && a->refresh_servers) a->refresh_servers(a->ctx);
     gap(14);
     // a server by its address
-    field("adv.addr", g_address, sizeof g_address, FIELD_ADDRESS, TR("inf.server_address", "Server address"));
+    field("adv.addr", g_address, sizeof g_address, FIELD_ADDRESS, INF_TR("inf.server_address", "Server address"));
     gap(8);
     int sub = L.submit;
     L.submit = 0;
-    if ((button("adv.connect", TR("inf.connect", "Connect"), BTN_SECONDARY, 0) || sub) && g_address[0] && a->use_address)
+    if ((button("adv.connect", INF_TR("inf.connect", "Connect"), BTN_SECONDARY, 0) || sub) && g_address[0] && a->use_address)
         a->use_address(a->ctx, g_address);
     gap(14);
     // where the list comes from
-    field("adv.dir", g_directory, sizeof g_directory, FIELD_ADDRESS, TR("inf.directory_default", "Server directory (default)"));
+    field("adv.dir", g_directory, sizeof g_directory, FIELD_ADDRESS, INF_TR("inf.directory_default", "Server directory (default)"));
     gap(8);
     sub = L.submit;
     L.submit = 0;
-    if ((button("adv.dir.save", TR("inf.directory_use", "Use this directory"), BTN_SECONDARY, 0) || sub) && a->set_directory)
+    if ((button("adv.dir.save", INF_TR("inf.directory_use", "Use this directory"), BTN_SECONDARY, 0) || sub) && a->set_directory)
         a->set_directory(a->ctx, g_directory);
     gap(6);
     error_line(v);
@@ -487,8 +487,8 @@ void inf_overlay_draw(const InfFrame *f, const InfAccountView *v, const InfAccou
     g_nfocus = 0, g_focus_fields = 0;
     // Advanced: small, in the top right corner
     if (g_screen != SCR_ADVANCED && v->ready) {
-        L.x0 = x1 - 16 * L.s - text_w(TR("inf.advanced", "Advanced")) - 16 * L.s, L.x1 = x1 - 12 * L.s, L.y = y0 + 12 * L.s;
-        if (button("go.adv.corner", TR("inf.advanced", "Advanced"), BTN_LINK, 0)) {
+        L.x0 = x1 - 16 * L.s - text_w(INF_TR("inf.advanced", "Advanced")) - 16 * L.s, L.x1 = x1 - 12 * L.s, L.y = y0 + 12 * L.s;
+        if (button("go.adv.corner", INF_TR("inf.advanced", "Advanced"), BTN_LINK, 0)) {
             g_screen = SCR_ADVANCED, g_focus = 0;
             snprintf(g_directory, sizeof g_directory, "%s", v->directory);
             if (a->refresh_servers) a->refresh_servers(a->ctx);

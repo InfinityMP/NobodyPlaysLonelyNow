@@ -14,7 +14,7 @@
 #define INF_INF_H
 
 #include "account_view.h"
-#include "overlay.h"
+#include "inf_overlay.h"
 
 #ifdef __cplusplus
 extern "C" {

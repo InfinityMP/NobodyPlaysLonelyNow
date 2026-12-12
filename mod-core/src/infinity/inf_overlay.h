@@ -11,8 +11,8 @@
 //
 // Threads: inf_overlay_open, close, is_open and wants_text from any thread; inf_overlay_draw from the one thread that
 // draws the overlay.
-#ifndef INF_OVERLAY_H
-#define INF_OVERLAY_H
+#ifndef INF_INF_OVERLAY_H
+#define INF_INF_OVERLAY_H
 
 #include "account_view.h"
 

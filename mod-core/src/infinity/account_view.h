@@ -1,6 +1,6 @@
 // What the Infinity overlay shows, and what it can ask for: the overlay's whole interface to account logic.
 //
-// Self-contained on purpose (no other include of this project's): the overlay (overlay.h) draws only from an
+// Self-contained on purpose (no other include of this project's): the overlay (inf_overlay.h) draws only from an
 // InfAccountView and acts only through InfAccountActions, so any client can host it. In a mod the engine (inf.h) fills
 // the view from mod-core's account, servers and friends services; another client (a launcher of its own, say) can fill
 // the same struct from its own logic.

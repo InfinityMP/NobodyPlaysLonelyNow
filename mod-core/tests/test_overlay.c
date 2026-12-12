@@ -1,4 +1,4 @@
-// The Infinity overlay: src/infinity/overlay.c, drawn into a recording frame (and an SVG of each screen, for a look).
+// The Infinity overlay: src/infinity/inf_overlay.c, drawn into a recording frame (and an SVG of each screen, for a look).
 //
 //   test_overlay OUTDIR
 //
@@ -6,7 +6,7 @@
 // button calls, the Advanced corner, back and closing (Esc, a click on the tint, Play), the fade, and that nothing is
 // drawn or done while closed.
 #undef NDEBUG
-#include "../src/infinity/overlay.h"
+#include "../src/infinity/inf_overlay.h"
 
 #include <assert.h>
 #include <stdio.h>

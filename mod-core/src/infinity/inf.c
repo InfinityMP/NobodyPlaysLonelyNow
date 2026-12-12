@@ -10,7 +10,7 @@
 #include <string.h>
 
 const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2)));
-#define TR(key, en) npln_tr(key, en)
+#define INF_TR(key, en) npln_tr(key, en)
 
 #define LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
@@ -60,36 +60,36 @@ static void error_text(const OnlineSnapshot *s, char *out, size_t cap) {
     case ACCOUNT_E_PRIVACY_REQUIRED:
     case ACCOUNT_E_PRIVACY_VERSION:
     case ACCOUNT_E_DISCORD_REQUIRED: return;   // their own screens say it
-    case ACCOUNT_E_NAME_INVALID: snprintf(out, cap, "%s", TR("inf.e.name", "3 to 16 letters, digits, _ or -.")); break;
-    case ACCOUNT_E_PIN_INVALID: snprintf(out, cap, "%s", TR("inf.e.pin", "A PIN is six digits.")); break;
-    case ACCOUNT_E_NO_SERVER: snprintf(out, cap, "%s", TR("inf.e.no_server", "Choose a server first.")); break;
+    case ACCOUNT_E_NAME_INVALID: snprintf(out, cap, "%s", INF_TR("inf.e.name", "3 to 16 letters, digits, _ or -.")); break;
+    case ACCOUNT_E_PIN_INVALID: snprintf(out, cap, "%s", INF_TR("inf.e.pin", "A PIN is six digits.")); break;
+    case ACCOUNT_E_NO_SERVER: snprintf(out, cap, "%s", INF_TR("inf.e.no_server", "Choose a server first.")); break;
     case ACCOUNT_E_NAME_TAKEN:
     case ACCOUNT_E_NAME_RESERVED:
-        snprintf(out, cap, TR("inf.e.taken", "%s is taken. If it's yours, sign in with its PIN."), a->about);
+        snprintf(out, cap, INF_TR("inf.e.taken", "%s is taken. If it's yours, sign in with its PIN."), a->about);
         break;
-    case ACCOUNT_E_EXPIRED_TAKEN: snprintf(out, cap, "%s", TR("inf.e.expired", "That gamertag lapsed, and someone else has it now.")); break;
-    case ACCOUNT_E_PIN_WRONG: snprintf(out, cap, "%s", TR("inf.e.pin_wrong", "Wrong PIN.")); break;
-    case ACCOUNT_E_NOT_REGISTERED: snprintf(out, cap, "%s", TR("inf.e.no_such", "No such gamertag here.")); break;
-    case ACCOUNT_E_BANNED: snprintf(out, cap, "%s", TR("inf.e.banned", "This gamertag is banned.")); break;
-    case ACCOUNT_E_RATE_LIMITED: snprintf(out, cap, TR("inf.e.wait", "Too many tries. Wait %d s."), a->retry_after); break;
-    case ACCOUNT_E_NAME_IN_USE: snprintf(out, cap, "%s", TR("inf.e.in_use", "This gamertag is playing somewhere else right now.")); break;
-    case ACCOUNT_E_IN_GAME: snprintf(out, cap, "%s", TR("inf.e.in_game", "Not while you're playing online.")); break;
-    case ACCOUNT_E_UNREACHABLE: snprintf(out, cap, "%s", TR("inf.e.offline", "The server doesn't answer. Check your connection.")); break;
+    case ACCOUNT_E_EXPIRED_TAKEN: snprintf(out, cap, "%s", INF_TR("inf.e.expired", "That gamertag lapsed, and someone else has it now.")); break;
+    case ACCOUNT_E_PIN_WRONG: snprintf(out, cap, "%s", INF_TR("inf.e.pin_wrong", "Wrong PIN.")); break;
+    case ACCOUNT_E_NOT_REGISTERED: snprintf(out, cap, "%s", INF_TR("inf.e.no_such", "No such gamertag here.")); break;
+    case ACCOUNT_E_BANNED: snprintf(out, cap, "%s", INF_TR("inf.e.banned", "This gamertag is banned.")); break;
+    case ACCOUNT_E_RATE_LIMITED: snprintf(out, cap, INF_TR("inf.e.wait", "Too many tries. Wait %d s."), a->retry_after); break;
+    case ACCOUNT_E_NAME_IN_USE: snprintf(out, cap, "%s", INF_TR("inf.e.in_use", "This gamertag is playing somewhere else right now.")); break;
+    case ACCOUNT_E_IN_GAME: snprintf(out, cap, "%s", INF_TR("inf.e.in_game", "Not while you're playing online.")); break;
+    case ACCOUNT_E_UNREACHABLE: snprintf(out, cap, "%s", INF_TR("inf.e.offline", "The server doesn't answer. Check your connection.")); break;
     case ACCOUNT_E_REFUSED:
         if (a->detail[0]) {
             snprintf(out, cap, "%s", a->detail);
             break;
         }
         /* fall through */
-    default: snprintf(out, cap, "%s", TR("inf.e.server", "Something went wrong. Try again in a moment.")); break;
+    default: snprintf(out, cap, "%s", INF_TR("inf.e.server", "Something went wrong. Try again in a moment.")); break;
     }
 }
 
 static void typed_error(int state, char *out, size_t cap) {
-    if (state == SERVERS_TYPED_INVALID) snprintf(out, cap, "%s", TR("inf.e.address", "That isn't a server address."));
-    else if (state == SERVERS_TYPED_UNREACHABLE) snprintf(out, cap, "%s", TR("inf.e.address_offline", "No server answers there."));
-    else if (state == SERVERS_TYPED_NOT_OURS) snprintf(out, cap, "%s", TR("inf.e.not_ours", "That server isn't one for this game."));
-    else if (state == SERVERS_TYPED_TOO_OLD) snprintf(out, cap, "%s", TR("inf.e.too_old", "That server is too old for this version."));
+    if (state == SERVERS_TYPED_INVALID) snprintf(out, cap, "%s", INF_TR("inf.e.address", "That isn't a server address."));
+    else if (state == SERVERS_TYPED_UNREACHABLE) snprintf(out, cap, "%s", INF_TR("inf.e.address_offline", "No server answers there."));
+    else if (state == SERVERS_TYPED_NOT_OURS) snprintf(out, cap, "%s", INF_TR("inf.e.not_ours", "That server isn't one for this game."));
+    else if (state == SERVERS_TYPED_TOO_OLD) snprintf(out, cap, "%s", INF_TR("inf.e.too_old", "That server is too old for this version."));
 }
 
 void inf_view(InfAccountView *v) {
@@ -127,8 +127,8 @@ void inf_view(InfAccountView *v) {
     // Advanced
     snprintf(v->directory, sizeof v->directory, "%s", g_sv.beholder);
     v->list_busy = g_sv.busy || g_sv.state == SERVERS_LOADING;
-    if (g_sv.state == SERVERS_FAILED) snprintf(v->list_note, sizeof v->list_note, "%s", TR("inf.list_failed", "The server list can't be read right now."));
-    else if (g_sv.state == SERVERS_CACHED) snprintf(v->list_note, sizeof v->list_note, "%s", TR("inf.list_cached", "The directory doesn't answer: this is the last list."));
+    if (g_sv.state == SERVERS_FAILED) snprintf(v->list_note, sizeof v->list_note, "%s", INF_TR("inf.list_failed", "The server list can't be read right now."));
+    else if (g_sv.state == SERVERS_CACHED) snprintf(v->list_note, sizeof v->list_note, "%s", INF_TR("inf.list_cached", "The directory doesn't answer: this is the last list."));
     for (int i = 0; i < g_sv.nrows && v->nrows < INF_SERVER_ROWS; i++) {
         const ServerRow *r = &g_sv.rows[i];
         InfServerRow *o = &v->rows[v->nrows++];
