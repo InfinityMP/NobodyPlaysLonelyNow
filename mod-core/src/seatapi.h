@@ -178,7 +178,8 @@ SeatApiResult seatapi_privacy_put(const char *base, const char *token, int accep
 // included (the latency measure times a second call). 204 on success; 404: the server has none.
 SeatApiResult seatapi_ping(const char *base, int timeout_ms, int *ms);
 
-enum { SEATAPI_FRIENDS_MAX = 100, SEATAPI_REQUESTS_MAX = 50, SEATAPI_GAME_MAX = 24, SEATAPI_GAME_NAME_MAX = 48 };
+enum { SEATAPI_FRIENDS_MAX = 100, SEATAPI_REQUESTS_MAX = 50, SEATAPI_GAME_MAX = 24, SEATAPI_GAME_NAME_MAX = 48,
+       SEATAPI_AVATAR_URL_MAX = 143 };
 typedef struct {
     char name[SEATAPI_NAME_MAX + 1];
     char state[12];   // friends: "playing", "online", "offline"; requests: ""
@@ -187,6 +188,11 @@ typedef struct {
     // Provider's, for the player to read: "" when it has none for that game. UTF-8, no control characters.
     char game[SEATAPI_GAME_MAX + 1];
     char game_name[SEATAPI_GAME_NAME_MAX + 1];
+    // A friend's Discord avatar (friends only, never requests): a 64-pixel PNG on Discord's CDN, to load from there
+    // with plat_http_ex and NO bearer (the account's tokens never go to Discord). "" when the server gives none (not
+    // tied to Discord, an older server, a server's own accounts) or gives anything but an https://cdn.discordapp.com/
+    // address. It changes when the friend's avatar does, so a picture can be cached by its URL.
+    char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];
 } SeatApiFriend;
 typedef struct {
     int nfriends, nincoming, noutgoing;

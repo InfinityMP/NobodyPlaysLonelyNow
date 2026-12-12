@@ -959,6 +959,10 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
                 (None, None) => "offline",
             };
             let mut v = json!({"name": name, "state": state});
+            // Their Discord avatar, on Discord's CDN (the mod loads it from there; we keep only the hash).
+            if let Some((id, avatar)) = lists.discord.get(&name) {
+                v["avatarUrl"] = json!(crate::discord::avatar_url(id, avatar.as_deref()));
+            }
             if let (Some(a), true) = (activity, seat != Some("seated")) {
                 v["game"] = json!(a.game);
                 // The operator's name for it, never one the player sent.

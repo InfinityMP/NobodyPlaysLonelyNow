@@ -278,6 +278,9 @@ pub struct FriendLists {
     pub incoming: Vec<(String, u64)>,
     /// (name, since) you asked.
     pub outgoing: Vec<(String, u64)>,
+    /// Friends tied to a Discord account, by display name: (Discord id, avatar as the bot last sent it, `None` for
+    /// Discord's default picture).
+    pub discord: std::collections::HashMap<String, (String, Option<String>)>,
 }
 
 fn friend_err(code: &'static str, msg: impl Into<String>) -> RegistryError {
@@ -347,6 +350,11 @@ impl Registry {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
             conn.execute_batch("ALTER TABLE profiles ADD COLUMN untied_since INTEGER;")?;
             conn.execute("UPDATE profiles SET untied_since = ?1 WHERE discord_id IS NULL", [now])?;
+        }
+        // The avatar of the Discord account a gamertag is tied to, as the bot sends it (a hash, never a picture), so
+        // friends lists can link to Discord's own copy. Cleared when the gamertag is untied.
+        if !has_col("profiles", "discord_avatar")? {
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN discord_avatar TEXT;")?;
         }
         let r = Self {
             db: Mutex::new(conn),
@@ -563,7 +571,8 @@ impl Registry {
         let db = self.db.lock().unwrap();
         // Only the row whose PIN was checked, and only if nobody tied it since.
         match db.execute(
-            "UPDATE profiles SET discord_id = ?3, last_seen = ?4, untied_since = NULL WHERE key = ?1 AND pin_hash = ?2 AND discord_id IS NULL",
+            "UPDATE profiles SET discord_id = ?3, last_seen = ?4, untied_since = NULL, discord_avatar = NULL
+             WHERE key = ?1 AND pin_hash = ?2 AND discord_id IS NULL",
             params![names::key(name), row.pin_hash, discord, now as i64],
         ) {
             Ok(0) => Err(RegistryError::NotFound),
@@ -577,7 +586,7 @@ impl Registry {
     pub fn unlink_discord(&self, name: &str, now: u64) -> Result<(), RegistryError> {
         let db = self.db.lock().unwrap();
         match db.execute(
-            "UPDATE profiles SET discord_id = NULL, untied_since = ?2 WHERE key = ?1 AND discord_id IS NOT NULL",
+            "UPDATE profiles SET discord_id = NULL, untied_since = ?2, discord_avatar = NULL WHERE key = ?1 AND discord_id IS NOT NULL",
             params![names::key(name), now as i64],
         )? {
             0 => Err(RegistryError::NotFound),
@@ -591,8 +600,29 @@ impl Registry {
         let db = self.db.lock().unwrap();
         let name: Option<String> = db.query_row("SELECT name FROM profiles WHERE discord_id = ?1", [discord], |r| r.get(0)).optional()?;
         let name = name.ok_or(RegistryError::NotFound)?;
-        db.execute("UPDATE profiles SET discord_id = NULL, untied_since = ?2 WHERE discord_id = ?1", params![discord, now as i64])?;
+        db.execute(
+            "UPDATE profiles SET discord_id = NULL, untied_since = ?2, discord_avatar = NULL WHERE discord_id = ?1",
+            params![discord, now as i64],
+        )?;
         Ok(name)
+    }
+
+    /// The bot's word on Discord accounts' avatars, (Discord id, avatar or `None`): kept for the gamertags tied to them,
+    /// ignored for accounts with none. How many gamertags' avatars changed.
+    pub fn set_discord_avatars(&self, avatars: &[(String, Option<String>)]) -> Result<usize, RegistryError> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let mut changed = 0;
+        {
+            let mut st = tx.prepare(
+                "UPDATE profiles SET discord_avatar = ?2 WHERE discord_id = ?1 AND discord_avatar IS NOT ?2",
+            )?;
+            for (id, avatar) in avatars {
+                changed += st.execute(params![id, avatar])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// The gamertag tied to a Discord account, deleted at that account's request (the bot): the name becomes free and the
@@ -823,20 +853,32 @@ impl Registry {
         let mk = names::key(me);
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(
-            "SELECT p.name, f.status, f.requester = ?1, f.created
+            "SELECT p.name, f.status, f.requester = ?1, f.created, p.discord_id, p.discord_avatar
              FROM friendships f JOIN profiles p
                ON p.key = CASE WHEN f.requester = ?1 THEN f.addressee ELSE f.requester END
              WHERE f.requester = ?1 OR f.addressee = ?1
              ORDER BY p.key",
         )?;
         let rows = st.query_map([&mk], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, i64>(3)? as u64))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, i64>(3)? as u64,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
         })?;
         let mut out = FriendLists::default();
         for row in rows {
-            let (name, status, mine, since) = row?;
+            let (name, status, mine, since, discord, avatar) = row?;
             match (status.as_str(), mine) {
-                ("accepted", _) => out.friends.push(name),
+                ("accepted", _) => {
+                    if let Some(d) = discord {
+                        out.discord.insert(name.clone(), (d, avatar));
+                    }
+                    out.friends.push(name)
+                }
                 (_, true) => out.outgoing.push((name, since)),
                 (_, false) => out.incoming.push((name, since)),
             }

@@ -178,6 +178,17 @@ web page, no sign-in in a browser, and the Identity Provider never calls Discord
   account is banned is refused even while not `required`. `server admin unlink-discord <name>` unties a gamertag.
 - `required = false` is the grace period: links are taken and bans follow them, but untied gamertags still play.
   Switching it on is a restart.
+- **Avatars in friends lists.** The bot sends Discord accounts' avatars, `POST /identity/v1/discord/avatars
+  {"avatars": [{"discordId", "avatar"}]}` (at most 100 a call; `{"changed"}`), after a tie, when a member's avatar
+  changes, and in its sweep. `avatar` is the user's avatar hash (`a_…` when animated), `<guild id>/<hash>` for an
+  avatar set for that server only, or null for Discord's default. Only the hash is kept (`profiles.discord_avatar`),
+  never a picture, and it goes when the gamertag is untied. Accounts with no gamertag are ignored. In
+  `GET /friends`, each friend tied to Discord gets `avatarUrl`: a 64-pixel PNG on `https://cdn.discordapp.com/`
+  (`/avatars/<id>/<hash>.png?size=64`, `/guilds/<guild>/users/<id>/avatars/<hash>.png?size=64`, or
+  `/embed/avatars/<n>.png`), at most 143 characters. Requests carry none, and neither does `/friends/names` (game
+  servers). A change wakes the long poll. The mod loads the picture from Discord itself, with no bearer, and keeps it
+  by its URL (mod-core: `SeatApiFriend.avatar_url`, kept only when it is that CDN). A friend not tied has none: show
+  initials.
 
 The link token (`link_token_file`, 32+ characters) is the only secret: the bot has the same one. The Identity Provider
 holds no Discord token or secret.

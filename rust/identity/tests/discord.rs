@@ -425,3 +425,72 @@ async fn a_member_makes_a_gamertag_in_discord_deletes_it_and_waits_for_the_next(
     let (st, r) = make(&app, &me, "Hal").await;
     assert_eq!((st, code(&r)), (StatusCode::TOO_MANY_REQUESTS, "CREATE_WAIT"), "{r}");
 }
+
+async fn avatars(app: &Router, list: Value) -> (StatusCode, Value) {
+    call(app, "POST", "/identity/v1/discord/avatars", Some(BOT), Some(json!({"avatars": list}))).await
+}
+
+async fn friends_of(app: &Router, token: &str) -> Value {
+    let (st, r) = call(app, "GET", "/identity/v1/friends", Some(token), None).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    r
+}
+
+#[tokio::test]
+async fn friends_see_each_others_discord_avatar_from_discord() {
+    const HASH: &str = "1269e74af4df7417b13759eae50c83dc";
+    let (app, registry) = idp(true);
+    let bia_id = made(30);
+    let (ana_pin, bia_pin) = (register(&app, "Ana").await, register(&app, "Bia").await);
+    assert_eq!(link(&app, OLD, "Ana", &ana_pin).await.0, StatusCode::OK);
+    assert_eq!(link(&app, &bia_id, "Bia", &bia_pin).await.0, StatusCode::OK);
+    let ana = sign_in(&app, "Ana", &ana_pin).await.1["token"].as_str().unwrap().to_string();
+    let bia = sign_in(&app, "Bia", &bia_pin).await.1["token"].as_str().unwrap().to_string();
+    assert_eq!(call(&app, "POST", "/identity/v1/friends", Some(&ana), Some(json!({"name": "Bia"}))).await.0, StatusCode::OK);
+    // A request isn't a friendship: no avatar for it.
+    let r = friends_of(&app, &bia).await;
+    assert_eq!(r["incoming"][0].get("avatarUrl"), None, "{r}");
+    assert_eq!(call(&app, "POST", "/identity/v1/friends/Ana/accept", Some(&bia), None).await.0, StatusCode::NO_CONTENT);
+
+    // Tied, no avatar sent yet: Discord's default picture for the id.
+    let default = format!("https://cdn.discordapp.com/embed/avatars/{}.png", (OLD.parse::<u64>().unwrap() >> 22) % 6);
+    let r = friends_of(&app, &bia).await;
+    assert_eq!(r["friends"][0]["avatarUrl"], default.as_str(), "{r}");
+    let cursor = r["cursor"].as_u64().unwrap();
+
+    // The bot sends Ana's avatar (and one for an account with no gamertag, ignored): the lists wake and link to it.
+    let (st, r) = avatars(&app, json!([{"discordId": OLD, "avatar": HASH}, {"discordId": made(40), "avatar": HASH}])).await;
+    assert_eq!((st, r["changed"].as_u64()), (StatusCode::OK, Some(1)), "{r}");
+    let r = friends_of(&app, &bia).await;
+    assert!(r["cursor"].as_u64().unwrap() > cursor, "{r}");
+    assert_eq!(r["friends"][0]["avatarUrl"], format!("https://cdn.discordapp.com/avatars/{OLD}/{HASH}.png?size=64"));
+    // The same again changes nothing; a server avatar wins when the bot sends one.
+    assert_eq!(avatars(&app, json!([{"discordId": OLD, "avatar": HASH}])).await.1["changed"], 0);
+    let server = format!("1561214669320880210/a_{HASH}");
+    assert_eq!(avatars(&app, json!([{"discordId": OLD, "avatar": server}])).await.1["changed"], 1);
+    let r = friends_of(&app, &bia).await;
+    assert_eq!(
+        r["friends"][0]["avatarUrl"],
+        format!("https://cdn.discordapp.com/guilds/1561214669320880210/users/{OLD}/avatars/a_{HASH}.png?size=64")
+    );
+    // Bia sees Ana's; Ana sees Bia's default.
+    let r = friends_of(&app, &ana).await;
+    assert!(r["friends"][0]["avatarUrl"].as_str().unwrap().starts_with("https://cdn.discordapp.com/embed/avatars/"), "{r}");
+
+    // Only the bot, only hashes, and never too many at once.
+    let (st, _) = call(&app, "POST", "/identity/v1/discord/avatars", Some(&ana), Some(json!({"avatars": []}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    for bad in [json!({"discordId": OLD, "avatar": "https://evil.example/a.png"}), json!({"discordId": "12", "avatar": HASH})] {
+        let (st, r) = avatars(&app, json!([bad])).await;
+        assert_eq!((st, code(&r)), (StatusCode::BAD_REQUEST, "REQUEST_INVALID"), "{r}");
+    }
+    let many: Vec<Value> = (0..101).map(|_| json!({"discordId": OLD, "avatar": null})).collect();
+    assert_eq!(avatars(&app, json!(many)).await.0, StatusCode::BAD_REQUEST);
+
+    // Untied: the hash goes with the tie, so tied again it starts from the default picture.
+    assert_eq!(call(&app, "POST", "/identity/v1/discord/unlink", Some(BOT), Some(json!({"discordId": OLD}))).await.0, StatusCode::OK);
+    assert_eq!(friends_of(&app, &bia).await["friends"][0].get("avatarUrl"), None);
+    assert_eq!(link(&app, OLD, "Ana", &ana_pin).await.0, StatusCode::OK);
+    assert_eq!(friends_of(&app, &bia).await["friends"][0]["avatarUrl"], default.as_str());
+    assert!(registry.discord_of("Ana").is_some());
+}

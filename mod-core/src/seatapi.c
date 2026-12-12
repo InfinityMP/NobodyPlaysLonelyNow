@@ -556,6 +556,17 @@ static void plain_text(const char *s, char *out, size_t cap) {
     out[k] = 0;
 }
 
+// A friend's avatar address, kept only when it is Discord's CDN and plain URL characters (a server can't make the mod
+// fetch anything else). Pure.
+static int avatar_url_ok(const char *u) {
+    static const char cdn[] = "https://cdn.discordapp.com/";
+    if (strncmp(u, cdn, sizeof cdn - 1) || !u[sizeof cdn - 1]) return 0;
+    for (const char *q = u; *q; q++)
+        if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || strchr("/:._-?=&", *q)))
+            return 0;
+    return !strstr(u, "..");
+}
+
 // The objects of an array span, each with a "name": into list (state from key state_key, and the game, when given).
 static int read_list(const char *b, const char *e, const char *state_key, SeatApiFriend *list, int max) {
     int n = 0;
@@ -564,7 +575,7 @@ static int read_list(const char *b, const char *e, const char *state_key, SeatAp
         if (!o || o >= e) break;
         const char *c = strchr(o, '}');
         if (!c || c > e) break;
-        char obj[600];   // a friend who plays: the server's address may have 200 characters
+        char obj[800];   // a friend who plays: the server's address may have 200 characters, the avatar's 135
         size_t len = (size_t)(c - o + 1);
         if (len < sizeof obj) {
             memcpy(obj, o, len);
@@ -578,6 +589,10 @@ static int read_list(const char *b, const char *e, const char *state_key, SeatAp
                     memcpy(f.game, game, strlen(game));
                     if (seatapi_json_str(obj, "gameName", text, sizeof text)) plain_text(text, f.game_name, sizeof f.game_name);
                 }
+                char url[SEATAPI_AVATAR_URL_MAX + 2];   // one more: a longer one is cut, and then refused
+                if (state_key && seatapi_json_str(obj, "avatarUrl", url, sizeof url) && strlen(url) <= SEATAPI_AVATAR_URL_MAX &&
+                    avatar_url_ok(url))
+                    memcpy(f.avatar_url, url, strlen(url));
                 list[n++] = f;
             }
         }
@@ -592,7 +607,7 @@ SeatApiResult seatapi_friends(const char *base, const char *token, SeatApiFriend
 
 SeatApiResult seatapi_friends_wait(const char *base, const char *token, const char *since, char *cursor,
                                    size_t cursor_cap, SeatApiFriends *f) {
-    enum { CAP = 65536 };   // 100 friends who play (up to some 450 bytes each) and 100 requests
+    enum { CAP = 98304 };   // 100 friends who play (up to some 600 bytes each, avatar included) and 100 requests
     char path[160];
     memset(f, 0, sizeof *f);
     char *out = malloc(CAP);

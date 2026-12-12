@@ -11,6 +11,9 @@
 //!   longer in the server (after it was away).
 //! - `POST /identity/v1/discord/reset-pin {"discordId", "name"}`: a player who forgot their PIN types `/reset-pin
 //!   gamertag` in the Discord server; the gamertag tied to that Discord account gets a new PIN, shown to them only.
+//! - `POST /identity/v1/discord/avatars {"avatars": [{"discordId", "avatar"}]}`: Discord accounts' avatars, after a tie,
+//!   when one changes, and in the bot's sweep. Only the hash is kept, never a picture: friends lists give each friend
+//!   tied to Discord an `avatarUrl` on Discord's own CDN ([`avatar_url`]), which the mod loads from there.
 //! - `GET /identity/v1/discord/account?discordId=`: what the bot's account wizard shows a member: their gamertag, if
 //!   any, and when they may make one, reset its PIN or tie one.
 //! - `POST /identity/v1/discord/register {"discordId", "name"}`: a member with no gamertag makes one in the Discord
@@ -99,6 +102,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&p("/discord/unlink"), post(unlink))
         .route(&p("/discord/links"), get(links))
         .route(&p("/discord/reset-pin"), post(reset_pin))
+        .route(&p("/discord/avatars"), post(avatars))
         .route(&p("/discord/account"), get(account))
         .route(&p("/discord/register"), post(register))
         .route(&p("/discord/delete"), post(delete))
@@ -447,6 +451,79 @@ async fn delete(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<DeleteBod
     }
 }
 
+/// The most avatars one call carries (the bot sends its sweep in parts): 100 of the longest kind fit the 16 KiB body
+/// limit.
+pub const AVATARS_PER_CALL: usize = 100;
+
+/// An avatar as the bot sends it: a user's avatar hash (`a_` first when animated), or `<guild id>/<hash>` for the
+/// avatar a member set for that server only.
+pub fn avatar_valid(v: &str) -> bool {
+    let hash = |h: &str| {
+        let h = h.strip_prefix("a_").unwrap_or(h);
+        h.len() == 32 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    match v.split_once('/') {
+        Some((guild, h)) => config::snowflake(guild) && hash(h),
+        None => hash(v),
+    }
+}
+
+/// Where a Discord account's avatar is, on Discord's CDN, as a 64-pixel PNG (an animated one's first frame). With no
+/// avatar, Discord's default picture for the id.
+pub fn avatar_url(discord_id: &str, avatar: Option<&str>) -> String {
+    const CDN: &str = "https://cdn.discordapp.com";
+    match avatar.map(|v| v.split_once('/')) {
+        Some(Some((guild, h))) => format!("{CDN}/guilds/{guild}/users/{discord_id}/avatars/{h}.png?size=64"),
+        Some(None) => format!("{CDN}/avatars/{discord_id}/{}.png?size=64", avatar.unwrap_or_default()),
+        None => {
+            let n = discord_id.parse::<u64>().map_or(0, |id| (id >> 22) % 6);
+            format!("{CDN}/embed/avatars/{n}.png")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AvatarEntry {
+    discord_id: String,
+    /// `None`: Discord's default picture.
+    avatar: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AvatarsBody {
+    avatars: Vec<AvatarEntry>,
+}
+
+/// Discord accounts' avatars: kept for the gamertags tied to them, ignored for the rest. `{"changed"}`: how many
+/// gamertags' avatars changed; any change wakes the friends lists. Refused whole: 400 `REQUEST_INVALID` (a bad id or
+/// avatar, or more than [`AVATARS_PER_CALL`]).
+async fn avatars(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<AvatarsBody>) -> Response {
+    if let Err(r) = the_bot(&a, &h) {
+        return r;
+    }
+    if b.avatars.len() > AVATARS_PER_CALL {
+        return error(StatusCode::BAD_REQUEST, "REQUEST_INVALID", format!("at most {AVATARS_PER_CALL} avatars a call"));
+    }
+    let mut list = Vec::with_capacity(b.avatars.len());
+    for (i, e) in b.avatars.into_iter().enumerate() {
+        if !config::snowflake(&e.discord_id) || e.avatar.as_deref().is_some_and(|v| !avatar_valid(v)) {
+            return error(StatusCode::BAD_REQUEST, "REQUEST_INVALID", format!("avatars[{i}]: a Discord id and an avatar hash"));
+        }
+        list.push((e.discord_id, e.avatar));
+    }
+    match a.registry().set_discord_avatars(&list) {
+        Ok(changed) => {
+            if changed > 0 {
+                a.friends_changed();
+            }
+            no_store(json!({"changed": changed}))
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
 async fn links(State(a): State<Accounts>, h: HeaderMap) -> Response {
     if let Err(r) = the_bot(&a, &h) {
         return r;
@@ -467,6 +544,22 @@ mod tests {
         assert_eq!(created_ms("175928847299117063"), Some(1_462_015_105_796));
         assert_eq!(created_ms("12ab"), None);
         assert_eq!(created_ms("1"), None);
+    }
+
+    #[test]
+    fn avatars_are_hashes_and_links_point_at_discord() {
+        let h = "1269e74af4df7417b13759eae50c83dc";
+        assert!(avatar_valid(h) && avatar_valid(&format!("a_{h}")) && avatar_valid(&format!("1561214669320880210/{h}")));
+        for bad in ["", "x", &h.to_uppercase(), &format!("{h}0"), &format!("../{h}"), &format!("123/{h}"), "https://evil/x.png"] {
+            assert!(!avatar_valid(bad), "{bad}");
+        }
+        let id = "175928847299117063";
+        assert_eq!(avatar_url(id, Some(h)), format!("https://cdn.discordapp.com/avatars/{id}/{h}.png?size=64"));
+        assert_eq!(
+            avatar_url(id, Some(&format!("1561214669320880210/{h}"))),
+            format!("https://cdn.discordapp.com/guilds/1561214669320880210/users/{id}/avatars/{h}.png?size=64")
+        );
+        assert_eq!(avatar_url(id, None), format!("https://cdn.discordapp.com/embed/avatars/{}.png", (175928847299117063u64 >> 22) % 6));
     }
 
     #[test]
