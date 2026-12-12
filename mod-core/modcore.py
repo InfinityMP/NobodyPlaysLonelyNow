@@ -29,7 +29,7 @@ WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
 # policy, updates, the bug report, a
 # JSON reader, the seat API, the zip writer and the updater's checks. The mod gives them npln_tr (src/online/update.c,
 # src/online/bugreport.c): the text of a key in its catalogs, or the English one.
-SOURCES = ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/store.c",
+SOURCES = ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/store.c", "infinity/overlay.c", "infinity/inf.c",
            "online/friends.c", "online/friendnews.c", "online/policy.c", "online/update.c", "online/bugreport.c", "online/nx_json.c", "seatapi.c", "zipw.c", "updater/upd_crypto.c", "updater/upd_semver.c",
            "updater/upd_zip.c"]
 # their platform layer per target, with what it links (Windows: WinHTTP, Schannel, DPAPI; Linux loads libcurl and
@@ -128,6 +128,7 @@ def test_modules(zig, build):
         "test_store": ["online/store.c", "seatapi.c", f"plat_{sfx}.c", f"plat_http_{sfx}.c", f"plat_files_{sfx}.c",
                        f"plat_secret_{sfx}.c"],
         "test_friendnews": ["online/friendnews.c"],
+        "test_overlay": ["infinity/overlay.c"],
         "test_friends": ["online/core.c", "online/friends.c", "online/policy.c", "seatapi.c", f"plat_{sfx}.c",
                          f"plat_http_{sfx}.c"],
     }
@@ -160,6 +161,8 @@ def test_modules(zig, build):
                     work = pathlib.Path(tmp) / "work"
                     work.mkdir()
                     args = [str(files[0]), str(files[1]), str(work)]
+                if name == "test_overlay":   # its pictures stay in the build folder, for a look
+                    args = [str(out_dir)]
                 if name == "test_store":   # a folder of its own: never the user's store
                     work = pathlib.Path(tmp) / "work"
                     work.mkdir()

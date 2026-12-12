@@ -1,0 +1,200 @@
+// The Infinity engine for a mod: see inf.h.
+#include "inf.h"
+
+#include "../online/account.h"
+#include "../online/core.h"
+#include "../online/servers.h"
+#include "../plat.h"
+
+#include <stdio.h>
+#include <string.h>
+
+const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2)));
+#define TR(key, en) npln_tr(key, en)
+
+#define LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+
+// any thread
+static PlatLock g_lock = PLAT_LOCK_INIT;   // the links
+static char g_discord_url[256], g_privacy_url[256];
+static void (*g_open_url)(const char *url);
+static int g_discord_told;   // the network said DISCORD_REQUIRED (account or friends): 1 told, 2 seen by inf_view
+static uint32_t g_errors_from;   // acct.seq when the overlay opened: older results are not shown
+
+// the drawing thread's
+static uint32_t g_discord_seq;
+static char g_pending_address[256];   // typed: used once servers_check says it is a server of the product
+static ServersView g_sv;
+
+static void discord_required(void) { STORE(&g_discord_told, 1); }
+
+void inf_start(void) {
+    static int hooked;
+    if (!__atomic_exchange_n(&hooked, 1, __ATOMIC_ACQ_REL)) online_core_on_discord_required(discord_required);
+    servers_load();
+}
+
+void inf_set_links(const char *discord_url, const char *privacy_url, void (*open_url)(const char *url)) {
+    plat_lock(&g_lock);
+    snprintf(g_discord_url, sizeof g_discord_url, "%s", discord_url ? discord_url : "");
+    snprintf(g_privacy_url, sizeof g_privacy_url, "%s", privacy_url ? privacy_url : "");
+    g_open_url = open_url;
+    plat_unlock(&g_lock);
+}
+
+void inf_open(void) {
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    STORE(&g_errors_from, s.acct.seq);
+    servers_load();
+    inf_overlay_open();
+}
+
+// ---- the view
+static void error_text(const OnlineSnapshot *s, char *out, size_t cap) {
+    const OnlineAccount *a = &s->acct;
+    out[0] = 0;
+    if (!account_failed(a->result) || a->seq == LOAD(&g_errors_from)) return;
+    switch (a->result) {
+    case ACCOUNT_E_PRIVACY_REQUIRED:
+    case ACCOUNT_E_PRIVACY_VERSION:
+    case ACCOUNT_E_DISCORD_REQUIRED: return;   // their own screens say it
+    case ACCOUNT_E_NAME_INVALID: snprintf(out, cap, "%s", TR("inf.e.name", "3 to 16 letters, digits, _ or -.")); break;
+    case ACCOUNT_E_PIN_INVALID: snprintf(out, cap, "%s", TR("inf.e.pin", "A PIN is six digits.")); break;
+    case ACCOUNT_E_NO_SERVER: snprintf(out, cap, "%s", TR("inf.e.no_server", "Choose a server first.")); break;
+    case ACCOUNT_E_NAME_TAKEN:
+    case ACCOUNT_E_NAME_RESERVED:
+        snprintf(out, cap, TR("inf.e.taken", "%s is taken. If it's yours, sign in with its PIN."), a->about);
+        break;
+    case ACCOUNT_E_EXPIRED_TAKEN: snprintf(out, cap, "%s", TR("inf.e.expired", "That gamertag lapsed, and someone else has it now.")); break;
+    case ACCOUNT_E_PIN_WRONG: snprintf(out, cap, "%s", TR("inf.e.pin_wrong", "Wrong PIN.")); break;
+    case ACCOUNT_E_NOT_REGISTERED: snprintf(out, cap, "%s", TR("inf.e.no_such", "No such gamertag here.")); break;
+    case ACCOUNT_E_BANNED: snprintf(out, cap, "%s", TR("inf.e.banned", "This gamertag is banned.")); break;
+    case ACCOUNT_E_RATE_LIMITED: snprintf(out, cap, TR("inf.e.wait", "Too many tries. Wait %d s."), a->retry_after); break;
+    case ACCOUNT_E_NAME_IN_USE: snprintf(out, cap, "%s", TR("inf.e.in_use", "This gamertag is playing somewhere else right now.")); break;
+    case ACCOUNT_E_IN_GAME: snprintf(out, cap, "%s", TR("inf.e.in_game", "Not while you're playing online.")); break;
+    case ACCOUNT_E_UNREACHABLE: snprintf(out, cap, "%s", TR("inf.e.offline", "The server doesn't answer. Check your connection.")); break;
+    case ACCOUNT_E_REFUSED:
+        if (a->detail[0]) {
+            snprintf(out, cap, "%s", a->detail);
+            break;
+        }
+        /* fall through */
+    default: snprintf(out, cap, "%s", TR("inf.e.server", "Something went wrong. Try again in a moment.")); break;
+    }
+}
+
+static void typed_error(int state, char *out, size_t cap) {
+    if (state == SERVERS_TYPED_INVALID) snprintf(out, cap, "%s", TR("inf.e.address", "That isn't a server address."));
+    else if (state == SERVERS_TYPED_UNREACHABLE) snprintf(out, cap, "%s", TR("inf.e.address_offline", "No server answers there."));
+    else if (state == SERVERS_TYPED_NOT_OURS) snprintf(out, cap, "%s", TR("inf.e.not_ours", "That server isn't one for this game."));
+    else if (state == SERVERS_TYPED_TOO_OLD) snprintf(out, cap, "%s", TR("inf.e.too_old", "That server is too old for this version."));
+}
+
+void inf_view(InfAccountView *v) {
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    servers_view(&g_sv, INF_SERVER_ROWS);
+    memset(v, 0, sizeof *v);
+    v->rev = s.rev * 2654435761u ^ g_sv.rev;
+    v->ready = s.running && s.account_read;
+    v->busy = s.acct.busy != 0;
+    error_text(&s, v->error, sizeof v->error);
+
+    v->has_server = s.server[0] != 0;
+    if (g_sv.current_name[0]) snprintf(v->server_name, sizeof v->server_name, "%s", g_sv.current_name);
+    for (int i = 0; i < g_sv.nrows && !v->server_name[0]; i++)
+        if (g_sv.rows[i].in_use) snprintf(v->server_name, sizeof v->server_name, "%s", g_sv.rows[i].name);
+    if (!v->server_name[0] && s.server[0]) account_server_host(s.server, v->server_name, sizeof v->server_name);
+
+    v->signed_in = s.has_pin && s.name[0];
+    snprintf(v->name, sizeof v->name, "%s", s.name);
+    v->pin_new = s.acct.pin_new && account_pin(v->pin);
+    if (!v->pin_new) memset(v->pin, 0, sizeof v->pin);
+    v->consent_needed = v->signed_in && !s.consent;
+
+    // Discord: told by the account or the friends service; it holds until an action of the account's after it worked
+    int told = LOAD(&g_discord_told);
+    if (told == 1) g_discord_seq = s.acct.seq, STORE(&g_discord_told, 2), told = 2;
+    if (told == 2 && (!v->signed_in || (s.acct.seq != g_discord_seq && !account_failed(s.acct.result)))) STORE(&g_discord_told, 0), told = 0;
+    v->discord_required = v->signed_in && (told == 2 || s.acct.result == ACCOUNT_E_DISCORD_REQUIRED);
+    plat_lock(&g_lock);
+    v->can_link_discord = g_open_url && g_discord_url[0];
+    v->can_read_privacy = g_open_url && g_privacy_url[0];
+    plat_unlock(&g_lock);
+
+    // Advanced
+    snprintf(v->directory, sizeof v->directory, "%s", g_sv.beholder);
+    v->list_busy = g_sv.busy || g_sv.state == SERVERS_LOADING;
+    if (g_sv.state == SERVERS_FAILED) snprintf(v->list_note, sizeof v->list_note, "%s", TR("inf.list_failed", "The server list can't be read right now."));
+    else if (g_sv.state == SERVERS_CACHED) snprintf(v->list_note, sizeof v->list_note, "%s", TR("inf.list_cached", "The directory doesn't answer: this is the last list."));
+    for (int i = 0; i < g_sv.nrows && v->nrows < INF_SERVER_ROWS; i++) {
+        const ServerRow *r = &g_sv.rows[i];
+        InfServerRow *o = &v->rows[v->nrows++];
+        snprintf(o->id, sizeof o->id, "%s", r->id);
+        snprintf(o->name, sizeof o->name, "%s", r->name[0] ? r->name : r->host);
+        if (r->capacity > 0 && r->latency_ms >= 0) snprintf(o->detail, sizeof o->detail, "%d/%d  %d ms", r->seated, r->capacity, r->latency_ms);
+        else if (r->capacity > 0) snprintf(o->detail, sizeof o->detail, "%d/%d", r->seated, r->capacity);
+        o->in_use = r->in_use;
+    }
+
+    // a typed address: used once it answers as a server of the product
+    if (g_pending_address[0]) {
+        char base[256];
+        if (g_sv.typed_state == SERVERS_TYPED_OK && servers_base(g_pending_address, base, sizeof base) && servers_same(base, g_sv.typed)) {
+            servers_use_address(g_sv.typed);
+            g_pending_address[0] = 0;
+        } else if (g_sv.typed_state != SERVERS_TYPED_CHECKING && g_sv.typed_state != SERVERS_TYPED_NONE &&
+                   g_sv.typed_state != SERVERS_TYPED_OK) {
+            typed_error(g_sv.typed_state, v->error, sizeof v->error);
+        }
+        v->list_busy |= g_sv.typed_state == SERVERS_TYPED_CHECKING;
+    }
+}
+
+// ---- the actions
+static void open_link(const char *which) {
+    char url[256];
+    void (*open)(const char *) = NULL;
+    plat_lock(&g_lock);
+    snprintf(url, sizeof url, "%s", which);
+    open = g_open_url;
+    plat_unlock(&g_lock);
+    if (open && url[0]) open(url);
+}
+
+static void a_create(void *ctx, const char *name) { (void)ctx, account_register(name); }
+static void a_sign_in(void *ctx, const char *name, const char *pin) { (void)ctx, account_use_pin(name, pin); }
+static void a_pin_seen(void *ctx) { (void)ctx, account_pin_seen(); }
+static void a_accept(void *ctx) {
+    OnlineSnapshot s;
+    (void)ctx;
+    online_core_snapshot(&s);
+    account_set_consent(1, s.acct.privacy_known && s.acct.privacy_version[0] ? s.acct.privacy_version : NULL);
+}
+static void a_open_privacy(void *ctx) { (void)ctx, open_link(g_privacy_url); }
+static void a_link_discord(void *ctx) { (void)ctx, open_link(g_discord_url); }
+static void a_check(void *ctx) { (void)ctx, account_check(); }
+static void a_sign_out(void *ctx) { (void)ctx, account_sign_out(); }
+static void a_refresh(void *ctx) { (void)ctx, servers_refresh(); }
+static void a_use_server(void *ctx, const char *id) { (void)ctx, servers_use(id); }
+static void a_use_address(void *ctx, const char *address) {
+    (void)ctx;
+    snprintf(g_pending_address, sizeof g_pending_address, "%s", address);
+    servers_check(address);
+}
+static void a_set_directory(void *ctx, const char *address) {
+    (void)ctx;
+    if (servers_set_beholder(address) == SERVERS_OK) servers_refresh();
+}
+
+const InfAccountActions *inf_actions(void) {
+    static const InfAccountActions actions = {
+        .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept,
+        .open_privacy = a_open_privacy, .link_discord = a_link_discord, .check = a_check, .sign_out = a_sign_out,
+        .refresh_servers = a_refresh, .use_server = a_use_server, .use_address = a_use_address,
+        .set_directory = a_set_directory,
+    };
+    return &actions;
+}

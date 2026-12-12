@@ -1,0 +1,75 @@
+// What the Infinity overlay shows, and what it can ask for: the overlay's whole interface to account logic.
+//
+// Self-contained on purpose (no other include of this project's): the overlay (overlay.h) draws only from an
+// InfAccountView and acts only through InfAccountActions, so any client can host it. In a mod the engine (inf.h) fills
+// the view from mod-core's account, servers and friends services; another client (a launcher of its own, say) can fill
+// the same struct from its own logic.
+//
+// Strings are UTF-8 and already in the player's language. Every action only queues: it returns at once, and the view
+// changes when the work is done (busy while it runs).
+#ifndef INF_ACCOUNT_VIEW_H
+#define INF_ACCOUNT_VIEW_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { INF_NAME_MAX = 16, INF_PIN_LEN = 6, INF_SERVER_ROWS = 8 };
+
+typedef struct InfServerRow {
+    char id[16];                 // what use_server takes
+    char name[97];
+    char detail[64];             // a short line: players and round trip ("3/12 · 40 ms"); "" when unknown
+    int in_use;
+} InfServerRow;
+
+typedef struct InfAccountView {
+    uint32_t rev;                // changes whenever anything below does
+    int ready;                   // the account was read: before that the overlay shows a spinner only
+    int busy;                    // an action is running: the primary button waits
+    char error[200];             // what went wrong with the last action, in a sentence; "" when nothing
+
+    int has_server;              // a server is chosen
+    char server_name[97];        // its name, or its host
+
+    int signed_in;               // a gamertag and its PIN are kept
+    char name[INF_NAME_MAX + 1]; // the gamertag ("" when none)
+    int pin_new;                 // just made: the PIN is shown until the player says they have it
+    char pin[INF_PIN_LEN + 1];   // only while pin_new
+    int consent_needed;          // signed in, but the privacy policy is not accepted
+    int discord_required;        // the network wants the gamertag linked to Discord before it plays
+    int can_link_discord;        // link_discord opens the way to link (else only "I linked it" is offered)
+    int can_read_privacy;        // open_privacy shows the policy (else it is not offered)
+
+    // Advanced
+    char directory[256];         // the server directory in use ("" the default)
+    int list_busy;               // the list is being read or measured
+    char list_note[120];         // why the list is missing or old; "" when fine
+    int nrows;
+    InfServerRow rows[INF_SERVER_ROWS];
+} InfAccountView;
+
+typedef struct InfAccountActions {
+    void *ctx;                   // passed back to each
+    void (*create)(void *ctx, const char *name);                     // a new gamertag (its PIN is made by the server)
+    void (*sign_in)(void *ctx, const char *name, const char *pin);   // a gamertag the player has the PIN of
+    void (*pin_seen)(void *ctx);                                     // the new PIN was written down
+    void (*accept_privacy)(void *ctx);
+    void (*open_privacy)(void *ctx);                                 // NULL: not offered
+    void (*link_discord)(void *ctx);                                 // NULL: not offered
+    void (*check)(void *ctx);                                        // ask the network again (after linking)
+    void (*sign_out)(void *ctx);
+    void (*play)(void *ctx);                                         // the overlay closes to play; NULL: nothing more
+    void (*refresh_servers)(void *ctx);
+    void (*use_server)(void *ctx, const char *row_id);
+    void (*use_address)(void *ctx, const char *address);             // a server typed by its address
+    void (*set_directory)(void *ctx, const char *address);           // "" back to the default
+} InfAccountActions;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
