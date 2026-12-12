@@ -142,6 +142,36 @@ pub struct IdentityConfig {
     /// invitations, whichever id a player's mod sends; what the Identity Provider keeps and tells is the id on the right.
     #[serde(default)]
     pub game_aliases: std::collections::BTreeMap<String, String>,
+    /// Discord links: a gamertag plays only once the network's Discord bot has tied it to a Discord account (the
+    /// player's `/link` there), and only while that account stays in the Discord server. Absent: a gamertag and its PIN
+    /// are enough, as before.
+    #[serde(default)]
+    pub discord: Option<DiscordCfg>,
+}
+
+/// `[discord]` (docs/identity-provider.md, "Discord links"). The Identity Provider never calls Discord: the network's
+/// Discord bot calls it (`/identity/v1/discord/*`, bearer = the link token) to tie and untie gamertags.
+#[derive(Debug, Deserialize)]
+pub struct DiscordCfg {
+    /// File with the token the Discord bot sends (a long random string, the same one the bot is given).
+    pub link_token_file: PathBuf,
+    /// The invitation to the Discord server, named in the refusals players read.
+    #[serde(default)]
+    pub invite_url: Option<String>,
+    /// A Discord account younger than this ties no gamertag (the bot checks it too).
+    #[serde(default = "d_discord_age")]
+    pub min_account_age_days: u64,
+    /// true: a gamertag not tied to a Discord account signs in nowhere and gets no tokens. false: the links are
+    /// taken, and a banned Discord account is refused, but untied gamertags still play (the grace period).
+    #[serde(default)]
+    pub required: bool,
+}
+
+fn d_discord_age() -> u64 { 7 }
+
+/// A Discord id (a snowflake): 17 to 20 digits.
+pub fn snowflake(id: &str) -> bool {
+    (17..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A game's name, at most this many bytes (the mods keep it in a fixed buffer).
@@ -197,6 +227,15 @@ impl IdentityConfig {
         cfg.registry.file = cfg.registry.file.map(|p| resolve(base, &p));
         cfg.registry.admin_token_file = cfg.registry.admin_token_file.map(|p| resolve(base, &p));
         cfg.privacy.file = cfg.privacy.file.map(|p| resolve(base, &p));
+        if let Some(d) = cfg.discord.as_mut() {
+            d.link_token_file = resolve(base, &d.link_token_file);
+            if !d.invite_url.as_deref().is_none_or(|u| u.starts_with("https://") && u.len() <= 80) {
+                return Err(ConfigError::Invalid("discord.invite_url must be https://... (at most 80 characters)"));
+            }
+            if d.min_account_age_days > 3650 {
+                return Err(ConfigError::Invalid("discord.min_account_age_days must be 0..3650"));
+            }
+        }
         if !base_url(&cfg.identity.public_url) {
             return Err(ConfigError::Invalid("identity.public_url must be http(s)://host[:port], no path"));
         }
@@ -540,9 +579,29 @@ mod tests {
         assert_eq!(cfg.registry.expire_days, Some(IDENTITY_EXPIRE_DAYS));
         assert_eq!(cfg.games["starfoxmp"], "SpaceAnimalsMP");
         assert_eq!(cfg.game_aliases["spaceanimalsmp"], "starfoxmp");
+        assert!(cfg.discord.is_none(), "the example keeps gamertag and PIN alone");
         let p = std::env::temp_dir().join("npln_bad_identity.toml");
         std::fs::write(&p, "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net/v1\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n").unwrap();
         assert!(matches!(IdentityConfig::load(&p), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn discord_section_is_checked_and_its_file_resolves() {
+        let load = |discord: &str| {
+            let p = std::env::temp_dir().join("npln_identity_discord.toml");
+            let base = "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n";
+            std::fs::write(&p, format!("{base}[discord]\n{discord}")).unwrap();
+            IdentityConfig::load(&p)
+        };
+        let ok = "link_token_file=\"link.txt\"\n";
+        let d = load(ok).unwrap().discord.unwrap();
+        assert_eq!((d.min_account_age_days, d.required, d.invite_url.as_deref()), (7, false, None));
+        assert!(d.link_token_file.is_absolute() && d.link_token_file.ends_with("link.txt"));
+        let d = load(&format!("{ok}invite_url=\"https://discord.gg/x\"\nrequired=true\nmin_account_age_days=30\n")).unwrap().discord.unwrap();
+        assert_eq!((d.min_account_age_days, d.required), (30, true));
+        for bad in [format!("{ok}invite_url=\"http://discord.gg/x\"\n"), format!("{ok}min_account_age_days=4000\n"), "required=true\n".to_string()] {
+            assert!(load(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

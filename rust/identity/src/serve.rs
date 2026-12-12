@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::discord::DiscordLinks;
 use crate::http::{system_clock, Accounts, NoSeats};
 use crate::provider::{router, Provider};
 use crate::registry::Registry;
@@ -23,7 +24,16 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     };
     let (admin_token, stats_token) = (token_in(&reg.admin_token_file)?, token_in(&cfg.identity.stats_token_file)?);
     let policy = crate::privacy::Policy::load(&cfg.privacy)?;
-    let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats)).with_privacy(policy).with_games(cfg.games.clone()).with_game_aliases(cfg.game_aliases.clone()).with_stats_token(stats_token);
+    let discord = match &cfg.discord {
+        Some(d) => Some(Arc::new(DiscordLinks::from_config(d)?)),
+        None => None,
+    };
+    let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats))
+        .with_privacy(policy)
+        .with_games(cfg.games.clone())
+        .with_game_aliases(cfg.game_aliases.clone())
+        .with_stats_token(stats_token)
+        .with_discord(discord);
     let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
     let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone()).with_audiences(cfg.token.audiences.clone());
 
@@ -53,6 +63,14 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         only => println!("tokens only for {}", only.join(", ")),
     }
     println!("registry: {profiles} profiles in {}", db.unwrap_or_else(|| "memory (no [registry] file!)".to_string()));
+    match &cfg.discord {
+        Some(d) => println!(
+            "discord links: from the Discord bot (/identity/v1/discord/*); accounts {}+ days old; {}",
+            d.min_account_age_days,
+            if d.required { "REQUIRED to play" } else { "not required yet (untied gamertags still play)" }
+        ),
+        None => println!("discord links: off (gamertag and PIN)"),
+    }
     let p = provider.accounts().privacy();
     println!(
         "privacy policy {} ({}), consent {}",
