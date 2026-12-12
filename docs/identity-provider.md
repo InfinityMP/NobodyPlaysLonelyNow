@@ -140,6 +140,13 @@ web page, no sign-in in a browser, and the Identity Provider never calls Discord
   Discord too: an address that gets wrong PINs for 5 different gamertags within 24 hours is banned for the address-ban
   days. The counts are in memory, like the other limits; the bans are in the registry. A verified email is the Discord server's own setting
   (verification level), which Discord enforces before anyone takes part there.
+- **A forgotten PIN is reset by the Discord account.** Whoever holds the Discord account a gamertag is tied to owns
+  it, so no moderator is needed: the player types `/reset-pin gamertag` in the Discord server, and the bot calls
+  `POST /identity/v1/discord/reset-pin {"discordId", "name"}`. The name must be the gamertag tied to that account
+  (`409 GAMERTAG_MISMATCH` says which is, so a typo resets nothing); the answer `{"name", "pin"}` is shown to the
+  player only, and only the new PIN's hash is kept. The old PIN stops working and its sign-ins end; its wrong tries
+  no longer hold the new one back. Three resets per Discord account a day (`429 PIN_RESET_WAIT`, `retryAfter`). A
+  gamertag not tied yet still needs the operator (`server admin reset-pin`).
 - **Leaving unties.** The bot calls `POST /identity/v1/discord/unlink {"discordId"}` when a member leaves, is banned or
   loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once, and within 30 s its seat on
   every server too (the seat check, "How a game server uses the Identity Provider"). After being away, the bot reads

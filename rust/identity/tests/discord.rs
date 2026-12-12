@@ -288,3 +288,53 @@ async fn a_seated_player_untied_from_discord_is_gone_at_the_seat_check() {
     let (_, r) = call(&open, "POST", "/identity/v1/tokens", Some(r["token"].as_str().unwrap()), Some(json!({"aud": AUD}))).await;
     assert_eq!(seats_check(&open, &[r["token"].as_str().unwrap()]).await, json!([]));
 }
+
+async fn reset_pin(app: &Router, id: &str, name: &str) -> (StatusCode, Value) {
+    call(app, "POST", "/identity/v1/discord/reset-pin", Some(BOT), Some(json!({"discordId": id, "name": name}))).await
+}
+
+/// Forgot the PIN: the Discord account the gamertag is tied to gets a new one from the bot (`/reset-pin gamertag`).
+/// The old PIN and its sign-ins stop working; a typo or an untied account resets nothing; three resets a day.
+#[tokio::test]
+async fn a_tied_player_resets_a_forgotten_pin_through_the_bot() {
+    let (app, registry) = idp(true);
+    let old_pin = register(&app, "Ana").await;
+    assert_eq!(link(&app, OLD, "Ana", &old_pin).await.0, StatusCode::OK);
+    let (_, r) = sign_in(&app, "Ana", &old_pin).await;
+    let presence = r["token"].as_str().unwrap().to_string();
+
+    // Only the bot; only for a tied Discord account; only the gamertag tied to it.
+    let (st, _) = call(&app, "POST", "/identity/v1/discord/reset-pin", Some("nope"), Some(json!({"discordId": OLD, "name": "Ana"}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, r) = reset_pin(&app, &made(30), "Ana").await;
+    assert_eq!((st, code(&r)), (StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND"), "{r}");
+    let (st, r) = reset_pin(&app, OLD, "Bia").await;
+    assert_eq!((st, code(&r), r["error"]["name"].as_str()), (StatusCode::CONFLICT, "GAMERTAG_MISMATCH", Some("Ana")), "{r}");
+
+    let (st, r) = reset_pin(&app, OLD, "ana").await;
+    assert_eq!((st, r["name"].as_str()), (StatusCode::OK, Some("Ana")), "{r}");
+    let new_pin = r["pin"].as_str().unwrap().to_string();
+    assert!(new_pin.len() == 6 && new_pin.bytes().all(|b| b.is_ascii_digit()) && new_pin != old_pin);
+    // The old PIN's sign-in ended; the old PIN is wrong; the new one signs in.
+    let (st, _) = call(&app, "POST", "/identity/v1/tokens", Some(&presence), Some(json!({"aud": AUD}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&sign_in(&app, "Ana", &old_pin).await.1), "PIN_WRONG");
+    assert_eq!(sign_in(&app, "Ana", &new_pin).await.0, StatusCode::OK);
+    assert_eq!(registry.discord_of("Ana").as_deref(), Some(OLD), "still tied");
+
+    // Three resets a day (the typo above did not count).
+    for _ in 0..2 {
+        assert_eq!(reset_pin(&app, OLD, "Ana").await.0, StatusCode::OK);
+    }
+    let (st, r) = reset_pin(&app, OLD, "Ana").await;
+    assert_eq!((st, code(&r)), (StatusCode::TOO_MANY_REQUESTS, "PIN_RESET_WAIT"), "{r}");
+    assert!(r["error"]["retryAfter"].as_u64().is_some_and(|s| s > 0 && s <= 86_400));
+
+    // A banned Discord account resets nothing.
+    let (app, registry) = idp(true);
+    let pin = register(&app, "Bia").await;
+    assert_eq!(link(&app, OLD, "Bia", &pin).await.0, StatusCode::OK);
+    registry.ban_discord(OLD, "cheating", "", NOW_MS / 1000).unwrap();
+    let (st, r) = reset_pin(&app, OLD, "Bia").await;
+    assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "BANNED"), "{r}");
+}

@@ -271,6 +271,11 @@ impl Accounts {
         Ok(())
     }
 
+    /// A new PIN for `name`: its wrong tries (per name) no longer count.
+    pub fn pin_failures_forget(&self, name: &str) {
+        self.limiter.lock().unwrap().forget(&pin_fail_key(name));
+    }
+
     /// Count a wrong PIN against the caller and the name. An address (not a Discord account: `discord:<id>`) that has
     /// now had wrong PINs for [`crate::guessing::IP_NAMES`] gamertags within a day is banned for the address-ban days.
     pub fn pin_failed(&self, ip: &str, name: &str, now: u64) {

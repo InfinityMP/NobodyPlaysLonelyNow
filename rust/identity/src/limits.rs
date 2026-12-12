@@ -24,6 +24,7 @@
 //! | /link wrong PINs   | Discord id | 3 free, then waits doubling 1 min → 1 h; the 20th in 48 h bans it (guessing.rs) |
 //! | wrong PINs, names  | ip         | 5 different gamertags in 24 h ban the address (guessing.rs) |
 //! | seat checks        | ip         | 30 per minute  |
+//! | PIN resets (bot)   | Discord id | 3 per day      |
 //!
 //! Every refusal is a 429 with Retry-After.
 //!
@@ -58,6 +59,8 @@ pub const REPORT_GET_PER_TOKEN: Limit = Limit { max: 60, window_ms: 60_000 };
 pub const ACTIVITY_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
 pub const ID_TOKENS_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
 pub const LINK_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
+/// A Discord account's `/reset-pin` (only the resets that happen count).
+pub const PIN_RESET_PER_DISCORD: Limit = Limit { max: 3, window_ms: DAY_MS };
 /// A game server asking whether its seated players still play (every 30 s, in batches).
 pub const SEAT_CHECKS_PER_IP: Limit = Limit { max: 30, window_ms: 60_000 };
 
@@ -101,6 +104,11 @@ impl Limiter {
         }
     }
 
+    /// Forget `key`'s count (a new PIN: the old one's wrong tries no longer hold the new one back).
+    pub fn forget(&mut self, key: &str) {
+        self.hits.remove(key);
+    }
+
     /// Forget idle keys (memory bound).
     pub fn sweep(&mut self, now: u64) {
         self.hits.retain(|_, q| q.back().is_some_and(|&t| now.saturating_sub(t) < 3_600_000));
@@ -110,6 +118,17 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forgotten_key_starts_over() {
+        let mut l = Limiter::default();
+        let lim = Limit { max: 2, window_ms: 1000 };
+        l.record("k", lim, 0);
+        l.record("k", lim, 1);
+        assert!(l.wait_ms("k", lim, 2) > 0);
+        l.forget("k");
+        assert_eq!(l.wait_ms("k", lim, 2), 0);
+    }
 
     #[test]
     fn window_slides() {

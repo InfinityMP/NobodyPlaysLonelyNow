@@ -9,6 +9,8 @@
 //!   Its gamertag's sign-ins end now.
 //! - `GET /identity/v1/discord/links`: every Discord account tied to a gamertag, so the bot can untie those that are no
 //!   longer in the server (after it was away).
+//! - `POST /identity/v1/discord/reset-pin {"discordId", "name"}`: a player who forgot their PIN types `/reset-pin
+//!   gamertag` in the Discord server; the gamertag tied to that Discord account gets a new PIN, shown to them only.
 //!
 //! In the game nothing changes: the mod signs in with gamertag and PIN, and [`Accounts::discord_gate`] refuses a
 //! gamertag that is not tied (while `required`), or whose Discord account is banned.
@@ -74,6 +76,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&p("/discord/link"), post(link))
         .route(&p("/discord/unlink"), post(unlink))
         .route(&p("/discord/links"), get(links))
+        .route(&p("/discord/reset-pin"), post(reset_pin))
         .with_state(accounts)
 }
 
@@ -203,6 +206,67 @@ async fn unlink(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<UnlinkBod
             a.friends_changed();
             eprintln!("identity: {name} untied from its Discord account");
             no_store(json!({"name": name}))
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResetPinBody {
+    discord_id: String,
+    /// The gamertag the player means: it must be the one tied to their Discord account (a typo resets nothing).
+    name: String,
+}
+
+/// A new PIN for the gamertag tied to this Discord account: whoever holds the Discord account owns the gamertag, so a
+/// forgotten PIN needs no moderator. `{"name", "pin"}`, the PIN shown once (only its hash is kept). The old PIN stops
+/// working: its sign-ins end, and its wrong tries no longer hold the new one back. Refused: 404 `PROFILE_NOT_FOUND`
+/// (no gamertag tied), 409 `GAMERTAG_MISMATCH` (`name`: the one tied), 403 `BANNED`, 429 `PIN_RESET_WAIT`
+/// (`retryAfter`; [`limits::PIN_RESET_PER_DISCORD`]).
+async fn reset_pin(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<ResetPinBody>) -> Response {
+    if let Err(r) = the_bot(&a, &h) {
+        return r;
+    }
+    if let Err(r) = discord_id(&b.discord_id) {
+        return r;
+    }
+    let now = a.now();
+    let key = format!("pinreset:{}", b.discord_id);
+    let wait = a.limiter().lock().unwrap().wait_ms(&key, limits::PIN_RESET_PER_DISCORD, now);
+    if wait > 0 {
+        let secs = wait.div_ceil(1000).max(1);
+        let body = json!({"error": {"code": "PIN_RESET_WAIT", "message": "3 PIN resets a day", "retryAfter": secs}});
+        let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.to_string().parse().unwrap());
+        return r;
+    }
+    if a.registry().banned_discord(&b.discord_id) {
+        return registry_error(RegistryError::Banned);
+    }
+    let Some(tied) = a.registry().name_of_discord(&b.discord_id) else {
+        return error(StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND", "this Discord account has no gamertag tied");
+    };
+    if crate::names::key(&tied) != crate::names::key(b.name.trim()) {
+        let body = json!({"error": {
+            "code": "GAMERTAG_MISMATCH",
+            "message": format!("this Discord account is tied to {tied}"),
+            "name": tied,
+        }});
+        return (StatusCode::CONFLICT, Json(body)).into_response();
+    }
+    if a.registry().banned_name(&tied) {
+        return registry_error(RegistryError::Banned);
+    }
+    let name = tied.clone();
+    match a.hashing(move |r| r.reset_pin(&name)).await {
+        Ok(pin) => {
+            a.limiter().lock().unwrap().record(&key, limits::PIN_RESET_PER_DISCORD, now);
+            a.pin_failures_forget(&tied);
+            a.presence().lock().unwrap().end_name(&tied);
+            a.friends_changed();
+            eprintln!("identity: {tied}'s PIN reset by its Discord account");
+            no_store(json!({"name": tied, "pin": pin}))
         }
         Err(e) => registry_error(e),
     }
