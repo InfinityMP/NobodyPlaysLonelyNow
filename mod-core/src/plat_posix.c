@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 typedef struct { void (*fn)(void *); void *arg; } Start;
@@ -241,5 +242,17 @@ unsigned long plat_process_id(void) { return (unsigned long)getpid(); }
 void plat_allow_foreground(void) {}
 int plat_spawn(const char *exe, const char *args) { (void)exe; (void)args; return 0; }
 int plat_spawn_proc(const char *exe, const char *args, uintptr_t *proc) { (void)exe; (void)args; *proc = 0; return 0; }
-int plat_proc_ended(uintptr_t proc, long *code) { (void)proc; (void)code; return -1; }
-void plat_proc_close(uintptr_t proc) { (void)proc; }
+// proc: the pid of a child of this process (online/update.c starts the updater's script so). Its end is collected here:
+// 1 once, with its exit code; -1 afterwards, or when it is not this process's child.
+int plat_proc_ended(uintptr_t proc, long *code) {
+    int status = 0;
+    if (!proc) return -1;
+    pid_t r = waitpid((pid_t)proc, &status, WNOHANG);
+    if (r == 0) return 0;
+    if (r != (pid_t)proc) return -1;
+    if (code) *code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return 1;
+}
+void plat_proc_close(uintptr_t proc) {
+    if (proc) waitpid((pid_t)proc, NULL, WNOHANG);   // ended meanwhile: not left behind as a zombie
+}

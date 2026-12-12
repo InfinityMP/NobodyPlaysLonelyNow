@@ -6,7 +6,8 @@
 //   update-game <mod dir> <report file> [anything]   one run, a line or more appended to the report
 //   update-game <mod dir> <report file> --stay N     a game that just runs for N seconds
 //   update-game <mod dir> <report file> --live       the start screen: nothing to quit, so the updater installs at once
-//                                                    (Windows) and its outcome is reported
+//                                                    (Windows) and its outcome is reported. Elsewhere every run's
+//                                                    Update is so (online/update.c), in the game too
 //   update-game --version ...                        stands in for an updater that is stopped at once: exit 77, no word
 //
 // Its version is the one in <mod dir>/mod.json, as a plugin's is the one it was built with: started again after an
@@ -55,7 +56,12 @@ int main(int argc, char **argv) {
     char version[48] = "";
     if (argc < 3) return 2;
     if (!strcmp(argv[1], "--version")) return 77;
-    const int live = argc == 4 && !strcmp(argv[3], "--live");
+    const int start_screen = argc == 4 && !strcmp(argv[3], "--live");
+#ifdef _WIN32
+    const int live = start_screen;
+#else
+    const int live = 1;   // online/update.c: elsewhere every Update installs at once (--live), in the game too
+#endif
     if (argc == 5 && !strcmp(argv[3], "--stay")) {
         plat_sleep_ms((uint32_t)atoi(argv[4]) * 1000);
         return 0;
@@ -66,7 +72,7 @@ int main(int argc, char **argv) {
 
     OnlineHost host = {.where = ONLINE_HOST_GAME, .log = host_log};
     if (!online_core_start(&host)) return 4;
-    if (!live) update_set_quit(on_quit);
+    if (!start_screen) update_set_quit(on_quit);
     update_start(version, argv[1], ONLINE_HOST_GAME);
     update_check();
     for (int i = 0; i < 600; i++) {
@@ -86,6 +92,7 @@ int main(int argc, char **argv) {
             update_view(&v);
         } while (v.state == UPDATE_STARTED && plat_ms() - from < 60000);
         fprintf(report, "live started=%d state=%s quick=%d error=%s\n", started, kStates[v.state], plat_ms() - from < 10000, v.error);
+        if (plat_load(&g_quit)) fprintf(report, "quit asked\n");   // a --live update never closes the game
     } else if (v.state == UPDATE_AVAILABLE && v.can_install) {
         int started = update_install();
         update_view(&v);

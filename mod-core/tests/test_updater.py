@@ -17,8 +17,9 @@ The rest runs the updater by itself: --rollback, and what it must refuse without
 after it was signed, another key's signature, the tests' key in a shipped build, an older version, a release host
 over plain http that is not this PC, a game that still runs), then an install from a folder (--source).
 
-Then Update from the start screen (Windows: --live), which must say at once how it went: installed, not verified, an
-updater that was stopped, a mod outside the game's mods folder, a game folder that cannot be written.
+Then Update from the start screen (--live), which must say at once how it went: installed, not verified, an
+updater that was stopped, a mod outside the game's mods folder, a game folder that cannot be written. On Linux every
+Update is --live, in the game too (the whole path above then installs while the game runs, and its next start is 0.2.0).
 
 The last part is a product without a release key (src/product.h): --unsigned-game and --unsigned-updater are built
 with none. Its release is the package and SHA256SUMS alone; the same whole path runs over it, no SHA256SUMS.sig is
@@ -181,19 +182,28 @@ def the_whole_path(c):
     lines = []
     for _ in range(600):   # the updater waits for the game, swaps, and starts it again: its second run reports
         lines = report.read_text().splitlines() if report.exists() else []
-        if sum(line.startswith("run ") for line in lines) >= 2:
+        if sum(line.startswith("run ") for line in lines) >= 2 or not WINDOWS:
             break
         time.sleep(0.1)
     log = c.game / ("." + ID + "-update") / "updater.log"
     print("\n".join(lines))
     print(log.read_text() if log.exists() else "(no updater.log)")
-    check(len(lines) == 4, "the game did not run twice")
-    check(lines[0].startswith(f"run version={OLD} state=available latest={NEW} can_install=1 "), "0.2.0 was not offered")
-    check(lines[1] == "install started=1 quit=1 state=started", "Install did not start the updater and ask to quit")
-    check(lines[2] == f"closing version={OLD}", "a file was replaced while the game still ran")
-    check(lines[3].startswith(f"run version={NEW} state=current ") and lines[3].endswith("args=[two words]"),
-          "the game was not started again, as 0.2.0, with its arguments")
-    c.wait_gone()
+    check(lines and lines[0].startswith(f"run version={OLD} state=available latest={NEW} can_install=1 "), "0.2.0 was not offered")
+    if WINDOWS:
+        check(len(lines) == 4, "the game did not run twice")
+        check(lines[1] == "install started=1 quit=1 state=started", "Install did not start the updater and ask to quit")
+        check(lines[2] == f"closing version={OLD}", "a file was replaced while the game still ran")
+        check(lines[3].startswith(f"run version={NEW} state=current ") and lines[3].endswith("args=[two words]"),
+              "the game was not started again, as 0.2.0, with its arguments")
+        c.wait_gone()
+    else:
+        # elsewhere the update goes in while the game runs (--live): told there, the game not asked to close; its next
+        # start is 0.2.0
+        check(lines[1:] == ["live started=1 state=installed quick=1 error="], "the update was not installed at once, or the game was closed")
+        r = subprocess.run([str(c.runtime), str(c.mod), str(report), "two words"], env=env, cwd=c.runtime.parent, timeout=120)
+        lines = report.read_text().splitlines()
+        check(r.returncode == 0 and len(lines) == 3 and lines[2].startswith(f"run version={NEW} state=current "),
+              "the game's next start is not 0.2.0")
     res = c.result()
     check(res["code"] == "0" and res["version"] == NEW, f"result.txt: {res}")
     have = tree(c.mod)
@@ -306,14 +316,14 @@ def says_why(c, api):
     c.updater("--version", NEW, "--game-dir", str(nowhere), api=api, expect=1)
     check(fallback.read_text().startswith(f"code=1\nversion={NEW}\nmessage=The mod is not in the game's mods folder."), fallback.read_text())
     print("no game, no writable folder: said before the updater starts, and by the updater in the mod's folder")
-    if not WINDOWS:   # no --live elsewhere
-        return
-
     # ---- --live: the process is watched (a stale updater-result.txt is still there: not this one's outcome)
     (c.mod / UPDATER).write_bytes(pathlib.Path(c.game_exe).read_bytes())
     got = live(c.mod)
-    check(got == "live started=1 state=available quick=1 error=The updater stopped without an answer (code 77): Windows Security or an "
-                 f"antivirus may have blocked or removed {ID}-updater.exe.{BY_HAND}", got)
+    if WINDOWS:
+        check(got == "live started=1 state=available quick=1 error=The updater stopped without an answer (code 77): Windows Security or an "
+                     f"antivirus may have blocked or removed {ID}-updater.exe.{BY_HAND}", got)
+    else:   # no security program to blame here
+        check(got == f"live started=1 state=available quick=1 error=The updater ended without an answer (code 77).{BY_HAND}", got)
     check(not fallback.exists(), "the last updater's result was kept")
 
     c.install_old()

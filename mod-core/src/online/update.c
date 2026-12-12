@@ -362,8 +362,11 @@ void update_set_alpha(int alpha) {
 
 // ---- the updater
 #ifndef _WIN32
-// sh <script> <args>, detached from this process (it must outlive the game). args: words without blanks inside.
-static int spawn_script(const char *script, const char *args) {
+// sh <script> <args>, in a session of its own, a child of this process: *proc is its pid, for plat_proc_ended (its end
+// and its exit code while the game runs; a --live updater does not have to outlive the game). args: words without
+// blanks inside.
+static int spawn_script(const char *script, const char *args, uintptr_t *proc) {
+    *proc = 0;
 #ifdef NPLN_BUILTIN   // built into a console title: no process to start, a new version is a new title
     (void)script, (void)args;
     return 0;
@@ -377,12 +380,11 @@ static int spawn_script(const char *script, const char *args) {
     pid_t pid = fork();
     if (pid < 0) return 0;
     if (pid == 0) {
-        if (fork() == 0) {
-            setsid();
-            execv(argv[0], argv);
-        }
-        _exit(0);
+        setsid();
+        execv(argv[0], argv);
+        _exit(127);
     }
+    *proc = (uintptr_t)pid;
     return 1;
 #endif
 }
@@ -464,6 +466,14 @@ static const char *folder_problem(void) {
 // a folder it could not write); one that is gone from the mod's folder, or that ended at once with any other code, was
 // most likely stopped by a security program.
 static void no_answer(long code, int quick, char *out, size_t cap) {
+#ifndef _WIN32
+    // no security program to blame here: what 1 and 6 mean, or the code (127: /bin/sh could not run it)
+    quick = 0;
+    if (!updater_present()) {
+        snprintf(out, cap, "%s", TR("update.updater_failed", "The updater could not be started. Install " NPLN_PRODUCT_NAME " again to repair it."));
+        return;
+    }
+#endif
     if (!updater_present() || (quick && code != 1 && code != 6))
         snprintf(out, cap, TR("update.blocked", "The updater stopped without an answer (code %ld): Windows Security or an antivirus may have "
                                                 "blocked or removed " NPLN_PRODUCT_ID "-updater.exe."), code);
@@ -582,11 +592,14 @@ int update_install(void) {
     }
     // a runtime the player put there themselves (a development build) is not replaced when they say so
     online_core_setting_get("update_keep_runtime", keep, sizeof keep);
-    // the start screen cannot quit (no host quit): on Windows the updater installs at once and the next Play loads it
+    // the start screen cannot quit (no host quit): on Windows the updater installs at once and the next Play loads it.
+    // Elsewhere always at once, in the game too, and the game is not closed: a file a running program holds may be
+    // renamed away there, so the swap does not wait for the game. An updater that waited for the game to close had to
+    // outlive it, and where Steam started the game it was ended with it, without a word to the player.
 #ifdef _WIN32
     const int live = !g_quit;
 #else
-    const int live = 0;   // <id>-updater.sh waits for the process (the start screen execs into the game: one pid)
+    const int live = 1;
 #endif
     if (live && plat_cas(&g_watching, 1, 0) != 0) return 0;   // one at a time
     if (live && result_path(result, sizeof result)) plat_remove(result);   // the last one's outcome is not this one's
@@ -603,7 +616,7 @@ int update_install(void) {
 #ifdef _WIN32
         started = live ? plat_spawn_proc(exe, args, &proc) : plat_spawn(exe, args);
 #else
-        started = spawn_script(exe, args);
+        started = spawn_script(exe, args, &proc);
 #endif
     }
     online_core_log("update: %s %s: %s", UPDATER_FILE, args, started ? "started" : "did not start");
@@ -619,7 +632,7 @@ int update_install(void) {
         plat_store(&g_watching, 0);
         if (started) online_core_log("update: the updater's end cannot be watched: the next start shows the version");
     }
-    void (*quit)(void) = g_quit;
+    void (*quit)(void) = live ? NULL : g_quit;   // a --live updater's outcome is shown here: the game stays
     if (started && quit) quit();
     return started;
 }
