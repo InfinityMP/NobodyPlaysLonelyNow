@@ -105,8 +105,10 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 4. **Seated players who no longer play** (`seat::recheck`): a token is checked once, at the seat, and the seat then
    lives on heartbeats. So every 30 s the server sends the Identity Provider each session's identity token (the one
    it sat down with, or the mod's fresher one), `POST /identity/v1/seats/check {"aud", "tokens"}`, and it answers
-   which of those players are gone: account deleted (`PROFILE_NOT_FOUND`) or banned (`BANNED`). A token it signed
-   for that server, however old,
+   which of those players are gone: account deleted (`PROFILE_NOT_FOUND`), banned (`BANNED`, their Discord account's
+   ban too), or under `[discord] required` no longer tied to a Discord account (`DISCORD_REQUIRED`: the bot unties
+   those who leave the Discord server, are banned there or lose the Member role). A token it signed for that server,
+   however old,
    proves the player sat there, so nobody can ask about a name they hold no token of; a privacy policy not yet
    accepted ends no seat. The server ends those sessions, and the lobby, which sees the seat dead at its next roster
    call, also gets the names with the ban list (in memory only, never stored as bans): it expels them and refuses the
@@ -139,8 +141,9 @@ web page, no sign-in in a browser, and the Identity Provider never calls Discord
   days. The counts are in memory, like the other limits; the bans are in the registry. A verified email is the Discord server's own setting
   (verification level), which Discord enforces before anyone takes part there.
 - **Leaving unties.** The bot calls `POST /identity/v1/discord/unlink {"discordId"}` when a member leaves, is banned or
-  loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once. After being away, the bot
-  reads `GET /identity/v1/discord/links` and unties every account no longer in the server with the role.
+  loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once, and within 30 s its seat on
+  every server too (the seat check, "How a game server uses the Identity Provider"). After being away, the bot reads
+  `GET /identity/v1/discord/links` and unties every account no longer in the server with the role.
 - **In the game nothing changes:** gamertags are registered in the mod as before, and signed in with gamertag and PIN.
   While `required = true`, a sign-in (`POST /presence`) and an identity token (`POST /tokens`) need the gamertag tied:
   `403 DISCORD_REQUIRED`, whose message says to type `/link` in the Discord server (and its invite, `invite_url`),

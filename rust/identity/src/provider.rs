@@ -223,5 +223,5 @@ fn gone_reason(a: &Accounts, uid: &str) -> Option<&'static str> {
     if a.registry().banned_name(&key) {
         return Some("BANNED");
     }
-    None
+    a.discord_refusal(&key)
 }

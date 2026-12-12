@@ -136,17 +136,27 @@ impl Accounts {
     /// says where to go, within the mods' 200 characters.
     #[allow(clippy::result_large_err)]
     pub fn discord_gate(&self, name: &str) -> Result<(), Response> {
-        let Some(d) = &self.discord else { return Ok(()) };
+        match self.discord_refusal(name) {
+            None => Ok(()),
+            Some("BANNED") => Err(registry_error(RegistryError::Banned)),
+            Some(code) => {
+                let message = self.discord.as_ref().map(|d| d.required_message()).unwrap_or_default();
+                let mut r = error(StatusCode::FORBIDDEN, code, message);
+                r.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+                Err(r)
+            }
+        }
+    }
+
+    /// The code [`Self::discord_gate`] refuses `name` with (`BANNED`, `DISCORD_REQUIRED`), if it does: what a game
+    /// server's seat check hears too (`crate::provider`).
+    pub fn discord_refusal(&self, name: &str) -> Option<&'static str> {
+        let d = self.discord.as_ref()?;
         let id = self.registry.discord_of(name);
         if id.as_deref().is_some_and(|id| self.registry.banned_discord(id)) {
-            return Err(registry_error(RegistryError::Banned));
+            return Some("BANNED");
         }
-        if d.required && id.is_none() {
-            let mut r = error(StatusCode::FORBIDDEN, "DISCORD_REQUIRED", d.required_message());
-            r.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-            return Err(r);
-        }
-        Ok(())
+        (d.required && id.is_none()).then_some("DISCORD_REQUIRED")
     }
 
     /// Serve this privacy policy (default: the built-in one, not enforced).

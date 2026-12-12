@@ -254,3 +254,37 @@ async fn without_discord_the_routes_are_not_there() {
     let pin = register(&app, "Ivy").await;
     assert_eq!(sign_in(&app, "Ivy", &pin).await.0, StatusCode::OK);
 }
+
+async fn seats_check(app: &Router, tokens: &[&str]) -> Value {
+    let (st, r) = call(app, "POST", "/identity/v1/seats/check", None, Some(json!({"aud": AUD, "tokens": tokens}))).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    r["gone"].clone()
+}
+
+/// Untied while seated (left the Discord server): the game server's next seat check hears it, and the seat ends;
+/// tied again, the player is back. A banned Discord account is gone too. Not required: untied still play.
+#[tokio::test]
+async fn a_seated_player_untied_from_discord_is_gone_at_the_seat_check() {
+    let (app, registry) = idp(true);
+    let pin = register(&app, "Ana").await;
+    assert_eq!(link(&app, OLD, "Ana", &pin).await.0, StatusCode::OK);
+    let (_, r) = sign_in(&app, "Ana", &pin).await;
+    let presence = r["token"].as_str().unwrap().to_string();
+    let (_, r) = call(&app, "POST", "/identity/v1/tokens", Some(&presence), Some(json!({"aud": AUD}))).await;
+    let token = r["token"].as_str().unwrap().to_string();
+    assert_eq!(seats_check(&app, &[&token]).await, json!([]));
+
+    call(&app, "POST", "/identity/v1/discord/unlink", Some(BOT), Some(json!({"discordId": OLD}))).await;
+    assert_eq!(seats_check(&app, &[&token]).await, json!([{"index": 0, "name": "Ana", "reason": "DISCORD_REQUIRED"}]));
+    assert_eq!(link(&app, OLD, "Ana", &pin).await.0, StatusCode::OK);
+    assert_eq!(seats_check(&app, &[&token]).await, json!([]));
+
+    registry.ban_discord(OLD, "cheating", "", NOW_MS / 1000).unwrap();
+    assert_eq!(seats_check(&app, &[&token]).await, json!([{"index": 0, "name": "Ana", "reason": "BANNED"}]));
+
+    let (open, _) = idp(false);
+    let pin = register(&open, "Bia").await;
+    let (_, r) = sign_in(&open, "Bia", &pin).await;
+    let (_, r) = call(&open, "POST", "/identity/v1/tokens", Some(r["token"].as_str().unwrap()), Some(json!({"aud": AUD}))).await;
+    assert_eq!(seats_check(&open, &[r["token"].as_str().unwrap()]).await, json!([]));
+}
