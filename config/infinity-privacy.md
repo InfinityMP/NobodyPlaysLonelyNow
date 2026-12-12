@@ -14,9 +14,9 @@ Your gamertag, PIN and friends are kept in one place, Infinity, and work in ever
 
 ## Your Discord account
 
-You tie your gamertag to your Discord account in the Infinity Discord server, with the bot's `/link` command and your gamertag's PIN. Only you see the command and its answer. The bot passes your Discord account's **id**, the gamertag and the PIN to Infinity, which checks the PIN; the bot doesn't keep the PIN.
+You tie your gamertag to your Discord account in the Infinity Discord server, with the bot's `/link` command and your gamertag's PIN. Only you see the command, your PIN and the answer. The bot passes your Discord account's **id**, the gamertag and the PIN to Infinity, which checks the PIN; the bot doesn't keep the PIN. Once the gamertag is tied, the bot welcomes you in the server's #welcome channel with a picture of your Discord avatar, your Discord username and the gamertag, which the server's members can see; it reads the avatar and username only to draw that picture and keeps neither.
 
-Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. Infinity doesn't get your Discord name, email address or anything else from Discord, and it never contacts Discord itself.
+Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. Infinity itself doesn't get your Discord name, email address or anything else from Discord, and it never contacts Discord itself.
 
 ## What Infinity keeps
 
