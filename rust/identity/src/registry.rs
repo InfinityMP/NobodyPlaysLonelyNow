@@ -341,6 +341,13 @@ impl Registry {
             "CREATE UNIQUE INDEX IF NOT EXISTS profiles_discord ON profiles(discord_id) WHERE discord_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS bans_discord ON bans(discord_id) WHERE discord_id IS NOT NULL;",
         )?;
+        // Since when a gamertag has had no Discord account (made, untied): `[discord] delete_untied_after_hours` counts
+        // from it. Gamertags already untied when the column is added count from then.
+        if !has_col("profiles", "untied_since")? {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN untied_since INTEGER;")?;
+            conn.execute("UPDATE profiles SET untied_since = ?1 WHERE discord_id IS NULL", [now])?;
+        }
         let r = Self {
             db: Mutex::new(conn),
             path: db_path,
@@ -414,6 +421,22 @@ impl Registry {
     /// restoring a profile that expired), or a new one. Choosing the PIN gives
     /// nothing away: whoever registers a free name picks who can use it.
     pub fn register_with(&self, name: &str, pin: Option<&str>, now: u64, admin: bool) -> Result<String, RegistryError> {
+        self.insert(name, pin, now, admin, None)
+    }
+
+    /// Register a free name already tied to a Discord account (the bot, for a player who has no gamertag yet); returns
+    /// its PIN (shown once). `DISCORD_HAS_GAMERTAG` if that account has one; `Banned` if it is banned.
+    pub fn register_discord(&self, name: &str, discord: &str, now: u64) -> Result<String, RegistryError> {
+        if self.banned_discord(discord) {
+            return Err(RegistryError::Banned);
+        }
+        if let Some(has) = self.name_of_discord(discord) {
+            return Err(discord_has(&has));
+        }
+        self.insert(name, None, now, false, Some(discord))
+    }
+
+    fn insert(&self, name: &str, pin: Option<&str>, now: u64, admin: bool, discord: Option<&str>) -> Result<String, RegistryError> {
         names::validate(name).map_err(|e| RegistryError::Invalid(e.to_string()))?;
         if pin.is_some_and(|p| !valid_pin(p)) {
             return Err(RegistryError::Invalid("a PIN is 6 digits".into()));
@@ -439,10 +462,17 @@ impl Registry {
             tx.execute("DELETE FROM profiles WHERE key = ?1 AND last_seen < ?2", params![key, cutoff])?;
         }
         // A row that's still here is live: another registration won the race.
-        let n = tx.execute(
-            "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen, uid) VALUES (?1, ?2, ?3, ?4, ?4, lower(hex(randomblob(16))))",
-            params![key, name, hash, now as i64],
-        )?;
+        let untied_since = discord.is_none().then_some(now as i64);
+        let n = match tx.execute(
+            "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id, untied_since)
+             VALUES (?1, ?2, ?3, ?4, ?4, lower(hex(randomblob(16))), ?5, ?6)",
+            params![key, name, hash, now as i64, discord, untied_since],
+        ) {
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
+                return Err(discord_has("another gamertag")); // tied by a race since the check
+            }
+            r => r?,
+        };
         if n == 0 {
             return Err(RegistryError::Taken);
         }
@@ -533,7 +563,7 @@ impl Registry {
         let db = self.db.lock().unwrap();
         // Only the row whose PIN was checked, and only if nobody tied it since.
         match db.execute(
-            "UPDATE profiles SET discord_id = ?3, last_seen = ?4 WHERE key = ?1 AND pin_hash = ?2 AND discord_id IS NULL",
+            "UPDATE profiles SET discord_id = ?3, last_seen = ?4, untied_since = NULL WHERE key = ?1 AND pin_hash = ?2 AND discord_id IS NULL",
             params![names::key(name), row.pin_hash, discord, now as i64],
         ) {
             Ok(0) => Err(RegistryError::NotFound),
@@ -544,9 +574,12 @@ impl Registry {
     }
 
     /// Admin: untie a gamertag from its Discord account (that account may then tie another).
-    pub fn unlink_discord(&self, name: &str) -> Result<(), RegistryError> {
+    pub fn unlink_discord(&self, name: &str, now: u64) -> Result<(), RegistryError> {
         let db = self.db.lock().unwrap();
-        match db.execute("UPDATE profiles SET discord_id = NULL WHERE key = ?1 AND discord_id IS NOT NULL", [names::key(name)])? {
+        match db.execute(
+            "UPDATE profiles SET discord_id = NULL, untied_since = ?2 WHERE key = ?1 AND discord_id IS NOT NULL",
+            params![names::key(name), now as i64],
+        )? {
             0 => Err(RegistryError::NotFound),
             _ => Ok(()),
         }
@@ -554,12 +587,60 @@ impl Registry {
 
     /// Untie whatever gamertag a Discord account has (it left the Discord server, lost its role, or asked): that
     /// gamertag's spelling. `NotFound`: it had none.
-    pub fn unlink_discord_id(&self, discord: &str) -> Result<String, RegistryError> {
+    pub fn unlink_discord_id(&self, discord: &str, now: u64) -> Result<String, RegistryError> {
         let db = self.db.lock().unwrap();
         let name: Option<String> = db.query_row("SELECT name FROM profiles WHERE discord_id = ?1", [discord], |r| r.get(0)).optional()?;
         let name = name.ok_or(RegistryError::NotFound)?;
-        db.execute("UPDATE profiles SET discord_id = NULL WHERE discord_id = ?1", [discord])?;
+        db.execute("UPDATE profiles SET discord_id = NULL, untied_since = ?2 WHERE discord_id = ?1", params![discord, now as i64])?;
         Ok(name)
+    }
+
+    /// The gamertag tied to a Discord account, deleted at that account's request (the bot): the name becomes free and the
+    /// reports it filed go, as an owner delete does. `name` must be that gamertag (`NotFound` otherwise).
+    pub fn delete_discord(&self, discord: &str, name: &str) -> Result<String, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let key = names::key(name);
+        let row: Option<(String, i64)> = db
+            .query_row("SELECT name, created FROM profiles WHERE key = ?1 AND discord_id = ?2", params![key, discord], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let (spelling, created) = row.ok_or(RegistryError::NotFound)?;
+        db.execute("DELETE FROM profiles WHERE key = ?1 AND discord_id = ?2", params![key, discord])?;
+        db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, created])?;
+        Ok(spelling)
+    }
+
+    /// Delete the gamertags no Discord account has had for `after_secs` (`[discord] delete_untied_after_hours`), reserved
+    /// names kept; their names become free and the reports they filed go. Returns their spellings. A name ban stays (its
+    /// own table), so a banned name is still refused.
+    pub fn sweep_untied(&self, now: u64, after_secs: u64) -> Vec<String> {
+        if after_secs == 0 {
+            return Vec::new();
+        }
+        let cutoff = now.saturating_sub(after_secs) as i64;
+        let db = self.db.lock().unwrap();
+        let rows: Vec<(String, String, i64)> = db
+            .prepare("SELECT key, name, created FROM profiles WHERE discord_id IS NULL AND untied_since IS NOT NULL AND untied_since < ?1")
+            .and_then(|mut st| st.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+            .unwrap_or_default();
+        let mut gone = Vec::new();
+        for (key, name, created) in rows.into_iter().filter(|(k, _, _)| !self.reserved.contains(k)) {
+            let n = db
+                .execute("DELETE FROM profiles WHERE key = ?1 AND discord_id IS NULL AND untied_since < ?2", params![key, cutoff])
+                .unwrap_or(0);
+            if n > 0 {
+                let _ = db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, created]);
+                gone.push(name);
+            }
+        }
+        gone
+    }
+
+    /// How many gamertags have no Discord account (made or untied, not tied since).
+    pub fn untied_count(&self) -> usize {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT COUNT(*) FROM profiles WHERE discord_id IS NULL", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
     }
 
     /// Every Discord account tied to a gamertag (the bot unties those no longer in the server).
@@ -1550,14 +1631,14 @@ mod tests {
     fn untying_by_account_or_by_name() {
         let r = Registry::open(None, &[], 30).unwrap();
         let pin = tied(&r, "Ana", DA);
-        assert_eq!(r.unlink_discord_id(DA).unwrap(), "Ana");
-        assert_eq!(r.unlink_discord_id(DA), Err(RegistryError::NotFound));
+        assert_eq!(r.unlink_discord_id(DA, 1000).unwrap(), "Ana");
+        assert_eq!(r.unlink_discord_id(DA, 1000), Err(RegistryError::NotFound));
         assert_eq!(r.discord_of("Ana"), None);
         assert_eq!(r.login("Ana", &pin, 1000).unwrap(), "Ana", "the gamertag itself stays");
         // Tied again, then untied by the admin: the account may tie another.
         r.link_discord("Ana", &pin, DA, 1000).unwrap();
-        r.unlink_discord("ana").unwrap();
-        assert_eq!(r.unlink_discord("Ana"), Err(RegistryError::NotFound));
+        r.unlink_discord("ana", 1).unwrap();
+        assert_eq!(r.unlink_discord("Ana", 1), Err(RegistryError::NotFound));
         tied(&r, "Ana2", DA);
         assert!(r.linked_discord_ids().unwrap().len() == 1);
     }
@@ -1599,6 +1680,67 @@ mod tests {
         drop(r);
         let r = Registry::open(Some(&path), &[], 0).unwrap(); // and opening again changes nothing
         assert_eq!(r.name_of_discord(DA).as_deref(), Some("Cyd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While Discord links are required, a gamertag nobody tied for the hours set is deleted: made in the game (untied
+    /// since then) or untied since. Tied, made-tied and reserved gamertags stay, and a banned name stays refused.
+    #[test]
+    fn gamertags_left_untied_are_deleted_after_the_hours_set() {
+        let r = Registry::open(None, &["Admin".to_string()], 0).unwrap();
+        let h = 24 * 3600;
+        r.register("Ana", 1000, false).unwrap();
+        r.register("Admin", 1000, true).unwrap();
+        tied(&r, "Bia", DA);
+        let pin = r.register_discord("Cyd", DB, 1000).unwrap();
+        assert_eq!(r.login("Cyd", &pin, 1000).unwrap(), "Cyd");
+        assert_eq!(r.discord_of("Cyd").as_deref(), Some(DB));
+        assert_eq!(r.register_discord("Deed", DB, 1000), Err(discord_has("Cyd")), "one per Discord account");
+        assert_eq!(r.untied_count(), 2, "Ana and Admin");
+        assert!(r.sweep_untied(1000 + h, h).is_empty(), "not 24 h yet");
+        assert_eq!(r.sweep_untied(1001 + h, h), vec!["Ana".to_string()]);
+        assert!(r.sweep_untied(1001 + h, 0).is_empty() && r.exists("Admin", 1), "0 means never; reserved names stay");
+        // Untied later: counted from then.
+        assert_eq!(r.unlink_discord_id(DA, 5000).unwrap(), "Bia");
+        assert!(r.sweep_untied(5000 + h, h).is_empty());
+        assert_eq!(r.sweep_untied(5001 + h, h), vec!["Bia".to_string()]);
+        assert!(r.exists("Cyd", 1));
+        // A banned gamertag goes too, but its name stays refused.
+        r.register("Evee", 9000, false).unwrap();
+        r.ban_name("Evee", "cheating", "", 9000).unwrap();
+        assert_eq!(r.sweep_untied(9001 + h, h), vec!["Evee".to_string()]);
+        assert_eq!(r.register("Evee", 9001 + h, false), Err(RegistryError::Banned));
+        // Deleted by its Discord account: only the gamertag tied to it.
+        assert_eq!(r.delete_discord(DB, "Ana"), Err(RegistryError::NotFound));
+        assert_eq!(r.delete_discord(DB, "cyd").unwrap(), "Cyd");
+        assert!(!r.exists("Cyd", 1) && r.name_of_discord(DB).is_none());
+    }
+
+    /// A database from before the clock: its untied gamertags count from when the column is added (the day the new
+    /// version starts), never from when they were made, so nobody's gamertag goes the moment it is installed.
+    #[test]
+    fn untied_gamertags_of_an_older_database_count_from_the_upgrade() {
+        let dir = std::env::temp_dir().join(format!("npln-untied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch("ALTER TABLE profiles ADD COLUMN privacy_version TEXT; ALTER TABLE profiles ADD COLUMN privacy_at INTEGER;
+                             ALTER TABLE profiles ADD COLUMN uid TEXT; ALTER TABLE profiles ADD COLUMN discord_id TEXT;
+                             ALTER TABLE bans ADD COLUMN discord_id TEXT;
+                             ALTER TABLE reports ADD COLUMN kind TEXT NOT NULL DEFAULT 'voice';").unwrap();
+            c.execute("INSERT INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id) VALUES ('old', 'Old', 'x', 1, 1, 'u1', NULL)", []).unwrap();
+            c.execute("INSERT INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id) VALUES ('kept', 'Kept', 'x', 1, 1, 'u2', ?1)", [DA]).unwrap();
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let r = Registry::open(Some(&path), &[], 0).unwrap();
+        let h = 24 * 3600;
+        assert!(r.sweep_untied(now + h - 120, h).is_empty(), "made long ago, but untied only since the upgrade");
+        assert_eq!(r.sweep_untied(now + h + 120, h), vec!["Old".to_string()]);
+        assert!(r.exists("Kept", 1));
+        drop(r);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

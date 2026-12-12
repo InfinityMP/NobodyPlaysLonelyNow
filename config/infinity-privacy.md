@@ -16,7 +16,9 @@ Your gamertag, PIN and friends are kept in one place, Infinity, and work in ever
 
 You tie your gamertag to your Discord account in the Infinity Discord server, with the bot's `/link` command and your gamertag's PIN. Only you see the command, your PIN and the answer. The bot passes your Discord account's **id**, the gamertag and the PIN to Infinity, which checks the PIN; the bot doesn't keep the PIN. Once the gamertag is tied, the bot welcomes you in the server's #welcome channel with a picture of your Discord avatar, your Discord username and the gamertag, which the server's members can see; it reads the avatar and username only to draw that picture and keeps neither.
 
-Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. Infinity itself doesn't get your Discord name, email address or anything else from Discord, and it never contacts Discord itself.
+You can also make a gamertag in the Infinity Discord server, in **#my-account**: the bot passes your Discord account's **id** and the gamertag you chose to Infinity, which makes it, ties it to your Discord account and gives you its PIN, shown only to you; the bot doesn't keep the PIN. In #my-account you can also see your gamertag, get a new PIN, or delete your gamertag.
+
+Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. A gamertag that stays untied is deleted (see "How long it's kept"). Infinity itself doesn't get your Discord name, email address or anything else from Discord, and it never contacts Discord itself.
 
 ## What Infinity keeps
 
@@ -68,6 +70,7 @@ The official servers list themselves in the Beholder, the public server director
 ## How long it's kept
 
 - An account you haven't signed in to for **365 days** is deleted, with its account number, friends, requests and policy acceptance.
+- A gamertag that isn't tied to a Discord account is deleted after **24 hours**, counted from when it was made or untied, in the same way. After you delete or untie a gamertag in Discord, you can make a new one 30 minutes later.
 - Reports are deleted **90 days** after they're filed, reviewed or not.
 - A banned gamertag, and its Discord account's id, stay banned until the host lifts it, even if the account is deleted. A banned IP address is deleted after **14 days**.
 - Logs are kept **about 7 days**. So are backup copies of Infinity's database, on the server and on the host's own computer; a copy can last a little longer if that machine is switched off.
@@ -75,7 +78,7 @@ The official servers list themselves in the Beholder, the public server director
 
 ## Your choices
 
-Deleting your account in the mod's settings deletes your gamertag, PIN, account number, the tie to your Discord account, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old account from before Infinity (see above). It needs your PIN, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
+Deleting your account in the mod's settings, or in #my-account in the Infinity Discord server, deletes your gamertag, PIN, account number, the tie to your Discord account, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old account from before Infinity (see above). In the mod it needs your PIN, and in Discord your Discord account, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
 
 You can withdraw a report while it waits for review. You can **withdraw your acceptance of this policy** in the mod; the server may then stop giving you a seat until you accept again. Reports other players filed about you are kept until they expire, so the host can review them.
 

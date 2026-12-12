@@ -165,6 +165,14 @@ pub struct DiscordCfg {
     /// taken, and a banned Discord account is refused, but untied gamertags still play (the grace period).
     #[serde(default)]
     pub required: bool,
+    /// While `required`: a gamertag not tied to a Discord account for this many hours (since it was made, untied, or
+    /// this setting's column was added) is deleted, so names aren't hoarded. 0: never.
+    #[serde(default)]
+    pub delete_untied_after_hours: u64,
+    /// What a gamertag that is not tied reads in the game (at most 200 characters). Unset: "type /link in our Discord
+    /// server", with `invite_url`.
+    #[serde(default)]
+    pub required_message: Option<String>,
 }
 
 fn d_discord_age() -> u64 { 7 }
@@ -234,6 +242,12 @@ impl IdentityConfig {
             }
             if d.min_account_age_days > 3650 {
                 return Err(ConfigError::Invalid("discord.min_account_age_days must be 0..3650"));
+            }
+            if d.delete_untied_after_hours > 8760 {
+                return Err(ConfigError::Invalid("discord.delete_untied_after_hours must be 0..8760"));
+            }
+            if d.required_message.as_deref().is_some_and(|m| m.trim().is_empty() || m.len() > 200) {
+                return Err(ConfigError::Invalid("discord.required_message must be 1..200 characters"));
             }
         }
         if !base_url(&cfg.identity.public_url) {

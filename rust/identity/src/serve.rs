@@ -18,6 +18,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     let reg = &cfg.registry;
     let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days.unwrap_or(config::IDENTITY_EXPIRE_DAYS)).map_err(|e| e.to_string())?;
     let (profiles, db) = (registry.count(), registry.path().map(|p| p.display().to_string()));
+    let untied_now = registry.untied_count();
     let token_in = |file: &Option<std::path::PathBuf>| match file {
         Some(p) => std::fs::read_to_string(p).map(|t| Some(t.trim().to_string())).map_err(|e| format!("reading {}: {e}", p.display())),
         None => Ok(None),
@@ -37,21 +38,41 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
     let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone()).with_audiences(cfg.token.audiences.clone());
 
-    // Sweep lapsed sign-ins, rate limits and unused profiles even when no request arrives.
+    // Sweep lapsed sign-ins, rate limits and unused profiles even when no request arrives; and once a minute, while
+    // Discord links are required, the gamertags left untied too long.
+    let untied_hours = accounts.discord().filter(|d| d.required).map_or(0, |d| d.delete_untied_after_hours);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut ticks = 0u64;
         loop {
             tick.tick().await;
+            ticks += 1;
             let now = accounts.now();
             accounts.limiter().lock().unwrap().sweep(now);
             accounts.presence().lock().unwrap().sweep(now);
             let reg = accounts.registry().clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let untied = untied_hours > 0 && ticks % 12 == 1;
+            let gone = tokio::task::spawn_blocking(move || {
                 reg.sweep(now / 1000);
                 reg.sweep_reports(now / 1000);
                 reg.sweep_bans(now / 1000);
+                if untied { reg.sweep_untied(now / 1000, untied_hours * 3600) } else { Vec::new() }
             })
-            .await;
+            .await
+            .unwrap_or_default();
+            if !gone.is_empty() {
+                for name in &gone {
+                    accounts.presence().lock().unwrap().end_name(name);
+                }
+                accounts.friends_changed();
+                let shown: Vec<&str> = gone.iter().take(30).map(String::as_str).collect();
+                let more = if gone.len() > shown.len() { format!(" and {} more", gone.len() - shown.len()) } else { String::new() };
+                eprintln!(
+                    "identity: {} gamertag(s) deleted, not tied to a Discord account for {untied_hours} h: {}{more}",
+                    gone.len(),
+                    shown.join(", ")
+                );
+            }
         }
     });
 
@@ -65,9 +86,14 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     println!("registry: {profiles} profiles in {}", db.unwrap_or_else(|| "memory (no [registry] file!)".to_string()));
     match &cfg.discord {
         Some(d) => println!(
-            "discord links: from the Discord bot (/identity/v1/discord/*); accounts {}+ days old; {}",
+            "discord links: from the Discord bot (/identity/v1/discord/*); accounts {}+ days old; {}; {} untied gamertag(s){}",
             d.min_account_age_days,
-            if d.required { "REQUIRED to play" } else { "not required yet (untied gamertags still play)" }
+            if d.required { "REQUIRED to play" } else { "not required yet (untied gamertags still play)" },
+            untied_now,
+            match (d.required, d.delete_untied_after_hours) {
+                (true, h) if h > 0 => format!(", deleted after {h} h untied"),
+                _ => ", kept".to_string(),
+            }
         ),
         None => println!("discord links: off (gamertag and PIN)"),
     }

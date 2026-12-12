@@ -145,8 +145,26 @@ web page, no sign-in in a browser, and the Identity Provider never calls Discord
   `POST /identity/v1/discord/reset-pin {"discordId", "name"}`. The name must be the gamertag tied to that account
   (`409 GAMERTAG_MISMATCH` says which is, so a typo resets nothing); the answer `{"name", "pin"}` is shown to the
   player only, and only the new PIN's hash is kept. The old PIN stops working and its sign-ins end; its wrong tries
-  no longer hold the new one back. Three resets per Discord account a day (`429 PIN_RESET_WAIT`, `retryAfter`). A
-  gamertag not tied yet still needs the operator (`server admin reset-pin`).
+  no longer hold the new one back. One reset per Discord account every 30 minutes (`429 PIN_RESET_WAIT`,
+  `retryAfter`). A gamertag not tied yet still needs the operator (`server admin reset-pin`).
+- **A gamertag can be made in the Discord server, tied at once.** The bot's account wizard asks
+  `GET /identity/v1/discord/account?discordId=` what to show a member: `name` (their gamertag, or null), `banned`, and as
+  Unix seconds `createAfter`, `resetAfter` and `tieFrom` (null when they may now), and `deleteUntiedHours`. A member with
+  no gamertag picks a name, and the bot calls `POST /identity/v1/discord/register {"discordId", "name"}`: the gamertag is
+  registered already tied to that Discord account (`{"name", "pin"}`, the PIN shown to them only), so it plays at once;
+  the player puts the gamertag and PIN in the mod. The same checks as a link apply (the account's age and bans, one
+  gamertag per Discord account) and the name rules of any registration (`NAME_INVALID`, `NAME_REGISTERED`,
+  `NAME_RESERVED`, a banned name). Ten tries an hour per Discord account.
+- **A member deletes their gamertag in the Discord server.** `POST /identity/v1/discord/delete {"discordId", "name"}`,
+  the name typed again (`409 GAMERTAG_MISMATCH` otherwise): the profile goes (the name is free, its friends, sign-ins and
+  the reports it filed go with it). A banned gamertag or account is not deleted (`403 BANNED`). After a delete, and after
+  any untie, that Discord account makes no new gamertag for 30 minutes (`429 CREATE_WAIT`, `retryAfter`), so names
+  aren't collected by making and dropping them.
+- **Untied gamertags don't last** (`delete_untied_after_hours`, 0 by default: they do). While `required = true`, a
+  gamertag that no Discord account has had for that many hours is deleted, checked once a minute: one registered in the
+  game and never tied, or one untied since (`profiles.untied_since`; for a database from before the column, counted from
+  when this version first opened it). Reserved names stay; a name ban stays in its own table, so a banned name is still
+  refused. The log names each deleted gamertag.
 - **Leaving unties.** The bot calls `POST /identity/v1/discord/unlink {"discordId"}` when a member leaves, is banned or
   loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once, and within 30 s its seat on
   every server too (the seat check, "How a game server uses the Identity Provider"). After being away, the bot reads
@@ -154,7 +172,7 @@ web page, no sign-in in a browser, and the Identity Provider never calls Discord
 - **In the game nothing changes:** gamertags are registered in the mod as before, and signed in with gamertag and PIN.
   While `required = true`, a sign-in (`POST /presence`) and an identity token (`POST /tokens`) need the gamertag tied:
   `403 DISCORD_REQUIRED`, whose message says to type `/link` in the Discord server (and its invite, `invite_url`),
-  within the mods' 200 characters. A game server with remote identity relays it as is, so released mods show it.
+  within the mods' 200 characters; `required_message` replaces that text (at most 200 characters). A game server with remote identity relays it as is, so released mods show it.
 - **Bans follow the Discord account:** a name ban records the gamertag's Discord id (`bans.discord_id`); that account
   then ties no other gamertag, even after the banned profile is gone, until the ban is lifted. A gamertag whose Discord
   account is banned is refused even while not `required`. `server admin unlink-discord <name>` unties a gamertag.

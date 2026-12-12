@@ -38,7 +38,14 @@ fn idp(required: bool) -> (Router, Arc<Registry>) {
 
 /// With a clock the test moves.
 fn idp_at(required: bool, clock: Arc<AtomicU64>) -> (Router, Arc<Registry>) {
-    let links = DiscordLinks { token: BOT.into(), invite_url: Some("https://discord.gg/example".into()), min_account_age_days: 7, required };
+    let links = DiscordLinks {
+        token: BOT.into(),
+        invite_url: Some("https://discord.gg/example".into()),
+        min_account_age_days: 7,
+        required,
+        delete_untied_after_hours: 24,
+        custom_message: None,
+    };
     let accounts = Accounts::new(Registry::open(None, &[], 365).unwrap(), None, Arc::new(move || clock.load(Ordering::SeqCst)), Arc::new(NoSeats))
         .with_discord(Some(Arc::new(links)));
     let registry = accounts.registry().clone();
@@ -129,7 +136,7 @@ async fn only_the_bot_ties_and_only_what_is_fit() {
     assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "DISCORD_TOO_NEW"), "{r}");
     assert_eq!(r["error"]["from"].as_u64(), Some((NOW_MS + DAY_MS) / 1000));
     assert!(link(&app, &made(7), "Bia", &pin).await.0 == StatusCode::OK);
-    registry.unlink_discord("Bia").unwrap();
+    registry.unlink_discord("Bia", NOW_MS / 1000).unwrap();
     // Wrong PIN, unknown gamertag.
     let wrong = if pin == "000000" { "000001" } else { "000000" };
     assert_eq!(code(&link(&app, OLD, "Bia", wrong).await.1), "PIN_WRONG");
@@ -294,10 +301,11 @@ async fn reset_pin(app: &Router, id: &str, name: &str) -> (StatusCode, Value) {
 }
 
 /// Forgot the PIN: the Discord account the gamertag is tied to gets a new one from the bot (`/reset-pin gamertag`).
-/// The old PIN and its sign-ins stop working; a typo or an untied account resets nothing; three resets a day.
+/// The old PIN and its sign-ins stop working; a typo or an untied account resets nothing; one reset per 30 minutes.
 #[tokio::test]
 async fn a_tied_player_resets_a_forgotten_pin_through_the_bot() {
-    let (app, registry) = idp(true);
+    let clock = Arc::new(AtomicU64::new(NOW_MS));
+    let (app, registry) = idp_at(true, clock.clone());
     let old_pin = register(&app, "Ana").await;
     assert_eq!(link(&app, OLD, "Ana", &old_pin).await.0, StatusCode::OK);
     let (_, r) = sign_in(&app, "Ana", &old_pin).await;
@@ -322,13 +330,12 @@ async fn a_tied_player_resets_a_forgotten_pin_through_the_bot() {
     assert_eq!(sign_in(&app, "Ana", &new_pin).await.0, StatusCode::OK);
     assert_eq!(registry.discord_of("Ana").as_deref(), Some(OLD), "still tied");
 
-    // Three resets a day (the typo above did not count).
-    for _ in 0..2 {
-        assert_eq!(reset_pin(&app, OLD, "Ana").await.0, StatusCode::OK);
-    }
+    // One reset per 30 minutes (the typo above did not count).
     let (st, r) = reset_pin(&app, OLD, "Ana").await;
     assert_eq!((st, code(&r)), (StatusCode::TOO_MANY_REQUESTS, "PIN_RESET_WAIT"), "{r}");
-    assert!(r["error"]["retryAfter"].as_u64().is_some_and(|s| s > 0 && s <= 86_400));
+    assert!(r["error"]["retryAfter"].as_u64().is_some_and(|s| s > 0 && s <= 1_800));
+    clock.store(NOW_MS + 30 * 60_000 + 1_000, Ordering::SeqCst);
+    assert_eq!(reset_pin(&app, OLD, "Ana").await.0, StatusCode::OK);
 
     // A banned Discord account resets nothing.
     let (app, registry) = idp(true);
@@ -337,4 +344,84 @@ async fn a_tied_player_resets_a_forgotten_pin_through_the_bot() {
     registry.ban_discord(OLD, "cheating", "", NOW_MS / 1000).unwrap();
     let (st, r) = reset_pin(&app, OLD, "Bia").await;
     assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "BANNED"), "{r}");
+}
+
+async fn account(app: &Router, id: &str) -> Value {
+    let (st, v) = call(app, "GET", &format!("/identity/v1/discord/account?discordId={id}"), Some(BOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+async fn make(app: &Router, id: &str, name: &str) -> (StatusCode, Value) {
+    call(app, "POST", "/identity/v1/discord/register", Some(BOT), Some(json!({"discordId": id, "name": name}))).await
+}
+
+async fn delete(app: &Router, id: &str, name: &str) -> (StatusCode, Value) {
+    call(app, "POST", "/identity/v1/discord/delete", Some(BOT), Some(json!({"discordId": id, "name": name}))).await
+}
+
+/// The bot's account wizard: a member with no gamertag makes one in Discord, tied at once, and plays with its PIN. One
+/// per Discord account; deleting it (or untying it) means 30 minutes before the next.
+#[tokio::test]
+async fn a_member_makes_a_gamertag_in_discord_deletes_it_and_waits_for_the_next() {
+    let clock = Arc::new(AtomicU64::new(NOW_MS));
+    let (app, registry) = idp_at(true, clock.clone());
+    let me = made(30);
+    let v = account(&app, &me).await;
+    assert_eq!((&v["name"], &v["createAfter"], &v["tieFrom"], &v["banned"]), (&Value::Null, &Value::Null, &Value::Null, &json!(false)));
+    assert_eq!(v["deleteUntiedHours"], 24);
+    let (st, _) = call(&app, "GET", &format!("/identity/v1/discord/account?discordId={me}"), Some("nope"), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = call(&app, "POST", "/identity/v1/discord/register", Some("nope"), Some(json!({"discordId": me, "name": "Cora"}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Made and tied at once: its PIN signs in although Discord is required.
+    let (st, r) = make(&app, &me, " Cora ").await;
+    assert_eq!((st, r["name"].as_str()), (StatusCode::OK, Some("Cora")), "{r}");
+    let pin = r["pin"].as_str().unwrap().to_string();
+    assert!(pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit()));
+    assert_eq!(registry.discord_of("Cora").as_deref(), Some(me.as_str()));
+    assert_eq!(sign_in(&app, "Cora", &pin).await.0, StatusCode::OK);
+    assert_eq!(account(&app, &me).await["name"], "Cora");
+
+    // One gamertag per Discord account; a taken or bad name; a young or banned account.
+    let (st, r) = make(&app, &me, "Dora").await;
+    assert_eq!((st, code(&r)), (StatusCode::CONFLICT, "DISCORD_HAS_GAMERTAG"), "{r}");
+    register(&app, "Edu").await;
+    let (st, r) = make(&app, &made(40), "edu").await;
+    assert_eq!((st, code(&r)), (StatusCode::CONFLICT, "NAME_REGISTERED"), "{r}");
+    let (st, r) = make(&app, &made(40), "no spaces").await;
+    assert_eq!((st, code(&r)), (StatusCode::BAD_REQUEST, "NAME_INVALID"), "{r}");
+    let young = made(2);
+    let (st, r) = make(&app, &young, "Fifi").await;
+    assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "DISCORD_TOO_NEW"), "{r}");
+    assert!(account(&app, &young).await["tieFrom"].as_u64().is_some_and(|t| t > NOW_MS / 1000));
+    registry.ban_discord(&made(50), "cheating", "", NOW_MS / 1000).unwrap();
+    let (st, r) = make(&app, &made(50), "Gus").await;
+    assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "BANNED"), "{r}");
+
+    // Deleting: only the tied gamertag, typed again. The name is free and the PIN signs in no more.
+    let (st, r) = delete(&app, &me, "Dora").await;
+    assert_eq!((st, code(&r), r["error"]["name"].as_str()), (StatusCode::CONFLICT, "GAMERTAG_MISMATCH", Some("Cora")), "{r}");
+    let (st, r) = delete(&app, &me, "cora").await;
+    assert_eq!((st, r["name"].as_str()), (StatusCode::OK, Some("Cora")), "{r}");
+    assert_eq!(r["createAfter"].as_u64(), Some((NOW_MS + 30 * 60_000) / 1000));
+    assert!(!registry.exists("Cora", NOW_MS / 1000));
+    assert_eq!(code(&sign_in(&app, "Cora", &pin).await.1), "PROFILE_NOT_FOUND");
+    let (st, r) = delete(&app, &me, "Cora").await;
+    assert_eq!((st, code(&r)), (StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND"), "{r}");
+
+    // 30 minutes before the next one.
+    let (st, r) = make(&app, &me, "Cora").await;
+    assert_eq!((st, code(&r)), (StatusCode::TOO_MANY_REQUESTS, "CREATE_WAIT"), "{r}");
+    assert!(r["error"]["retryAfter"].as_u64().is_some_and(|s| s > 0 && s <= 1_800));
+    assert!(account(&app, &me).await["createAfter"].as_u64().is_some());
+    clock.store(NOW_MS + 30 * 60_000 + 1_000, Ordering::SeqCst);
+    assert_eq!(make(&app, &me, "Cora").await.0, StatusCode::OK);
+
+    // Untying counts as giving it up too.
+    let (st, _) = call(&app, "POST", "/identity/v1/discord/unlink", Some(BOT), Some(json!({"discordId": me}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, r) = make(&app, &me, "Hal").await;
+    assert_eq!((st, code(&r)), (StatusCode::TOO_MANY_REQUESTS, "CREATE_WAIT"), "{r}");
 }

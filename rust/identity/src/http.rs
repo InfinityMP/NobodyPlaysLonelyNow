@@ -681,7 +681,7 @@ async fn admin_action(
         "register" => s.hashing(move |r| r.register(&name, now, true).map(Some)).await,
         "reset-pin" => s.hashing(move |r| r.reset_pin(&name).map(Some)).await,
         "release" => s.registry.release(&b.name).map(|_| None),
-        "unlink-discord" => s.registry.unlink_discord(&b.name).map(|_| None),
+        "unlink-discord" => s.registry.unlink_discord(&b.name, s.now() / 1000).map(|_| None),
         _ => return error(StatusCode::BAD_REQUEST, "BAD_ACTION", "action: register | reset-pin | release | unlink-discord"),
     };
     match result {
