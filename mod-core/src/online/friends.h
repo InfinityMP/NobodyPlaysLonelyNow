@@ -52,6 +52,7 @@ typedef enum FriendsNote {
     FRIENDS_E_PIN_WRONG,        // the saved PIN is not the name's (sign-in)
     FRIENDS_E_NOT_REGISTERED,   // the name is not on this server (sign-in; a purged profile could not be restored)
     FRIENDS_E_BANNED,
+    FRIENDS_E_DISCORD_REQUIRED, // DISCORD_REQUIRED: the gamertag is not tied to a Discord account yet (sign-in)
     FRIENDS_E_REFUSED,          // another refusal: note_detail has the server's own words
 } FriendsNote;
 static inline int friends_note_failed(int note) { return note >= FRIENDS_E_FIRST; }

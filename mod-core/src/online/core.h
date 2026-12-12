@@ -84,6 +84,13 @@ int online_core_running(void);
 // the process's life (a core started again calls it again at its next stop); the same fn twice is one. 1 kept, 0
 // when 8 are there already.
 int online_core_on_stop(void (*fn)(void));
+// An Identity Provider with [discord] required answered DISCORD_REQUIRED: the gamertag must be tied to a Discord
+// account first, which the player does in the network's Discord server. fn is called on the thread that got the answer
+// (the account's worker, the friends service's, the product's own seat code through online_core_discord_required),
+// with no lock of the core held, each time it comes (a refused sign-in is tried again every minute): it must return at
+// once, and show its message no more often than it wants. One fn; NULL: nobody is told.
+void online_core_on_discord_required(void (*fn)(void));
+void online_core_discord_required(void);
 // The worker threads alive now: 0 after online_core_stop returned.
 int online_core_threads(void);
 

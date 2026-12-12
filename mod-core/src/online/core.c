@@ -285,6 +285,16 @@ int online_core_start(const OnlineHost *host) {
     return on;
 }
 
+// ---- DISCORD_REQUIRED: one function of the product's, told from whichever thread got the answer
+static void (*volatile g_discord_required)(void);
+
+void online_core_on_discord_required(void (*fn)(void)) { __atomic_store_n(&g_discord_required, fn, __ATOMIC_SEQ_CST); }
+
+void online_core_discord_required(void) {
+    void (*fn)(void) = __atomic_load_n(&g_discord_required, __ATOMIC_SEQ_CST);
+    if (fn) fn();
+}
+
 // ---- services with their own threads: told to stop first (their own lock: fn may be registered from any thread)
 enum { MAX_STOP_HOOKS = 8 };
 static PlatLock g_hooks_lock = PLAT_LOCK_INIT;
