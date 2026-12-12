@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::discord::DiscordLinks;
 use crate::limits::{self, Limiter};
 use crate::presence::{valid_game, Activity, Presence, Who};
 use crate::privacy::Policy;
@@ -92,6 +93,8 @@ pub struct Accounts {
     /// Other ids of the games: to the id that is kept.
     game_aliases: Arc<std::collections::BTreeMap<String, String>>,
     seats: Arc<dyn Seats>,
+    /// `[discord]`: gamertags play once the Discord bot has tied them to a Discord account in the server.
+    discord: Option<Arc<DiscordLinks>>,
     clock: Clock,
 }
 
@@ -110,8 +113,37 @@ impl Accounts {
             games: Arc::default(),
             game_aliases: Arc::default(),
             seats,
+            discord: None,
             clock,
         }
+    }
+
+    /// Take Discord links from the bot, and let only tied gamertags play while `required` (default: no Discord).
+    pub fn with_discord(mut self, discord: Option<Arc<DiscordLinks>>) -> Self {
+        self.discord = discord;
+        self
+    }
+
+    pub fn discord(&self) -> Option<&Arc<DiscordLinks>> {
+        self.discord.as_ref()
+    }
+
+    /// With `[discord]`: `403 BANNED` for a gamertag whose Discord account is banned, and while `required`, `403
+    /// DISCORD_REQUIRED` for one not tied to a Discord account (the bot unties those that leave the server). The message
+    /// says where to go, within the mods' 200 characters.
+    #[allow(clippy::result_large_err)]
+    pub fn discord_gate(&self, name: &str) -> Result<(), Response> {
+        let Some(d) = &self.discord else { return Ok(()) };
+        let id = self.registry.discord_of(name);
+        if id.as_deref().is_some_and(|id| self.registry.banned_discord(id)) {
+            return Err(registry_error(RegistryError::Banned));
+        }
+        if d.required && id.is_none() {
+            let mut r = error(StatusCode::FORBIDDEN, "DISCORD_REQUIRED", d.required_message());
+            r.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            return Err(r);
+        }
+        Ok(())
     }
 
     /// Serve this privacy policy (default: the built-in one, not enforced).
@@ -375,6 +407,7 @@ pub fn registry_error(e: RegistryError) -> Response {
             };
             (status, *code)
         }
+        RegistryError::Discord(code, _) => (StatusCode::CONFLICT, *code),
         RegistryError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "REGISTRY_ERROR"),
     };
     error(status, code, e)
@@ -609,7 +642,8 @@ async fn admin_action(
         "register" => s.hashing(move |r| r.register(&name, now, true).map(Some)).await,
         "reset-pin" => s.hashing(move |r| r.reset_pin(&name).map(Some)).await,
         "release" => s.registry.release(&b.name).map(|_| None),
-        _ => return error(StatusCode::BAD_REQUEST, "BAD_ACTION", "action: register | reset-pin | release"),
+        "unlink-discord" => s.registry.unlink_discord(&b.name).map(|_| None),
+        _ => return error(StatusCode::BAD_REQUEST, "BAD_ACTION", "action: register | reset-pin | release | unlink-discord"),
     };
     match result {
         Ok(pin) => {
@@ -752,6 +786,9 @@ async fn presence_sign_in(
     let login = s.hashing(move |r| r.login(&name, &pin, now / 1000).map(|n| (r.pin_hash(&n), n))).await;
     match login {
         Ok((Some(hash), display)) => {
+            if let Err(r) = s.discord_gate(&display) {
+                return r;
+            }
             let token = s.presence.lock().unwrap().sign_in(&display, &hash, now);
             no_store(json!({
                 "token": token,

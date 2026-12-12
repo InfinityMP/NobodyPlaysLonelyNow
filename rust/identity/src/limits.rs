@@ -20,6 +20,7 @@
 //! | privacy text       | ip         | (status bucket)|
 //! | activity updates   | presence   | 30 per minute  |
 //! | identity tokens    | presence   | 30 per minute  |
+//! | Discord links      | Discord id | 10 per hour    |
 //!
 //! Every refusal is a 429 with Retry-After.
 //!
@@ -53,6 +54,7 @@ pub const PRIVACY_PER_TOKEN: Limit = Limit { max: 10, window_ms: 60_000 };
 pub const REPORT_GET_PER_TOKEN: Limit = Limit { max: 60, window_ms: 60_000 };
 pub const ACTIVITY_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
 pub const ID_TOKENS_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
+pub const LINK_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
 
 #[derive(Default)]
 pub struct Limiter {

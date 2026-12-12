@@ -33,6 +33,14 @@ mkwmp = "MKW"
 # Other ids of those games: a game that changed its id stays one game, whichever id a player's mod sends.
 spaceanimalsmp = "starfoxmp"
 
+# [discord]
+# Discord links (docs/identity-provider.md, "Discord links"). Absent: gamertag and PIN alone.
+# The network's Discord bot ties gamertags (a player's /link) through /identity/v1/discord/*, with this token.
+# link_token_file = "../scratch/keys/discord-link-token.txt"  # 32+ random characters; the bot has the same
+# invite_url = "https://discord.gg/..."  # optional: named in the refusal players read
+# min_account_age_days = 7
+# required = false                       # true: a gamertag not tied to Discord can't sign in or get tokens
+
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.
 # file = "privacy.md"                 # absent: the built-in policy

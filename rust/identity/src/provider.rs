@@ -70,6 +70,7 @@ pub fn router(provider: Provider) -> Router {
         .with_state(provider.clone());
     crate::http::router(provider.accounts.clone(), PREFIX)
         .merge(own)
+        .merge(crate::discord::router(provider.accounts.clone(), PREFIX))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
 }
 
@@ -126,6 +127,9 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
             "AUDIENCE_NOT_ALLOWED",
             "this Identity Provider's accounts play only on its own servers; this server keeps its own accounts",
         );
+    }
+    if let Err(r) = a.discord_gate(&who.name) {
+        return r;
     }
     let Some(uid) = a.registry().uid_signed_in(&who.name, &who.pin_hash) else {
         return error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"); // deleted since `member`

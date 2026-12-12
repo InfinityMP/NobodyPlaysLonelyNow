@@ -105,6 +105,36 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 4. **If the Identity Provider is down,** seated players keep playing and tokens already issued still seat players
    until they expire. New sign-ins and friends wait.
 
+## Discord links (`[discord]`)
+
+Optional, off by default: an Identity Provider without `[discord]` keeps gamertag and PIN alone, exactly as before, and
+so does every game server with its own accounts. It is there to keep cheaters out, not to make another network: no
+web page, no sign-in in a browser, and the Identity Provider never calls Discord.
+
+- **Linking is a command in the network's Discord server.** The player types `/link gamertag pin` there (only they see
+  the answer). The Discord bot checks the account is a member with the server's role (the one its rules give) and at
+  least `min_account_age_days` old (7; a Discord id holds its creation time), then calls
+  `POST /identity/v1/discord/link {"discordId", "name", "pin"}` with the link token. The Identity Provider checks the age
+  again, that the Discord account is not banned, and the PIN, and ties them: one gamertag per Discord account
+  (`profiles.discord_id`, unique). Ten tries per Discord account per hour; wrong PINs count against the account and the
+  gamertag, as sign-ins count them against the address. A verified email is the Discord server's own setting
+  (verification level), which Discord enforces before anyone takes part there.
+- **Leaving unties.** The bot calls `POST /identity/v1/discord/unlink {"discordId"}` when a member leaves, is banned or
+  loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once. After being away, the bot
+  reads `GET /identity/v1/discord/links` and unties every account no longer in the server with the role.
+- **In the game nothing changes:** gamertags are registered in the mod as before, and signed in with gamertag and PIN.
+  While `required = true`, a sign-in (`POST /presence`) and an identity token (`POST /tokens`) need the gamertag tied:
+  `403 DISCORD_REQUIRED`, whose message says to type `/link` in the Discord server (and its invite, `invite_url`),
+  within the mods' 200 characters. A game server with remote identity relays it as is, so released mods show it.
+- **Bans follow the Discord account:** a name ban records the gamertag's Discord id (`bans.discord_id`); that account
+  then ties no other gamertag, even after the banned profile is gone, until the ban is lifted. A gamertag whose Discord
+  account is banned is refused even while not `required`. `server admin unlink-discord <name>` unties a gamertag.
+- `required = false` is the grace period: links are taken and bans follow them, but untied gamertags still play.
+  Switching it on is a restart.
+
+The link token (`link_token_file`, 32+ characters) is the only secret: the bot has the same one. The Identity Provider
+holds no Discord token or secret.
+
 ## Compatibility
 
 - **Local identity is the default** and behaves exactly as today: the same `/seat/v1/profiles`, `/presence`,

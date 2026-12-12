@@ -58,6 +58,8 @@ pub enum RegistryError {
     Report(&'static str, String),
     /// The name (or the caller's address) is banned from this server.
     Banned,
+    /// A Discord account and a gamertag that can't be tied: (code, message).
+    Discord(&'static str, String),
     Io(String),
 }
 
@@ -70,7 +72,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::NotFound => f.write_str("that gamertag is not registered yet"),
             RegistryError::WrongPin => f.write_str("wrong PIN for that gamertag"),
             RegistryError::Banned => f.write_str(&ban_message()),
-            RegistryError::Friend(_, m) | RegistryError::Report(_, m) => f.write_str(m),
+            RegistryError::Friend(_, m) | RegistryError::Report(_, m) | RegistryError::Discord(_, m) => f.write_str(m),
             RegistryError::Io(m) => write!(f, "registry: {m}"),
         }
     }
@@ -179,6 +181,10 @@ const SCHEMA: &str = "
         UNIQUE (kind, value)
     );
 ";
+
+fn discord_has(name: &str) -> RegistryError {
+    RegistryError::Discord("DISCORD_HAS_GAMERTAG", format!("this Discord account already has a gamertag: {name}"))
+}
 
 /// What a banned profile or address is told (the launcher shows it as is).
 pub fn ban_message() -> String {
@@ -318,6 +324,22 @@ impl Registry {
         conn.execute_batch(
             "UPDATE profiles SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL;
              CREATE UNIQUE INDEX IF NOT EXISTS profiles_uid ON profiles(uid);",
+        )?;
+        // The Discord account a gamertag belongs to (`[discord]`), one gamertag per Discord account; and on a name ban,
+        // the banned profile's Discord account, which then makes no other gamertag.
+        let has_col = |table: &str, col: &str| -> Result<bool, rusqlite::Error> {
+            conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [col], |r| r.get::<_, i64>(0))
+                .map(|n| n > 0)
+        };
+        if !has_col("profiles", "discord_id")? {
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN discord_id TEXT;")?;
+        }
+        if !has_col("bans", "discord_id")? {
+            conn.execute_batch("ALTER TABLE bans ADD COLUMN discord_id TEXT;")?;
+        }
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS profiles_discord ON profiles(discord_id) WHERE discord_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS bans_discord ON bans(discord_id) WHERE discord_id IS NOT NULL;",
         )?;
         let r = Self {
             db: Mutex::new(conn),
@@ -475,6 +497,76 @@ impl Registry {
             0 => Err(RegistryError::NotFound),
             _ => Ok(pin),
         }
+    }
+
+    /// The Discord account `name` is tied to (`[discord]`).
+    pub fn discord_of(&self, name: &str) -> Option<String> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT discord_id FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get(0)).optional().ok().flatten().flatten()
+    }
+
+    /// The gamertag of a Discord account, as registered.
+    pub fn name_of_discord(&self, discord: &str) -> Option<String> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT name FROM profiles WHERE discord_id = ?1", [discord], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    /// Tie a gamertag registered before `[discord]` to the Discord account of whoever proves it is theirs with its PIN.
+    /// Returns the registered spelling. The gamertag counts as used.
+    pub fn link_discord(&self, name: &str, pin: &str, discord: &str, now: u64) -> Result<String, RegistryError> {
+        if self.banned_name(name) || self.banned_discord(discord) {
+            return Err(RegistryError::Banned);
+        }
+        let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
+        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
+            return Err(RegistryError::WrongPin);
+        }
+        match (self.discord_of(name), self.name_of_discord(discord)) {
+            (Some(d), _) if d == discord => return Ok(row.name),
+            (Some(_), _) => {
+                return Err(RegistryError::Discord("GAMERTAG_HAS_DISCORD", format!("{} belongs to another Discord account", row.name)))
+            }
+            (None, Some(has)) => return Err(discord_has(&has)),
+            (None, None) => {}
+        }
+        let db = self.db.lock().unwrap();
+        // Only the row whose PIN was checked, and only if nobody tied it since.
+        match db.execute(
+            "UPDATE profiles SET discord_id = ?3, last_seen = ?4 WHERE key = ?1 AND pin_hash = ?2 AND discord_id IS NULL",
+            params![names::key(name), row.pin_hash, discord, now as i64],
+        ) {
+            Ok(0) => Err(RegistryError::NotFound),
+            Ok(_) => Ok(row.name),
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => Err(discord_has("another gamertag")),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Admin: untie a gamertag from its Discord account (that account may then tie another).
+    pub fn unlink_discord(&self, name: &str) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        match db.execute("UPDATE profiles SET discord_id = NULL WHERE key = ?1 AND discord_id IS NOT NULL", [names::key(name)])? {
+            0 => Err(RegistryError::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    /// Untie whatever gamertag a Discord account has (it left the Discord server, lost its role, or asked): that
+    /// gamertag's spelling. `NotFound`: it had none.
+    pub fn unlink_discord_id(&self, discord: &str) -> Result<String, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let name: Option<String> = db.query_row("SELECT name FROM profiles WHERE discord_id = ?1", [discord], |r| r.get(0)).optional()?;
+        let name = name.ok_or(RegistryError::NotFound)?;
+        db.execute("UPDATE profiles SET discord_id = NULL WHERE discord_id = ?1", [discord])?;
+        Ok(name)
+    }
+
+    /// Every Discord account tied to a gamertag (the bot unties those no longer in the server).
+    pub fn linked_discord_ids(&self) -> Result<Vec<String>, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT discord_id FROM profiles WHERE discord_id IS NOT NULL ORDER BY discord_id")?;
+        let ids = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+        Ok(ids)
     }
 
     /// Admin: free a name (and drop the reports it filed, as an owner delete does).
@@ -933,8 +1025,10 @@ impl Registry {
         let db = self.db.lock().unwrap();
         let key = names::key(name.trim());
         let spelling: Option<String> = db.query_row("SELECT name FROM profiles WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+        // With the profile's Discord account, if it has one: that account makes no other gamertag.
         let n = db.execute(
-            "INSERT OR IGNORE INTO bans (kind, value, name, reason, detail, created) VALUES ('name', ?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO bans (kind, value, name, reason, detail, created, discord_id)
+             VALUES ('name', ?1, ?2, ?3, ?4, ?5, (SELECT discord_id FROM profiles WHERE key = ?1))",
             params![key, spelling.as_deref().unwrap_or(name.trim()), clean_text(reason, 100), clean_text(detail, 300), now as i64],
         )?;
         Ok(n > 0)
@@ -994,6 +1088,12 @@ impl Registry {
             return Err(RegistryError::NotFound);
         }
         Ok(n)
+    }
+
+    /// Is this Discord account banned (a gamertag of it was banned)?
+    pub fn banned_discord(&self, discord: &str) -> bool {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT 1 FROM bans WHERE kind = 'name' AND discord_id = ?1", [discord], |_| Ok(())).optional().ok().flatten().is_some()
     }
 
     /// Delete address bans that ended. Returns how many.
@@ -1395,6 +1495,90 @@ mod tests {
         drop(r);
         // Opening again is a no-op.
         Registry::open(Some(&path), &[], 30).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const DA: &str = "111111111111111111";
+    const DB: &str = "222222222222222222";
+
+    /// Register `name` and tie it to `discord`: its PIN.
+    fn tied(r: &Registry, name: &str, discord: &str) -> String {
+        let pin = r.register(name, 1000, false).unwrap();
+        assert_eq!(r.link_discord(name, &pin, discord, 1000).unwrap(), name);
+        pin
+    }
+
+    #[test]
+    fn a_gamertag_is_tied_with_its_pin_one_per_discord_account() {
+        let r = Registry::open(None, &[], 30).unwrap();
+        let pin = r.register("Bia", 1000, false).unwrap();
+        let wrong = if pin == "000000" { "000001" } else { "000000" };
+        assert_eq!(r.link_discord("Bia", wrong, DA, 1000), Err(RegistryError::WrongPin));
+        assert_eq!(r.link_discord("Nobody", &pin, DA, 1000), Err(RegistryError::NotFound));
+        assert_eq!(r.discord_of("Bia"), None);
+        assert_eq!(r.link_discord("bia", &pin, DA, 2000).unwrap(), "Bia");
+        assert_eq!((r.discord_of("BIA").as_deref(), r.name_of_discord(DA).as_deref()), (Some(DA), Some("Bia")));
+        assert_eq!(r.link_discord("Bia", &pin, DA, 2000).unwrap(), "Bia", "again: nothing changes");
+        assert!(matches!(r.link_discord("Bia", &pin, DB, 2000), Err(RegistryError::Discord("GAMERTAG_HAS_DISCORD", _))));
+        let cyd = r.register("Cyd", 1000, false).unwrap();
+        assert!(matches!(r.link_discord("Cyd", &cyd, DA, 2000), Err(RegistryError::Discord("DISCORD_HAS_GAMERTAG", _))));
+        assert_eq!(r.discord_of("Cyd"), None);
+        assert_eq!(r.linked_discord_ids().unwrap(), vec![DA.to_string()]);
+    }
+
+    #[test]
+    fn untying_by_account_or_by_name() {
+        let r = Registry::open(None, &[], 30).unwrap();
+        let pin = tied(&r, "Ana", DA);
+        assert_eq!(r.unlink_discord_id(DA).unwrap(), "Ana");
+        assert_eq!(r.unlink_discord_id(DA), Err(RegistryError::NotFound));
+        assert_eq!(r.discord_of("Ana"), None);
+        assert_eq!(r.login("Ana", &pin, 1000).unwrap(), "Ana", "the gamertag itself stays");
+        // Tied again, then untied by the admin: the account may tie another.
+        r.link_discord("Ana", &pin, DA, 1000).unwrap();
+        r.unlink_discord("ana").unwrap();
+        assert_eq!(r.unlink_discord("Ana"), Err(RegistryError::NotFound));
+        tied(&r, "Ana2", DA);
+        assert!(r.linked_discord_ids().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn a_ban_follows_the_discord_account() {
+        let r = Registry::open(None, &[], 30).unwrap();
+        tied(&r, "Ana", DA);
+        let pin = r.register("Old", 1000, false).unwrap();
+        assert!(r.ban_name("Ana", "cheating", "", 1000).unwrap());
+        assert!(r.banned_discord(DA) && !r.banned_discord(DB));
+        // The banned account ties no other gamertag, even once the banned profile is gone.
+        r.release("Ana").unwrap();
+        assert_eq!(r.link_discord("Old", &pin, DA, 1000), Err(RegistryError::Banned));
+        r.unban("Ana").unwrap();
+        assert!(!r.banned_discord(DA));
+        assert_eq!(r.link_discord("Old", &pin, DA, 1000).unwrap(), "Old");
+        // A gamertag banned while it has no Discord account bans no Discord account.
+        let pin = r.register("Eve", 1000, false).unwrap();
+        r.ban_name("Eve", "x", "", 1000).unwrap();
+        assert!(!r.banned_discord(DB));
+        assert_eq!(r.link_discord("Eve", &pin, DB, 1000), Err(RegistryError::Banned));
+    }
+
+    #[test]
+    fn older_databases_get_the_discord_columns() {
+        let dir = temp("discord");
+        let path = dir.join("registry.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap(); // SCHEMA has no discord_id: that is the ALTER in open
+            c.execute("INSERT INTO profiles (key, name, pin_hash, created, last_seen) VALUES ('ana', 'Ana', 'x', 1, 1)", []).unwrap();
+            c.execute("INSERT INTO bans (kind, value, name, reason, detail, created) VALUES ('name', 'bob', 'Bob', 'r', '', 1)", []).unwrap();
+        }
+        let r = Registry::open(Some(&path), &[], 0).unwrap();
+        assert_eq!(r.discord_of("Ana"), None);
+        assert!(r.banned_name("bob") && !r.banned_discord(DA));
+        tied(&r, "Cyd", DA);
+        drop(r);
+        let r = Registry::open(Some(&path), &[], 0).unwrap(); // and opening again changes nothing
+        assert_eq!(r.name_of_discord(DA).as_deref(), Some("Cyd"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,28 +1,37 @@
 # Infinity privacy policy
 
-This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 11 December 2026.
+This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 12 December 2026.
 
 ## Who can use it
 
 Only people **18 or older**. The mod asks you to confirm it before it registers a gamertag, signs in or plays. If you're under 18, please don't use Infinity.
 
+To play on the official servers you also need a **Discord account** that is at least 7 days old, has a verified email address, and is a member of the Infinity Discord server (having accepted its rules).
+
 ## One account for several games
 
 Your gamertag, PIN and friends are kept in one place, Infinity, and work in every game that uses it. Infinity started empty: accounts made on an official server before Infinity were not copied here. If the mod has the gamertag and PIN of such an account saved on your computer, it registers them here for you the first time it uses Infinity, unless someone else has taken the name. Friends, friend requests and reports don't come along.
+
+## Your Discord account
+
+You tie your gamertag to your Discord account in the Infinity Discord server, with the bot's `/link` command and your gamertag's PIN. Only you see the command and its answer. The bot passes your Discord account's **id**, the gamertag and the PIN to Infinity, which checks the PIN; the bot doesn't keep the PIN.
+
+Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. Infinity doesn't get your Discord name, email address or anything else from Discord, and it never contacts Discord itself.
 
 ## What Infinity keeps
 
 In its database:
 
 - your **gamertag** and a **hash of your PIN** (Argon2id; the PIN itself is never stored);
+- your **Discord account's id**, once your gamertag is tied to it;
 - an **account number**: a random number made for your account. It stays the same until the account is deleted and is never given to anyone else;
 - when you registered and when you last signed in;
 - **which version of this policy you accepted and when**;
 - your **friends and friend requests**;
 - any **voice-chat or camera report** you file: who you reported, the reason, what you wrote, when, and the host's note once it's reviewed;
-- **bans**: the banned gamertag, the reason and when, and sometimes the IP address it played from.
+- **bans**: the banned gamertag, the reason and when, its Discord account's id (so that account can't tie another gamertag), and sometimes the IP address it played from.
 
-We don't ask for your email, real name, age or any payment details, and there are no ads, trackers or analytics.
+We don't ask for your email address, real name, age or any payment details, and there are no ads, trackers or analytics.
 
 ## What game servers get
 
@@ -34,7 +43,7 @@ A game server may keep its own data about you, such as progress or things you ma
 
 ## What is only held while it runs
 
-Who's online, which game and server you're playing on, seats and the queue, the game lobbies, game invitations (up to 5 minutes), and rate-limit counters keyed by your IP address. These live in memory and are gone when the server restarts.
+Who's online, which game and server you're playing on, seats and the queue, the game lobbies, game invitations (up to 5 minutes), and rate-limit counters keyed by your IP address or your Discord account's id. These live in memory and are gone when the server restarts.
 
 ## Logs
 
@@ -60,19 +69,19 @@ The official servers list themselves in the Beholder, the public server director
 
 - An account you haven't signed in to for **365 days** is deleted, with its account number, friends, requests and policy acceptance.
 - Reports are deleted **90 days** after they're filed, reviewed or not.
-- A banned gamertag stays banned until the host lifts it, even if the account is deleted. A banned IP address is deleted after **14 days**.
+- A banned gamertag, and its Discord account's id, stay banned until the host lifts it, even if the account is deleted. A banned IP address is deleted after **14 days**.
 - Logs are kept **about 7 days**. So are backup copies of Infinity's database, on the server and on the host's own computer; a copy can last a little longer if that machine is switched off.
 - Accounts made on an official server **before Infinity** (gamertag, PIN hash, friends, requests, reports and policy acceptance) are still in that server's old database and its backups. Infinity doesn't use them. They have no deletion date yet: the host keeps them until the move to Infinity is settled, and this policy will say when they're deleted.
 
 ## Your choices
 
-Deleting your account in the mod's settings deletes your gamertag, PIN, account number, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old account from before Infinity (see above). It needs your PIN, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
+Deleting your account in the mod's settings deletes your gamertag, PIN, account number, the tie to your Discord account, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old account from before Infinity (see above). It needs your PIN, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
 
 You can withdraw a report while it waits for review. You can **withdraw your acceptance of this policy** in the mod; the server may then stop giving you a seat until you accept again. Reports other players filed about you are kept until they expire, so the host can review them.
 
 ## Who else is involved
 
-Infinity, the official game servers and the server list run on a virtual machine at **Vultr** in São Paulo, Brazil. **Cloudflare** only looks after their web addresses (DNS); your connection doesn't go through it. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
+Infinity, the official game servers and the server list run on a virtual machine at **Vultr** in São Paulo, Brazil. **Cloudflare** only looks after their web addresses (DNS); your connection doesn't go through it. **Discord** carries the `/link` command to the Infinity bot, which runs on the host's own server. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
 
 ## Bug reports
 

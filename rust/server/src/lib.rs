@@ -11,7 +11,7 @@
 //!                                       PINs and friends game servers trust
 //!   server keygen [kid]                 print a new ticket (or identity token)
 //!                                       signing key
-//!   server admin <list|register|reset-pin|release> [name] [--config config.toml]
+//!   server admin <list|register|reset-pin|release|unlink-discord> [name] [--config config.toml]
 //!   server admin reports [open|closed|all] | close-report <id> [outcome...] | delete-report <id>
 //!   server admin bans | unban <name|ip> | ban <name|ip> [reason...]
 //!                                       manage registered profiles on the
@@ -20,7 +20,7 @@
 mod host;
 mod lobby;
 
-const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
+const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
 
 /// Run the server program for `product`, with the game's `rules`, on the process's arguments. Returns when the
 /// command is done; exits the process on a usage error or a failure.
@@ -122,7 +122,7 @@ async fn admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ["delete-report", n] => {
             http.post(&reports).bearer_auth(&token).json(&serde_json::json!({"action": "delete", "id": id(n)?})).send().await?
         }
-        [action @ ("register" | "reset-pin" | "release"), name] => {
+        [action @ ("register" | "reset-pin" | "release" | "unlink-discord"), name] => {
             http.post(&base).bearer_auth(&token).json(&serde_json::json!({"action": action, "name": name})).send().await?
         }
         _ => return Err(USAGE.into()),

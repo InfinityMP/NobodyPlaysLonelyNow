@@ -1,0 +1,203 @@
+//! Discord links (`[discord]`, docs/identity-provider.md "Discord links"): a gamertag plays only once it is tied to a
+//! Discord account that is in the network's Discord server. The Identity Provider never calls Discord. The network's
+//! Discord bot calls it, with the link token (`Authorization: Bearer <token>`):
+//!
+//! - `POST /identity/v1/discord/link {"discordId", "name", "pin"}`: a player's `/link` in the Discord server. The bot
+//!   has checked the account is a member with the server's role; the Identity Provider checks its age (from the id),
+//!   that it is not banned, and the gamertag's PIN, and ties them: one gamertag per Discord account.
+//! - `POST /identity/v1/discord/unlink {"discordId"}`: the account left the server, lost the role, or asked (`/unlink`).
+//!   Its gamertag's sign-ins end now.
+//! - `GET /identity/v1/discord/links`: every Discord account tied to a gamertag, so the bot can untie those that are no
+//!   longer in the server (after it was away).
+//!
+//! In the game nothing changes: the mod signs in with gamertag and PIN, and [`Accounts::discord_gate`] refuses a
+//! gamertag that is not tied (while `required`), or whose Discord account is banned.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::http::{bearer, error, no_store, registry_error, too_many, Accounts};
+use crate::limits;
+use crate::registry::RegistryError;
+
+/// Discord's epoch (2015-01-01), in ms: a Discord id holds its creation time past it, in its top 42 bits.
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const DAY_MS: u64 = 86_400_000;
+
+/// `[discord]`, its token read.
+pub struct DiscordLinks {
+    /// What the bot sends.
+    pub token: String,
+    pub invite_url: Option<String>,
+    pub min_account_age_days: u64,
+    pub required: bool,
+}
+
+impl DiscordLinks {
+    pub fn from_config(cfg: &config::DiscordCfg) -> Result<Self, String> {
+        let p = &cfg.link_token_file;
+        let token = std::fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()))?.trim().to_string();
+        if token.len() < 32 {
+            return Err(format!("{}: the link token must be at least 32 characters", p.display()));
+        }
+        Ok(Self { token, invite_url: cfg.invite_url.clone(), min_account_age_days: cfg.min_account_age_days, required: cfg.required })
+    }
+
+    /// The refusal a gamertag not tied to Discord gets (fits the mods' 200 characters).
+    pub fn required_message(&self) -> String {
+        match &self.invite_url {
+            Some(i) => format!("To play, tie this gamertag to Discord: type /link in our Discord server ({i})."),
+            None => "To play, tie this gamertag to Discord: type /link in our Discord server.".to_string(),
+        }
+    }
+}
+
+/// When a Discord account was made (ms), from its id. `None`: not a Discord id.
+pub fn created_ms(id: &str) -> Option<u64> {
+    config::snowflake(id).then(|| id.parse::<u64>().ok()).flatten().map(|n| (n >> 22) + DISCORD_EPOCH_MS)
+}
+
+/// The routes, under `prefix`; none without `[discord]`.
+pub fn router(accounts: Accounts, prefix: &str) -> Router {
+    if accounts.discord().is_none() {
+        return Router::new();
+    }
+    let p = |path: &str| format!("{prefix}{path}");
+    Router::new()
+        .route(&p("/discord/link"), post(link))
+        .route(&p("/discord/unlink"), post(unlink))
+        .route(&p("/discord/links"), get(links))
+        .with_state(accounts)
+}
+
+/// The caller is the bot: its token, compared in constant time.
+#[allow(clippy::result_large_err)]
+fn the_bot(a: &Accounts, h: &HeaderMap) -> Result<Arc<DiscordLinks>, Response> {
+    let d = a.discord().cloned().ok_or_else(|| error(StatusCode::NOT_FOUND, "NOT_FOUND", "no Discord links here"))?;
+    let sent = bearer(h).unwrap_or("").as_bytes();
+    let want = d.token.as_bytes();
+    let same = sent.len() == want.len() && sent.iter().zip(want).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
+    if !same {
+        return Err(error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "the Discord bot's link token only"));
+    }
+    Ok(d)
+}
+
+#[allow(clippy::result_large_err)]
+fn discord_id(id: &str) -> Result<(), Response> {
+    if config::snowflake(id) {
+        Ok(())
+    } else {
+        Err(error(StatusCode::BAD_REQUEST, "REQUEST_INVALID", "discordId: a Discord id"))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkBody {
+    discord_id: String,
+    name: String,
+    pin: String,
+}
+
+async fn link(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<LinkBody>) -> Response {
+    let d = match the_bot(&a, &h) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Err(r) = discord_id(&b.discord_id) {
+        return r;
+    }
+    let now = a.now();
+    // Tries per Discord account; wrong PINs per account and per gamertag, as a sign-in counts them per address.
+    let who = format!("discord:{}", b.discord_id);
+    if let Err(w) = a.limiter().lock().unwrap().take(&format!("link:{}", b.discord_id), limits::LINK_PER_DISCORD, now) {
+        return too_many(w);
+    }
+    if let Err(r) = a.pin_wait(&who, &b.name, now) {
+        return r;
+    }
+    let from_ms = created_ms(&b.discord_id).unwrap_or(u64::MAX).saturating_add(d.min_account_age_days * DAY_MS);
+    if now < from_ms {
+        let body = json!({"error": {
+            "code": "DISCORD_TOO_NEW",
+            "message": format!("a Discord account must be {} days old to tie a gamertag", d.min_account_age_days),
+            "from": from_ms / 1000,
+        }});
+        return (StatusCode::FORBIDDEN, Json(body)).into_response();
+    }
+    let (name, pin, id) = (b.name.trim().to_string(), b.pin.trim().to_string(), b.discord_id.clone());
+    match a.hashing(move |r| r.link_discord(&name, &pin, &id, now / 1000)).await {
+        Ok(spelling) => {
+            eprintln!("identity: {spelling} tied to a Discord account");
+            no_store(json!({"name": spelling}))
+        }
+        Err(RegistryError::WrongPin) => {
+            a.pin_failed(&who, &b.name, now);
+            registry_error(RegistryError::WrongPin)
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UnlinkBody {
+    discord_id: String,
+}
+
+async fn unlink(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<UnlinkBody>) -> Response {
+    if let Err(r) = the_bot(&a, &h) {
+        return r;
+    }
+    if let Err(r) = discord_id(&b.discord_id) {
+        return r;
+    }
+    match a.registry().unlink_discord_id(&b.discord_id) {
+        Ok(name) => {
+            // Its launchers sign in again, and the gate turns them away (while Discord is required).
+            a.presence().lock().unwrap().end_name(&name);
+            a.friends_changed();
+            eprintln!("identity: {name} untied from its Discord account");
+            no_store(json!({"name": name}))
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
+async fn links(State(a): State<Accounts>, h: HeaderMap) -> Response {
+    if let Err(r) = the_bot(&a, &h) {
+        return r;
+    }
+    match a.registry().linked_discord_ids() {
+        Ok(ids) => no_store(json!({"links": ids})),
+        Err(e) => registry_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_id_tells_when_its_account_was_made() {
+        // Discord's own example: 175928847299117063 was made 2016-04-30 11:18:25.796 UTC.
+        assert_eq!(created_ms("175928847299117063"), Some(1_462_015_105_796));
+        assert_eq!(created_ms("12ab"), None);
+        assert_eq!(created_ms("1"), None);
+    }
+
+    #[test]
+    fn the_refusal_fits_a_mod() {
+        let d = DiscordLinks { token: String::new(), invite_url: Some("https://discord.gg/abcdefgh".into()), min_account_age_days: 7, required: true };
+        let m = d.required_message();
+        assert!(m.contains("/link") && m.contains("https://discord.gg/abcdefgh") && m.len() < 200, "{m}");
+    }
+}
