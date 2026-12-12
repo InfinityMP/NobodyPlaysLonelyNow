@@ -208,5 +208,14 @@ int plat_clipboard_get(char *out, size_t cap);
 // <this user's folder for application data>/<app>/ (with the trailing separator; not created): %LOCALAPPDATA% on
 // Windows, $XDG_DATA_HOME or ~/.local/share elsewhere. 1 on success.
 int plat_user_data_dir(char *out, size_t cap, const char *app);
+// <this user's folder for settings that follow them>/<app>/ (with the trailing separator; not created): %APPDATA% (the
+// roaming one) on Windows, $XDG_CONFIG_HOME or ~/.config elsewhere. 1 on success.
+int plat_config_dir(char *out, size_t cap, const char *app);
+// A lock between processes: the file path made, only if it is not there (its line says who: "<pid> <unix seconds>").
+// 1 made (the caller holds the lock until plat_remove); 0 it was there already; -1 it cannot be made (no folder, no
+// right).
+int plat_lock_file(const char *path);
+// When the file was last written, in milliseconds since 1970 (0 when it is not there), and its size. 1 when it is there.
+int plat_file_stamp(const char *path, uint64_t *ms, uint64_t *size);
 
 #endif

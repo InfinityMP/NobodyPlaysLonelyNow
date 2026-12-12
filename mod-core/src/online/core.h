@@ -107,6 +107,13 @@ void online_core_edit(OnlineEdit edit, void *arg);
 // are there already.
 int online_core_on_change(void (*fn)(void));
 
+// Something the worker does by itself: fn() runs on the worker right after the start's first read of the settings, and
+// then whenever the worker had nothing to do for ONLINE_CORE_TICK_MS (the shared account store looks whether another
+// game changed it). It must be cheap when there is nothing new. Kept for the process's life; the same fn twice is one.
+// 1 kept, 0 when 4 are there already.
+enum { ONLINE_CORE_TICK_MS = 5000 };
+int online_core_on_tick(void (*fn)(void));
+
 // Runs job(arg) on the worker, after the jobs queued before it. 1 queued; 0 when the core is not running or 32 wait.
 // A job dropped by a stop is never called: arg must not be something only the job frees.
 typedef void (*OnlineJob)(void *arg);

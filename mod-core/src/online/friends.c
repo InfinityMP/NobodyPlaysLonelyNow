@@ -429,9 +429,27 @@ void friends_stop(void) {
     plat_unlock(&g_life);
 }
 
+// The account the core's state shows changed (another game signed in or out through the shared account store, a
+// page): the service looks at the settings again. On the thread that edited, no lock of the core held: cheap.
+static void account_watch(void) {
+    static PlatLock lock = PLAT_LOCK_INIT;
+    static char seen[400];
+    OnlineSnapshot s;
+    char now[400];
+    if (!plat_load(&g_on)) return;
+    online_core_snapshot(&s);
+    snprintf(now, sizeof now, "%s|%s|%d|%d", s.accounts, s.name, s.has_pin, s.consent);
+    plat_lock(&lock);
+    int changed = strcmp(seen, now) != 0;
+    if (changed) snprintf(seen, sizeof seen, "%s", now);
+    plat_unlock(&lock);
+    if (changed) friends_wake();
+}
+
 int friends_start(void) {
     plat_lock(&g_life);
     int on = plat_load(&g_on);
+    online_core_on_change(account_watch);
     if (!on && online_core_running() && online_core_on_stop(friends_stop)) {
         if (!g_wake) g_wake = plat_event_new(0);
         if (g_wake) {

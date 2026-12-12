@@ -172,11 +172,45 @@ int plat_clipboard_get(char *out, size_t cap) {
     return ok;
 }
 
-int plat_user_data_dir(char *out, size_t cap, const char *app) {
+static int env_dir(const wchar_t *var, char *out, size_t cap, const char *app) {
     wchar_t w[PATH_CAP];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", w, PATH_CAP);
+    DWORD n = GetEnvironmentVariableW(var, w, PATH_CAP);
     if (!n || n >= PATH_CAP) return 0;
     char base[PATH_CAP * 3];
     if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, base, sizeof base, NULL, NULL)) return 0;
     return snprintf(out, cap, "%s\\%s\\", base, app) < (int)cap;
+}
+
+int plat_user_data_dir(char *out, size_t cap, const char *app) { return env_dir(L"LOCALAPPDATA", out, cap, app); }
+int plat_config_dir(char *out, size_t cap, const char *app) { return env_dir(L"APPDATA", out, cap, app); }
+
+int plat_lock_file(const char *path) {
+    wchar_t w[PATH_CAP];
+    if (!path || !to_wide(path, w, PATH_CAP)) return -1;
+    HANDLE h = CreateFileW(w, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS || e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED ? 0 : -1;
+    }
+    int64_t now[2];
+    plat_realtime(now);
+    char line[48];
+    int n = snprintf(line, sizeof line, "%lu %lld\n", (unsigned long)GetCurrentProcessId(), (long long)now[0]);
+    DWORD k = 0;
+    WriteFile(h, line, (DWORD)n, &k, NULL);
+    CloseHandle(h);
+    return 1;
+}
+
+int plat_file_stamp(const char *path, uint64_t *ms, uint64_t *size) {
+    wchar_t w[PATH_CAP];
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (ms) *ms = 0;
+    if (size) *size = 0;
+    if (!path || !to_wide(path, w, PATH_CAP) || !GetFileAttributesExW(w, GetFileExInfoStandard, &d)) return 0;
+    ULARGE_INTEGER t;
+    t.LowPart = d.ftLastWriteTime.dwLowDateTime, t.HighPart = d.ftLastWriteTime.dwHighDateTime;
+    if (ms) *ms = t.QuadPart >= 116444736000000000ull ? (t.QuadPart - 116444736000000000ull) / 10000ull : 0;
+    if (size) *size = ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+    return 1;
 }

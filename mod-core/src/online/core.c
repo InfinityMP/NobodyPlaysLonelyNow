@@ -224,6 +224,31 @@ static void job_reload(void *arg) {
 
 int online_core_reload(void) { return online_core_post(job_reload, NULL); }
 
+// ---- what the worker does by itself (online_core_on_tick)
+static PlatLock g_tick_lock = PLAT_LOCK_INIT;
+static void (*g_tick_hooks[4])(void);
+static int g_ntick;
+
+int online_core_on_tick(void (*fn)(void)) {
+    int kept = 0;
+    plat_lock(&g_tick_lock);
+    for (int i = 0; i < g_ntick && !kept; i++) kept = g_tick_hooks[i] == fn;
+    if (!kept && fn && g_ntick < 4) g_tick_hooks[g_ntick++] = fn, kept = 1;
+    plat_unlock(&g_tick_lock);
+    return kept;
+}
+
+static void job_tick(void *arg) {
+    (void)arg;
+    for (int i = 0;; i++) {
+        plat_lock_shared(&g_tick_lock);
+        void (*fn)(void) = i < g_ntick ? g_tick_hooks[i] : NULL;
+        plat_unlock_shared(&g_tick_lock);
+        if (!fn) break;
+        fn();
+    }
+}
+
 // ---- the worker: the queue in order, asleep between jobs
 static void worker(void *arg) {
     (void)arg;
@@ -239,7 +264,7 @@ static void worker(void *arg) {
         plat_unlock(&g_lock);
         if (quit) break;
         if (fn) fn(job_arg);
-        else plat_event_wait(g_wake, PLAT_FOREVER);
+        else if (!plat_event_wait(g_wake, ONLINE_CORE_TICK_MS)) job_tick(NULL);   // nothing to do for a while
     }
     plat_add(&g_threads, -1);
 }
@@ -275,6 +300,7 @@ int online_core_start(const OnlineHost *host) {
             if (g_thread) {
                 on = 1;
                 online_core_reload();
+                online_core_post(job_tick, NULL);
             } else {
                 plat_add(&g_threads, -1);
                 running_set(NULL);

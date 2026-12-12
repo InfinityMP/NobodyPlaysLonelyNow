@@ -18,6 +18,7 @@
 #include "../src/online/core.h"
 #include "../src/online/providers.h"
 #include "../src/online/servers.h"
+#include "../src/online/store.h"
 #include "../src/plat.h"
 #include "../src/plat_http.h"
 
@@ -91,6 +92,13 @@ static int logged(const char *text) {
 }
 static OnlineHost host_of(int where) {
     return (OnlineHost){.where = where, .log = h_log, .setting_get = h_get, .setting_set = h_set};
+}
+
+// Each part its own shared account store, in the test's folder: never the user's.
+static void own_store(const char *name) {
+    char dir[600];
+    snprintf(dir, sizeof dir, "%s/store-%s", g_dir, name);
+    store_set_dir(dir);
 }
 
 static OnlineSnapshot snap(void) {
@@ -211,6 +219,7 @@ static void view_loaded(void) {
 }
 
 static void test_providers(void) {
+    own_store("providers");
     OnlineHost host = host_of(ONLINE_HOST_GAME);
     h_set(NULL, "provider", "Beta");
     servers_reset();
@@ -263,6 +272,7 @@ static void pin_is_secret(const char *pin) {
 }
 
 static void test_account(void) {
+    own_store("account");
     OnlineHost host = host_of(ONLINE_HOST_GAME);
     char pin[SEATAPI_PIN_LEN + 1], first[SEATAPI_PIN_LEN + 1];
     plat_lock(&G.lock);
@@ -408,6 +418,7 @@ static int calls_identity(void) {
 }
 
 static void test_identity(void) {
+    own_store("identity");
     OnlineHost host = host_of(ONLINE_HOST_GAME);
     char idp[160], accounts[300];
     snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);
@@ -469,6 +480,7 @@ static void old_settings(const char *server) {
     h_set(NULL, "consent18", "1");
 }
 static void test_follow(void) {
+    own_store("follow");
     OnlineHost host = host_of(ONLINE_HOST_GAME);
     char idp[160], json[200];
     snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);
@@ -535,6 +547,99 @@ static void test_follow(void) {
     online_core_set_server_key(NULL);
 }
 
+// ---- the shared account store (store.h), as another game sees it: the test thread writes it as that game would
+static int wait_setting(const char *key, const char *want) {   // want NULL: until the key is gone
+    for (uint64_t until = plat_ms() + 20000; plat_ms() < until; plat_sleep_ms(20))
+        if (want ? setting_is(key, want) : setting_none(key)) return 1;
+    return 0;
+}
+static StoreAccount stored(const char *name, const char *pin) {
+    StoreAccount a;
+    memset(&a, 0, sizeof a);
+    snprintf(a.name, sizeof a.name, "%s", name);
+    snprintf(a.pin, sizeof a.pin, "%s", pin);
+    a.consent = 1;
+    return a;
+}
+static void start_shared(void) {
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    assert(online_core_start(&host));
+    wait_read();
+    assert(wait_setting("infinity.store", "1"));   // the migration ran at the start
+    on_worker(job_nothing, NULL);
+}
+
+static void test_shared(void) {
+    own_store("shared");
+    StoreAccount got;
+    online_core_set_server_key("seat");
+
+    // the first start of this version: the account of the settings goes to the store, nothing asked of the player
+    old_settings(g_server);
+    assert(store_get(g_server, &got) == 0);
+    start_shared();
+    assert(store_get(g_server, &got) == 1 && !strcmp(got.name, "Rafa") && !strcmp(got.pin, "222222") && got.consent);
+    assert(setting_is("pin_name", "Rafa") && logged("account: moved to the shared account store"));
+
+    // another game signs in with another gamertag: this one follows, while it runs
+    StoreAccount luz = stored("Luz", "333333");
+    assert(store_put(g_server, &luz));
+    assert(wait_setting("pin_name", "Luz") && setting_is("pin", "333333") && setting_is("consent18", "1"));
+    on_worker(job_nothing, NULL);
+    assert(!strcmp(snap().name, "Luz") && snap().has_pin);
+    // ... and signs out: here too
+    assert(store_remove(g_server, "Luz"));
+    assert(wait_setting("pin_name", NULL) && setting_none("pin"));
+    on_worker(job_nothing, NULL);
+    assert(!snap().has_pin && logged("was signed out in another game"));
+
+    // here: a sign-in goes to the store, a sign-out leaves it (every game signs out)
+    assert(done(account_use_pin("Rafa", "222222")) == ACCOUNT_SIGNED_IN);
+    assert(store_get(g_server, &got) == 1 && !strcmp(got.name, "Rafa"));
+    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT);
+    assert(store_get(g_server, &got) == 0 && !strcmp(got.out_name, "Rafa"));
+    online_core_stop();
+
+    // the migration, the store holding another gamertag (another game came first): the store's is the one
+    assert(store_put(g_server, &luz));
+    old_settings(g_server);
+    start_shared();
+    assert(setting_is("pin_name", "Luz") && setting_is("pin", "333333"));
+    assert(store_get(g_server, &got) == 1 && !strcmp(got.name, "Luz"));
+    online_core_stop();
+
+    // ... holding this gamertag with another PIN: the one the server takes stays, in both
+    StoreAccount stale = stored("Rafa", "999999");
+    assert(store_put(g_server, &stale));
+    old_settings(g_server);
+    start_shared();
+    assert(store_get(g_server, &got) == 1 && !strcmp(got.pin, "222222"));
+    assert(setting_is("pin_name", "Rafa") && setting_is("pin", "222222"));
+    online_core_stop();
+
+    // ... saying this gamertag was signed out: signed out here too
+    assert(store_remove(g_server, "Rafa"));
+    old_settings(g_server);
+    start_shared();
+    assert(setting_none("pin_name") && setting_none("pin"));
+    online_core_stop();
+
+    // ... unreadable: the settings stay, and the migration is tried at the next start
+    old_settings(g_server);
+    char path[1100];
+    assert(store_path(path, sizeof path) && plat_write_private(path, "not a store", 11));
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    assert(online_core_start(&host));
+    wait_read();
+    on_worker(job_nothing, NULL);
+    on_worker(job_nothing, NULL);
+    assert(setting_is("pin_name", "Rafa") && setting_is("pin", "222222") && setting_none("infinity.store"));
+    online_core_stop();
+    pin_is_secret("222222");
+    pin_is_secret("333333");
+    online_core_set_server_key(NULL);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     char text[32];
@@ -548,6 +653,7 @@ int main(int argc, char **argv) {
     test_account();
     test_identity();
     test_follow();
+    test_shared();
     printf("test_account: ok\n");
     return 0;
 }

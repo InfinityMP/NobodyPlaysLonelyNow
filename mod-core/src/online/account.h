@@ -15,6 +15,14 @@
 //                                        PIN belongs to one name at one origin and comes back when the player returns
 //                                        there, or picks another server of the same Identity Provider; `privacy` is
 //                                        the policy version accepted
+//   infinity.store=1                     the profiles went to the shared account store once (below)
+//
+// The shared account store (store.h): one file of the user's that every game built on this core shares, one account per
+// origin. The settings above are this game's copy of it. A profile written here goes there at once; what another game
+// wrote there comes here at the start and while the game runs (the core's tick: the file's time, every 5 s when idle),
+// not after the game went online with the account. Signing out or deleting signs out in every game. The first start
+// with the store moves the profiles of the settings into it: an origin it has no account for gets this one; the same
+// gamertag with another PIN keeps the PIN the server takes; another gamertag there wins (that game came first).
 //
 // The account's calls (register, sign in, delete, consent) go to the accounts address (seatapi_accounts_base): the
 // Identity Provider of the chosen server, or the server. The player never picks an Identity Provider: it comes from

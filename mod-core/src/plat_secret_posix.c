@@ -152,3 +152,31 @@ int plat_user_data_dir(char *out, size_t cap, const char *app) {
     if (home && home[0] == '/') return snprintf(out, cap, "%s/.local/share/%s/", home, app) < (int)cap;
     return 0;
 }
+
+int plat_config_dir(char *out, size_t cap, const char *app) {
+    const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    if (xdg && xdg[0] == '/') return snprintf(out, cap, "%s/%s/", xdg, app) < (int)cap;
+    if (home && home[0] == '/') return snprintf(out, cap, "%s/.config/%s/", home, app) < (int)cap;
+    return 0;
+}
+
+int plat_lock_file(const char *path) {
+    if (!path) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return errno == EEXIST ? 0 : -1;
+    char line[48];
+    int n = snprintf(line, sizeof line, "%ld %ld\n", (long)getpid(), (long)time(NULL));
+    if (write(fd, line, (size_t)n) < 0) {}
+    close(fd);
+    return 1;
+}
+
+int plat_file_stamp(const char *path, uint64_t *ms, uint64_t *size) {
+    struct stat st;
+    if (ms) *ms = 0;
+    if (size) *size = 0;
+    if (!path || stat(path, &st)) return 0;
+    if (ms) *ms = (uint64_t)st.st_mtim.tv_sec * 1000u + (uint64_t)st.st_mtim.tv_nsec / 1000000u;
+    if (size) *size = (uint64_t)st.st_size;
+    return 1;
+}
