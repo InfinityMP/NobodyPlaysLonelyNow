@@ -44,4 +44,5 @@ spaceanimalsmp = "starfoxmp"
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.
 # file = "privacy.md"                 # absent: the built-in policy
-enforce = false                       # true: friends, reports and tokens need consent to the current version
+enforce = false                       # true: friends, reports and tokens need consent to the current version; false: nobody is
+                                      # refused, and a player who accepted any version is not asked again when the text changes

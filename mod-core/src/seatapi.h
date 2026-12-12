@@ -197,6 +197,9 @@ typedef struct {
 typedef struct {
     int nfriends, nincoming, noutgoing;
     SeatApiFriend friends[SEATAPI_FRIENDS_MAX], incoming[SEATAPI_REQUESTS_MAX], outgoing[SEATAPI_REQUESTS_MAX];
+    // The signed-in player's own Discord avatar (`myAvatarUrl`), as avatar_url above: Discord's CDN only, "" when the
+    // server gives none (not tied, an older server).
+    char my_avatar_url[SEATAPI_AVATAR_URL_MAX + 1];
 } SeatApiFriends;
 SeatApiResult seatapi_friends(const char *base, const char *token, SeatApiFriends *out);
 // The long poll: with since (the last answer's cursor) the server answers at the next change or after about 25 s.

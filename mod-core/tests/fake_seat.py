@@ -205,10 +205,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not me:
                     return
                 friends = sorted(n for pair in FRIENDS if me in pair for n in pair if n != me)
-                return self.send(200, {"cursor": str(CHANGES[0]),
-                                       "friends": [friend_entry(n) for n in friends],
-                                       "incoming": [{"name": a} for a, b in sorted(REQUESTS) if b == me],
-                                       "outgoing": [{"name": b} for a, b in sorted(REQUESTS) if a == me]})
+                answer = {"cursor": str(CHANGES[0]),
+                          "friends": [friend_entry(n) for n in friends],
+                          "incoming": [{"name": a} for a, b in sorted(REQUESTS) if b == me],
+                          "outgoing": [{"name": b} for a, b in sorted(REQUESTS) if a == me]}
+                if me in AVATAR:
+                    answer["myAvatarUrl"] = AVATAR[me]
+                return self.send(200, answer)
             if p == "/test/v1/state":   # the fake's own: what the tests look at
                 return self.send(200, {"profiles": sorted(PROFILES), "presences": sorted(PRESENCE.values()),
                                        "accepted": sorted(n for n in ACCEPTED if accepted(n)), "calls": CALLS})

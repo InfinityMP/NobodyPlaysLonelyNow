@@ -538,6 +538,18 @@ impl Registry {
     }
 
     /// The Discord account `name` is tied to (`[discord]`).
+    /// The Discord account a gamertag is tied to and its avatar as the bot last sent it (`None` inside: Discord's
+    /// default picture). `None`: not tied.
+    pub fn discord_avatar_of(&self, name: &str) -> Option<(String, Option<String>)> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT discord_id, discord_avatar FROM profiles WHERE key = ?1 AND discord_id IS NOT NULL", [names::key(name)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     pub fn discord_of(&self, name: &str) -> Option<String> {
         let db = self.db.lock().unwrap();
         db.query_row("SELECT discord_id FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get(0)).optional().ok().flatten().flatten()

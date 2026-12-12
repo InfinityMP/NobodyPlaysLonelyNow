@@ -196,6 +196,15 @@ static void test_service(void) {
     AVATAR("\"" LONGEST "\"");
     PLAYS("{\"game\":\"mkwmp\",\"gameName\":\"MKW\",\"server\":\"http://" X50 X50 X50 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}");
     WAIT(!strcmp(LUZ.game, "mkwmp") && !strcmp(LUZ.avatar_url, LONGEST));
+    // the player's own avatar: its own key (a friend's is never taken for it), the same checks
+    assert(!V.list.my_avatar_url[0]);
+#define MINE(url) post("/test/v1/avatar", "{\"name\":\"Rafa\",\"avatarUrl\":" url "}")
+    MINE("\"" CDN "embed/avatars/2.png\"");
+    WAIT(!strcmp(V.list.my_avatar_url, CDN "embed/avatars/2.png"));
+    assert(!strcmp(LUZ.avatar_url, LONGEST));
+    MINE("\"https://evil.example/me.png\"");
+    WAIT(!V.list.my_avatar_url[0]);
+    MINE("null");
     AVATAR("\"" LONGEST "xxxxxxxxx\"");   // 144: more than SEATAPI_AVATAR_URL_MAX, cut, so refused
     WAIT(!LUZ.avatar_url[0]);
     AVATAR("null");

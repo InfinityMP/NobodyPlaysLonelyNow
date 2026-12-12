@@ -229,9 +229,11 @@ impl Accounts {
         (self.clock)()
     }
 
-    /// Whether `name` accepted the current policy.
+    /// Whether `name` accepted the policy. Enforced: the current text. Not enforced: any text, ever (the operator
+    /// changes the policy often and enforces it now and then to have everyone accept the latest at once), so a new text
+    /// asks only those who never accepted one. A withdrawal clears it either way.
     pub fn privacy_accepted(&self, name: &str) -> bool {
-        self.registry.privacy(name).is_some_and(|(v, _)| v == self.privacy.version)
+        self.registry.privacy(name).is_some_and(|(v, _)| !self.privacy.enforce || v == self.privacy.version)
     }
 
     /// 403 PRIVACY_REQUIRED while consent is enforced and `name` hasn't accepted the current policy.
@@ -979,12 +981,18 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
     drop(p);
     friends.sort_by_key(|(rank, name, _)| (*rank, crate::names::key(name)));
     let list = |v: Vec<(String, u64)>| v.into_iter().map(|(name, since)| json!({"name": name, "since": since})).collect::<Vec<_>>();
-    no_store(json!({
+    let mut answer = json!({
         "cursor": cursor,
         "friends": friends.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>(),
         "incoming": list(lists.incoming),
         "outgoing": list(lists.outgoing),
-    }))
+    });
+    // The player's own Discord avatar (their profile page). Its own key, never "avatarUrl": a mod that looks a key up
+    // anywhere in the answer must not take a friend's for its own.
+    if let Some((id, avatar)) = s.registry.discord_avatar_of(&who.name) {
+        answer["myAvatarUrl"] = json!(crate::discord::avatar_url(&id, avatar.as_deref()));
+    }
+    no_store(answer)
 }
 
 #[derive(Deserialize)]

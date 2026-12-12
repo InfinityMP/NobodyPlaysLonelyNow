@@ -639,6 +639,9 @@ SeatApiResult seatapi_friends_wait(const char *base, const char *token, const ch
     if (seatapi_json_span(out, "friends", &b, &e)) f->nfriends = read_list(b, e, "state", f->friends, SEATAPI_FRIENDS_MAX);
     if (seatapi_json_span(out, "incoming", &b, &e)) f->nincoming = read_list(b, e, NULL, f->incoming, SEATAPI_REQUESTS_MAX);
     if (seatapi_json_span(out, "outgoing", &b, &e)) f->noutgoing = read_list(b, e, NULL, f->outgoing, SEATAPI_REQUESTS_MAX);
+    char url[SEATAPI_AVATAR_URL_MAX + 2];   // its own key, so a friend's avatarUrl is never taken for it
+    if (seatapi_json_str(out, "myAvatarUrl", url, sizeof url) && strlen(url) <= SEATAPI_AVATAR_URL_MAX && avatar_url_ok(url))
+        memcpy(f->my_avatar_url, url, strlen(url));
     free(out);
     return r;
 }

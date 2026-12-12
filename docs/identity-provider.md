@@ -188,7 +188,8 @@ web page, no sign-in in a browser, and the Identity Provider never calls Discord
   `/embed/avatars/<n>.png`), at most 143 characters. Requests carry none, and neither does `/friends/names` (game
   servers). A change wakes the long poll. The mod loads the picture from Discord itself, with no bearer, and keeps it
   by its URL (mod-core: `SeatApiFriend.avatar_url`, kept only when it is that CDN). A friend not tied has none: show
-  initials.
+  initials. The signed-in player's own avatar comes at the top of the same answer as `myAvatarUrl` (its own key, so a
+  friend's `avatarUrl` is never taken for it; mod-core `SeatApiFriends.my_avatar_url`), absent when not tied.
 
 The link token (`link_token_file`, 32+ characters) is the only secret: the bot has the same one. The Identity Provider
 holds no Discord token or secret.
