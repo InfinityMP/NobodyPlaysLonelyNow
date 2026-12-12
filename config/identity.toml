@@ -13,6 +13,7 @@ public_url = "http://127.0.0.1:7999"  # what players and game servers reach it a
 kid = "id1"
 private_key_file = "../scratch/keys/identity-ed25519.key"   # `server keygen`; never share it
 ttl_secs = 600                        # a token's life; the launcher asks for another as needed
+# audiences = ["https://play.example.net:8000"]   # only these servers (their seat endpoints) get tokens; absent: any
 
 [registry]
 # Gamertags, PINs (hashed), consent, friends, reports and bans: SQLite. A seat server's

@@ -1580,3 +1580,26 @@ fn a_game_with_short_user_ids_keeps_its_players() {
     w.core.roster(vec![lobby::RosterEntry { session_id: String::new(), name: "Bia".into(), alive: false, friends: vec![] }]);
     assert!(w.core.counts().is_empty());
 }
+
+/// 2026-12-11: an unauthenticated WriteDocuments of 2.4 MB, a value nested ~2 300 levels deep, overflowed a worker's
+/// stack three times at peak and took the lobby down with everyone in it. Now: no signed-in user, refused before it
+/// is read; signed in, the deep value is INVALID_ARGUMENT; too large, RESOURCE_EXHAUSTED; and the lobby goes on.
+#[test]
+fn a_deeply_nested_write_is_refused_and_the_lobby_goes_on() {
+    let w = world(Policy::default());
+    let mut value = Value::Int(1).encode();
+    for _ in 0..3_000 {
+        value = Msg::new().msg(9, &Msg::new().msg(1, &value));
+    }
+    let doc = Msg::new().bytes(1, "docs/x/y").msg(2, &Msg::new().msg(1, &Msg::new().bytes(1, "k").msg(2, &value)));
+    let attack = Msg::new().msg(1, &Msg::new().msg(1, &doc)).into_bytes();
+
+    assert_eq!(w.unary(w.id(), WRITE, None, &attack), Err(16), "no signed-in user: UNAUTHENTICATED");
+    let p = sign_in(&w, &dev_ticket("ana"));
+    assert_eq!(w.unary(p.conn, WRITE, Some(&p.token), &attack), Err(3), "signed in: INVALID_ARGUMENT");
+    let huge = vec![0u8; lobby::limits::caps::WRITE_REQUEST_BYTES + 1];
+    assert_eq!(w.unary(p.conn, WRITE, Some(&p.token), &huge), Err(8), "too large: RESOURCE_EXHAUSTED");
+    // the lobby still answers
+    let b = sign_in(&w, &dev_ticket("bia"));
+    assert_ne!(b.token, p.token);
+}

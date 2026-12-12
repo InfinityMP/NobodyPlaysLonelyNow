@@ -10,9 +10,14 @@ use tokio::net::UdpSocket;
 const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 async fn relay(ports: Option<(u16, u16)>) -> (std::sync::Arc<Relay>, SocketAddr) {
+    relay_as(ports, Ipv4Addr::LOCALHOST).await
+}
+
+/// A relay that advertises `public_host` (it still binds to loopback).
+async fn relay_as(ports: Option<(u16, u16)>, public_host: Ipv4Addr) -> (std::sync::Arc<Relay>, SocketAddr) {
     let opts = Options {
         relay_bind: LO,
-        public_host: Ipv4Addr::LOCALHOST,
+        public_host,
         relay_ports: ports,
         username: "npln".into(),
         password: "npln".into(),
@@ -145,4 +150,52 @@ async fn allocations_per_ip_are_capped_by_evicting_the_oldest() {
     let one_more = UdpSocket::bind((LO, 0)).await.unwrap();
     assert!(allocate(&one_more, server).await.is_ok(), "room is made, no 486");
     assert_eq!(r.allocation_count(), gateway::limits::TURN_ALLOCATIONS_PER_IP);
+}
+
+/// 2026-12-11: the official server's TURN was probed as an open relay (a channel to a DNS server on port 53). A server
+/// with a public address relays only to public peers on ports from 1024, and to its own address; a LAN server (the
+/// other tests, on loopback) within its network.
+#[tokio::test]
+async fn a_public_server_relays_only_to_game_peers() {
+    let me = Ipv4Addr::new(216, 238, 102, 237);
+    let (_r, server) = relay_as(None, me).await;
+    let client = UdpSocket::bind((LO, 0)).await.unwrap();
+    allocate(&client, server).await.unwrap();
+    let bind = |peer: SocketAddrV4, ch: u8| {
+        let client = &client;
+        async move {
+            let r = request(client, server, CHANNEL_BIND, &[(A_CHANNEL, &[0x40, ch, 0, 0]), (A_PEER, &xor_addr(peer))], true).await;
+            let m = parse(&r).unwrap();
+            if m.class == ERROR { Err(u16::from(m.get(A_ERROR).unwrap()[2]) * 100 + u16::from(m.get(A_ERROR).unwrap()[3])) } else { Ok(()) }
+        }
+    };
+    let v4 = |a, b, c, d, port| SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port);
+    assert_eq!(bind(v4(8, 8, 8, 8, 53), 1).await, Err(403), "DNS");
+    assert_eq!(bind(v4(127, 0, 0, 1, 50000), 2).await, Err(403), "loopback");
+    assert_eq!(bind(v4(10, 1, 2, 3, 50000), 3).await, Err(403), "private");
+    assert_eq!(bind(v4(169, 254, 169, 254, 50000), 4).await, Err(403), "link-local (cloud metadata)");
+    assert_eq!(bind(v4(100, 64, 0, 1, 50000), 5).await, Err(403), "shared (CGNAT)");
+    assert_eq!(bind(v4(203, 0, 113, 77, 50000), 6).await, Err(403), "documentation");
+    assert_eq!(bind(v4(8, 8, 8, 8, 50000), 7).await, Ok(()), "a player's public address");
+    assert_eq!(bind(SocketAddrV4::new(me, 49200), 8).await, Ok(()), "another player's relayed address on this server");
+    let perm = request(&client, server, CREATE_PERMISSION, &[(A_PEER, &xor_addr(v4(192, 168, 1, 1, 50000)))], true).await;
+    assert_eq!(parse(&perm).unwrap().class, ERROR);
+}
+
+#[test]
+fn public_addresses() {
+    for (ip, public) in [
+        ([8, 8, 8, 8], true),
+        ([216, 238, 102, 237], true),
+        ([100, 128, 0, 1], true),
+        ([100, 64, 0, 1], false),
+        ([172, 16, 0, 1], false),
+        ([192, 0, 0, 9], false),
+        ([198, 18, 0, 1], false),
+        ([240, 0, 0, 1], false),
+        ([0, 1, 2, 3], false),
+        ([224, 0, 0, 1], false),
+    ] {
+        assert_eq!(is_public(Ipv4Addr::from(ip)), public, "{ip:?}");
+    }
 }

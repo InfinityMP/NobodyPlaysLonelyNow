@@ -78,6 +78,9 @@ pub mod caps {
     pub const DOC_BYTES: usize = 16 * 1024;
     /// Writes in one WriteDocuments request.
     pub const WRITES_PER_REQUEST: usize = 64;
+    /// Encoded size of one WriteDocuments request, checked before it is read: what its writes and a seat's deferments
+    /// can hold at most (the games' are 30-44 bytes). 2026-12-11: an attack sent 2.4 MB, a value nested ~2 300 deep.
+    pub const WRITE_REQUEST_BYTES: usize = (WRITES_PER_REQUEST + DEFERMENTS_PER_SEAT) * DOC_BYTES;
     /// Deferments kept per seat.
     pub const DEFERMENTS_PER_SEAT: usize = 64;
     /// Listens per KeepUserSession stream.

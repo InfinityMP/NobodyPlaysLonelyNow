@@ -72,6 +72,9 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
   Identity Provider sign-in. The token lasts 10 minutes and the mod asks again as needed.
 - **`aud` binds the token to one server.** A game server accepts only tokens whose `aud` is its own public endpoint,
   so no server can replay a player's token at another.
+- **An Identity Provider may serve only its own servers:** `[token] audiences` lists their seat endpoints, exactly as
+  each server's `[beholder] endpoint`. A token for any other server is refused (`403 AUDIENCE_NOT_ALLOWED`), so such a
+  server keeps its own accounts. Without the list, any server may take its accounts.
 - The game server checks the signature against `GET /identity/v1/keys`, which it fetches at start and again when it
   meets an unknown `kid`. **Taking a seat never waits on the Identity Provider.**
 - **`uid` is the account; `sub` and `name` are only its name.** The id is random (32 hex digits), made at

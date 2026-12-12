@@ -1132,6 +1132,16 @@ impl State {
     }
 
     fn write_documents(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Result<Vec<u8>, Out> {
+        // Before anything is read: a caller with no signed-in user writes nothing (2026-12-11, an unauthenticated
+        // attack), and a request larger than any the lobby would keep is refused.
+        if self.caller(key).is_none() {
+            warn!(conn = key.0, bytes = body.len(), "WriteDocuments without a signed-in user: refused");
+            return Err(Out::status(code::UNAUTHENTICATED, "sign in first"));
+        }
+        if body.len() > caps::WRITE_REQUEST_BYTES {
+            warn!(user = %self.subject(key), bytes = body.len(), "WriteDocuments too large: refused");
+            return Err(exhausted("write request size"));
+        }
         let req = WriteRequest::decode(body).map_err(|e| Out::status(code::INVALID_ARGUMENT, e.to_string()))?;
         if req.writes.len() > caps::WRITES_PER_REQUEST {
             return Err(exhausted("writes per request"));
