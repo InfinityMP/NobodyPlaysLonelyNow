@@ -1,0 +1,66 @@
+# Every push and pull request: the mod builds for Windows and Linux and its tests pass; the server builds and its
+# tests pass. Nothing is released here (release.yml does that for a tag).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.15.2
+  ZIG_URL: https://ziglang.org/download/0.15.2/zig-x86_64-windows-0.15.2.zip
+  ZIG_SHA256: 3a0ed1e8799a2f8ce2a6e6290a9ff22e6906f8227865911fb7ddedc3cc14cb0c
+
+jobs:
+  mod:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Restore Zig's archive
+        uses: actions/cache@v6
+        with:
+          path: ~/zig-archive
+          key: zig-x86_64-windows-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+      - name: Zig (pinned, SHA-256 checked)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $dir = Join-Path $HOME zig-archive
+          $zip = Join-Path $dir zig.zip
+          if (-not (Test-Path $zip)) {
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Invoke-WebRequest -Uri $env:ZIG_URL -OutFile $zip
+          }
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne $env:ZIG_SHA256) { Remove-Item $zip; throw "zig.zip: sha256 $h" }
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
+          $zig = Join-Path $env:RUNNER_TEMP "zig-x86_64-windows-$env:ZIG_VERSION\zig.exe"
+          "ZIG=$zig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - run: python -X utf8 native/build_plugin.py --zig "$env:ZIG" --test
+      - run: python -X utf8 native/build_plugin.py --zig "$env:ZIG" --target all --package
+
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            rust/target
+          key: cargo-${{ hashFiles('rust/Cargo.lock', 'npln/rust/Cargo.lock') }}
+      - run: cargo test --locked --manifest-path rust/Cargo.toml

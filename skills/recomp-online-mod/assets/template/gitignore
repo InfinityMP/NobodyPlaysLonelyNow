@@ -1,0 +1,9 @@
+# Local only: notes, plans, keys, logs, game copies. Never commit game data or private notes.
+research/
+scratch/
+docs/
+.env
+__pycache__/
+.venv/
+native/build/
+rust/target/

@@ -1,0 +1,48 @@
+# Your own __NAME__ server: seats and the game lobby, in one container (`server host`).
+#
+#   cp .env.example .env      # set __SERVER_ENV___PUBLIC_IP
+#   docker compose up -d --build
+#
+# Needs a Linux host (host networking: the lobby must see players' real addresses).
+# On Windows or macOS, build rust/ and run `server host` instead (README.md).
+
+name: __MOD_ID__
+
+services:
+  server:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile
+    image: __MOD_ID__-server:local
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - __MOD_ID__-data:/data
+    ulimits:
+      nofile: 65536
+    environment:
+      __SERVER_ENV___PUBLIC_IP: ${__SERVER_ENV___PUBLIC_IP:?set __SERVER_ENV___PUBLIC_IP in .env}
+      __SERVER_ENV___NAME: ${__SERVER_ENV___NAME:-__MOD_ID__}
+      __SERVER_ENV___CAPACITY: ${__SERVER_ENV___CAPACITY:-50}
+      __SERVER_ENV___SEAT_BIND: ${__SERVER_ENV___SEAT_BIND:-0.0.0.0:7000}
+      __SERVER_ENV___TURN_PORT: ${__SERVER_ENV___TURN_PORT:-3478}
+      __SERVER_ENV___IDENTITY: ${__SERVER_ENV___IDENTITY:-none}
+      __SERVER_ENV___ENDPOINT: ${__SERVER_ENV___ENDPOINT:-none}
+
+  # Optional HTTPS for the seat API: `docker compose --profile https up -d` with __SERVER_ENV___DOMAIN set.
+  https:
+    image: caddy:2
+    profiles: ["https"]
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      __SERVER_ENV___DOMAIN: ${__SERVER_ENV___DOMAIN:-}
+    volumes:
+      - ./deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - server
+
+volumes:
+  __MOD_ID__-data:
+  caddy-data:

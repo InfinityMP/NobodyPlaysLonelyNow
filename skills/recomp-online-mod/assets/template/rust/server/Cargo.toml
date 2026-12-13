@@ -1,0 +1,15 @@
+[package]
+name = "__MOD_ID__-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+# The __NAME__ server: `server` (Linux), `server.exe` (Windows).
+name = "server"
+path = "src/main.rs"
+
+[dependencies]
+__MOD_ID__-rules = { path = "../rules" }
+npln-server.workspace = true
+tokio.workspace = true

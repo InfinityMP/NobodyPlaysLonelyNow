@@ -68,6 +68,14 @@ What a mod does itself, because nothing in the mod core does it:
 - **Follow the server's Identity Provider.** Call `servers_follow()` once after `online_core_start()`
   (`docs/identity-provider.md`).
 
+## Adding a game (`skills/`)
+
+`skills/recomp-online-mod/` is an agent skill (`SKILL.md` and its references) for bringing a new game onto these
+services: surveying a recompilation, giving it a native mod API when it has none, scaffolding the game's repo (the
+C mod on `mod-core/`, the Rust server on `rust/`, CI that drafts a release for a tag), listing the game with an
+Identity Provider and Beholder, and testing two instances on one PC against a local stack. Its
+`scripts/scaffold.py` writes a new mod repo from `assets/template/`. People can follow the same pages by hand.
+
 ## Rules
 
 - No game data, decompiler output, symbol tables or reverse-engineering notes in this repository: code only.

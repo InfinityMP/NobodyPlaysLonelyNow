@@ -1,0 +1,15 @@
+# The __NAME__ server: the game's rules and __NAME__'s identity on the shared NPLN engine (../npln, a git submodule).
+[workspace]
+resolver = "2"
+members = ["rules", "server"]
+
+[workspace.package]
+version = "0.1.0"   # = VERSION
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+product = { path = "../npln/rust/product" }
+lobby = { path = "../npln/rust/lobby" }
+npln-server = { path = "../npln/rust/server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -1,0 +1,137 @@
+# The mod's release, built from source on GitHub's runners.
+#
+# - Pushing a tag builds __MOD_ID__-mod-<version>.zip (the Windows .dll and updater, the Linux .so and updater: Zig
+#   cross-compiles both) and SHA256SUMS, then attaches them to a DRAFT release for that tag, with that version's
+#   CHANGELOG.md entry as its notes. The tag must be VERSION's: v<VERSION>, or alpha-v<VERSION> for a test version
+#   (X.Y.Z-rc.N, a prerelease). Publishing stays a manual click: the mod's update check never sees a draft.
+# - Run it by hand (Actions > Release > Run workflow) to build the same files as run artifacts only.
+name: Release
+
+on:
+  push:
+    tags: ["v*", "alpha-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # the pin: https://ziglang.org/download/index.json, "0.15.2", "x86_64-windows"
+  ZIG_VERSION: 0.15.2
+  ZIG_URL: https://ziglang.org/download/0.15.2/zig-x86_64-windows-0.15.2.zip
+  ZIG_SHA256: 3a0ed1e8799a2f8ce2a6e6290a9ff22e6906f8227865911fb7ddedc3cc14cb0c
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="$(tr -d '\r\n' < VERSION)"
+          case "$v" in *-rc.*) want="alpha-v$v" ;; *) want="v$v" ;; esac
+          [ "${GITHUB_REF_NAME}" = "$want" ] || { echo "tag ${GITHUB_REF_NAME} but VERSION is $v (its tag is $want)"; exit 1; }
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Restore Zig's archive
+        uses: actions/cache@v6
+        with:
+          path: ~/zig-archive
+          key: zig-x86_64-windows-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+
+      - name: Zig (pinned, SHA-256 checked)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $dir = Join-Path $HOME zig-archive
+          $zip = Join-Path $dir zig.zip
+          if (-not (Test-Path $zip)) {
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Invoke-WebRequest -Uri $env:ZIG_URL -OutFile $zip
+          }
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne $env:ZIG_SHA256) { Remove-Item $zip; throw "zig.zip: sha256 $h" }
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw "zig.zip: cannot be extracted" }
+          $zig = Join-Path $env:RUNNER_TEMP "zig-x86_64-windows-$env:ZIG_VERSION\zig.exe"
+          & $zig version
+          "ZIG=$zig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Tests (the plugin)
+        run: python -X utf8 native/build_plugin.py --zig "$env:ZIG" --test
+
+      - name: Tests (the mod core)
+        run: python -X utf8 npln/mod-core/modcore.py --zig "$env:ZIG" --test
+
+      - name: Package and SHA256SUMS
+        run: python -X utf8 tools/release/release.py --zig "$env:ZIG" --skip-tests
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: __MOD_ID__-mod
+          path: |
+            native/build/release/*/__MOD_ID__-mod-*.zip
+            native/build/release/*/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: __MOD_ID__-mod
+          path: dist
+
+      - name: The files are the ones the list names
+        working-directory: dist
+        run: |
+          find . -mindepth 2 -type f -exec mv -t . {} +
+          find . -mindepth 1 -type d -delete
+          ls -l
+          v="$(tr -d '\r\n' < ../VERSION)"
+          [ "$(head -n 1 SHA256SUMS)" = "# __MOD_ID__ $v" ] || { echo "SHA256SUMS is not $v's"; exit 1; }
+          [ -f "__MOD_ID__-mod-$v.zip" ] || { echo "no __MOD_ID__-mod-$v.zip"; exit 1; }
+          tail -n +2 SHA256SUMS | sha256sum -c -
+
+      - name: Notes (this version's CHANGELOG entry)
+        run: |
+          v="$(tr -d '\r\n' < VERSION)"
+          awk -v v="$v" '$1 == "##" { f = ($2 == v); next } f' CHANGELOG.md > entry.md
+          grep -q '[^[:space:]]' entry.md || { echo "CHANGELOG.md has no entry for $v (## $v)"; exit 1; }
+          {
+            echo "## What's new"
+            cat entry.md
+            echo
+            echo "Install the zip into __RUNTIME__'s \`mods\` folder, or let the built-in updater do it."
+          } > notes.md
+          cat notes.md
+          echo "TITLE=__NAME__ $v" >> "$GITHUB_ENV"
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            pre=""
+            case "$GITHUB_REF_NAME" in alpha-v*) pre="--prerelease" ;; esac
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag $pre --title "$TITLE" --notes-file notes.md dist/*
+          fi
