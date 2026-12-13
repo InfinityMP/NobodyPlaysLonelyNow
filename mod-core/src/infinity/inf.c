@@ -6,6 +6,7 @@
 #include "../online/friends.h"
 #include "../online/policy.h"
 #include "../online/servers.h"
+#include "../online/signin.h"
 #include "../plat.h"
 
 #include <stdio.h>
@@ -49,12 +50,16 @@ void inf_set_links(const char *discord_url, const char *privacy_url, void (*open
     snprintf(g_privacy_url, sizeof g_privacy_url, "%s", privacy_url ? privacy_url : "");
     g_open_url = open_url;
     plat_unlock(&g_lock);
+    signin_set_opener(open_url);   // a Discord sign-in opens its page in the browser
 }
+
+void inf_set_device_label(const char *label) { signin_set_device(label); }
 
 static void opened(void) {
     OnlineSnapshot s;
     online_core_snapshot(&s);
     STORE(&g_errors_from, s.acct.seq);
+    signin_clear_error();
     servers_load();
     friends_wake();
 }
@@ -100,6 +105,31 @@ static void error_text(const OnlineSnapshot *s, char *out, size_t cap) {
         /* fall through */
     default: snprintf(out, cap, "%s", INF_TR("inf.e.server", "Something went wrong. Try again in a moment.")); break;
     }
+}
+
+// How a Discord sign-in failed, or why its gamertag was refused (CHOOSE: *name 1), in the player's words.
+static void signin_error(const SigninView *sv, char *out, size_t cap, int *name) {
+    const char *c = sv->error_code;
+    *name = 0;
+    out[0] = 0;
+    if (!c[0]) return;
+    if (!strcmp(c, "NAME_INVALID")) *name = 1, snprintf(out, cap, "%s", INF_TR("inf.e.name", "3 to 16 letters, digits, _ or -."));
+    else if (!strcmp(c, "NAME_REGISTERED") || !strcmp(c, "NAME_RESERVED"))
+        *name = 1, snprintf(out, cap, "%s", INF_TR("inf.e.name_taken", "That gamertag is taken. Pick another."));
+    else if (!strcmp(c, "CREATE_WAIT"))
+        snprintf(out, cap, "%s", INF_TR("inf.e.create_wait", "You deleted a gamertag a moment ago. Wait a little before making another."));
+    else if (!strcmp(c, "CANCELLED")) snprintf(out, cap, "%s", INF_TR("inf.e.cancelled", "The Discord sign-in was cancelled."));
+    else if (!strcmp(c, "EXPIRED")) snprintf(out, cap, "%s", INF_TR("inf.e.expired_code", "The code expired. Try again."));
+    else if (!strcmp(c, "BANNED")) snprintf(out, cap, "%s", INF_TR("inf.e.discord_banned", "This Discord account is banned."));
+    else if (!strcmp(c, "DISCORD_TOO_NEW"))
+        snprintf(out, cap, "%s", INF_TR("inf.e.discord_new", "Your Discord account is too new to play online. Try again in a few days."));
+    else if (!strcmp(c, "NOT_JOINED"))
+        snprintf(out, cap, "%s", INF_TR("inf.e.not_joined", "You couldn't be added to the Discord server. Try again."));
+    else if (!strcmp(c, "DISCORD_UNREACHABLE")) snprintf(out, cap, "%s", INF_TR("inf.e.discord_down", "Discord didn't answer. Try again."));
+    else if (!strcmp(c, "OFFLINE")) snprintf(out, cap, "%s", INF_TR("inf.e.offline", "The server doesn't answer. Check your connection."));
+    else if (!strcmp(c, "RATE_LIMITED") || sv->retry_after > 0)
+        snprintf(out, cap, INF_TR("inf.e.wait", "Too many tries. Wait %d s."), sv->retry_after > 0 ? sv->retry_after : 60);
+    else snprintf(out, cap, "%s", INF_TR("inf.e.server", "Something went wrong. Try again in a moment."));
 }
 
 static void typed_error(int state, char *out, size_t cap) {
@@ -183,6 +213,33 @@ void inf_view(InfAccountView *v) {
     v->pin_new = s.acct.pin_new && shown;
     v->pin_shown = !s.acct.pin_new && shown;
     v->consent_needed = v->signed_in && !s.consent;
+    v->pin_is_key = v->signed_in && s.pin_is_key;
+
+    // Sign in with Discord: offered while the Identity Provider has it, the account can change and nobody is signed in
+    // (a sign-in that runs goes on to its end)
+    SigninView sv;
+    signin_view(&sv);
+    v->discord_sign_in = s.discord_sign_in && !v->locked;
+    switch (sv.state) {
+    case SIGNIN_STARTING: v->signin_state = INF_SIGNIN_STARTING; break;
+    case SIGNIN_WAITING: v->signin_state = INF_SIGNIN_WAITING; break;
+    case SIGNIN_CONFIRMING: v->signin_state = INF_SIGNIN_CONFIRMING; break;
+    case SIGNIN_CHOOSE: v->signin_state = INF_SIGNIN_CHOOSE; break;
+    case SIGNIN_FINISHING: v->signin_state = INF_SIGNIN_FINISHING; break;
+    case SIGNIN_SAVING: v->signin_state = INF_SIGNIN_SAVING; break;
+    default: v->signin_state = INF_SIGNIN_NONE; break;
+    }
+    if (v->signin_state != INF_SIGNIN_NONE) v->discord_sign_in = 1;
+    snprintf(v->signin_code, sizeof v->signin_code, "%s", sv.code);
+    snprintf(v->signin_url, sizeof v->signin_url, "%s", sv.url);
+    v->signin_seconds = sv.seconds_left;
+    snprintf(v->signin_suggested, sizeof v->signin_suggested, "%s", sv.suggested);
+    snprintf(v->signin_discord_name, sizeof v->signin_discord_name, "%s", sv.discord_name);
+    if (!v->avatar_url[0] && sv.avatar_url[0]) snprintf(v->avatar_url, sizeof v->avatar_url, "%s", sv.avatar_url);
+    v->rev ^= sv.rev * 40503u;
+    char why[200];
+    signin_error(&sv, why, sizeof why, &v->signin_name_error);
+    if (why[0]) snprintf(v->error, sizeof v->error, "%s", why), v->name_taken = 0;
 
     // Discord: told by the account or the friends service; it holds until an action of the account's after it worked
     int told = LOAD(&g_discord_told);
@@ -281,6 +338,10 @@ static void a_delete(void *ctx) {
 }
 static void a_show_pin(void *ctx, int on) { (void)ctx, account_show_pin(on); }
 static void a_disconnect(void *ctx) { (void)ctx, servers_disconnect(); }
+static void a_discord_sign_in(void *ctx) { (void)ctx, signin_start(); }
+static void a_discord_finish(void *ctx, const char *name) { (void)ctx, signin_finish(name); }
+static void a_discord_reopen(void *ctx) { (void)ctx, signin_reopen(); }
+static void a_discord_cancel(void *ctx) { (void)ctx, signin_cancel(); }
 static void a_refresh(void *ctx) { (void)ctx, servers_refresh(); }
 static void a_use_server(void *ctx, const char *id) { (void)ctx, servers_use(id); }
 static void a_hide_server(void *ctx, const char *id) { (void)ctx, servers_hide(id); }
@@ -304,6 +365,8 @@ const InfAccountActions *inf_actions(void) {
         .show_pin = a_show_pin, .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use_server,
         .hide_server = a_hide_server, .show_server = a_show_server, .set_closest = a_set_closest,
         .use_address = a_use_address, .set_directory = a_set_directory,
+        .discord_sign_in = a_discord_sign_in, .discord_finish = a_discord_finish, .discord_reopen = a_discord_reopen,
+        .discord_cancel = a_discord_cancel,
     };
     return &actions;
 }

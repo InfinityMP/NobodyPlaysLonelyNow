@@ -18,9 +18,10 @@ extern "C" {
 
 // tones: the runtime's (MKW_UI_TONE_* has the same values)
 enum { INF_TONE_NORMAL, INF_TONE_DIM, INF_TONE_INFO, INF_TONE_OK, INF_TONE_WARN, INF_TONE_ERROR };
-// button styles: the runtime's (MKW_UI_BUTTON_NORMAL, PRIMARY, DANGER), and QUIET: a way aside ("I already have a
-// PIN", "Skip for now"), drawn small or as a link; a runtime without one draws it NORMAL (the mod maps it)
-enum { INF_BUTTON_NORMAL, INF_BUTTON_PRIMARY, INF_BUTTON_DANGER, INF_BUTTON_QUIET };
+// button styles: the runtime's (MKW_UI_BUTTON_NORMAL, PRIMARY, DANGER), and QUIET: a way aside ("Other ways to sign
+// in", "Skip for now"), drawn small or as a link; DISCORD: "Sign in with Discord", in Discord's blurple (#5865F2) with
+// its logo where the runtime can. A runtime without one draws QUIET as NORMAL and DISCORD as PRIMARY (the mod maps it).
+enum { INF_BUTTON_NORMAL, INF_BUTTON_PRIMARY, INF_BUTTON_DANGER, INF_BUTTON_QUIET, INF_BUTTON_DISCORD };
 // what a hero stands for
 enum {
     INF_HERO_WELCOME,   // no account yet, or one on its way (steps 1 and 2): the network's welcome, the logo first
@@ -92,6 +93,9 @@ typedef struct InfUi {
     // Centred: what follows is in a narrower centred column (on 1) until off (0).
     void (*centered)(void *ctx, int on);
     uint32_t (*avatar)(void *ctx, const char *url);   // the texture of a Discord avatar URL; 0 while it loads
+    // A QR code (a page to open on a phone): size x size modules, row-major, 1 dark; drawn dark on white with a quiet
+    // zone of 4 modules around it, width units wide in all. NULL: the page shows the address as text only.
+    void (*qr)(void *ctx, const uint8_t *modules, int size, float width);
     int (*copy)(void *ctx, const char *text);         // to the clipboard; 1 done
     // The play button: shown where the player is ready (the start screen's Play, the game's online menu). The page
     // stays as it is; the mod closes it if it likes.

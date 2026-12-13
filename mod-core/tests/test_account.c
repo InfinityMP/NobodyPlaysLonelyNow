@@ -11,6 +11,8 @@
 //     one someone else took), each refusal of the server, a server that does not answer (the PIN kept), the PIN per
 //     server, the consent, signing out, deleting, and a game that went online (nothing changes);
 //   - an Identity Provider: the profile goes along, also when the server is found to name one at a start (servers_follow);
+//   - Sign in with Discord (src/online/signin.c): a new player picks a gamertag (and keeps its PIN), a second device gets a
+//     key of its own (no PIN shown, signs in, never logged), a refusal, a code that lapsed, a cancel;
 //   - the providers: the setting read and written, and the announcer the server list asks by default.
 // The server's setting is `seat` here, as a mod sets it whose `server` is something else.
 #undef NDEBUG
@@ -18,6 +20,7 @@
 #include "../src/online/core.h"
 #include "../src/online/providers.h"
 #include "../src/online/servers.h"
+#include "../src/online/signin.h"
 #include "../src/online/store.h"
 #include "../src/plat.h"
 #include "../src/plat_http.h"
@@ -464,6 +467,121 @@ static void test_identity(void) {
     online_core_stop();
 }
 
+// ---- Sign in with Discord, at the Identity Provider: the fake plays the browser's part (POST /test/v1/discord)
+static char g_opened[300];
+static int g_nopened;
+static void opener(const char *url) {
+    snprintf(g_opened, sizeof g_opened, "%s", url);
+    g_nopened++;
+}
+static SigninView wait_signin(int state) {
+    SigninView v;
+    for (uint64_t until = plat_ms() + 20000; plat_ms() < until; plat_sleep_ms(5)) {
+        signin_view(&v);
+        if (v.state == state) return v;
+    }
+    fprintf(stderr, "signin: state %d, not %d (%s)\n", v.state, state, v.error_code);
+    assert(!"the sign-in did not get there");
+    return v;
+}
+static SigninView browser(const char *json, int then) {
+    fake("POST", "/test/v1/discord", json);
+    return wait_signin(then);
+}
+
+static void test_discord(void) {
+    own_store("discord");
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    char idp[160], json[200], pin[SEATAPI_SECRET_MAX + 1];
+    snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);
+    plat_lock(&G.lock);
+    G.n = 0, G.log[0] = 0;
+    plat_unlock(&G.lock);
+    signin_set_pace(20);   // the fake's second between polls: 20 ms
+    signin_set_opener(opener);
+    signin_set_device("Test Rig");
+    assert(!signin_start());   // no core
+    fake("POST", "/test/v1/config", "{\"discord\":true}");
+    assert(online_core_start(&host));
+    wait_read();
+    assert(done(account_set_server(g_server, idp)) == ACCOUNT_SERVER_SET);
+    // the Identity Provider's status says it signs in with Discord
+    for (uint64_t until = plat_ms() + 10000; !snap().discord_sign_in && plat_ms() < until; plat_sleep_ms(5)) on_worker(job_nothing, NULL);
+    assert(snap().discord_sign_in && !snap().has_pin);
+
+    // a new player: the code and the page, opened in the browser; the gamertag is chosen; a taken one is refused
+    assert(signin_start());
+    SigninView v = wait_signin(SIGNIN_WAITING);
+    assert(strlen(v.code) == 9 && v.code[4] == '-' && !strncmp(v.url, idp, strlen(idp)) && v.seconds_left > 590);
+    assert(g_nopened == 1 && !strcmp(g_opened, v.url));
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"signinDevices\": [\"Test Rig\"]"));
+    assert(signin_reopen());
+    for (uint64_t until = plat_ms() + 5000; g_nopened < 2 && plat_ms() < until; plat_sleep_ms(5)) {}
+    assert(g_nopened == 2);
+    v = browser("{\"username\":\"nova_star\"}", SIGNIN_CHOOSE);
+    assert(!strcmp(v.suggested, "nova_star") && !strcmp(v.discord_name, "nova_star"));
+    assert(!signin_finish("no"));   // not a gamertag: refused at once
+    assert(signin_finish("Rafa"));
+    for (uint64_t until = plat_ms() + 10000; plat_ms() < until; plat_sleep_ms(5)) {
+        signin_view(&v);
+        if (v.state == SIGNIN_CHOOSE && v.error_code[0]) break;
+    }
+    assert(v.state == SIGNIN_CHOOSE && !strcmp(v.error_code, "NAME_REGISTERED"));
+    assert(signin_finish("Nova"));
+    v = wait_signin(SIGNIN_IDLE);
+    assert(!v.error_code[0] && !v.code[0]);
+    assert(!strcmp(snap().name, "Nova") && snap().has_pin && !snap().pin_is_key && snap().acct.result == ACCOUNT_SIGNED_IN);
+    assert(setting_is("pin_name", "Nova") && h_get(NULL, "pin", pin, sizeof pin) && strlen(pin) == 6);   // its PIN, kept
+    assert(done(account_check()) == ACCOUNT_SIGNED_IN);
+    char made[8];
+    snprintf(made, sizeof made, "%s", pin);
+    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT && !snap().has_pin);
+
+    // another device of the same Discord account: a key of its own, no PIN to show, and it signs in
+    assert(signin_start());
+    wait_signin(SIGNIN_WAITING);
+    v = browser("{\"as\":\"Nova\"}", SIGNIN_IDLE);
+    assert(!v.error_code[0]);
+    assert(!strcmp(snap().name, "Nova") && snap().has_pin && snap().pin_is_key);
+    assert(h_get(NULL, "pin", pin, sizeof pin) && seatapi_is_device_key(pin) && seatapi_pin_ok(pin));
+    char shown[SEATAPI_SECRET_MAX + 1];
+    assert(!account_pin(shown));
+    assert(done(account_check()) == ACCOUNT_SIGNED_IN);
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"devices\": [\"Nova\"]"));
+    pin_is_secret(pin);
+    pin_is_secret(made);
+
+    // refused at Discord's end: the reason, and nothing changes
+    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT);
+    assert(signin_start());
+    wait_signin(SIGNIN_WAITING);
+    v = browser("{\"fail\":\"BANNED\"}", SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "BANNED") && !snap().has_pin);
+    signin_clear_error();
+    signin_view(&v);
+    assert(!v.error_code[0]);
+    // a sign-in the server forgot (it lapsed): EXPIRED
+    assert(signin_start());
+    wait_signin(SIGNIN_WAITING);
+    v = browser("{\"drop\":true}", SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "EXPIRED"));
+    // cancelled: no error, and the browser's answer after it goes nowhere
+    assert(signin_start());
+    wait_signin(SIGNIN_WAITING);
+    signin_cancel();
+    signin_view(&v);
+    assert(v.state == SIGNIN_IDLE && !v.error_code[0]);
+    fake("POST", "/test/v1/discord", "{\"as\":\"Nova\"}");
+    plat_sleep_ms(200);
+    assert(!snap().has_pin);
+
+    online_core_stop();
+    assert(signin_threads() == 0 && !signin_start());
+    snprintf(json, sizeof json, "{\"discord\":false}");
+    fake("POST", "/test/v1/config", json);
+    signin_set_opener(NULL);
+}
+
 // ---- servers_follow: the settings of a version that knew no Identity Provider, and a server that names one by now
 static int calls_status(void) {
     const char *s = strstr(fake("GET", "/test/v1/state", NULL), "\"status\": ");
@@ -653,6 +771,7 @@ int main(int argc, char **argv) {
     test_account();
     test_identity();
     test_follow();
+    test_discord();
     test_shared();
     printf("test_account: ok\n");
     return 0;

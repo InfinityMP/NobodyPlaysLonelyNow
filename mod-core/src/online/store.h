@@ -40,7 +40,7 @@ enum { STORE_VERSION = 1, STORE_MAX = 64 * 1024 };
 
 typedef struct StoreAccount {
     char name[SEATAPI_NAME_MAX + 1];      // "" when none
-    char pin[SEATAPI_PIN_LEN + 1];
+    char pin[SEATAPI_SECRET_MAX + 1];      // the PIN, or a device key (seatapi_is_device_key)
     int consent;
     char privacy[SEATAPI_PRIVACY_VERSION_MAX + 1];
     long long updated;

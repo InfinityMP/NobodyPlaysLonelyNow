@@ -158,11 +158,12 @@ static void kept_name(const char *accounts, char *out, size_t cap) {
     if (n && !strncmp(kept, base, n) && kept[n] == ' ') snprintf(out, cap, "%s", kept + n + 1);
 }
 
-typedef struct { char accounts[300], name[64]; } Named;
+typedef struct { char accounts[300], name[64]; int discord; } Named;
 static void named_apply(OnlineSnapshot *s, void *arg) {
     const Named *n = arg;
     if (strcmp(s->accounts, n->accounts)) return;   // another server was chosen meanwhile
     snprintf(s->identity_name, sizeof s->identity_name, "%s", n->name);
+    s->discord_sign_in = n->discord;
     s->reloads++;
 }
 
@@ -180,18 +181,20 @@ static void job_identity_name(void *arg) {
     char base[300], kept[400];
     seatapi_untag(n.accounts, base, sizeof base);
     snprintf(n.name, sizeof n.name, "%s", st.name);
+    n.discord = st.discord_sign_in;
     snprintf(kept, sizeof kept, "%s %s", base, n.name);
     online_core_setting_set(ONLINE_IDENTITY_NAME_KEY, kept);
     online_core_edit(named_apply, &n);
 }
 
 // ---- the account as the settings have it (<id>.ini: consent18, the server's key, identity, pin_name, pin)
-typedef struct { int consent, has_pin; char server[256], identity[256], accounts[300], identity_name[64], name[64]; } Account;
+typedef struct { int consent, has_pin, pin_is_key; char server[256], identity[256], accounts[300], identity_name[64], name[64]; } Account;
 
 static void account_apply(OnlineSnapshot *s, void *arg) {
     const Account *a = arg;
     s->account_read = 1;
-    s->consent = a->consent, s->has_pin = a->has_pin;
+    if (strcmp(s->accounts, a->accounts)) s->discord_sign_in = 0;   // another Identity Provider: asked again (job_reload)
+    s->consent = a->consent, s->has_pin = a->has_pin, s->pin_is_key = a->pin_is_key;
     memcpy(s->server, a->server, sizeof s->server);
     memcpy(s->identity, a->identity, sizeof s->identity);
     memcpy(s->accounts, a->accounts, sizeof s->accounts);
@@ -203,7 +206,7 @@ static void account_apply(OnlineSnapshot *s, void *arg) {
 static void job_reload(void *arg) {
     (void)arg;
     Account a = {0};
-    char consent[8] = "", pin[16] = "";
+    char consent[8] = "", pin[SEATAPI_SECRET_MAX + 1] = "";
     online_core_setting_get("consent18", consent, sizeof consent);
     online_core_setting_get(g_server_key, a.server, sizeof a.server);
     online_core_setting_get(ONLINE_IDENTITY_KEY, a.identity, sizeof a.identity);
@@ -213,6 +216,8 @@ static void job_reload(void *arg) {
     online_core_setting_get("pin", pin, sizeof pin);
     a.consent = !strcmp(consent, "1");
     a.has_pin = pin[0] != 0;
+    a.pin_is_key = seatapi_is_device_key(pin);
+    memset(pin, 0, sizeof pin);
     online_core_edit(account_apply, &a);
     // its name is read once a run (it may have changed), or again a minute after a failure; behind the jobs queued now
     if (seatapi_is_identity(a.accounts) && (strcmp(g_named, a.accounts) || (!a.identity_name[0] && plat_ms() - g_named_at >= 60000))) {
@@ -273,12 +278,12 @@ static void running_set(const OnlineHost *host) {   // host NULL: stopped
     plat_lock(&g_lock);
     g_running = host != NULL, g_quit = host == NULL;
     g_head = g_count = 0;
-    if (host) g_host = *host;
+    if (host) g_host = *host, g_named[0] = 0, g_named_at = 0;   // (no worker yet) the name is asked again this run
     else memset(&g_host, 0, sizeof g_host);
     g_state.rev++;
     g_state.running = g_running, g_state.where = host ? host->where : 0;
     if (host) {   // whatever a run before read may be another player's: empty until this one reads
-        g_state.account_read = g_state.consent = g_state.has_pin = 0;
+        g_state.account_read = g_state.consent = g_state.has_pin = g_state.pin_is_key = 0;
         g_state.server[0] = g_state.name[0] = 0;
         g_state.reloads = 0;
         memset(&g_state.acct, 0, sizeof g_state.acct);

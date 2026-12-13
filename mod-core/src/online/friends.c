@@ -15,7 +15,7 @@ typedef struct Ident {
     int why;                          // FRIENDS_ON when there is an account to sign in with, else why not
     char base[300];                   // the accounts address (seatapi_accounts_base)
     char name[SEATAPI_NAME_MAX + 1];
-    char pin[SEATAPI_PIN_LEN + 2];
+    char pin[SEATAPI_SECRET_MAX + 2];
 } Ident;
 
 static PlatLock g_life = PLAT_LOCK_INIT;
@@ -142,7 +142,7 @@ static void note_set(FriendsNote note, const SeatApiResult *r, const char *name,
 // ---- the account in the settings
 // The account at the chosen server's identity origin: its Identity Provider, or the server itself.
 static void ident_read(Ident *id) {
-    char name[64] = "", pin[16] = "", consent[8] = "";
+    char name[64] = "", pin[SEATAPI_SECRET_MAX + 1] = "", consent[8] = "";
     online_core_setting_get("pin_name", name, sizeof name);
     online_core_setting_get("pin", pin, sizeof pin);
     online_core_setting_get("consent18", consent, sizeof consent);

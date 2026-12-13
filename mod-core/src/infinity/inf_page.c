@@ -1,5 +1,6 @@
 // The Infinity Account page: see inf_page.h.
 #include "inf_page.h"
+#include "inf_qr.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +19,12 @@ static struct {
     int skip_discord;    // "Skip for now" in step 2
     int asking;          // ASK_*
     int manage;          // the signed-in page's "Manage" group is open
+    int other_ways;      // step 1 shows the gamertag and PIN instead of Sign in with Discord
+    int via_discord;     // the account came from a Discord sign-in in this welcome: it is linked already
+    int chose;           // the gamertag field was filled with the suggestion of this CHOOSE
+    char qr_for[300];    // the address the QR code below is of
+    int qr_size;
+    uint8_t qr[INF_QR_MAX * INF_QR_MAX];
     char name[INF_NAME_MAX + 1];
     char pin[INF_PIN_LEN + 1];
     char address[256];
@@ -34,7 +41,11 @@ static void off(const InfUi *ui, int on) {
 
 static int needs_gamertag(const InfAccountView *v) { return !v->signed_in || v->pin_new || v->consent_needed; }
 static int discord_step(const InfAccountView *v) {
+    if (g.via_discord || v->pin_is_key) return 0;   // signed in with Discord: linked
     return v->signed_in && !v->discord_linked && (v->discord_required || (g.welcome && !g.skip_discord && v->can_link_discord));
+}
+static int discord_way(const InfAccountView *v, const InfAccountActions *a) {
+    return v->discord_sign_in && a->discord_sign_in && !g.other_ways;
 }
 
 static void steps(const InfUi *ui, int step, const char *text) {
@@ -132,9 +143,92 @@ static void server_list(const InfUi *ui, const InfAccountView *v, const InfAccou
     }
 }
 
+// ---- step 1 with Discord: one button; then the code (and a QR code of its page, for a phone); then, for a new
+// account, the gamertag
+static void qr(const InfUi *ui, const char *url) {
+    if (!ui->qr || !url[0]) return;
+    if (strcmp(g.qr_for, url) != 0) {
+        snprintf(g.qr_for, sizeof g.qr_for, "%s", url);
+        g.qr_size = inf_qr(url, g.qr);
+    }
+    if (g.qr_size) ui->qr(ui->ctx, g.qr, g.qr_size, 300);
+}
+
+static void signin_running(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
+    char line[200];
+    if (v->signin_state == INF_SIGNIN_CHOOSE || v->signin_state == INF_SIGNIN_FINISHING) {
+        steps(ui, 2, INF_TR("inf.step_your_gamertag", "Your gamertag"));
+        if (!g.chose && v->signin_suggested[0]) {
+            snprintf(g.name, sizeof g.name, "%s", v->signin_suggested);
+            g.chose = 1;
+        }
+        if (v->signin_discord_name[0]) {
+            snprintf(line, sizeof line, INF_TR("inf.signed_in_as", "Signed in as %s on Discord."), v->signin_discord_name);
+            ui->text(ui->ctx, INF_TONE_OK, line);
+        }
+        ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.keep_or_pick", "This is your gamertag. Keep it, or make it your own."));
+        ui->field(ui->ctx, "inf.name", INF_TR("inf.gamertag", "Gamertag"), INF_TR("inf.e.name", "3 to 16 letters, digits, _ or -."),
+                  g.name, sizeof g.name, INF_FIELD_NAME);
+        const int busy = v->signin_state == INF_SIGNIN_FINISHING;
+        if (busy) ui->busy(ui->ctx, INF_TR("inf.saving", "Saving your account..."));
+        if (primary(ui, v, "inf.continue", INF_TR("inf.continue", "Continue"), strlen(g.name) >= 3 && !busy))
+            a->discord_finish(a->ctx, g.name);
+    } else {
+        steps(ui, 1, INF_TR("inf.sign_in", "Sign in"));
+        if (v->signin_state == INF_SIGNIN_STARTING) {
+            ui->busy(ui->ctx, INF_TR("inf.getting_code", "Getting a code..."));
+        } else if (v->signin_state == INF_SIGNIN_SAVING) {
+            ui->busy(ui->ctx, INF_TR("inf.saving", "Saving your account..."));
+            return;
+        } else {
+            if (v->signin_state == INF_SIGNIN_CONFIRMING)
+                ui->busy(ui->ctx, INF_TR("inf.confirm_browser", "Confirm in your browser..."));
+            else ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.finish_browser", "Finish signing in in your browser."));
+            if (v->signin_state == INF_SIGNIN_WAITING && a->discord_reopen &&
+                ui->button(ui->ctx, "inf.reopen", INF_TR("inf.reopen", "Open the browser again"), INF_BUTTON_NORMAL))
+                a->discord_reopen(a->ctx);
+            ui->spacer(ui->ctx, 16);
+            ui->text(ui->ctx, INF_TONE_DIM, ui->qr ? INF_TR("inf.on_phone_qr", "On your phone? Scan this, or open the address below and type the code.")
+                                                   : INF_TR("inf.on_phone", "On your phone? Open this address and type the code."));
+            qr(ui, v->signin_url);
+            ui->text(ui->ctx, INF_TONE_NORMAL, v->signin_url);
+            ui->heading(ui->ctx, v->signin_code);
+            if (v->signin_seconds > 0) {
+                snprintf(line, sizeof line, INF_TR("inf.code_minutes", "The code works for %d more min."), (v->signin_seconds + 59) / 60);
+                ui->text(ui->ctx, INF_TONE_DIM, line);
+            }
+        }
+    }
+    if (a->discord_cancel && ui->button(ui->ctx, "inf.cancel", INF_TR("inf.cancel", "Cancel"), INF_BUTTON_QUIET)) {
+        a->discord_cancel(a->ctx);
+        g.chose = 0;
+    }
+}
+
+static void signin_start(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
+    steps(ui, 1, INF_TR("inf.sign_in", "Sign in"));
+    ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.discord_sign_in_why", "Sign in with your Discord account. No PIN to remember."));
+    if (v->busy) off(ui, 1);
+    if (ui->button(ui->ctx, "inf.discord_sign_in", INF_TR("inf.discord_sign_in", "Sign in with Discord"), INF_BUTTON_DISCORD) && !v->busy) {
+        g.chose = 0;
+        a->discord_sign_in(a->ctx);
+    }
+    if (v->busy) off(ui, 0);
+    if (ui->button(ui->ctx, "inf.other_ways", INF_TR("inf.other_ways", "Other ways to sign in"), INF_BUTTON_QUIET)) g.other_ways = 1;
+}
+
 // ---- step 1: a gamertag (and its PIN, and the privacy policy)
 static void step_gamertag(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
-    steps(ui, 1, INF_TR("inf.step_gamertag", "Pick a gamertag"));
+    if (!v->signed_in && v->has_server && v->signin_state != INF_SIGNIN_NONE) {
+        g.via_discord = 1;   // (forgotten again if it ends without an account: welcome)
+        signin_running(ui, v, a);
+        return;
+    }
+    if (!v->signed_in && v->has_server && discord_way(v, a)) {
+        signin_start(ui, v, a);
+        return;
+    }
+    steps(ui, v->signed_in && g.via_discord ? 2 : 1, g.via_discord ? INF_TR("inf.privacy", "Privacy") : INF_TR("inf.step_gamertag", "Pick a gamertag"));
     if (v->pin_new) {   // made: the PIN, once
         ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.your_pin", "Your PIN"));
         ui->heading(ui->ctx, v->pin);
@@ -173,6 +267,9 @@ static void step_gamertag(const InfUi *ui, const InfAccountView *v, const InfAcc
         }
         if (ui->button(ui->ctx, "inf.new_gamertag", INF_TR("inf.new_gamertag", "Make a new gamertag"), INF_BUTTON_QUIET)) g.have_pin = 0;
     }
+    if (v->discord_sign_in && a->discord_sign_in &&
+        ui->button(ui->ctx, "inf.back_discord", INF_TR("inf.discord_sign_in", "Sign in with Discord"), INF_BUTTON_QUIET))
+        g.other_ways = 0;
 }
 
 // ---- step 2: Discord
@@ -252,9 +349,10 @@ static void signed_in(const InfUi *ui, const InfAccountView *v, const InfAccount
 
     if (ui->row(ui->ctx, "inf.row.manage", INF_TR("inf.manage", "Manage"), NULL)) g.manage = !g.manage;
     if (!g.manage) return;
-    if (ui->row(ui->ctx, "inf.row.pin", INF_TR("inf.pin", "PIN"), v->pin_shown && v->pin[0] ? v->pin : "******"))
+    // (a device signed in with Discord holds a key of its own, no PIN)
+    if (!v->pin_is_key && ui->row(ui->ctx, "inf.row.pin", INF_TR("inf.pin", "PIN"), v->pin_shown && v->pin[0] ? v->pin : "******"))
         a->show_pin(a->ctx, !v->pin_shown);
-    if (v->pin_shown && v->pin[0] && ui->copy && ui->row(ui->ctx, "inf.row.copy", INF_TR("inf.copy_pin", "Copy PIN"), NULL))
+    if (!v->pin_is_key && v->pin_shown && v->pin[0] && ui->copy && ui->row(ui->ctx, "inf.row.copy", INF_TR("inf.copy_pin", "Copy PIN"), NULL))
         ui->copy(ui->ctx, v->pin);
     if (v->locked) off(ui, 1);
     if (ui->row(ui->ctx, "inf.row.check", INF_TR("inf.check", "Check my sign-in"), v->busy ? "..." : NULL) && !v->busy)
@@ -371,7 +469,8 @@ static void questions(const InfUi *ui, const InfAccountView *v, const InfAccount
     int answer;
     if (g.asking == ASK_SIGN_OUT) {
         answer = ui->ask(ui->ctx, "inf.ask.sign_out", INF_TR("inf.sign_out_q", "Sign out on this PC?"),
-                         INF_TR("inf.sign_out_text", "Your gamertag stays on the server. Sign in again with its PIN."),
+                         v->discord_sign_in ? INF_TR("inf.sign_out_discord", "Your gamertag stays on the server. Sign in again with Discord.")
+                                            : INF_TR("inf.sign_out_text", "Your gamertag stays on the server. Sign in again with its PIN."),
                          INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_NORMAL);
         if (answer > 0) a->sign_out(a->ctx);
     } else if (g.asking == ASK_WITHDRAW) {
@@ -401,6 +500,7 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
     }
     if (needs_gamertag(v)) g.welcome = 1;
     if (!v->signed_in) g.skip_discord = 0;
+    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.via_discord = 0, g.chose = 0;
 
     alerts(ui, v);
     if (g.part == PART_ADVANCED) advanced(ui, v, a);

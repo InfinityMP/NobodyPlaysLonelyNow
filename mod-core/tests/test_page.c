@@ -177,6 +177,18 @@ static void u_document(void *c, const char *id, const char *text, unsigned len, 
     logf_("document %s|%u|%u", id, len, rev);
     html("<pre class=doc>%s</pre>", esc(text));
 }
+static int g_qr_size;
+static void u_qr(void *c, const uint8_t *m, int size, float width) {
+    (void)c;
+    logf_("qr %d", size);
+    g_qr_size = size;
+    html("<svg viewBox='-4 -4 %d %d' width=%.0f height=%.0f style='display:block;margin:12px auto;background:#fff'"
+         " shape-rendering=crispEdges><path d='", size + 8, size + 8, width, width);
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+            if (m[y * size + x]) html("M%d %dh1v1h-1z", x, y);
+    html("'/></svg>");
+}
 static void u_notes(const InfUi *ui) { ui->text(ui->ctx, INF_TONE_NORMAL, "Online play is for adults: you must be 18 or older."); }
 
 static InfUi g_ui = {
@@ -184,7 +196,7 @@ static InfUi g_ui = {
     .card = u_card, .field = u_field, .button = u_button, .row = u_row, .ask = u_ask, .list_begin = u_list_begin,
     .list_item = u_list_item, .list_end = u_list_end, .steps = u_steps, .image = u_image, .centered = u_centered,
     .avatar = u_avatar, .copy = u_copy, .play = u_play, .play_label = "Go race!", .hero = u_hero, .toggle = u_toggle,
-    .document = u_document, .privacy_notes = u_notes,
+    .document = u_document, .privacy_notes = u_notes, .qr = u_qr,
 };
 
 // ---- actions that record
@@ -217,7 +229,12 @@ static int g_wanted = -1;
 static void a_want(void *c, int again) { (void)c, g_wanted = again; }
 static void a_address(void *c, const char *a) { (void)c, act("address %s", a); }
 static void a_dir(void *c, const char *a) { (void)c, act("directory %s", a); }
+static void a_dsign(void *c) { (void)c, act("discord_sign_in"); }
+static void a_dfinish(void *c, const char *n) { (void)c, act("discord_finish %s", n); }
+static void a_dreopen(void *c) { (void)c, act("discord_reopen"); }
+static void a_dcancel(void *c) { (void)c, act("discord_cancel"); }
 static const InfAccountActions kActions = {
+    .discord_sign_in = a_dsign, .discord_finish = a_dfinish, .discord_reopen = a_dreopen, .discord_cancel = a_dcancel,
     .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept, .open_privacy = a_privacy,
     .link_discord = a_link, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete, .show_pin = a_show_pin,
     .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use, .use_address = a_address,
@@ -275,7 +292,7 @@ static void save(const char *state) {
           ".dot.error{background:#ff7a7a}.dot.dim{background:#555}.dot.info{background:#6cb6ff}.dot.normal{background:#888}"
           ".b3{background:none;color:#8fd8ff;min-width:0;padding:6px}"
           "button{display:block;min-width:320px;margin:10px auto;padding:12px 24px;border-radius:10px;border:0;font:inherit;"
-          "background:#262a35;color:#e8eaf0}.b1{background:#2bd4ee;color:#0b0d12;font-weight:600}.b2{background:#c6474f}"
+          "background:#262a35;color:#e8eaf0}.b1{background:#2bd4ee;color:#0b0d12;font-weight:600}.b2{background:#c6474f}.b4{background:#5865f2;color:#fff;font-weight:600}"
           ".dis{opacity:.4}.row{display:flex;justify-content:space-between;padding:14px 16px;border-radius:10px;"
           "background:#1f232d;margin:6px 0;width:100%;box-sizing:border-box}.val{color:#b9bfcc}.hint{color:#5c6272}"
           ".card{padding:14px 18px;border-radius:12px;margin:0 0 16px;background:#1f232d;border-left:5px solid}"
@@ -675,6 +692,116 @@ int main(int argc, char **argv) {
     v = signed_out();
     build(&v, 1);
     SHOWS("heading|Welcome to Infinity!");
+
+    // ---- Sign in with Discord: one button first, the gamertag and PIN as "other ways"
+    g_ui.hero = u_hero, g_ui.toggle = u_toggle;
+    inf_page_reset();
+    v = signed_out();
+    v.discord_sign_in = 1;
+    build(&v, 1);
+    SHOWS("steps 1/3|Sign in");
+    SHOWS("button 4 inf.discord_sign_in|Sign in with Discord");
+    SHOWS("button 3 inf.other_ways|Other ways to sign in");
+    LACKS("inf.create");
+    save("discord-1-start");
+    press(&v, "inf.other_ways");
+    build(&v, 0);
+    SHOWS("button 1 off inf.create|Create");
+    SHOWS("button 3 inf.back_discord|Sign in with Discord");
+    press(&v, "inf.back_discord");
+    build(&v, 0);
+    SHOWS("button 4 inf.discord_sign_in|");
+    press(&v, "inf.discord_sign_in");
+    DID("discord_sign_in");
+    v.signin_state = INF_SIGNIN_STARTING;
+    build(&v, 0);
+    SHOWS("busy|Getting a code...");
+    SHOWS("button 3 inf.cancel|Cancel");
+    // the code, the page and its QR code; the browser again
+    v.signin_state = INF_SIGNIN_WAITING;
+    snprintf(v.signin_code, sizeof v.signin_code, "K7Q2-M9XD");
+    snprintf(v.signin_url, sizeof v.signin_url, "https://accounts.infinity.example/link");
+    v.signin_seconds = 545;
+    build(&v, 0);
+    SHOWS("text normal|Finish signing in in your browser.");
+    SHOWS("button 0 inf.reopen|Open the browser again");
+    SHOWS("text dim|On your phone? Scan this, or open the address below and type the code.");
+    SHOWS("qr ");
+    assert(g_qr_size >= 21 && g_qr_size <= 57);
+    SHOWS("text normal|https://accounts.infinity.example/link\nheading|K7Q2-M9XD\ntext dim|The code works for 10 more min.");
+    save("discord-2-code");
+    press(&v, "inf.reopen");
+    DID("discord_reopen");
+    g_ui.qr = NULL;   // a runtime that draws no QR code: the address only
+    build(&v, 0);
+    SHOWS("text dim|On your phone? Open this address and type the code.");
+    LACKS("qr ");
+    g_ui.qr = u_qr;
+    v.signin_state = INF_SIGNIN_CONFIRMING;
+    build(&v, 0);
+    SHOWS("busy|Confirm in your browser...");
+    LACKS("inf.reopen");
+    press(&v, "inf.cancel");
+    DID("discord_cancel");
+    // a new account: the suggested gamertag, kept or changed
+    v.signin_state = INF_SIGNIN_CHOOSE;
+    snprintf(v.signin_suggested, sizeof v.signin_suggested, "nova_star");
+    snprintf(v.signin_discord_name, sizeof v.signin_discord_name, "Nova");
+    build(&v, 0);
+    SHOWS("steps 2/3|Your gamertag");
+    SHOWS("text ok|Signed in as Nova on Discord.");
+    SHOWS("field 1 inf.name|Gamertag=nova_star");
+    SHOWS("button 1 inf.continue|Continue");
+    save("discord-3-gamertag");
+    press(&v, "inf.continue");
+    DID("discord_finish nova_star");
+    type(&v, "inf.name", "Nova");
+    press(&v, "inf.continue");
+    DID("discord_finish Nova");
+    snprintf(v.error, sizeof v.error, "That gamertag is taken. Pick another.");
+    v.signin_name_error = 1;
+    build(&v, 0);
+    SHOWS("card error inf.error|That gamertag is taken.");
+    SHOWS("field 1 inf.name|Gamertag=Nova");   // what was typed stays
+    v.error[0] = 0, v.signin_name_error = 0;
+    v.signin_state = INF_SIGNIN_FINISHING;
+    build(&v, 0);
+    SHOWS("button 1 off inf.continue|");
+    SHOWS("busy|Saving your account...");
+    // signed in: the privacy policy, then ready, with no Discord step (it is linked)
+    v.signin_state = INF_SIGNIN_NONE;
+    v.signed_in = 1, v.consent_needed = 1;
+    snprintf(v.name, sizeof v.name, "Nova");
+    build(&v, 0);
+    SHOWS("steps 2/3|Privacy");
+    SHOWS("button 1 inf.accept|Accept");
+    save("discord-4-privacy");
+    v.consent_needed = 0, v.consent_given = 1;
+    build(&v, 0);
+    SHOWS("steps 3/3|Ready");
+    LACKS("inf.link_discord|");
+    // a failure: the reason on top, and the button again
+    inf_page_reset();
+    v = signed_out();
+    v.discord_sign_in = 1;
+    snprintf(v.error, sizeof v.error, "Your Discord account is too new to play online. Try again in a few days.");
+    build(&v, 1);
+    SHOWS("card error inf.error|Your Discord account is too new");
+    SHOWS("button 4 inf.discord_sign_in|");
+    save("discord-failed");
+    // another device, signed in with a key: no PIN under Manage; signing out says Discord
+    inf_page_reset();
+    v = signed_in_as("Nova");
+    v.pin_is_key = 1, v.discord_sign_in = 1, v.discord_linked = 1;
+    build(&v, 1);
+    press(&v, "inf.row.manage");
+    build(&v, 0);
+    LACKS("inf.row.pin");
+    SHOWS("row inf.row.check|");
+    press(&v, "inf.row.sign_out");
+    build(&v, 0);
+    SHOWS("ask inf.ask.sign_out|");
+    assert(strstr(B.html, "Sign in again with Discord."));
 
     puts("test_page: OK");
     return 0;

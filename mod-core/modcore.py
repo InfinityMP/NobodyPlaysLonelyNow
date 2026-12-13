@@ -30,7 +30,7 @@ WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
 # policy, updates, the bug report, a
 # JSON reader, the seat API, the zip writer and the updater's checks. The mod gives them npln_tr (src/online/update.c,
 # src/online/bugreport.c): the text of a key in its catalogs, or the English one.
-SOURCES = ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/store.c", "infinity/inf_page.c", "infinity/inf.c",
+SOURCES = ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/store.c", "online/signin.c", "infinity/inf_page.c", "infinity/inf.c", "infinity/inf_qr.c", "third_party/qrcodegen.c",
            "online/friends.c", "online/friendnews.c", "online/policy.c", "online/update.c", "online/bugreport.c", "online/nx_json.c", "seatapi.c", "zipw.c", "updater/upd_crypto.c", "updater/upd_semver.c",
            "updater/upd_zip.c"]
 # their platform layer per target, with what it links (Windows: WinHTTP, Schannel, DPAPI; Linux loads libcurl and
@@ -124,12 +124,12 @@ def test_modules(zig, build):
         "test_bugreport": ["online/bugreport.c", "zipw.c", "updater/upd_zip.c", f"plat_{sfx}.c", f"plat_files_{sfx}.c",
                            f"plat_secret_{sfx}.c"],
         "test_servers": ["online/core.c", "online/servers.c", "seatapi.c", f"plat_{sfx}.c", f"plat_http_{sfx}.c"],
-        "test_account": ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/store.c",
+        "test_account": ["online/core.c", "online/servers.c", "online/providers.c", "online/account.c", "online/store.c", "online/signin.c",
                          "seatapi.c", f"plat_{sfx}.c", f"plat_http_{sfx}.c", f"plat_files_{sfx}.c", f"plat_secret_{sfx}.c"],
         "test_store": ["online/store.c", "seatapi.c", f"plat_{sfx}.c", f"plat_http_{sfx}.c", f"plat_files_{sfx}.c",
                        f"plat_secret_{sfx}.c"],
         "test_friendnews": ["online/friendnews.c"],
-        "test_page": ["infinity/inf_page.c"],
+        "test_page": ["infinity/inf_page.c", "infinity/inf_qr.c", "third_party/qrcodegen.c"],
         "test_friends": ["online/core.c", "online/friends.c", "online/policy.c", "seatapi.c", f"plat_{sfx}.c",
                          f"plat_http_{sfx}.c"],
     }

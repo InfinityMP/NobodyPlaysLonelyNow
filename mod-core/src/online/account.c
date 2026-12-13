@@ -18,7 +18,7 @@
 
 typedef struct Request {
     int op, accepted;
-    char name[SEATAPI_NAME_MAX + 4], pin[SEATAPI_PIN_LEN + 2], server[256], identity[256], version[SEATAPI_PRIVACY_VERSION_MAX + 1];
+    char name[SEATAPI_NAME_MAX + 4], pin[SEATAPI_SECRET_MAX + 2], server[256], identity[256], version[SEATAPI_PRIVACY_VERSION_MAX + 1];
 } Request;
 
 static PlatLock g_alock = PLAT_LOCK_INIT;   // g_req and g_shown
@@ -183,7 +183,7 @@ static void tell_servers(void) {
 // The settings stay the copy the rest of the mod reads (the game's own sign-in, the seat, the friends service); the
 // store is the copy every game shares. Each change of a kept profile is written there at once (store_put does nothing
 // when the store holds it already). The worker's thread only.
-typedef struct Local { char name[64], pin[16], consent[8], privacy[SEATAPI_PRIVACY_VERSION_MAX + 1]; } Local;
+typedef struct Local { char name[64], pin[SEATAPI_SECRET_MAX + 1], consent[8], privacy[SEATAPI_PRIVACY_VERSION_MAX + 1]; } Local;
 static void local_read(const char *slot, Local *l) {
     slot_get(slot, "name", l->name, sizeof l->name);
     slot_get(slot, "pin", l->pin, sizeof l->pin);
@@ -242,10 +242,11 @@ static void forget_slot_ex(const char *accounts, int store) {
 static void forget_slot(const char *accounts) { forget_slot_ex(accounts, 1); }
 
 typedef struct Saved {
-    char server[256], identity[256], name[64], pin[16];
+    char server[256], identity[256], name[64], pin[SEATAPI_SECRET_MAX + 1];
     char base[300];   // the accounts address: where the profile, the sign-in and the consent are
     int consent;
     int has;   // a name and a PIN the server could take
+    int is_key;   // the PIN is a device key (a Discord sign-in's)
 } Saved;
 
 static void saved_read(Saved *a) {
@@ -258,6 +259,7 @@ static void saved_read(Saved *a) {
     get("consent18", consent, sizeof consent);
     a->consent = !strcmp(consent, "1");
     a->has = seatapi_name_ok(a->name) && seatapi_pin_ok(a->pin);
+    a->is_key = seatapi_is_device_key(a->pin);
     accounts_of(a->server, a->identity, a->base, sizeof a->base);
 }
 
@@ -277,7 +279,7 @@ typedef struct Finish {
 
 static void account_part(OnlineSnapshot *s, const Saved *a) {
     s->account_read = 1;
-    s->consent = a->consent, s->has_pin = a->pin[0] != 0;
+    s->consent = a->consent, s->has_pin = a->pin[0] != 0, s->pin_is_key = a->is_key;
     snprintf(s->server, sizeof s->server, "%s", a->server);
     snprintf(s->name, sizeof s->name, "%s", a->name);
 }
@@ -390,7 +392,7 @@ static int pull_origin(const char *accounts, int in_use) {
             changed = 1;
         }
         if (in_use) {
-            char name[64], pin[16], c18[8];
+            char name[64], pin[SEATAPI_SECRET_MAX + 1], c18[8];
             get("pin_name", name, sizeof name);
             get("pin", pin, sizeof pin);
             get("consent18", c18, sizeof c18);
@@ -561,7 +563,7 @@ static void run_sign_in(const Request *q, Finish *f, int typed) {
     Saved a;
     saved_read(&a);
     const char *name = typed ? q->name : a.name;
-    char pin[SEATAPI_PIN_LEN + 2];
+    char pin[SEATAPI_SECRET_MAX + 2];
     snprintf(pin, sizeof pin, "%s", typed ? q->pin : a.pin);
     snprintf(f->about, sizeof f->about, "%s", name);
     if (!typed && !a.has) {
@@ -579,7 +581,8 @@ static void run_sign_in(const Request *q, Finish *f, int typed) {
     SeatApiPresence p;
     SeatApiResult r = seatapi_sign_in(a.base, name, pin, &p);
     int restored = 0, new_pin = 0;
-    if (r.status == 404 && !strcmp(r.code, "PROFILE_NOT_FOUND") && online_core_running()) {
+    // (a device key never registers again: only a PIN brings a lapsed profile back)
+    if (r.status == 404 && !strcmp(r.code, "PROFILE_NOT_FOUND") && online_core_running() && !seatapi_is_device_key(pin)) {
         char got[SEATAPI_PIN_LEN + 1];
         SeatApiResult g = seatapi_register_with(a.base, name, pin, got);
         if (g.status != 201) {
@@ -626,6 +629,36 @@ static void run_sign_in(const Request *q, Finish *f, int typed) {
     memset(pin, 0, sizeof pin);
 }
 
+// A Discord sign-in's account (account_take_signin): saved first, then a sign-in for the consent the server holds.
+static void run_discord(const Request *q, Finish *f) {
+    Saved a;
+    saved_read(&a);
+    snprintf(f->about, sizeof f->about, "%s", q->name);
+    if (!seatapi_name_ok(q->name) || !seatapi_pin_ok(q->pin)) {
+        f->result = ACCOUNT_E_BAD_ANSWER;
+        return;
+    }
+    if (!a.base[0]) {
+        f->result = ACCOUNT_E_NO_SERVER;
+        return;
+    }
+    const int other = !same_name(a.name, q->name) || strcmp(a.pin, q->pin);
+    if (other) forget_slot_ex(a.base, 0);   // the store gets this one at once (adopt)
+    int saved = adopt(a.base, q->name, q->pin, 0);
+    shown_set(NULL);
+    f->reset = other, f->checked = 1, f->pin_shown = 0, f->pin_new = 0;
+    f->result = saved ? ACCOUNT_SIGNED_IN : ACCOUNT_E_NOT_SAVED;
+    online_core_log("account: signed in with Discord as %s on %s%s", q->name, a.base, saved ? "" : " (the settings could not be written)");
+    SeatApiPresence p;
+    if (online_core_running()) {
+        SeatApiResult r = seatapi_sign_in(a.base, q->name, q->pin, &p);
+        if (r.status == 200 || r.status == 201) {
+            consent_from(a.base, &p, f);
+            seatapi_presence_end(a.base, p.token);
+        }
+    }
+}
+
 static void run_delete(Finish *f) {
     Saved a;
     saved_read(&a);
@@ -664,7 +697,7 @@ static void run_sign_out(Finish *f) {
 // A server that kept its own accounts names an Identity Provider now, and nothing is kept for that one yet: the profile
 // the server kept goes with it (its registry seeded the Identity Provider: the same name and PIN hold there).
 static void carry_over(const char *server, const char *accounts) {
-    char own[300], from[17], to[17], name[64] = "", pin[16] = "", consent[8] = "", have[64] = "";
+    char own[300], from[17], to[17], name[64] = "", pin[SEATAPI_SECRET_MAX + 1] = "", consent[8] = "", have[64] = "";
     if (!seatapi_is_identity(accounts) || !seatapi_base(server, own, sizeof own) || !slot_of(own, from) || !slot_of(accounts, to))
         return;
     slot_get(to, "name", have, sizeof have);
@@ -703,7 +736,7 @@ static void run_server(const char *to, const char *identity, Finish *f) {
     put(ONLINE_IDENTITY_KEY, server[0] && identity ? identity : NULL);
     f->result = ACCOUNT_SERVER_SET;
     if (!strcmp(was, now)) return;   // the same identity origin: the same server spelt another way, or one more server of it
-    char name[64] = "", pin[16] = "", consent[8] = "";
+    char name[64] = "", pin[SEATAPI_SECRET_MAX + 1] = "", consent[8] = "";
     if (now[0]) {
         slot_get(now, "name", name, sizeof name);
         slot_get(now, "pin", pin, sizeof pin);
@@ -819,6 +852,7 @@ static void run(void *arg) {
     case ACCOUNT_OP_SIGN_OUT: run_sign_out(&f); break;
     case ACCOUNT_OP_SERVER: run_server(q.server, q.identity, &f); break;
     case ACCOUNT_OP_CONSENT: run_consent(&q, &f, s.acct.privacy_enforced); break;
+    case ACCOUNT_OP_DISCORD: run_discord(&q, &f); break;
     default: break;
     }
     memset(&q, 0, sizeof q);
@@ -911,6 +945,15 @@ int account_use_pin(const char *name, const char *pin) {
     return queued;
 }
 
+int account_take_signin(const char *name, const char *secret) {
+    Request q = {.op = ACCOUNT_OP_DISCORD};
+    snprintf(q.name, sizeof q.name, "%s", name ? name : "");
+    snprintf(q.pin, sizeof q.pin, "%s", secret ? secret : "");
+    int queued = begin(&q, 0);
+    memset(&q, 0, sizeof q);
+    return queued;
+}
+
 int account_check(void) { return begin(&(Request){.op = ACCOUNT_OP_CHECK}, 1); }
 int account_delete(void) { return begin(&(Request){.op = ACCOUNT_OP_DELETE}, 0); }
 int account_sign_out(void) { return begin(&(Request){.op = ACCOUNT_OP_SIGN_OUT}, 0); }
@@ -939,9 +982,9 @@ static void pin_flags(OnlineSnapshot *s, void *arg) {
 
 static void run_show_pin(void *arg) {
     (void)arg;
-    char pin[16];
+    char pin[SEATAPI_SECRET_MAX + 1];
     get("pin", pin, sizeof pin);
-    int on = seatapi_pin_ok(pin);
+    int on = seatapi_pin_ok(pin) && !seatapi_is_device_key(pin);   // a device key is no PIN to show
     shown_set(on ? pin : NULL);
     memset(pin, 0, sizeof pin);
     online_core_edit(pin_flags, &on);

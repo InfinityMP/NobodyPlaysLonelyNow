@@ -26,6 +26,17 @@ enum {
     INF_POLICY_UNREACHABLE,      // want_policy(ctx, 1) asks again
 };
 
+// a Discord sign-in, as far as it went
+enum {
+    INF_SIGNIN_NONE,             // none (an error of the last one is in error)
+    INF_SIGNIN_STARTING,         // asking for a code
+    INF_SIGNIN_WAITING,          // the code and the page: the player logs in at Discord, in the browser or on a phone
+    INF_SIGNIN_CONFIRMING,       // the browser shows the confirmation page
+    INF_SIGNIN_CHOOSE,           // a new account: the player keeps or changes the suggested gamertag
+    INF_SIGNIN_FINISHING,        // that gamertag asked for
+    INF_SIGNIN_SAVING,           // done: the account is saved
+};
+
 typedef struct InfServerRow {
     char id[16];                 // what use_server and hide_server take
     char name[97];
@@ -62,6 +73,17 @@ typedef struct InfAccountView {
     char avatar_url[160];        // its Discord avatar (Discord's CDN only); "" when none or not known yet
     int can_link_discord;        // link_discord opens the way to link (else only "I linked it" is offered)
     int can_read_privacy;        // open_privacy opens the policy in a browser (else that is not offered)
+    int pin_is_key;              // this device signs in with a key a Discord sign-in gave it: there is no PIN to show
+
+    // Sign in with Discord: offered when the network has it (discord_sign_in); the gamertag and PIN are "other ways"
+    int discord_sign_in;
+    int signin_state;            // INF_SIGNIN_*
+    char signin_code[17];        // "K7Q2-M9XD", while WAITING or CONFIRMING
+    char signin_url[300];        // the page the code is typed at; the QR code holds it
+    int signin_seconds;          // left of the code's 10 minutes
+    char signin_suggested[INF_NAME_MAX + 1];   // CHOOSE: from the Discord username
+    char signin_discord_name[64];              // CHOOSE: the Discord account's display name
+    int signin_name_error;       // CHOOSE: error says why the gamertag was refused (taken, reserved, invalid)
 
     // Privacy: the policy is the one of whoever keeps the accounts (the server, or the Identity Provider it names)
     int consent_given;           // the player's consent stands for the policy in force
@@ -106,6 +128,11 @@ typedef struct InfAccountActions {
     void (*set_closest)(void *ctx, int on);
     void (*use_address)(void *ctx, const char *address);             // a server typed by its address
     void (*set_directory)(void *ctx, const char *address);           // "" back to the default
+    // Sign in with Discord (NULL: not offered)
+    void (*discord_sign_in)(void *ctx);                              // a sign-in starts: the page opens in the browser
+    void (*discord_finish)(void *ctx, const char *name);             // CHOOSE: this gamertag
+    void (*discord_reopen)(void *ctx);                               // WAITING: the page again, in the browser
+    void (*discord_cancel)(void *ctx);
 } InfAccountActions;
 
 #ifdef __cplusplus

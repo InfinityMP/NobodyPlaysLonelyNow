@@ -56,7 +56,8 @@ typedef struct OnlineSnapshot {
     // the account in the mod's settings, as the game's own sign-in reads it (backend_plugin.c use_settings)
     int account_read;     // the settings were read at least once since the start
     int consent;          // consent18 = 1
-    int has_pin;          // a PIN is stored
+    int has_pin;          // a PIN is stored (or a device key)
+    int pin_is_key;       // what is stored is a device key a Discord sign-in gave (seatapi_is_device_key): no PIN to show
     char server[256];     // "" when none
     // The Identity Provider the server names (ONLINE_IDENTITY_KEY), "" when it keeps its own accounts; and the
     // accounts address both make (seatapi_accounts_base): where the account, friends and consent are. "" without a
@@ -67,6 +68,9 @@ typedef struct OnlineSnapshot {
     // lives. "" when the accounts are the server's own, or the name was never read: show the host then. Kept in the
     // settings (ONLINE_IDENTITY_NAME_KEY) with the provider it belongs to, so it shows offline too.
     char identity_name[64];
+    // That Identity Provider lets players sign in with Discord (its status's `discordSignIn`, read with its name this
+    // run; online/signin.h). 0 until read, and for a server's own accounts.
+    int discord_sign_in;
     char name[64];        // pin_name; "" when none
     uint32_t reloads;     // how often the settings were read since the start
     OnlineAccount acct;   // online/account.c
