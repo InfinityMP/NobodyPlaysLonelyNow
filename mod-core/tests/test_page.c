@@ -1,0 +1,511 @@
+// The Infinity Account page: src/infinity/inf_page.c, built into a recording builder (and an HTML sketch of each
+// state, for a look: OUTDIR/page-<state>.html).
+//
+//   test_page OUTDIR
+//
+// Each state with the view that leads to it: the three welcome steps (making a gamertag, signing in with a PIN, the
+// new PIN, the privacy policy, choosing a server, Discord, ready), the signed-in page and its rows, Advanced, the
+// questions, the alerts, and the lock while the game plays online. Which action each element calls.
+#undef NDEBUG
+#include "../src/infinity/inf_page.h"
+
+#include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+const char *npln_tr(const char *key, const char *en) {
+    (void)key;
+    return en;
+}
+
+static const char *g_out;
+
+// ---- a builder that records
+static struct {
+    char log[1 << 15];   // one line per element: "kind id|text"
+    char html[1 << 16];
+    size_t nh;
+    int disabled;
+    const char *press;   // the id pressed in this build
+    int press_ret;       // what a pressed list item returns (1 the item, 2 its action)
+    const char *field_id, *field_value;   // the field the player leaves with this text
+    int answer;          // to a question
+} B;
+
+static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logf_(const char *fmt, ...) {
+    size_t n = strlen(B.log);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(B.log + n, sizeof B.log - n, fmt, ap);
+    va_end(ap);
+    n = strlen(B.log);
+    if (n + 1 < sizeof B.log) B.log[n] = '\n', B.log[n + 1] = 0;
+}
+static void html(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void html(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int k = vsnprintf(B.html + B.nh, sizeof B.html - B.nh, fmt, ap);
+    va_end(ap);
+    if (k > 0 && B.nh + (size_t)k < sizeof B.html) B.nh += (size_t)k;
+}
+static const char *esc(const char *s) {
+    static char out[4][512];
+    static int w;
+    char *o = out[w++ & 3];
+    size_t n = 0;
+    for (; s && *s && n < 500; s++) n += (size_t)(*s == '<' ? snprintf(o + n, 6, "&lt;") : *s == '&' ? snprintf(o + n, 6, "&amp;") : (o[n] = *s, 1));
+    o[n] = 0;
+    return o;
+}
+static const char *dis(void) { return B.disabled ? " dis" : ""; }
+static int pressed(const char *id) { return B.press && !B.disabled && strcmp(B.press, id) == 0; }
+static const char *const kTone[] = {"normal", "dim", "info", "ok", "warn", "error"};
+
+static void u_heading(void *c, const char *t) { (void)c, logf_("heading|%s", t), html("<h1>%s</h1>", esc(t)); }
+static void u_section(void *c, const char *t) { (void)c, logf_("section|%s", t), html("<h2>%s</h2>", esc(t)); }
+static void u_text(void *c, int tone, const char *t) { (void)c, logf_("text %s|%s", kTone[tone], t), html("<p class=%s>%s</p>", kTone[tone], esc(t)); }
+static void u_busy(void *c, const char *t) { (void)c, logf_("busy|%s", t), html("<p class=dim>&#x25CC; %s</p>", esc(t)); }
+static void u_spacer(void *c, float h) { (void)c, html("<div style='height:%.0fpx'></div>", h); }
+static void u_disabled(void *c, int on) {
+    (void)c;
+    assert(on != B.disabled);   // not nested, and always turned off again
+    B.disabled = on;
+}
+static int u_card(void *c, const char *id, const char *title, const char *text, int tone) {
+    (void)c;
+    logf_("card %s %s|%s", kTone[tone], id, title);
+    html("<div class='card %s'><b>%s</b>%s%s</div>", kTone[tone], esc(title), text && *text ? "<br>" : "", esc(text));
+    return pressed(id);
+}
+static int u_field(void *c, const char *id, const char *label, const char *hint, char *buf, int cap, int kind) {
+    (void)c;
+    int changed = 0;
+    if (B.field_id && !B.disabled && strcmp(B.field_id, id) == 0) snprintf(buf, (size_t)cap, "%s", B.field_value), changed = 1;
+    logf_("field %d %s|%s=%s", kind, id, label, buf);
+    char shown[300];
+    snprintf(shown, sizeof shown, "%s", buf);
+    if (kind == 2) memset(shown, '*', strlen(shown));
+    html("<div class='row%s'><span>%s</span><span class=%s>%s</span></div>", dis(), esc(label), buf[0] ? "val" : "hint",
+         esc(buf[0] ? shown : hint ? hint : ""));
+    return changed;
+}
+static int u_button(void *c, const char *id, const char *label, int style) {
+    (void)c;
+    logf_("button %d%s %s|%s", style, B.disabled ? " off" : "", id, label);
+    html("<button class='b%d%s'>%s</button>", style, dis(), esc(label));
+    return pressed(id);
+}
+static int u_row(void *c, const char *id, const char *label, const char *value) {
+    (void)c;
+    logf_("row%s %s|%s=%s", B.disabled ? " off" : "", id, label, value ? value : "");
+    html("<div class='row act%s'><span>%s</span><span class=val>%s &#x203A;</span></div>", dis(), esc(label), esc(value));
+    return pressed(id);
+}
+static int u_ask(void *c, const char *id, const char *title, const char *text, const char *yes, int style) {
+    (void)c;
+    logf_("ask %s|%s", id, title);
+    html("<div class=ask><div><h1>%s</h1><p>%s</p><button class=b%d>%s</button><button class=b0>Cancel</button></div></div>",
+         esc(title), esc(text), style == 2 ? 2 : 1, esc(yes));
+    int a = B.answer;
+    B.answer = 0;
+    return a;
+}
+static void u_list_begin(void *c, const char *id, const char *empty) {
+    (void)c, logf_("list %s|%s", id, empty ? empty : ""), html("<div class=list>");
+}
+static int u_list_item(void *c, const char *id, const char *title, const char *sub, const char *detail, int tone, const char *action) {
+    (void)c;
+    logf_("item %s|%s|%s|%s", id, title, detail ? detail : "", action ? action : "");
+    html("<div class='item%s'><span><b>%s</b>%s%s</span><span class=%s>%s</span>%s%s%s</div>", dis(), esc(title),
+         sub ? "<br><small>" : "", sub ? esc(sub) : "", kTone[tone], esc(detail), action ? "<button class=b0>" : "",
+         action ? esc(action) : "", action ? "</button>" : "");
+    return pressed(id) ? B.press_ret : 0;
+}
+static void u_list_end(void *c) { (void)c, html("</div>"); }
+static void u_steps(void *c, int step, int total, const char *t) {
+    (void)c;
+    logf_("steps %d/%d|%s", step, total, t);
+    html("<div class=steps>");
+    for (int i = 1; i <= total; i++) html("<i class=%s></i>", i <= step ? "on" : "off");
+    html("<span>%s</span></div>", esc(t));
+}
+static void u_image(void *c, uint32_t tex, float w, float h) {
+    (void)c, (void)h, logf_("image %u", tex), html("<div class=avatar style='width:%.0fpx;height:%.0fpx'></div>", w, w);
+}
+static int g_centered;
+static void u_centered(void *c, int on) {
+    (void)c;
+    assert(on != g_centered);
+    g_centered = on;
+    html(on ? "<div class=center>" : "</div>");
+}
+static uint32_t u_avatar(void *c, const char *url) { (void)c; return url && *url ? 42 : 0; }
+static char g_copied[64];
+static int u_copy(void *c, const char *t) { (void)c, snprintf(g_copied, sizeof g_copied, "%s", t); return 1; }
+static int g_played;
+static void u_play(void *c) { (void)c, g_played++; }
+static void u_alerts(const InfUi *ui) { ui->card(ui->ctx, "mod.alert", "Mods with cheats are on", "Online play is off.", INF_TONE_WARN); }
+static void u_status(const InfUi *ui) { ui->row(ui->ctx, "mod.seat", "Seat", "In a room with 6 players"); }
+
+static InfUi g_ui = {
+    .heading = u_heading, .section = u_section, .text = u_text, .busy = u_busy, .spacer = u_spacer, .disabled = u_disabled,
+    .card = u_card, .field = u_field, .button = u_button, .row = u_row, .ask = u_ask, .list_begin = u_list_begin,
+    .list_item = u_list_item, .list_end = u_list_end, .steps = u_steps, .image = u_image, .centered = u_centered,
+    .avatar = u_avatar, .copy = u_copy, .play = u_play, .play_label = "Go race!",
+};
+
+// ---- actions that record
+static char g_act[256];
+static void act(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void act(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_act, sizeof g_act, fmt, ap);
+    va_end(ap);
+}
+static void a_create(void *c, const char *n) { (void)c, act("create %s", n); }
+static void a_sign_in(void *c, const char *n, const char *p) { (void)c, act("sign_in %s %s", n, p); }
+static void a_pin_seen(void *c) { (void)c, act("pin_seen"); }
+static void a_accept(void *c) { (void)c, act("accept"); }
+static void a_privacy(void *c) { (void)c, act("privacy"); }
+static void a_link(void *c) { (void)c, act("link"); }
+static void a_check(void *c) { (void)c, act("%scheck", g_act[0] == 'l' ? "link+" : ""); }
+static void a_sign_out(void *c) { (void)c, act("sign_out"); }
+static void a_delete(void *c) { (void)c, act("delete"); }
+static void a_show_pin(void *c, int on) { (void)c, act("show_pin %d", on); }
+static void a_disconnect(void *c) { (void)c, act("disconnect"); }
+static void a_refresh(void *c) { (void)c, act("refresh"); }
+static void a_use(void *c, const char *id) { (void)c, act("use %s", id); }
+static void a_address(void *c, const char *a) { (void)c, act("address %s", a); }
+static void a_dir(void *c, const char *a) { (void)c, act("directory %s", a); }
+static const InfAccountActions kActions = {
+    .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept, .open_privacy = a_privacy,
+    .link_discord = a_link, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete, .show_pin = a_show_pin,
+    .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use, .use_address = a_address,
+    .set_directory = a_dir,
+};
+
+// ---- a build, and what it shows
+static void build(const InfAccountView *v, int opened) {
+    B.log[0] = 0, B.nh = 0, g_act[0] = 0;
+    g_ui.opened = opened;
+    inf_page_build(&g_ui, v, &kActions);
+    assert(!B.disabled && !g_centered);
+    B.press = NULL, B.field_id = NULL, B.press_ret = 1;
+}
+static void press(const InfAccountView *v, const char *id) {
+    B.press = id;
+    build(v, 0);
+}
+static void type(const InfAccountView *v, const char *id, const char *text) {
+    B.field_id = id, B.field_value = text;
+    build(v, 0);
+}
+static int has(const char *s) { return strstr(B.log, s) != NULL; }
+#define SHOWS(s) do { if (!has(s)) { fprintf(stderr, "missing \"%s\" in:\n%s", s, B.log); abort(); } } while (0)
+#define LACKS(s) do { if (has(s)) { fprintf(stderr, "unexpected \"%s\" in:\n%s", s, B.log); abort(); } } while (0)
+#define DID(s) do { if (strcmp(g_act, s) != 0) { fprintf(stderr, "action \"%s\", expected \"%s\"\n", g_act, s); abort(); } } while (0)
+
+static void save(const char *state) {
+    char path[700];
+    snprintf(path, sizeof path, "%s/page-%s.html", g_out, state);
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    fputs("<!DOCTYPE html><meta charset=utf-8><style>"
+          "body{margin:0;background:#101218;font:20px 'Segoe UI',sans-serif;color:#e8eaf0}"
+          ".page{width:900px;margin:40px auto;padding:32px 48px;background:#181b23;border-radius:16px;position:relative}"
+          ".center{display:flex;flex-direction:column;align-items:center;text-align:center;max-width:560px;margin:0 auto}"
+          "h1{font-size:34px;margin:12px 0}h2{font-size:18px;text-transform:uppercase;letter-spacing:.08em;color:#8a90a0;"
+          "border-bottom:1px solid #2a2e3a;padding-bottom:6px;margin:28px 0 8px}"
+          "p{margin:8px 0}.dim{color:#8a90a0}.ok{color:#5fd38d}.info{color:#6cb6ff}.warn{color:#f0b450}.error{color:#ff7a7a}"
+          "button{display:block;min-width:320px;margin:10px auto;padding:12px 24px;border-radius:10px;border:0;font:inherit;"
+          "background:#262a35;color:#e8eaf0}.b1{background:#2bd4ee;color:#0b0d12;font-weight:600}.b2{background:#c6474f}"
+          ".dis{opacity:.4}.row{display:flex;justify-content:space-between;padding:14px 16px;border-radius:10px;"
+          "background:#1f232d;margin:6px 0;width:100%;box-sizing:border-box}.val{color:#b9bfcc}.hint{color:#5c6272}"
+          ".card{padding:14px 18px;border-radius:12px;margin:0 0 16px;background:#1f232d;border-left:5px solid}"
+          ".card.error{border-color:#ff7a7a;color:#ffb3b3}.card.warn{border-color:#f0b450}.card.info{border-color:#6cb6ff}"
+          ".list{width:100%}.item{display:flex;gap:16px;align-items:center;padding:12px 16px;background:#1f232d;"
+          "border-radius:10px;margin:6px 0;text-align:left}.item>span:first-child{flex:1}.item button{min-width:0;margin:0}"
+          ".steps{display:flex;align-items:center;gap:8px;margin:8px 0 18px;color:#8a90a0}.steps i{width:56px;height:6px;"
+          "border-radius:3px}.on{background:#2bd4ee}.off{background:#2a2e3a}.steps span{margin-left:8px}"
+          ".avatar{border-radius:50%;background:linear-gradient(135deg,#5865f2,#9b6cff);margin:8px auto}"
+          ".ask{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center}"
+          ".ask>div{background:#20242e;padding:28px 40px;border-radius:16px;width:560px;text-align:center}"
+          "</style><div class=page>", f);
+    fwrite(B.html, 1, B.nh, f);
+    fputs("</div>", f);
+    fclose(f);
+}
+
+static InfAccountView signed_out(void) {
+    InfAccountView v;
+    memset(&v, 0, sizeof v);
+    v.ready = 1, v.has_server = 1, v.can_link_discord = 1, v.can_read_privacy = 1;
+    snprintf(v.server_name, sizeof v.server_name, "INFINITY OFFICIAL");
+    v.nrows = 2;
+    snprintf(v.rows[0].id, sizeof v.rows[0].id, "s0");
+    snprintf(v.rows[0].name, sizeof v.rows[0].name, "INFINITY OFFICIAL");
+    snprintf(v.rows[0].detail, sizeof v.rows[0].detail, "42/200  38 ms");
+    v.rows[0].in_use = 1;
+    snprintf(v.rows[1].id, sizeof v.rows[1].id, "s1");
+    snprintf(v.rows[1].name, sizeof v.rows[1].name, "Friends of Infinity");
+    snprintf(v.rows[1].detail, sizeof v.rows[1].detail, "3/24  95 ms");
+    return v;
+}
+static InfAccountView signed_in_as(const char *name) {
+    InfAccountView v = signed_out();
+    v.signed_in = 1;
+    snprintf(v.name, sizeof v.name, "%s", name);
+    return v;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    g_out = argv[1];
+
+    // not read yet: a spinner, nothing else
+    InfAccountView v;
+    memset(&v, 0, sizeof v);
+    build(&v, 1);
+    SHOWS("busy|Connecting to Infinity...");
+    LACKS("button");
+
+    // ---- step 1: a new gamertag. Create waits for three characters.
+    v = signed_out();
+    build(&v, 1);
+    SHOWS("heading|Welcome to Infinity!");
+    SHOWS("steps 1/3|Pick a gamertag");
+    SHOWS("button 1 off inf.create|Create");
+    LACKS("PIN|PIN=");   // no PIN field on the way to a new gamertag
+    press(&v, "inf.create");
+    DID("");
+    type(&v, "inf.name", "anarqz");
+    SHOWS("field 1 inf.name|Gamertag=anarqz");
+    SHOWS("button 1 inf.create|Create");
+    save("1-gamertag");
+    press(&v, "inf.create");
+    DID("create anarqz");
+    // busy: the button waits
+    v.busy = 1;
+    build(&v, 0);
+    SHOWS("button 1 off inf.create|Create");
+    v.busy = 0;
+
+    // taken: the error on top; pressed, it goes to signing in with the PIN, the name kept
+    snprintf(v.error, sizeof v.error, "anarqz is taken. If it's yours, sign in with its PIN.");
+    v.name_taken = 1;
+    build(&v, 0);
+    SHOWS("card error inf.error|anarqz is taken.");
+    press(&v, "inf.error");
+    build(&v, 0);
+    SHOWS("field 2 inf.pin|PIN=");
+    SHOWS("field 1 inf.name|Gamertag=anarqz");
+    v.error[0] = 0, v.name_taken = 0;
+    build(&v, 0);
+    SHOWS("button 1 off inf.sign_in|Sign in");
+    type(&v, "inf.pin", "123456");
+    save("1-sign-in");
+    press(&v, "inf.sign_in");
+    DID("sign_in anarqz 123456");
+    build(&v, 0);
+    SHOWS("field 2 inf.pin|PIN=\n");   // the PIN typed is not kept
+    press(&v, "inf.new_gamertag");
+    build(&v, 0);
+    LACKS("inf.pin|");
+    press(&v, "inf.have_pin");
+    build(&v, 0);
+    SHOWS("inf.pin|");
+    press(&v, "inf.new_gamertag");
+
+    // Advanced, before any gamertag: the list, an address, the directory; Back
+    press(&v, "inf.advanced");
+    build(&v, 0);
+    SHOWS("item inf.srv.s1|Friends of Infinity|3/24  95 ms|Use");
+    LACKS("inf.delete");   // nothing to delete without a gamertag
+    B.press_ret = 2;
+    press(&v, "inf.srv.s1");
+    DID("use s1");
+    type(&v, "inf.address", "play.example.net:8443");
+    press(&v, "inf.connect");
+    DID("address play.example.net:8443");
+    press(&v, "inf.back");
+    build(&v, 0);
+    SHOWS("heading|Welcome to Infinity!");
+
+    // no server yet: the list instead of the gamertag
+    v.has_server = 0;
+    build(&v, 0);
+    SHOWS("text normal|Choose a server to play online.");
+    LACKS("inf.name|");
+    save("1-no-server");
+    press(&v, "inf.refresh");
+    DID("refresh");
+    v.has_server = 1;
+
+    // the new PIN, once: shown big, copied, "Got it"
+    v = signed_in_as("anarqz");
+    v.pin_new = 1;
+    snprintf(v.pin, sizeof v.pin, "482913");
+    build(&v, 0);
+    SHOWS("steps 1/3|");
+    SHOWS("heading|482913");
+    save("1-new-pin");
+    press(&v, "inf.copy");
+    assert(strcmp(g_copied, "482913") == 0);
+    press(&v, "inf.got_it");
+    DID("pin_seen");
+
+    // the privacy policy
+    v = signed_in_as("anarqz");
+    v.consent_needed = 1;
+    build(&v, 0);
+    SHOWS("text normal|Accept the privacy policy to play online.");
+    press(&v, "inf.read_policy");
+    DID("privacy");
+    press(&v, "inf.accept");
+    DID("accept");
+
+    // ---- step 2: Discord, after the welcome; skippable when the server doesn't ask for it
+    v = signed_in_as("anarqz");
+    build(&v, 0);
+    SHOWS("steps 2/3|Link your Discord");
+    SHOWS("button 0 inf.skip|Skip for now");
+    save("2-discord");
+    press(&v, "inf.link_discord");
+    DID("link");
+    press(&v, "inf.linked_check");
+    DID("check");
+    // linked: the avatar, and step 3
+    v.discord_linked = 1;
+    snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
+    build(&v, 0);
+    SHOWS("steps 3/3|Ready");
+    SHOWS("image 42");
+    SHOWS("heading|You're good to go!");
+    SHOWS("text ok|Online on INFINITY OFFICIAL");
+    SHOWS("button 1 inf.play|Go race!");
+    save("3-ready");
+    press(&v, "inf.play");
+    assert(g_played == 1);
+    press(&v, "inf.done");
+    build(&v, 0);
+    LACKS("steps");
+
+    // skipped: straight to ready, and it stays skipped
+    inf_page_reset();
+    v = signed_out();
+    build(&v, 1);
+    v = signed_in_as("anarqz");
+    build(&v, 0);
+    press(&v, "inf.skip");
+    build(&v, 0);
+    SHOWS("heading|You're good to go!");
+    LACKS("image");
+
+    // a server that wants Discord: the step comes back, with no Skip, even outside the welcome
+    inf_page_reset();
+    v = signed_in_as("anarqz");
+    build(&v, 1);
+    LACKS("steps");   // signed in already and not asked: the page, not the welcome
+    v.discord_required = 1;
+    build(&v, 0);
+    SHOWS("steps 2/3|Link your Discord");
+    SHOWS("text normal|Link your Discord account to start playing.");
+    LACKS("inf.skip");
+
+    // ---- signed in: who, where, the details
+    inf_page_reset();
+    v = signed_in_as("anarqz");
+    v.discord_linked = 1;
+    snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
+    g_ui.status = u_status;
+    build(&v, 1);
+    SHOWS("image 42");
+    SHOWS("heading|anarqz");
+    SHOWS("row inf.row.server|Server=INFINITY OFFICIAL");
+    SHOWS("row inf.row.discord|Discord=Linked");
+    SHOWS("row inf.row.pin|PIN=******");
+    SHOWS("row mod.seat|Seat=In a room with 6 players");
+    save("signed-in");
+    press(&v, "inf.row.pin");
+    DID("show_pin 1");
+    v.pin_shown = 1;
+    snprintf(v.pin, sizeof v.pin, "482913");
+    build(&v, 0);
+    SHOWS("row inf.row.pin|PIN=482913");
+    press(&v, "inf.row.copy");
+    assert(strcmp(g_copied, "482913") == 0);
+    press(&v, "inf.row.pin");
+    DID("show_pin 0");
+    press(&v, "inf.row.check");
+    DID("check");
+    // not linked: the row links
+    v.discord_linked = 0, v.avatar_url[0] = 0;
+    press(&v, "inf.row.discord");
+    DID("link+check");
+    // sign out asks first
+    press(&v, "inf.row.sign_out");
+    DID("");
+    SHOWS("ask inf.ask.sign_out|Sign out on this PC?");
+    save("sign-out");
+    B.answer = -1;
+    build(&v, 0);
+    DID("");
+    build(&v, 0);
+    LACKS("ask");
+    press(&v, "inf.row.sign_out");
+    B.answer = 1;
+    build(&v, 0);
+    DID("sign_out");
+
+    // Advanced: delete asks first, with the name
+    press(&v, "inf.row.server");
+    build(&v, 0);
+    SHOWS("button 2 inf.delete|Delete my gamertag");
+    press(&v, "inf.delete");
+    SHOWS("ask inf.ask.delete|Delete anarqz?");
+    B.answer = 1;
+    build(&v, 0);
+    DID("delete");
+    build(&v, 0);
+    SHOWS("heading|anarqz");   // back on the page
+    press(&v, "inf.row.advanced");
+    build(&v, 0);
+    save("advanced");
+    press(&v, "inf.disconnect");
+    DID("disconnect");
+    type(&v, "inf.directory", "https://dir.example.net");
+    press(&v, "inf.directory_use");
+    DID("directory https://dir.example.net");
+    build(&v, 1);   // opened again: the page, not Advanced
+    SHOWS("heading|anarqz");
+
+    // ---- alerts on top, and the lock while the game plays online
+    g_ui.alerts = u_alerts;
+    v.locked = 1;
+    build(&v, 0);
+    SHOWS("card warn mod.alert|Mods with cheats are on");
+    SHOWS("card info inf.locked|You're playing online");
+    SHOWS("row off inf.row.sign_out|");
+    SHOWS("button 1 inf.play|Go race!");   // playing is still fine
+    save("locked");
+    press(&v, "inf.row.sign_out");
+    DID("");
+    press(&v, "inf.row.server");
+    build(&v, 0);
+    SHOWS("heading|anarqz");   // the server can't change now
+    inf_page_reset();
+    v = signed_out();
+    v.locked = 1;
+    build(&v, 1);
+    SHOWS("button 1 off inf.create|Create");
+    type(&v, "inf.name", "someone");
+    SHOWS("Gamertag=\n");   // inert
+
+    puts("test_page: OK");
+    return 0;
+}

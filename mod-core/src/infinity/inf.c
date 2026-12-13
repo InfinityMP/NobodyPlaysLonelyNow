@@ -3,6 +3,7 @@
 
 #include "../online/account.h"
 #include "../online/core.h"
+#include "../online/friends.h"
 #include "../online/servers.h"
 #include "../plat.h"
 
@@ -20,9 +21,9 @@ static PlatLock g_lock = PLAT_LOCK_INIT;   // the links
 static char g_discord_url[256], g_privacy_url[256];
 static void (*g_open_url)(const char *url);
 static int g_discord_told;   // the network said DISCORD_REQUIRED (account or friends): 1 told, 2 seen by inf_view
-static uint32_t g_errors_from;   // acct.seq when the overlay opened: older results are not shown
+static uint32_t g_errors_from;   // acct.seq when the page opened: older results are not shown
 
-// the drawing thread's
+// the building thread's
 static uint32_t g_discord_seq;
 static char g_pending_address[256];   // typed: used once servers_check says it is a server of the product
 static ServersView g_sv;
@@ -43,12 +44,20 @@ void inf_set_links(const char *discord_url, const char *privacy_url, void (*open
     plat_unlock(&g_lock);
 }
 
-void inf_open(void) {
+static void opened(void) {
     OnlineSnapshot s;
     online_core_snapshot(&s);
     STORE(&g_errors_from, s.acct.seq);
     servers_load();
-    inf_overlay_open();
+    friends_wake();
+}
+
+void inf_page(const InfUi *ui) {
+    if (!ui) return;
+    if (ui->opened) opened();
+    InfAccountView v;
+    inf_view(&v);
+    inf_page_build(ui, &v, inf_actions());
 }
 
 // ---- the view
@@ -101,6 +110,8 @@ void inf_view(InfAccountView *v) {
     v->ready = s.running && s.account_read;
     v->busy = s.acct.busy != 0;
     error_text(&s, v->error, sizeof v->error);
+    v->name_taken = v->error[0] && (s.acct.result == ACCOUNT_E_NAME_TAKEN || s.acct.result == ACCOUNT_E_NAME_RESERVED);
+    v->locked = online_core_setup_locked();
 
     v->has_server = s.server[0] != 0;
     if (g_sv.current_name[0]) snprintf(v->server_name, sizeof v->server_name, "%s", g_sv.current_name);
@@ -110,8 +121,9 @@ void inf_view(InfAccountView *v) {
 
     v->signed_in = s.has_pin && s.name[0];
     snprintf(v->name, sizeof v->name, "%s", s.name);
-    v->pin_new = s.acct.pin_new && account_pin(v->pin);
-    if (!v->pin_new) memset(v->pin, 0, sizeof v->pin);
+    const int shown = account_pin(v->pin);
+    v->pin_new = s.acct.pin_new && shown;
+    v->pin_shown = !s.acct.pin_new && shown;
     v->consent_needed = v->signed_in && !s.consent;
 
     // Discord: told by the account or the friends service; it holds until an action of the account's after it worked
@@ -119,6 +131,9 @@ void inf_view(InfAccountView *v) {
     if (told == 1) g_discord_seq = s.acct.seq, STORE(&g_discord_told, 2), told = 2;
     if (told == 2 && (!v->signed_in || (s.acct.seq != g_discord_seq && !account_failed(s.acct.result)))) STORE(&g_discord_told, 0), told = 0;
     v->discord_required = v->signed_in && (told == 2 || s.acct.result == ACCOUNT_E_DISCORD_REQUIRED);
+    // linked: the friends service gives the player's own avatar, which only a linked gamertag has
+    if (v->signed_in && friends_me(v->avatar_url, sizeof v->avatar_url)) v->discord_linked = v->avatar_url[0] != 0;
+    if (v->discord_linked) v->discord_required = 0;
     plat_lock(&g_lock);
     v->can_link_discord = g_open_url && g_discord_url[0];
     v->can_read_privacy = g_open_url && g_privacy_url[0];
@@ -175,8 +190,11 @@ static void a_accept(void *ctx) {
 }
 static void a_open_privacy(void *ctx) { (void)ctx, open_link(g_privacy_url); }
 static void a_link_discord(void *ctx) { (void)ctx, open_link(g_discord_url); }
-static void a_check(void *ctx) { (void)ctx, account_check(); }
+static void a_check(void *ctx) { (void)ctx, account_check(), friends_wake(); }
 static void a_sign_out(void *ctx) { (void)ctx, account_sign_out(); }
+static void a_delete(void *ctx) { (void)ctx, account_delete(); }
+static void a_show_pin(void *ctx, int on) { (void)ctx, account_show_pin(on); }
+static void a_disconnect(void *ctx) { (void)ctx, servers_disconnect(); }
 static void a_refresh(void *ctx) { (void)ctx, servers_refresh(); }
 static void a_use_server(void *ctx, const char *id) { (void)ctx, servers_use(id); }
 static void a_use_address(void *ctx, const char *address) {
@@ -193,6 +211,7 @@ const InfAccountActions *inf_actions(void) {
     static const InfAccountActions actions = {
         .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept,
         .open_privacy = a_open_privacy, .link_discord = a_link_discord, .check = a_check, .sign_out = a_sign_out,
+        .delete_profile = a_delete, .show_pin = a_show_pin, .disconnect = a_disconnect,
         .refresh_servers = a_refresh, .use_server = a_use_server, .use_address = a_use_address,
         .set_directory = a_set_directory,
     };

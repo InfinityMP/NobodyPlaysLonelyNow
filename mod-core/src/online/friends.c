@@ -104,6 +104,14 @@ void friends_counts(int *online, int *requests) {
     plat_unlock_shared(&g_lock);
 }
 
+int friends_me(char *avatar, size_t cap) {
+    plat_lock_shared(&g_lock);
+    const int loaded = g_view.loaded;
+    if (avatar && cap) snprintf(avatar, cap, "%s", loaded ? g_view.list.my_avatar_url : "");
+    plat_unlock_shared(&g_lock);
+    return loaded;
+}
+
 void friends_note_clear(void) {
     plat_lock(&g_lock);
     int had = g_view.note != FRIENDS_NOTE_NONE && !g_note_is_poll;
