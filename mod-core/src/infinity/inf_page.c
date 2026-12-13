@@ -33,6 +33,7 @@ static struct {
     char pin[INF_PIN_LEN + 1];
     char address[256];
     char directory[256];
+    int opened_early;   // the page opened before the account was read
     int address_sent;   // Direct connection: 1 sent, 2 being checked (then emptied once used)
     int adv_was, adv_now;   // Advanced was on screen in the last build, in this one (entered: read the list again)
 } g;
@@ -579,11 +580,13 @@ static void questions(const InfUi *ui, const InfAccountView *v, const InfAccount
 
 void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     if (!ui || !v || !a) return;
-    if (!v->ready) {
+    if (!v->ready) {   // (an opening now counts once the account is read)
+        if (ui->opened) g.opened_early = 1;
         ui->busy(ui->ctx, INF_TR("inf.loading", "Connecting to Infinity..."));
         return;
     }
-    if (ui->opened) {   // signed in already: the account home; else the wizard, to its last step
+    if (ui->opened || g.opened_early) {
+        g.opened_early = 0;   // signed in already: the account home; else the wizard, to its last step
         g.part = PART_MAIN, g.asking = ASK_NONE, g.sidebar = 0, g.advanced = 0;
         g.welcome = needs_gamertag(v);
     }

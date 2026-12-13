@@ -920,6 +920,20 @@ int main(int argc, char **argv) {
     press(&v, "inf.row.advanced");
     build(&v, 1);   // opened again: the home, not Advanced
     SHOWS("|anarqz|Online on");
+    // the end of a sign-up ("Thank you!"); the page opened again while the account is still being read: the opening
+    // counts once it is - the home, not the old ending
+    InfAccountView fresh = signed_out();
+    build(&fresh, 1);   // signed out at the opening: the wizard runs to its end
+    build(&v, 0);
+    SHOWS("|Thank you!|");
+    InfAccountView loading = v;
+    loading.ready = 0;
+    build(&loading, 1);
+    SHOWS("busy|Connecting to Infinity...");
+    build(&v, 0);
+    SHOWS("|anarqz|Online on");
+    LACKS("Thank you!");
+    SHOWS("|anarqz|Online on");
 
     // ---- alerts on top, and the lock while the game plays online
     g_ui.alerts = u_alerts;
