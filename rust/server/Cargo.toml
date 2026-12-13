@@ -24,6 +24,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 tokio.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde_json = "1"
+toml = { version = "0.8", features = ["preserve_order"] }
 ticket = { path = "../ticket" }
 # `server host`: keys and the lobby's certificate
 rand = "0.8"

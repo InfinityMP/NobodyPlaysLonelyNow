@@ -4,8 +4,8 @@
 //! key, the lobby's tokens, its TLS certificate (self-signed, for the host
 //! names the game asks for) and the SQLite registry. Every run writes
 //! `server.toml` from `host.toml` (the address, name and seat count, which
-//! flags and the product's environment variables update), then runs the seat server and the
-//! lobby together in this process.
+//! flags and the product's environment variables update) and `server.local.toml`,
+//! then runs the seat server and the lobby together in this process.
 
 use std::io::{IsTerminal, Write as _};
 use std::net::Ipv4Addr;
@@ -38,7 +38,8 @@ usage: server host [--public-ip IPV4] [--name NAME] [--capacity N] [--turn-port 
                 must then add this server by exactly the --endpoint address
   --data        data folder ({e}_DATA; default: {id}-data next to this program)
   --init-only   create the data folder and config, then exit
-Settings are remembered in <data>/host.toml.",
+Settings are remembered in <data>/host.toml. <data>/server.local.toml, if there,
+is merged into server.toml on every start: settings of your own go there.",
         id = p.id
     )
 }
@@ -298,11 +299,13 @@ fn ensure_keys(data: &Path, server_name: &str) -> Res<String> {
     Ok(format!("{}:{}", issuer.kid(), issuer.public_key_b64()))
 }
 
+const SERVER_TOML_HEADER: &str = "## Written by `server host` on every start, from host.toml (edit that, or pass flags) and
+## server.local.toml (settings of your own): not this file. Paths are relative to this file.
+";
+
 fn server_toml(h: &Host, ip: Ipv4Addr, public_key: &str) -> String {
     let mut toml = format!(
-        r#"## Written by `server host` on every start, from host.toml: edit that (or
-## pass flags), not this file. Paths are relative to this file.
-[server]
+        r#"{SERVER_TOML_HEADER}[server]
 name = "{name}"
 bind = "0.0.0.0:8905"
 
@@ -355,6 +358,33 @@ key = "keys/lobby-key.pem"
     toml
 }
 
+fn merge(into: &mut toml::Table, from: toml::Table) {
+    for (key, value) in from {
+        match (into.get_mut(&key), value) {
+            (Some(toml::Value::Table(old)), toml::Value::Table(new)) => merge(old, new),
+            (Some(slot), value) => *slot = value,
+            (None, value) => {
+                into.insert(key, value);
+            }
+        }
+    }
+}
+
+fn with_local(generated: String, local: &Path) -> Res<String> {
+    let text = match std::fs::read_to_string(local) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(generated),
+        Err(e) => return Err(format!("{}: {e}", local.display()).into()),
+    };
+    let own: toml::Table = text.parse().map_err(|e| format!("{}: {e}", local.display()))?;
+    let mut merged: toml::Table = generated.parse()?;
+    merge(&mut merged, own);
+    if let Some(announce) = merged.remove("announce") {
+        merged.insert("announce".into(), announce);
+    }
+    Ok(format!("{SERVER_TOML_HEADER}{}", toml::to_string(&merged)?))
+}
+
 /// Prepare the data folder; returns the config path and the settings.
 fn prepare(opts: &mut Opts) -> Res<PathBuf> {
     if opts.host.public_ip.is_none() {
@@ -364,7 +394,9 @@ fn prepare(opts: &mut Opts) -> Res<PathBuf> {
     opts.host.save(&opts.data.join("host.toml"))?;
     let public_key = ensure_keys(&opts.data, &opts.host.name)?;
     let cfg = opts.data.join("server.toml");
-    write_secret(&cfg, server_toml(&opts.host, opts.host.public_ip.unwrap(), &public_key).as_bytes())?;
+    let toml = with_local(server_toml(&opts.host, opts.host.public_ip.unwrap(), &public_key), &opts.data.join("server.local.toml"))?;
+    write_secret(&cfg, toml.as_bytes())?;
+    config::ServerConfig::load(&cfg).map_err(|e| format!("{}: {e}", cfg.display()))?;
     Ok(cfg)
 }
 
@@ -465,6 +497,39 @@ mod tests {
         let cert = std::fs::read(dir.join("keys/lobby-cert.pem")).unwrap();
         prepare(&mut o).unwrap();
         assert_eq!(std::fs::read(dir.join("keys/lobby-cert.pem")).unwrap(), cert, "a restart keeps the certificate");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn own_settings_in_server_local_toml_survive_restarts() {
+        let dir = std::env::temp_dir().join(format!("npln-host-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = |extra: &[&str]| {
+            let args = ["--data", dir.to_str().unwrap(), "--public-ip", "198.51.100.4"];
+            let args: Vec<String> = args.iter().chain(extra).map(|a| a.to_string()).collect();
+            prepare(&mut parse(&args).unwrap()).map(|p| config::ServerConfig::load(p).unwrap())
+        };
+        assert!(start(&[]).unwrap().lobby.video);
+        let own = "[registry]\nreserved_names = [\"admin\"]\n\n[lobby]\nvideo = false\n\n[seats]\ncapacity = 7\n";
+        std::fs::write(dir.join("server.local.toml"), own).unwrap();
+        for _ in 0..2 {
+            let cfg = start(&["--capacity", "12"]).unwrap();
+            assert_eq!(cfg.registry.reserved_names, ["admin"]);
+            assert!(!cfg.lobby.video);
+            assert_eq!(cfg.seats.capacity, 7, "server.local.toml wins over host.toml");
+            assert_eq!(cfg.seats.lobby_endpoint, "198.51.100.4:8905", "the rest stays host.toml's");
+        }
+        assert!(std::fs::read_to_string(dir.join("server.toml")).unwrap().starts_with(SERVER_TOML_HEADER));
+        std::fs::write(dir.join("server.local.toml"), "[privacy]\nenforce = true\n").unwrap();
+        assert!(start(&["--identity", "https://id.example.net"]).unwrap().privacy.enforce);
+        let text = std::fs::read_to_string(dir.join("server.toml")).unwrap();
+        assert!(text.rsplit("\n[").next().unwrap().starts_with("announce]"), "[announce] stays the last table");
+        std::fs::write(dir.join("server.toml"), text + "beholder_url = \"https://beholder.example.net\"\n").unwrap();
+        assert_eq!(config::ServerConfig::load(dir.join("server.toml")).unwrap().announce.beholder_url, "https://beholder.example.net");
+        std::fs::write(dir.join("server.local.toml"), "[lobby\n").unwrap();
+        assert!(start(&[]).unwrap_err().to_string().contains("server.local.toml"));
+        std::fs::write(dir.join("server.local.toml"), "[seats]\ncapacity = 0\n").unwrap();
+        assert!(start(&[]).unwrap_err().to_string().contains("seats.capacity"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
