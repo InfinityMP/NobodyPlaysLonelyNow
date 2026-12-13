@@ -24,6 +24,7 @@ import hashlib
 import json
 import random
 import re
+import socket
 import sys
 import threading
 import uuid
@@ -478,10 +479,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(404, "NOT_FOUND")
 
 
+class Server6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    try:   # ::1 too, on the same port: "localhost" (the tests' other spelling) tries it first on Windows, 2 s apart
+        six = Server6(("::1", port), Handler)
+        threading.Thread(target=six.serve_forever, daemon=True).start()
+    except OSError:
+        pass
     with open(sys.argv[1], "w") as f:
-        f.write(str(server.server_address[1]))
+        f.write(str(port))
     server.serve_forever()
 
 

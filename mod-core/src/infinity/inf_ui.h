@@ -104,9 +104,10 @@ typedef struct InfUi {
     // The play button: shown where the player is ready (the start screen's Play, the game's online menu). The page
     // stays as it is; the mod closes it if it likes.
     void (*play)(void *ctx);
-    // The mod's own lines: alerts calls card for each of its alerts (hacks on: online off), status adds list_items to
-    // the signed-in status list, after the server and Discord (its seat: "Seat", "In a room with 6 players", tone OK
-    // for its dot). Called with the InfUi itself.
+    // The mod's own lines: alerts calls card for each of its alerts (hacks on: online off); status, on the account
+    // home under the play button, draws its own lines when it has any - a list of its own (list_begin, list_items such
+    // as its seat: "Seat", "In a room with 6 players", tone OK for its dot, list_end), or nothing at all. Called with
+    // the InfUi itself.
     void (*alerts)(const struct InfUi *ui);
     void (*status)(const struct InfUi *ui);
     // What the game keeps and why, over the consent (text calls: "Online play is for adults", "Voice is never

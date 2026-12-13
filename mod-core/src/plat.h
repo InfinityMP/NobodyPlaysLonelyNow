@@ -199,7 +199,7 @@ long plat_secret_get(const char *path, const char *purpose, void *out, size_t ca
 void plat_secret_clear(const char *path);
 // Opens an https:// or http:// address in the user's browser. 1 when the system took it (which does not say a window
 // came up: Steam's Game Mode shows none), 0 when nothing can open it here.
-int plat_open_url(const char *url);
+int plat_open_url(const char *url);   // (nothing, 0, while the environment has NPLN_NO_BROWSER: tests)
 // Puts text (UTF-8) on the clipboard. 0 where the mod cannot reach one (everywhere but Windows).
 int plat_clipboard_set(const char *text);
 // The clipboard's text (UTF-8, its first line, cut at a whole character to cap - 1 bytes). 1 when there was some; 0

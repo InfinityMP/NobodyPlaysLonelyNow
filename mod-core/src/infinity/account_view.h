@@ -77,7 +77,7 @@ typedef struct InfAccountView {
     char avatar_url[160];        // its Discord avatar (Discord's CDN only); "" when none or not known yet
     int can_link_discord;        // link_discord opens the way to link (else only "I linked it" is offered)
     int can_read_privacy;        // open_privacy opens the policy in a browser (else that is not offered)
-    int pin_is_key;              // this device signs in with a key a Discord sign-in gave it: there is no PIN to show
+    int pin_is_key;              // signed in with Discord (a key, or a gamertag made with it): no PIN shown, Discord linked
 
     // Sign in with Discord: offered when the network has it (discord_sign_in); the gamertag and PIN are "other ways"
     int discord_sign_in;

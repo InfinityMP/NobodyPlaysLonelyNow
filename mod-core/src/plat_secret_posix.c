@@ -117,6 +117,8 @@ static int on_path(const char *name) {
 
 int plat_open_url(const char *url) {
     if (!url || (strncmp(url, "https://", 8) && strncmp(url, "http://", 7))) return 0;   // an address, never a file or a program
+    char quiet[8] = "";
+    if (plat_getenv("NPLN_NO_BROWSER", quiet, sizeof quiet) && quiet[0]) return 0;   // tests: never the real browser
     if (!on_path("xdg-open")) return 0;
     pid_t child = fork();
     if (child < 0) return 0;

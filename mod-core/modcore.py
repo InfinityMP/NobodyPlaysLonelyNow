@@ -305,6 +305,7 @@ def check_catalog():
 
 def run_tests(zig, build):
     """Both, and the catalog: the failures."""
+    os.environ["NPLN_NO_BROWSER"] = "1"   # plat_open_url opens nothing: a test never reaches the real browser
     problems = check_catalog()
     for line in problems:
         print(f"catalog: {line}", flush=True)

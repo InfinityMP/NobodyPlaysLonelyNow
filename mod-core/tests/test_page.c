@@ -152,7 +152,9 @@ static int g_played;
 static void u_play(void *c) { (void)c, g_played++; }
 static void u_alerts(const InfUi *ui) { ui->card(ui->ctx, "mod.alert", "Mods with cheats are on", "Online play is off.", INF_TONE_WARN); }
 static void u_status(const InfUi *ui) {
+    ui->list_begin(ui->ctx, "mod.status", "");
     ui->list_item(ui->ctx, "mod.seat", "Seat", "In a room with 6 players", NULL, INF_TONE_OK, NULL);
+    ui->list_end(ui->ctx);
 }
 static void u_hero(void *c, const InfHero *h) {
     (void)c;

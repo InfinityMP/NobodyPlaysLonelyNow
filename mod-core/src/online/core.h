@@ -58,6 +58,7 @@ typedef struct OnlineSnapshot {
     int consent;          // consent18 = 1
     int has_pin;          // a PIN is stored (or a device key)
     int pin_is_key;       // what is stored is a device key a Discord sign-in gave (seatapi_is_device_key): no PIN to show
+    int discord_made;     // the account was made or signed in with Discord (DISCORD_KEY): its PIN, if any, is not shown
     char server[256];     // "" when none
     // The Identity Provider the server names (ONLINE_IDENTITY_KEY), "" when it keeps its own accounts; and the
     // accounts address both make (seatapi_accounts_base): where the account, friends and consent are. "" without a
@@ -147,6 +148,8 @@ const char *online_core_server_key(void);
 #define ONLINE_IDENTITY_KEY "identity"
 // The last Identity Provider name read (OnlineSnapshot.identity_name), as "<provider's base URL> <name>". The core's.
 #define ONLINE_IDENTITY_NAME_KEY "identity_name"
+// "1": the account in use was made or signed in with Discord (its PIN, a fallback, is not shown). The store keeps it too.
+#define DISCORD_KEY "pin_discord"
 // The accounts address of the settings now (the server's key and ONLINE_IDENTITY_KEY; seatapi_accounts_base): 1 and
 // out, else 0 (no server). The worker's thread, or any thread while the core runs.
 int online_core_accounts(char *out, size_t cap);

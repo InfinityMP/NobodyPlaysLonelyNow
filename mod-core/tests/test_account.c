@@ -549,10 +549,11 @@ static void test_discord(void) {
     assert(!v.error_code[0] && !v.code[0]);
     assert(!strcmp(snap().name, "Nova") && snap().has_pin && !snap().pin_is_key && snap().acct.result == ACCOUNT_SIGNED_IN);
     assert(setting_is("pin_name", "Nova") && h_get(NULL, "pin", pin, sizeof pin) && strlen(pin) == 6);   // its PIN, kept
+    assert(snap().discord_made && setting_is(DISCORD_KEY, "1"));   // made with Discord: that PIN is not shown
     assert(done(account_check()) == ACCOUNT_SIGNED_IN);
     char made[8];
     snprintf(made, sizeof made, "%s", pin);
-    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT && !snap().has_pin);
+    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT && !snap().has_pin && !snap().discord_made && setting_none(DISCORD_KEY));
 
     // another device of the same Discord account: a key of its own, no PIN to show, and it signs in
     assert(signin_start());

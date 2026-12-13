@@ -16,6 +16,7 @@
 //   acct.<k>.pin=<6 digits>
 //   acct.<k>.consent=1            the privacy policy is accepted (0 or absent: not)
 //   acct.<k>.privacy=<version>    the policy version accepted, when the server said
+//   acct.<k>.discord=1            the account was made or signed in with Discord: its PIN is a fallback, not shown
 //   acct.<k>.updated=<unix s>     when the account was last written
 //   acct.<k>.out=<unix s>         signed out or deleted at (name and PIN then absent) ...
 //   acct.<k>.out_name=<gamertag>  ... and which gamertag
@@ -43,6 +44,7 @@ typedef struct StoreAccount {
     char pin[SEATAPI_SECRET_MAX + 1];      // the PIN, or a device key (seatapi_is_device_key)
     int consent;
     char privacy[SEATAPI_PRIVACY_VERSION_MAX + 1];
+    int discord;                           // made (or signed in) with Discord: its PIN is a fallback, not shown
     long long updated;
     long long out;                         // signed out at (0: never); out_name says who
     char out_name[SEATAPI_NAME_MAX + 1];
@@ -61,7 +63,7 @@ int store_key(const char *accounts, char out[17]);
 // What the store holds for the origin of accounts: 1 an account (name and PIN), 0 none (out->out may say it was signed
 // out), -1 the store cannot be read (not this user's, damaged, from another computer): the caller changes nothing.
 int store_get(const char *accounts, StoreAccount *out);
-// a's name, PIN, consent and privacy for the origin of accounts (out and out_name ignored), unless the store holds
+// a's name, PIN, consent, privacy and discord for the origin of accounts (out and out_name ignored), unless the store holds
 // them already. 1 written or nothing to change; 0 not written (no lock in time, read-only, a disk error).
 int store_put(const char *accounts, const StoreAccount *a);
 // The account of that origin goes: signed out (or deleted) everywhere. Only when the store holds name (any letter case)

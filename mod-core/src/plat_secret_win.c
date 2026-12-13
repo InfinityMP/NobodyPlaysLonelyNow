@@ -120,6 +120,8 @@ void plat_secret_clear(const char *path) {
 
 int plat_open_url(const char *url) {
     if (!url || (strncmp(url, "https://", 8) && strncmp(url, "http://", 7))) return 0;   // an address, never a file or a program
+    char quiet[8] = "";
+    if (plat_getenv("NPLN_NO_BROWSER", quiet, sizeof quiet) && quiet[0]) return 0;   // tests: never the real browser
     wchar_t w[4096];
     if (!to_wide(url, w, 4096)) return 0;
     typedef HINSTANCE(WINAPI * ShellExecuteFn)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);

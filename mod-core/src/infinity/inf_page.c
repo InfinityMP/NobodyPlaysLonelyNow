@@ -403,11 +403,7 @@ static void home(const InfUi *ui, const InfAccountView *v, const InfAccountActio
         play(ui);
         centered(ui, 0);
     }
-    if (ui->status) {   // the mod's (its seat)
-        ui->list_begin(ui->ctx, "inf.status", "");
-        ui->status(ui);
-        ui->list_end(ui->ctx);
-    }
+    if (ui->status) ui->status(ui);   // the mod's (its seat), in a list of its own when it has lines
     // a gamertag with a PIN: its Discord while it isn't linked, and the PIN (a device signed in with Discord has a key)
     const int can_link = v->can_link_discord && a->link_discord;
     if (!v->pin_is_key && !v->discord_linked && !g.via_discord &&

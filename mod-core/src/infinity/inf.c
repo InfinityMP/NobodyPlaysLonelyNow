@@ -188,30 +188,26 @@ static void privacy_view(const OnlineSnapshot *s, InfAccountView *v) {
     v->policy_truncated = pv.truncated;
 }
 
-// ---- no server chosen and nobody signed in: one is taken without asking (choosing one by hand is Advanced's). The
-// product's own server first, asked directly (the directory may be down); else, or when it doesn't answer, the first
-// official one the directory lists, else a community one (servers_auto), once the list is read (else the last list
-// kept). Tried again with refresh_servers, and at every opening.
-
+// ---- no server chosen and nobody signed in: one is taken without asking (choosing one by hand is Advanced's). From
+// the Beholder's list once it is read and measured (else the last list kept): the best official server, else the best
+// community one (servers_auto). Only with no list at all, the product's own address, asked directly: a bootstrap, not
+// an official server. Tried again with refresh_servers, and at every opening.
 static void pick_server(InfAccountView *v) {
     if (v->has_server) g_pick = PICK_NONE, g_list_asked = 0;
     if (v->has_server || v->signed_in || !v->ready || v->locked || g_pending_address[0]) return;
-    char base[256];
-    if (g_pick == PICK_NONE) {   // (the view read before the question is not its answer: from the next build on)
-        if (servers_base(SEATAPI_DEFAULT_SERVER, base, sizeof base) && base[0] && servers_check(base)) g_pick = PICK_ASKING;
-        else g_pick = PICK_LIST;
+    char base[256], id[16];
+    if (g_pick == PICK_NONE) {   // (the view read before a question is not its answer: from the next build on)
+        g_list_asked = g_sv.state == SERVERS_READY || servers_refresh();
+        g_pick = PICK_LIST;
+    } else if (g_pick == PICK_LIST && g_sv.state != SERVERS_LOADING && !g_sv.busy) {   // read (or not) and measured
+        if (servers_auto(id)) g_pick = servers_use(id) == SERVERS_OK ? PICK_TAKEN : PICK_FAILED;
+        else if (servers_base(SEATAPI_DEFAULT_SERVER, base, sizeof base) && base[0] && servers_check(base)) g_pick = PICK_ASKING;
+        else g_pick = PICK_FAILED;
     } else if (g_pick == PICK_ASKING) {
         if (g_sv.typed_state == SERVERS_TYPED_OK && servers_same(g_sv.typed, SEATAPI_DEFAULT_SERVER))
-            g_pick = servers_use_address(g_sv.typed) == SERVERS_OK ? PICK_TAKEN : PICK_LIST;
+            g_pick = servers_use_address(g_sv.typed) == SERVERS_OK ? PICK_TAKEN : PICK_FAILED;
         else if (g_sv.typed_state != SERVERS_TYPED_CHECKING && g_sv.typed_state != SERVERS_TYPED_NONE)
-            g_pick = PICK_LIST;
-    }
-    if (g_pick == PICK_LIST && !g_list_asked && g_sv.state != SERVERS_READY) {
-        g_list_asked = servers_refresh();   // (its answer from the next build on)
-    } else if (g_pick == PICK_LIST && g_sv.state != SERVERS_LOADING && !(g_sv.busy && g_sv.state != SERVERS_READY)) {
-        // read (or not, and the last list stands): an official one first, else a community one
-        char id[16];
-        g_pick = servers_auto(id) && servers_use(id) == SERVERS_OK ? PICK_TAKEN : PICK_FAILED;
+            g_pick = PICK_FAILED;
     }
     v->server_picking = g_pick != PICK_FAILED;
     v->server_none = g_pick == PICK_FAILED;
@@ -246,7 +242,7 @@ void inf_view(InfAccountView *v) {
     v->pin_new = s.acct.pin_new && shown;
     v->pin_shown = !s.acct.pin_new && shown;
     v->consent_needed = v->signed_in && !s.consent;
-    v->pin_is_key = v->signed_in && s.pin_is_key;
+    v->pin_is_key = v->signed_in && (s.pin_is_key || s.discord_made);   // with Discord: no PIN shown, linked
 
     // Sign in with Discord: offered while the Identity Provider has it, the account can change and nobody is signed in
     // (a sign-in that runs goes on to its end)

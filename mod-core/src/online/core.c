@@ -188,7 +188,7 @@ static void job_identity_name(void *arg) {
 }
 
 // ---- the account as the settings have it (<id>.ini: consent18, the server's key, identity, pin_name, pin)
-typedef struct { int consent, has_pin, pin_is_key; char server[256], identity[256], accounts[300], identity_name[64], name[64]; } Account;
+typedef struct { int consent, has_pin, pin_is_key, discord_made; char server[256], identity[256], accounts[300], identity_name[64], name[64]; } Account;
 
 // online_core_ask_identity: the Identity Provider's status asked again, at most every 5 s (any thread)
 static uint64_t g_identity_asked;
@@ -207,7 +207,7 @@ static void account_apply(OnlineSnapshot *s, void *arg) {
     const Account *a = arg;
     s->account_read = 1;
     if (strcmp(s->accounts, a->accounts)) s->discord_sign_in = s->identity_read = 0;   // another Identity Provider: asked again (job_reload)
-    s->consent = a->consent, s->has_pin = a->has_pin, s->pin_is_key = a->pin_is_key;
+    s->consent = a->consent, s->has_pin = a->has_pin, s->pin_is_key = a->pin_is_key, s->discord_made = a->discord_made;
     memcpy(s->server, a->server, sizeof s->server);
     memcpy(s->identity, a->identity, sizeof s->identity);
     memcpy(s->accounts, a->accounts, sizeof s->accounts);
@@ -230,6 +230,9 @@ static void job_reload(void *arg) {
     a.consent = !strcmp(consent, "1");
     a.has_pin = pin[0] != 0;
     a.pin_is_key = seatapi_is_device_key(pin);
+    char discord[8] = "";
+    online_core_setting_get(DISCORD_KEY, discord, sizeof discord);
+    a.discord_made = !strcmp(discord, "1");
     memset(pin, 0, sizeof pin);
     online_core_edit(account_apply, &a);
     // its name is read once a run (it may have changed), or again a minute after a failure; behind the jobs queued now
@@ -296,7 +299,7 @@ static void running_set(const OnlineHost *host) {   // host NULL: stopped
     g_state.rev++;
     g_state.running = g_running, g_state.where = host ? host->where : 0;
     if (host) {   // whatever a run before read may be another player's: empty until this one reads
-        g_state.account_read = g_state.consent = g_state.has_pin = g_state.pin_is_key = g_state.identity_read = 0;
+        g_state.account_read = g_state.consent = g_state.has_pin = g_state.pin_is_key = g_state.discord_made = g_state.identity_read = 0;
         g_state.server[0] = g_state.name[0] = 0;
         g_state.reloads = 0;
         memset(&g_state.acct, 0, sizeof g_state.acct);

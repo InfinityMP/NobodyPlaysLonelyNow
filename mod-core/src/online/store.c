@@ -216,6 +216,7 @@ static void read_account(const Doc *d, const char *k, StoreAccount *out) {
     snprintf(out->pin, sizeof out->pin, "%s", acct_get(d, k, "pin"));
     out->consent = !strcmp(acct_get(d, k, "consent"), "1");
     snprintf(out->privacy, sizeof out->privacy, "%s", acct_get(d, k, "privacy"));
+    out->discord = !strcmp(acct_get(d, k, "discord"), "1");
     out->updated = atoll(acct_get(d, k, "updated"));
     out->out = atoll(acct_get(d, k, "out"));
     snprintf(out->out_name, sizeof out->out_name, "%s", acct_get(d, k, "out_name"));
@@ -252,7 +253,7 @@ static int put_edit(Doc *d, void *arg) {
     StoreAccount was;
     read_account(d, p->k, &was);
     if (has_account(&was) && !strcmp(was.name, p->a->name) && !strcmp(was.pin, p->a->pin) && was.consent == (p->a->consent != 0) &&
-        !strcmp(was.privacy, p->a->privacy))
+        !strcmp(was.privacy, p->a->privacy) && was.discord == (p->a->discord != 0))
         return 0;
     char origin[300], untagged[300], when[24];
     seatapi_untag(p->accounts, untagged, sizeof untagged);
@@ -264,6 +265,7 @@ static int put_edit(Doc *d, void *arg) {
     acct_set(d, p->k, "pin", p->a->pin);
     acct_set(d, p->k, "consent", p->a->consent ? "1" : "0");
     acct_set(d, p->k, "privacy", p->a->privacy);
+    acct_set(d, p->k, "discord", p->a->discord ? "1" : NULL);
     acct_set(d, p->k, "updated", when);
     acct_set(d, p->k, "out", NULL);
     acct_set(d, p->k, "out_name", NULL);
@@ -289,6 +291,7 @@ static int remove_edit(Doc *d, void *arg) {
     acct_set(d, r->k, "pin", NULL);
     acct_set(d, r->k, "consent", NULL);
     acct_set(d, r->k, "privacy", NULL);
+    acct_set(d, r->k, "discord", NULL);
     acct_set(d, r->k, "updated", when);
     acct_set(d, r->k, "out", when);
     acct_set(d, r->k, "out_name", r->name);

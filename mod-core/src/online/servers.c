@@ -399,9 +399,8 @@ int servers_parse(const char *json, size_t len, ServerEntry *out, int max) {
         if (!e.name[0]) snprintf(e.name, sizeof e.name, "%s", e.address);
         if (js_member(eb, ee, "region", &fb, &fe)) js_str(fb, fe, e.region, sizeof e.region, 1, 32);
         if (js_member(eb, ee, "version", &fb, &fe)) js_str(fb, fe, e.version, sizeof e.version, 1, 32);
+        // (the Beholder says it, from the key the server announces with; nothing else makes a server official)
         e.official = js_member(eb, ee, "official", &fb, &fe) && fe - fb == 4 && !memcmp(fb, "true", 4);
-        char own[256];
-        if (servers_base(SEATAPI_DEFAULT_SERVER, own, sizeof own) && own[0] && servers_same(own, e.address)) e.official = 1;
         // an address by the same rules as the endpoint's, or none (a malformed one is no reason to drop the row)
         if (!js_member(eb, ee, "identity", &fb, &fe) || *fb != '"' || js_str(fb, fe, raw, sizeof raw, 0, 0) < 1 ||
             !servers_endpoint(raw, e.identity, sizeof e.identity) || servers_same(e.identity, e.address))
@@ -1199,7 +1198,7 @@ static void do_probe(void) {
         S.cur_state = state;
         snprintf(S.cur_name, sizeof S.cur_name, "%s", st.name);
         snprintf(S.cur_version, sizeof S.cur_version, "%s", st.version);
-        snprintf(S.cur_identity, sizeof S.cur_identity, "%s", st.identity);
+        snprintf(S.cur_identity, sizeof S.cur_identity, "%s", servers_same(st.identity, base) ? "" : st.identity);   // (itself: its own)
         S.cur_seats = st.seats, S.cur_seated = st.seated, S.cur_queued = st.queued;
         S.cur_latency = latency;
         S.rev++;
@@ -1392,9 +1391,9 @@ int servers_use(const char *row_id) {
 int servers_auto(char out[16]) {
     int at = -1;
     plat_lock_shared(&g_lock);
-    for (int i = 0; i < S.nlist && at < 0; i++)
-        if (S.list[i].official && S.list[i].online != 0) at = i;
-    for (int k = 0; k < S.norder && at < 0; k++)   // (the order leaves the hidden ones out)
+    for (int k = 0; k < S.norder && at < 0; k++)   // (the order: the best first; the hidden ones left out)
+        if (S.list[S.order[k]].official && S.list[S.order[k]].online != 0) at = S.order[k];
+    for (int k = 0; k < S.norder && at < 0; k++)
         if (S.list[S.order[k]].online != 0) at = S.order[k];
     if (at >= 0) servers_row_id(servers_entry_id(&S.list[at]), out);
     plat_unlock_shared(&g_lock);
