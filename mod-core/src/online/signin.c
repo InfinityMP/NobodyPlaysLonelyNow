@@ -16,6 +16,7 @@ static SigninView g_view;
 static char g_poll[SEATAPI_SIGNIN_TOKEN_MAX + 1];   // the sign-in's poll token (never in the view)
 static char g_accounts[300];                         // the Identity Provider it runs at
 static char g_finish[SEATAPI_NAME_MAX + 1];          // a name to finish with, for the thread
+static char g_check[SEATAPI_NAME_MAX + 1];           // a name to look up, for the thread
 static int g_reopen;                                 // open the page again, for the thread
 static uint32_t g_run;                               // counts signin_start / cancel: a request of an older run is dropped
 static uint64_t g_expires_ms, g_interval_ms = 2000;
@@ -62,10 +63,10 @@ static void changed(void) { online_core_edit(NULL, NULL); }   // the shown page 
 // g_lock held: the sign-in is over, with an error or none.
 static void end_locked(const char *code, const char *message, int retry_after) {
     memset(g_poll, 0, sizeof g_poll);
-    g_finish[0] = 0;
+    g_finish[0] = g_check[0] = 0;
     g_reopen = 0;
     g_view.state = SIGNIN_IDLE;
-    g_view.code[0] = g_view.url[0] = g_view.suggested[0] = g_view.discord_name[0] = 0;
+    g_view.code[0] = g_view.url[0] = g_view.suggested[0] = g_view.discord_name[0] = g_view.checked[0] = 0;
     snprintf(g_view.error_code, sizeof g_view.error_code, "%s", code ? code : "");
     snprintf(g_view.error, sizeof g_view.error, "%s", message ? message : "");
     g_view.retry_after = retry_after;
@@ -197,11 +198,30 @@ static void apply(uint32_t run, const SeatApiResult *r, const SeatApiSigninState
     changed();
 }
 
+// Whether a name is free (signin_check): back to CHOOSE with the answer.
+static void do_check(uint32_t run, const char *accounts, const char *name) {
+    SeatApiProfile p;
+    SeatApiResult r = seatapi_profile_get(accounts, name, &p);
+    const char *code = r.status == 400 ? "NAME_INVALID"
+                     : r.status == 200 && p.registered ? "NAME_REGISTERED"
+                     : r.status == 200 && p.reserved ? "NAME_RESERVED" : "";
+    plat_lock(&g_lock);
+    if (run == g_run && g_view.state == SIGNIN_CHECKING) {
+        g_view.state = SIGNIN_CHOOSE;
+        snprintf(g_view.error_code, sizeof g_view.error_code, "%s", code);
+        snprintf(g_view.error, sizeof g_view.error, "%s", code[0] ? r.message : "");
+        snprintf(g_view.checked, sizeof g_view.checked, "%s", code[0] ? "" : name);   // (not asked: the finish says it)
+        g_view.rev++;
+    }
+    plat_unlock(&g_lock);
+    changed();
+}
+
 static void service(void *arg) {
     (void)arg;
     uint64_t next_poll = 0;
     while (!plat_load(&g_quit)) {
-        char accounts[300], poll[SEATAPI_SIGNIN_TOKEN_MAX + 1], finish[SEATAPI_NAME_MAX + 1], url[300];
+        char accounts[300], poll[SEATAPI_SIGNIN_TOKEN_MAX + 1], finish[SEATAPI_NAME_MAX + 1], check[SEATAPI_NAME_MAX + 1], url[300];
         plat_lock(&g_lock);
         const uint32_t run = g_run;
         const int state = g_view.state, reopen = g_reopen;
@@ -209,8 +229,9 @@ static void service(void *arg) {
         snprintf(accounts, sizeof accounts, "%s", g_accounts);
         snprintf(poll, sizeof poll, "%s", g_poll);
         snprintf(finish, sizeof finish, "%s", g_finish);
+        snprintf(check, sizeof check, "%s", g_check);
         snprintf(url, sizeof url, "%s", g_view.url);
-        g_finish[0] = 0, g_reopen = 0;
+        g_finish[0] = g_check[0] = 0, g_reopen = 0;
         if (finish[0] && state == SIGNIN_CHOOSE) g_view.state = SIGNIN_FINISHING, g_view.rev++;
         plat_unlock(&g_lock);
 
@@ -220,6 +241,8 @@ static void service(void *arg) {
             next_poll = plat_ms() + interval;
         } else if ((state == SIGNIN_WAITING || state == SIGNIN_CONFIRMING) && now >= expires) {
             end_run(run, "EXPIRED", "the code is older than 10 minutes", 0);
+        } else if (state == SIGNIN_CHECKING && check[0]) {
+            do_check(run, accounts, check);
         } else if (state == SIGNIN_CHOOSE && finish[0]) {
             changed();
             SeatApiSigninState st;
@@ -299,6 +322,24 @@ int signin_start(void) {
     plat_event_set(g_wake);
     changed();
     return 1;
+}
+
+int signin_check(const char *name) {
+    plat_lock(&g_lock);
+    const int ok = g_view.state == SIGNIN_CHOOSE;
+    if (ok && !seatapi_name_ok(name)) {   // said at once: no request
+        snprintf(g_view.error_code, sizeof g_view.error_code, "NAME_INVALID");
+        g_view.error[0] = g_view.checked[0] = 0;
+        g_view.rev++;
+    } else if (ok) {
+        snprintf(g_check, sizeof g_check, "%s", name);
+        g_view.state = SIGNIN_CHECKING;
+        g_view.error_code[0] = g_view.error[0] = g_view.checked[0] = 0;
+        g_view.rev++;
+    }
+    plat_unlock(&g_lock);
+    if (ok) plat_event_set(g_wake), changed();
+    return ok && seatapi_name_ok(name);
 }
 
 int signin_finish(const char *name) {

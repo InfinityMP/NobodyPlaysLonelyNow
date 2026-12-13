@@ -125,6 +125,9 @@ typedef void (*OnlineJob)(void *arg);
 int online_core_post(OnlineJob job, void *arg);
 // Queues a fresh read of the account from the settings (a page changed them, or the player asked). 1 queued.
 int online_core_reload(void);
+// The Identity Provider in OnlineSnapshot.accounts is asked for its status again (its name, whether it has Discord
+// sign-in) while identity_read is 0: for a page that waits for that answer. At most every 5 s; any thread, no I/O. 1 queued.
+int online_core_ask_identity(void);
 
 // Online play's setup (the network, the server, the account, the consent) is fixed once the game went online in this
 // run: the game signed in with it. Before that it may change in the game too (a console has no start screen: the

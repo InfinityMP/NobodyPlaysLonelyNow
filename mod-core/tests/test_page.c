@@ -242,10 +242,11 @@ static void a_address(void *c, const char *a) { (void)c, act("address %s", a); }
 static void a_dir(void *c, const char *a) { (void)c, act("directory %s", a); }
 static void a_dsign(void *c) { (void)c, act("discord_sign_in"); }
 static void a_dfinish(void *c, const char *n) { (void)c, act("discord_finish %s", n); }
+static void a_dcheck(void *c, const char *n) { (void)c, act("discord_check %s", n); }
 static void a_dreopen(void *c) { (void)c, act("discord_reopen"); }
 static void a_dcancel(void *c) { (void)c, act("discord_cancel"); }
 static const InfAccountActions kActions = {
-    .discord_sign_in = a_dsign, .discord_finish = a_dfinish, .discord_reopen = a_dreopen, .discord_cancel = a_dcancel,
+    .discord_sign_in = a_dsign, .discord_check = a_dcheck, .discord_finish = a_dfinish, .discord_reopen = a_dreopen, .discord_cancel = a_dcancel,
     .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept, .open_privacy = a_privacy,
     .link_discord = a_link, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete, .show_pin = a_show_pin,
     .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use, .use_address = a_address,
@@ -450,9 +451,28 @@ int main(int argc, char **argv) {
     save("2-gamertag");
     type(&v, "inf.name", "no");
     SHOWS("button 1 off inf.continue|");   // three characters at least
+    // Continue asks whether it is free first: a taken one stays here, with why
+    type(&v, "inf.name", "nova");
+    press(&v, "inf.continue");
+    DID("discord_check nova");
+    v.signin_state = INF_SIGNIN_CHECKING;
+    build(&v, 0);
+    SHOWS("button 1 off inf.continue|");
+    LACKS("toggle");
+    v.signin_state = INF_SIGNIN_CHOOSE;
+    snprintf(v.error, sizeof v.error, "That gamertag is taken. Pick another.");
+    v.signin_name_error = 1;
+    build(&v, 0);
+    SHOWS("card error inf.error|That gamertag is taken.");
+    SHOWS("|Choose a gamertag|");
+    v.error[0] = 0, v.signin_name_error = 0;
     type(&v, "inf.name", "nova_star");
     press(&v, "inf.continue");
-    DID("");
+    DID("discord_check nova_star");
+    v.signin_state = INF_SIGNIN_CHECKING;
+    build(&v, 0);
+    v.signin_state = INF_SIGNIN_CHOOSE;
+    snprintf(v.signin_checked, sizeof v.signin_checked, "nova_star");   // free
 
     // ---- 3. Our rules: the policy at the side, and its switch
     build(&v, 0);
@@ -591,7 +611,7 @@ int main(int argc, char **argv) {
     press(&v, "inf.advanced");
     build(&v, 0);
     SHOWS("button 0 inf.back|Back");
-    SHOWS("text dim|Sign in with your gamertag and PIN.");
+    SHOWS("text dim|Sign in with your gamertag and PIN.\nfield 1 inf.name|Gamertag=\n");   // empty
     SHOWS("field 2 inf.pin|PIN=");
     SHOWS("button 1 off inf.sign_in|Sign in");
     SHOWS("button 3 inf.new_gamertag|Make a new gamertag");

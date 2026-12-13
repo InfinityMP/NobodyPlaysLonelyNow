@@ -614,7 +614,7 @@ static struct {
     char typed_version[49], typed_identity[256];
     // the server in use, as the last probe found it: cur is the address it was asked at
     int cur_state, cur_seats, cur_seated, cur_queued, cur_latency;
-    char cur[256], cur_name[97], cur_version[49];
+    char cur[256], cur_name[97], cur_version[49], cur_identity[256];
     char want_server[256], want_identity[256];
     unsigned want;                // W_* asked and not taken yet by job_run
     uint64_t last_measure_ms;
@@ -1199,6 +1199,7 @@ static void do_probe(void) {
         S.cur_state = state;
         snprintf(S.cur_name, sizeof S.cur_name, "%s", st.name);
         snprintf(S.cur_version, sizeof S.cur_version, "%s", st.version);
+        snprintf(S.cur_identity, sizeof S.cur_identity, "%s", st.identity);
         S.cur_seats = st.seats, S.cur_seated = st.seated, S.cur_queued = st.queued;
         S.cur_latency = latency;
         S.rev++;
@@ -1304,6 +1305,7 @@ void servers_view(ServersView *out, int limit) {
         out->current_state = S.cur_state;
         snprintf(out->current_name, sizeof out->current_name, "%s", S.cur_name);
         snprintf(out->current_version, sizeof out->current_version, "%s", S.cur_version);
+        snprintf(out->current_identity, sizeof out->current_identity, "%s", S.cur_identity);
         out->current_seats = S.cur_seats, out->current_seated = S.cur_seated, out->current_queued = S.cur_queued;
         if (S.cur_state == SERVERS_TYPED_OK) out->current_latency_ms = S.cur_latency;
     }
@@ -1514,7 +1516,7 @@ int servers_probe(void) {
     plat_lock(&g_lock);
     if (strcmp(S.cur, base)) {   // another server than the last one asked: nothing is known of it
         snprintf(S.cur, sizeof S.cur, "%s", base);
-        S.cur_name[0] = S.cur_version[0] = 0;
+        S.cur_name[0] = S.cur_version[0] = S.cur_identity[0] = 0;
         S.cur_seats = S.cur_seated = S.cur_queued = 0;
         S.cur_latency = -1;
         S.cur_state = SERVERS_TYPED_NONE;

@@ -521,6 +521,22 @@ static void test_discord(void) {
     assert(g_nopened == 2);
     v = browser("{\"username\":\"nova_star\"}", SIGNIN_CHOOSE);
     assert(!strcmp(v.suggested, "nova_star") && !strcmp(v.discord_name, "nova_star"));
+    // whether a name is free, before the rules: a taken one is said, a free one is "checked"; still CHOOSE
+    assert(!signin_check("no"));   // not a gamertag: said at once
+    signin_view(&v);
+    assert(v.state == SIGNIN_CHOOSE && !strcmp(v.error_code, "NAME_INVALID"));
+    assert(signin_check("rafa"));
+    for (uint64_t until = plat_ms() + 10000; plat_ms() < until; plat_sleep_ms(5)) {
+        signin_view(&v);
+        if (v.state == SIGNIN_CHOOSE) break;
+    }
+    assert(v.state == SIGNIN_CHOOSE && !strcmp(v.error_code, "NAME_REGISTERED") && !v.checked[0]);
+    assert(signin_check("Nova"));
+    for (uint64_t until = plat_ms() + 10000; plat_ms() < until; plat_sleep_ms(5)) {
+        signin_view(&v);
+        if (v.state == SIGNIN_CHOOSE) break;
+    }
+    assert(v.state == SIGNIN_CHOOSE && !v.error_code[0] && !strcmp(v.checked, "Nova"));
     assert(!signin_finish("no"));   // not a gamertag: refused at once
     assert(signin_finish("Rafa"));
     for (uint64_t until = plat_ms() + 10000; plat_ms() < until; plat_sleep_ms(5)) {

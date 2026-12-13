@@ -254,7 +254,17 @@ void inf_view(InfAccountView *v) {
     SigninView sv;
     signin_view(&sv);
     v->discord_sign_in = s.discord_sign_in && !v->locked;
-    v->discord_asking = !v->signed_in && s.accounts[0] && seatapi_is_identity(s.accounts) && !s.identity_read;
+    // not known yet whether there is Discord sign-in: its Identity Provider hasn't answered (asked again meanwhile), or
+    // the server hasn't said it keeps its own accounts (asked; one that names an Identity Provider is followed)
+    if (!v->signed_in && v->has_server && seatapi_is_identity(s.accounts)) {
+        v->discord_asking = !s.identity_read;
+        if (v->discord_asking) online_core_ask_identity();
+    } else if (!v->signed_in && v->has_server) {
+        const int st = g_sv.current_state;
+        if (st == SERVERS_TYPED_NONE) servers_probe();
+        v->discord_asking = st == SERVERS_TYPED_NONE || st == SERVERS_TYPED_CHECKING || (st == SERVERS_TYPED_OK && g_sv.current_identity[0]);
+        v->server_none = st == SERVERS_TYPED_UNREACHABLE;   // (Try again asks again)
+    }
     switch (sv.state) {
     case SIGNIN_STARTING: v->signin_state = INF_SIGNIN_STARTING; break;
     case SIGNIN_WAITING: v->signin_state = INF_SIGNIN_WAITING; break;
@@ -262,6 +272,7 @@ void inf_view(InfAccountView *v) {
     case SIGNIN_CHOOSE: v->signin_state = INF_SIGNIN_CHOOSE; break;
     case SIGNIN_FINISHING: v->signin_state = INF_SIGNIN_FINISHING; break;
     case SIGNIN_SAVING: v->signin_state = INF_SIGNIN_SAVING; break;
+    case SIGNIN_CHECKING: v->signin_state = INF_SIGNIN_CHECKING; break;
     default: v->signin_state = INF_SIGNIN_NONE; break;
     }
     if (v->signin_state != INF_SIGNIN_NONE) v->discord_sign_in = 1;
@@ -269,6 +280,7 @@ void inf_view(InfAccountView *v) {
     snprintf(v->signin_url, sizeof v->signin_url, "%s", sv.url);
     v->signin_seconds = sv.seconds_left;
     snprintf(v->signin_suggested, sizeof v->signin_suggested, "%s", sv.suggested);
+    snprintf(v->signin_checked, sizeof v->signin_checked, "%s", sv.checked);
     snprintf(v->signin_discord_name, sizeof v->signin_discord_name, "%s", sv.discord_name);
     if (!v->avatar_url[0] && sv.avatar_url[0]) snprintf(v->avatar_url, sizeof v->avatar_url, "%s", sv.avatar_url);
     v->rev ^= sv.rev * 40503u;
@@ -376,10 +388,15 @@ static void a_delete(void *ctx) {
 static void a_show_pin(void *ctx, int on) { (void)ctx, account_show_pin(on); }
 static void a_disconnect(void *ctx) { (void)ctx, servers_disconnect(); }
 static void a_discord_sign_in(void *ctx) { (void)ctx, signin_start(); }
+static void a_discord_check(void *ctx, const char *name) { (void)ctx, signin_check(name); }
 static void a_discord_finish(void *ctx, const char *name) { (void)ctx, signin_finish(name); }
 static void a_discord_reopen(void *ctx) { (void)ctx, signin_reopen(); }
 static void a_discord_cancel(void *ctx) { (void)ctx, signin_cancel(); }
-static void a_refresh(void *ctx) { (void)ctx, servers_refresh(), g_pick = g_pick == PICK_FAILED ? PICK_NONE : g_pick; }
+static void a_refresh(void *ctx) {
+    (void)ctx;
+    servers_refresh(), servers_probe();
+    if (g_pick == PICK_FAILED) g_pick = PICK_NONE;
+}
 static void a_use_server(void *ctx, const char *id) { (void)ctx, servers_use(id); }
 static void a_hide_server(void *ctx, const char *id) { (void)ctx, servers_hide(id); }
 static void a_show_server(void *ctx, const char *id) { (void)ctx, servers_show(id); }
@@ -402,7 +419,7 @@ const InfAccountActions *inf_actions(void) {
         .show_pin = a_show_pin, .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use_server,
         .hide_server = a_hide_server, .show_server = a_show_server, .set_closest = a_set_closest,
         .use_address = a_use_address, .set_directory = a_set_directory,
-        .discord_sign_in = a_discord_sign_in, .discord_finish = a_discord_finish, .discord_reopen = a_discord_reopen,
+        .discord_sign_in = a_discord_sign_in, .discord_check = a_discord_check, .discord_finish = a_discord_finish, .discord_reopen = a_discord_reopen,
         .discord_cancel = a_discord_cancel,
     };
     return &actions;

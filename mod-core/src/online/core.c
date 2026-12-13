@@ -190,6 +190,19 @@ static void job_identity_name(void *arg) {
 // ---- the account as the settings have it (<id>.ini: consent18, the server's key, identity, pin_name, pin)
 typedef struct { int consent, has_pin, pin_is_key; char server[256], identity[256], accounts[300], identity_name[64], name[64]; } Account;
 
+// online_core_ask_identity: the Identity Provider's status asked again, at most every 5 s (any thread)
+static uint64_t g_identity_asked;
+int online_core_ask_identity(void) {
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    if (!s.running || s.identity_read || !seatapi_is_identity(s.accounts)) return 0;
+    const uint64_t now = plat_ms(), was = __atomic_load_n(&g_identity_asked, __ATOMIC_ACQUIRE);
+    if (was && now - was < 5000) return 0;
+    uint64_t expect = was;
+    if (!__atomic_compare_exchange_n(&g_identity_asked, &expect, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    return online_core_post(job_identity_name, NULL);
+}
+
 static void account_apply(OnlineSnapshot *s, void *arg) {
     const Account *a = arg;
     s->account_read = 1;

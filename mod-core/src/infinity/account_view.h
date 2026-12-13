@@ -35,6 +35,7 @@ enum {
     INF_SIGNIN_CHOOSE,           // a new account: the player keeps or changes the suggested gamertag
     INF_SIGNIN_FINISHING,        // that gamertag asked for
     INF_SIGNIN_SAVING,           // done: the account is saved
+    INF_SIGNIN_CHECKING,         // CHOOSE still: whether the gamertag is free is being asked
 };
 
 typedef struct InfServerRow {
@@ -86,6 +87,7 @@ typedef struct InfAccountView {
     char signin_url[300];        // the page the code is typed at; the QR code holds it
     int signin_seconds;          // left of the code's 10 minutes
     char signin_suggested[INF_NAME_MAX + 1];   // CHOOSE: from the Discord username
+    char signin_checked[INF_NAME_MAX + 1];     // CHOOSE: the gamertag discord_check found free
     char signin_discord_name[64];              // CHOOSE: the Discord account's display name
     int signin_name_error;       // CHOOSE: error says why the gamertag was refused (taken, reserved, invalid)
 
@@ -134,6 +136,7 @@ typedef struct InfAccountActions {
     void (*set_directory)(void *ctx, const char *address);           // "" back to the default
     // Sign in with Discord (NULL: not offered)
     void (*discord_sign_in)(void *ctx);                              // a sign-in starts: the page opens in the browser
+    void (*discord_check)(void *ctx, const char *name);              // CHOOSE: is this gamertag free? (NULL: not asked)
     void (*discord_finish)(void *ctx, const char *name);             // CHOOSE: this gamertag
     void (*discord_reopen)(void *ctx);                               // WAITING: the page again, in the browser
     void (*discord_cancel)(void *ctx);

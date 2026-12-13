@@ -21,6 +21,7 @@ static struct {
     int via_discord;     // the account came from a Discord sign-in on this page: it is linked already
     int chose;           // the gamertag field was filled with the suggestion of this CHOOSE
     int rules;           // the new gamertag was chosen: Our rules shows
+    int checking;        // Continue asked whether it is free: Our rules once it is
     int sidebar;         // the privacy policy is open at the side
     int consent;         // Our rules was switched on
     int consent_sent;    // and sent (once the account was there)
@@ -168,9 +169,10 @@ static void policy_sidebar(const InfUi *ui, const InfAccountView *v, const InfAc
 }
 
 // ---- signed out, step 1: one button. No server chosen yet: the engine takes one (account_view.h server_picking)
-// meanwhile. 0 when the server is there and has said whether its Identity Provider has Discord sign-in.
+// meanwhile; it waits too until the server (and its Identity Provider) said whether there is Discord sign-in. 0 when
+// all is known.
 static int no_server(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
-    if (v->has_server && !v->discord_asking) return 0;
+    if (v->has_server && !v->discord_asking && !v->server_none) return 0;
     if (v->server_none) {
         ui->text(ui->ctx, INF_TONE_ERROR, INF_TR("inf.no_server_found", "No server answers right now. Check your connection."));
         if (ui->button(ui->ctx, "inf.try_again", INF_TR("inf.try_again", "Try again"), INF_BUTTON_NORMAL)) a->refresh_servers(a->ctx);
@@ -191,7 +193,10 @@ static void screen_start(const InfUi *ui, const InfAccountView *v, const InfAcco
         }
         if (v->busy) off(ui, 0);
     }
-    if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.other_ways = 1;
+    if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) {
+        g.other_ways = 1, g.form = FORM_AUTO;   // (empty: nothing of the Discord step comes along)
+        memset(g.name, 0, sizeof g.name), memset(g.pin, 0, sizeof g.pin);
+    }
     centered(ui, 0);
 }
 
@@ -251,8 +256,10 @@ static void screen_gamertag(const InfUi *ui, const InfAccountView *v, const InfA
     }
     ui->field(ui->ctx, "inf.name", INF_TR("inf.gamertag", "Gamertag"), INF_TR("inf.e.name", "3 to 16 letters, digits, _ or -."),
               g.name, sizeof g.name, INF_FIELD_NAME);
-    if (primary(ui, v, "inf.continue", INF_TR("inf.continue", "Continue"), strlen(g.name) >= 3)) {
+    const int checking = v->signin_state == INF_SIGNIN_CHECKING;
+    if (primary(ui, v, "inf.continue", INF_TR("inf.continue", "Continue"), strlen(g.name) >= 3 && !checking)) {
         if (g.consent) a->discord_finish(a->ctx, g.name);   // the rules were accepted already: a second try of the name
+        else if (a->discord_check) a->discord_check(a->ctx, g.name), g.checking = 1;   // free? then Our rules
         else g.rules = 1;
     }
     cancel(ui, a);
@@ -302,7 +309,8 @@ static void screen_ready(const InfUi *ui, const InfAccountView *v) {
 // ---- Advanced (signed out): a gamertag and its PIN, a new gamertag (the server makes its PIN), the servers
 static void screen_advanced(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     const int discord = discord_offered(v, a);
-    if (discord && ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) {
+    // Back to the start, when it was opened from there (not where there is no Discord sign-in: it is the start)
+    if (g.other_ways && ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) {
         g.other_ways = 0;
         return;
     }
@@ -362,15 +370,17 @@ static void welcome(const InfUi *ui, const InfAccountView *v, const InfAccountAc
     if (v->locked) off(ui, 1);
     if (!v->signed_in) {
         const int s = v->signin_state;
-        if (s == INF_SIGNIN_CHOOSE && v->error[0]) g.rules = 0;   // the name (or the server) refused it: step 2 again
-        if (s == INF_SIGNIN_CHOOSE || s == INF_SIGNIN_FINISHING) {
+        if (s == INF_SIGNIN_CHOOSE && v->error[0]) g.rules = 0, g.checking = 0;   // the name (or the server) refused it: step 2 again
+        if (s == INF_SIGNIN_CHOOSE && g.checking && v->signin_checked[0] && !strcmp(v->signin_checked, g.name))
+            g.rules = 1, g.checking = 0;   // free: Our rules
+        if (s == INF_SIGNIN_CHOOSE || s == INF_SIGNIN_FINISHING || s == INF_SIGNIN_CHECKING) {
             g.via_discord = 1;
             if (g.rules) screen_rules(ui, v, a, 1);
             else screen_gamertag(ui, v, a);
         } else if (s != INF_SIGNIN_NONE) {
             g.via_discord = 1;   // (forgotten again if it ends without an account: inf_page_build)
             screen_browser(ui, v, a);
-        } else if (g.other_ways || (v->has_server && !v->discord_asking && !discord_offered(v, a))) {
+        } else if (g.other_ways || (v->has_server && !v->discord_asking && !v->server_none && !discord_offered(v, a))) {
             screen_advanced(ui, v, a);
         } else {
             screen_start(ui, v, a);
@@ -574,7 +584,7 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
         g.welcome = needs_gamertag(v);
     }
     if (needs_gamertag(v)) g.welcome = 1;
-    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.via_discord = 0, g.chose = 0, g.rules = 0;
+    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.via_discord = 0, g.chose = 0, g.rules = 0, g.checking = 0;
     if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE && !g.other_ways) g.consent = g.consent_sent = 0;
     if (v->signed_in) g.other_ways = 0;
 

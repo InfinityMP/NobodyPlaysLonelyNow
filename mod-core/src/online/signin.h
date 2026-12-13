@@ -26,6 +26,7 @@ typedef enum SigninState {
     SIGNIN_CHOOSE,        // a gamertag for a new account: suggested, signin_finish
     SIGNIN_FINISHING,     // that name asked for
     SIGNIN_SAVING,        // done: the account is being saved (the account's action runs)
+    SIGNIN_CHECKING,      // CHOOSE still: signin_check asks whether a name is free
 } SigninState;
 
 typedef struct SigninView {
@@ -36,6 +37,7 @@ typedef struct SigninView {
     int seconds_left;                               // of the code's 10 minutes, while WAITING
     char suggested[SEATAPI_NAME_MAX + 1];           // CHOOSE
     char discord_name[64];                          // CHOOSE: the Discord account's display name
+    char checked[SEATAPI_NAME_MAX + 1];             // CHOOSE: the name signin_check found free (or could not ask about)
     char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];    // Discord's CDN, "" when none
     // how the last sign-in failed (IDLE), or why the name was refused (CHOOSE): the server's code ("CANCELLED",
     // "NOT_JOINED", "NAME_REGISTERED", "EXPIRED", "OFFLINE", ...) and its words; "" when nothing
@@ -54,6 +56,10 @@ void signin_set_opener(void (*open_url)(const char *url));
 // A sign-in starts (the one running, if any, is dropped). 1 started; 0 when the core does not run or the account can't
 // change now (online_core_setup_locked).
 int signin_start(void);
+// Whether name is free, before it is asked for (CHOOSE): CHECKING, then CHOOSE again with checked = name, or with
+// error_code NAME_REGISTERED / NAME_RESERVED / NAME_INVALID. A server that can't be asked counts as free (the finish
+// says it then). A name that is no gamertag: NAME_INVALID at once, 0. 1 asked.
+int signin_check(const char *name);
 // The gamertag of a CHOOSE sign-in. 1 asked; 0 when not at CHOOSE or the name is no gamertag.
 int signin_finish(const char *name);
 // The page again, in the browser (WAITING). 1 asked.

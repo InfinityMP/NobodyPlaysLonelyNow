@@ -142,6 +142,7 @@ typedef struct ServersView {
     // the server in use, as servers_probe last found it (current_state NONE: not asked since it was selected)
     int current_state;    // SERVERS_TYPED_*: NONE, CHECKING, OK, UNREACHABLE, NOT_OURS, TOO_OLD
     char current_name[97], current_version[49];   // the version: the status's, else the listing's; "" when neither
+    char current_identity[256];   // the Identity Provider its status names ("" its own accounts), once OK
     int current_seats, current_seated, current_queued, current_latency_ms;   // latency -1: not measured
     uint32_t rev;         // changes whenever the list or the view's state does
     ServerRow rows[SERVERS_MAX_VIEW];
