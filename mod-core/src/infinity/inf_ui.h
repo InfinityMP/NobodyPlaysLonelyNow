@@ -18,8 +18,26 @@ extern "C" {
 
 // tones: the runtime's (MKW_UI_TONE_* has the same values)
 enum { INF_TONE_NORMAL, INF_TONE_DIM, INF_TONE_INFO, INF_TONE_OK, INF_TONE_WARN, INF_TONE_ERROR };
-// button styles: the runtime's (MKW_UI_BUTTON_NORMAL, PRIMARY, DANGER)
-enum { INF_BUTTON_NORMAL, INF_BUTTON_PRIMARY, INF_BUTTON_DANGER };
+// button styles: the runtime's (MKW_UI_BUTTON_NORMAL, PRIMARY, DANGER), and QUIET: a way aside ("I already have a
+// PIN", "Skip for now"), drawn small or as a link; a runtime without one draws it NORMAL (the mod maps it)
+enum { INF_BUTTON_NORMAL, INF_BUTTON_PRIMARY, INF_BUTTON_DANGER, INF_BUTTON_QUIET };
+// what a hero stands for
+enum {
+    INF_HERO_WELCOME,   // no account yet, or one on its way (steps 1 and 2): the network's welcome, the logo first
+    INF_HERO_READY,     // the welcome's last step: the player, ready ("You're good to go!")
+    INF_HERO_ACCOUNT,   // the signed-in page: the player and where they play
+};
+// The banner at the top of the page: drawn by the mod in its own style (a gradient, the network's logo, a glow), with
+// the avatar round and ringed in the tone's colour, and the title big. Its texts are real text.
+typedef struct InfHero {
+    int kind;               // INF_HERO_*
+    uint32_t avatar;        // the player's avatar texture, round; 0: none (yet). It turns non-zero when Discord was
+                            // just linked: the mod may pop it in.
+    const char *title;      // "Welcome to Infinity!", or the gamertag
+    const char *subtitle;   // "Online on Infinity Official", "You're good to go!", the gamertag; NULL: none
+    int tone;               // the account's state, for the ring: OK online, WARN waits for the player, ERROR the last
+                            // action failed, DIM no account yet
+} InfHero;
 // what a text field takes (the runtime's keyboard offers that, and lets in nothing else)
 enum {
     INF_FIELD_NAME = 1,      // a gamertag: 3 to 16 of A-Z a-z 0-9 _ -
@@ -56,6 +74,8 @@ typedef struct InfUi {
     void (*list_end)(void *ctx);
 
     // -- optional: NULL when the runtime or the mod has none
+    // The banner on top (InfHero), full width; NULL: a heading, and the avatar as an image.
+    void (*hero)(void *ctx, const InfHero *hero);
     // How far the player is: step of total (1-based) with a short text; NULL: the text alone.
     void (*steps)(void *ctx, int step, int total, const char *text);
     // An image: a texture of the mod's (a Discord avatar), width x height units.
@@ -67,8 +87,9 @@ typedef struct InfUi {
     // The play button: shown where the player is ready (the start screen's Play, the game's online menu). The page
     // stays as it is; the mod closes it if it likes.
     void (*play)(void *ctx);
-    // The mod's own lines: alerts calls card for each of its alerts (hacks on: online off), status adds rows to the
-    // signed-in status (its seat: "In a room with 6 players"). Called with the InfUi itself.
+    // The mod's own lines: alerts calls card for each of its alerts (hacks on: online off), status adds list_items to
+    // the signed-in status list, after the server and Discord (its seat: "Seat", "In a room with 6 players", tone OK
+    // for its dot). Called with the InfUi itself.
     void (*alerts)(const struct InfUi *ui);
     void (*status)(const struct InfUi *ui);
 } InfUi;

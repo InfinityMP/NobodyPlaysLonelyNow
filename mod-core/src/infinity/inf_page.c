@@ -17,6 +17,7 @@ static struct {
     int welcome;         // the player came through the welcome: its last step shows until they go on
     int skip_discord;    // "Skip for now" in step 2
     int asking;          // ASK_*
+    int manage;          // the signed-in page's "Manage" group is open
     char name[INF_NAME_MAX + 1];
     char pin[INF_PIN_LEN + 1];
     char address[256];
@@ -43,9 +44,25 @@ static void steps(const InfUi *ui, int step, const char *text) {
 static void centered(const InfUi *ui, int on) {
     if (ui->centered) ui->centered(ui->ctx, on);
 }
-static void avatar(const InfUi *ui, const InfAccountView *v, float size) {
-    uint32_t tex = ui->avatar && ui->image && v->avatar_url[0] ? ui->avatar(ui->ctx, v->avatar_url) : 0;
-    if (tex) ui->image(ui->ctx, tex, size, size);
+static int state_tone(const InfAccountView *v) {
+    if (v->error[0]) return INF_TONE_ERROR;
+    if (!v->signed_in) return INF_TONE_DIM;
+    if (v->pin_new || v->consent_needed || discord_step(v)) return INF_TONE_WARN;
+    return INF_TONE_OK;
+}
+// the banner; without the mod's: a heading, and the avatar as an image
+static void hero(const InfUi *ui, const InfAccountView *v, int kind, const char *title, const char *subtitle) {
+    const uint32_t tex = ui->avatar && v->avatar_url[0] ? ui->avatar(ui->ctx, v->avatar_url) : 0;
+    if (ui->hero) {
+        const InfHero h = {.kind = kind, .avatar = tex, .title = title, .subtitle = subtitle, .tone = state_tone(v)};
+        ui->hero(ui->ctx, &h);
+        return;
+    }
+    centered(ui, 1);
+    if (tex && ui->image) ui->image(ui->ctx, tex, 96, 96);
+    ui->heading(ui->ctx, title);
+    if (subtitle) ui->text(ui->ctx, kind == INF_HERO_WELCOME ? INF_TONE_DIM : INF_TONE_OK, subtitle);
+    centered(ui, 0);
 }
 static int primary(const InfUi *ui, const InfAccountView *v, const char *id, const char *label, int ready) {
     if (!ready || v->busy) off(ui, 1);
@@ -100,7 +117,7 @@ static void step_gamertag(const InfUi *ui, const InfAccountView *v, const InfAcc
         ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.privacy_why", "Accept the privacy policy to play online."));
         if (primary(ui, v, "inf.accept", INF_TR("inf.accept", "Accept"), 1)) a->accept_privacy(a->ctx);
         if (v->can_read_privacy && a->open_privacy &&
-            ui->button(ui->ctx, "inf.read_policy", INF_TR("inf.read_policy", "Read it"), INF_BUTTON_NORMAL))
+            ui->button(ui->ctx, "inf.read_policy", INF_TR("inf.read_policy", "Read it"), INF_BUTTON_QUIET))
             a->open_privacy(a->ctx);
         return;
     }
@@ -115,7 +132,7 @@ static void step_gamertag(const InfUi *ui, const InfAccountView *v, const InfAcc
         const int name_ok = strlen(g.name) >= 3;
         ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.pin_explain", "You'll get a 6-digit PIN: it's the key to your gamertag."));
         if (primary(ui, v, "inf.create", INF_TR("inf.create", "Create"), name_ok)) a->create(a->ctx, g.name);
-        if (ui->button(ui->ctx, "inf.have_pin", INF_TR("inf.have_pin", "I already have a PIN"), INF_BUTTON_NORMAL)) g.have_pin = 1;
+        if (ui->button(ui->ctx, "inf.have_pin", INF_TR("inf.have_pin", "I already have a PIN"), INF_BUTTON_QUIET)) g.have_pin = 1;
     } else {
         ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.sign_in_with_pin", "Sign in with your gamertag and PIN."));
         ui->field(ui->ctx, "inf.name", INF_TR("inf.gamertag", "Gamertag"), NULL, g.name, sizeof g.name, INF_FIELD_NAME);
@@ -125,7 +142,7 @@ static void step_gamertag(const InfUi *ui, const InfAccountView *v, const InfAcc
             a->sign_in(a->ctx, g.name, g.pin);
             memset(g.pin, 0, sizeof g.pin);
         }
-        if (ui->button(ui->ctx, "inf.new_gamertag", INF_TR("inf.new_gamertag", "Make a new gamertag"), INF_BUTTON_NORMAL)) g.have_pin = 0;
+        if (ui->button(ui->ctx, "inf.new_gamertag", INF_TR("inf.new_gamertag", "Make a new gamertag"), INF_BUTTON_QUIET)) g.have_pin = 0;
     }
 }
 
@@ -139,62 +156,78 @@ static void step_discord(const InfUi *ui, const InfAccountView *v, const InfAcco
         a->link_discord(a->ctx);
     if (!v->busy && ui->button(ui->ctx, "inf.linked_check", INF_TR("inf.linked_check", "I linked it"), INF_BUTTON_NORMAL))
         a->check(a->ctx);
-    if (!v->discord_required && ui->button(ui->ctx, "inf.skip", INF_TR("inf.skip", "Skip for now"), INF_BUTTON_NORMAL))
+    if (!v->discord_required && ui->button(ui->ctx, "inf.skip", INF_TR("inf.skip", "Skip for now"), INF_BUTTON_QUIET))
         g.skip_discord = 1;
 }
 
 // ---- step 3: done
 static void step_ready(const InfUi *ui, const InfAccountView *v) {
     steps(ui, 3, INF_TR("inf.step_ready", "Ready"));
-    avatar(ui, v, 96);
-    ui->heading(ui->ctx, INF_TR("inf.good_to_go", "You're good to go!"));
     char line[160];
     snprintf(line, sizeof line, INF_TR("inf.on_server", "Online on %s"), v->server_name);
     ui->text(ui->ctx, INF_TONE_OK, line);
     play(ui);
-    if (ui->button(ui->ctx, "inf.done", INF_TR("inf.done", "See my account"), ui->play ? INF_BUTTON_NORMAL : INF_BUTTON_PRIMARY))
+    if (ui->button(ui->ctx, "inf.done", INF_TR("inf.done", "See my account"), ui->play ? INF_BUTTON_QUIET : INF_BUTTON_PRIMARY))
         g.welcome = 0;
 }
 
 static void welcome(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
+    const char *hello = INF_TR("inf.welcome", "Welcome to Infinity!");
+    if (needs_gamertag(v)) hero(ui, v, INF_HERO_WELCOME, hello, NULL);
+    else if (discord_step(v)) hero(ui, v, INF_HERO_WELCOME, hello, v->name);
+    else hero(ui, v, INF_HERO_READY, v->name, INF_TR("inf.good_to_go", "You're good to go!"));
     centered(ui, 1);
     if (v->locked) off(ui, 1);
-    if (needs_gamertag(v) || discord_step(v)) ui->heading(ui->ctx, INF_TR("inf.welcome", "Welcome to Infinity!"));
     if (needs_gamertag(v)) {
         step_gamertag(ui, v, a);
         if (!v->signed_in && !v->locked)   // the server list, an address, the directory: before a gamertag too
-            if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_NORMAL)) g.part = PART_ADVANCED;
+            if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.part = PART_ADVANCED;
     } else if (discord_step(v)) step_discord(ui, v, a);
     else step_ready(ui, v);
     if (v->locked) off(ui, 0);
     centered(ui, 0);
 }
 
-// ---- signed in: who, where, and the details
+// the server in use's players and round trip ("42/200 · 38 ms"); NULL when unknown
+static const char *server_detail(const InfAccountView *v) {
+    for (int i = 0; i < v->nrows; i++)
+        if (v->rows[i].in_use) return v->rows[i].detail[0] ? v->rows[i].detail : NULL;
+    return NULL;
+}
+
+// ---- signed in: who and where in the banner, the status with its dots, the rest under "Manage"
 static void signed_in(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
-    centered(ui, 1);
-    avatar(ui, v, 96);
-    ui->heading(ui->ctx, v->name);
     char line[160];
     snprintf(line, sizeof line, INF_TR("inf.on_server", "Online on %s"), v->server_name);
-    ui->text(ui->ctx, INF_TONE_OK, line);
-    play(ui);
-    centered(ui, 0);
+    hero(ui, v, INF_HERO_ACCOUNT, v->name, line);
+    if (ui->play) {
+        centered(ui, 1);
+        play(ui);
+        centered(ui, 0);
+    }
 
-    ui->section(ui->ctx, INF_TR("inf.details", "Details"));
-    if (ui->row(ui->ctx, "inf.row.server", INF_TR("inf.server", "Server"), v->server_name) && !v->locked) g.part = PART_ADVANCED;
-    const char *discord = v->discord_linked ? INF_TR("inf.linked", "Linked") : INF_TR("inf.not_linked", "Not linked");
-    if (ui->row(ui->ctx, "inf.row.discord", INF_TR("inf.discord", "Discord"), discord) && !v->discord_linked) {
-        if (v->can_link_discord && a->link_discord) a->link_discord(a->ctx);
+    ui->list_begin(ui->ctx, "inf.status", "");
+    if (ui->list_item(ui->ctx, "inf.st.server", INF_TR("inf.server", "Server"), v->server_name, server_detail(v), INF_TONE_OK,
+                      NULL) && !v->locked)
+        g.part = PART_ADVANCED;
+    const int can_link = v->can_link_discord && a->link_discord;
+    if (ui->list_item(ui->ctx, "inf.st.discord", INF_TR("inf.discord", "Discord"),
+                      v->discord_linked ? INF_TR("inf.linked", "Linked") : INF_TR("inf.not_linked", "Not linked"), NULL,
+                      v->discord_linked ? INF_TONE_OK : INF_TONE_WARN,
+                      !v->discord_linked && can_link ? INF_TR("inf.link_discord", "Link Discord") : NULL) &&
+        !v->discord_linked) {
+        if (can_link) a->link_discord(a->ctx);
         a->check(a->ctx);
     }
+    if (ui->status) ui->status(ui);
+    ui->list_end(ui->ctx);
+
+    if (ui->row(ui->ctx, "inf.row.manage", INF_TR("inf.manage", "Manage"), NULL)) g.manage = !g.manage;
+    if (!g.manage) return;
     if (ui->row(ui->ctx, "inf.row.pin", INF_TR("inf.pin", "PIN"), v->pin_shown && v->pin[0] ? v->pin : "******"))
         a->show_pin(a->ctx, !v->pin_shown);
     if (v->pin_shown && v->pin[0] && ui->copy && ui->row(ui->ctx, "inf.row.copy", INF_TR("inf.copy_pin", "Copy PIN"), NULL))
         ui->copy(ui->ctx, v->pin);
-    if (ui->status) ui->status(ui);
-
-    ui->section(ui->ctx, INF_TR("inf.more", "More"));
     if (v->locked) off(ui, 1);
     if (ui->row(ui->ctx, "inf.row.check", INF_TR("inf.check", "Check my sign-in"), v->busy ? "..." : NULL) && !v->busy)
         a->check(a->ctx);
@@ -262,7 +295,7 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
         return;
     }
     if (ui->opened) {
-        g.part = PART_MAIN, g.asking = ASK_NONE;
+        g.part = PART_MAIN, g.asking = ASK_NONE, g.manage = 0;
         g.welcome = needs_gamertag(v);
     }
     if (needs_gamertag(v)) g.welcome = 1;
