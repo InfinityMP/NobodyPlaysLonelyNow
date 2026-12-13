@@ -255,6 +255,14 @@ Use an application of its own for sign-in, not the links bot's. Its bot needs on
 Roles with its role above those of `oauth_join_roles`, because Discord adds a member only with a bot of the
 application the player authorized.
 
+**Ties told to the server's bot.** With `oauth_events_channel` (a channel id; hidden from players, say), the
+application's bot posts one line there each time a sign-in ties a gamertag: `npln tied <discord id> <gamertag> signin`
+for a new player who picked one, `npln tied <discord id> <gamertag> link` for Link Discord. Nobody is pinged. The
+server's own bot reads that channel and acts (Infinity's posts the #welcome card), trusting only lines from the
+sign-in application's bot. A post that fails is logged and the tie stands. A sign-in of a gamertag tied already posts
+nothing, and the bot's own `/link` and register post nothing (the bot knows those). The sign-in bot needs View Channel
+and Send Messages there.
+
 ## Compatibility
 
 - **Local identity is the default** and behaves exactly as today: the same `/seat/v1/profiles`, `/presence`,

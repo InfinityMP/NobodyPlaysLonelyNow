@@ -203,6 +203,11 @@ pub struct DiscordCfg {
     /// Where all the rules are (https), linked from the sign-in page.
     #[serde(default)]
     pub oauth_rules_url: Option<String>,
+    /// A channel (hidden, say) where the application's bot posts `npln tied <discord id> <gamertag> <signin|link>`
+    /// whenever a sign-in ties a gamertag, for the server's own bot to act on (a welcome). Needs
+    /// `oauth_bot_token_file`, with View Channel and Send Messages there. Unset: nothing posted.
+    #[serde(default)]
+    pub oauth_events_channel: Option<String>,
 }
 
 fn d_discord_age() -> u64 { 7 }
