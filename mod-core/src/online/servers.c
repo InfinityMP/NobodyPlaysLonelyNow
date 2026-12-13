@@ -804,7 +804,8 @@ static void do_load(void) {
     free(hidden);
     int allowed = beholder_base(base, sizeof base);
     plat_lock(&g_lock);
-    S.state = !allowed ? SERVERS_OFF : S.nlist > 0 ? SERVERS_CACHED : SERVERS_LOADING;
+    // (a list the beholder gave this run stays READY: the files read again, for another folder, are only the fallback)
+    S.state = !allowed ? SERVERS_OFF : S.state == SERVERS_READY ? SERVERS_READY : S.nlist > 0 ? SERVERS_CACHED : SERVERS_LOADING;
     rerank();
     plat_unlock(&g_lock);
     online_core_log("servers: %d listed (file), %d hidden", ncached, nhidden);
@@ -1380,6 +1381,20 @@ int servers_use(const char *row_id) {
     }
     plat_unlock_shared(&g_lock);
     return at < 0 ? SERVERS_NO_SUCH : select_base(base, identity);
+}
+
+int servers_first(char out[16]) {
+    int found = 0;
+    plat_lock_shared(&g_lock);
+    for (int i = 0; i < S.nlist && !found; i++) {
+        int hidden = 0;
+        for (int h = 0; h < S.nhidden && !hidden; h++) hidden = servers_hidden_is(&S.hidden[h], &S.list[i]);
+        if (hidden || S.list[i].online == 0) continue;
+        servers_row_id(servers_entry_id(&S.list[i]), out);
+        found = 1;
+    }
+    plat_unlock_shared(&g_lock);
+    return found;
 }
 
 int servers_use_address(const char *address) {

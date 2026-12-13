@@ -59,6 +59,9 @@ typedef struct InfAccountView {
     int locked;                  // the game plays online: the account and the server can't change now
 
     int has_server;              // a server is chosen
+    // none chosen and nobody signed in: the engine takes one itself (the product's own, else the first listed)
+    int server_picking;          // asking for one
+    int server_none;             // none answered: refresh_servers tries again
     char server_name[97];        // its name, or its host
     char server_detail[64];      // its players and round trip, as a row's detail; "" when unknown
 
@@ -77,6 +80,7 @@ typedef struct InfAccountView {
 
     // Sign in with Discord: offered when the network has it (discord_sign_in); the gamertag and PIN are "other ways"
     int discord_sign_in;
+    int discord_asking;          // the server's Identity Provider hasn't said yet whether it has it
     int signin_state;            // INF_SIGNIN_*
     char signin_code[17];        // "K7Q2-M9XD", while WAITING or CONFIRMING
     char signin_url[300];        // the page the code is typed at; the QR code holds it

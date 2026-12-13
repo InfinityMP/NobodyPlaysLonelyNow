@@ -88,6 +88,10 @@ typedef struct InfUi {
     // A long text in the runtime's document area (Markdown, the privacy policy): text is len bytes, the same while rev
     // is; the mod hands it to its runtime when rev changes. NULL: the page offers the browser instead.
     void (*document)(void *ctx, const char *id, const char *text, unsigned len, uint32_t rev);
+    // A panel at the side over the page, while the page asks for it in each build: title, and a Markdown text as
+    // document's (text NULL: it is being read; a spinner). Returns 1 in the build the player closed it. NULL: the page
+    // shows the text as a part of its own, with Back.
+    int (*sidebar)(void *ctx, const char *id, const char *title, const char *text, unsigned len, uint32_t rev);
     // An image: a texture of the mod's (a Discord avatar), width x height units.
     void (*image)(void *ctx, uint32_t texture, float width, float height);
     // Centred: what follows is in a narrower centred column (on 1) until off (0).

@@ -71,6 +71,7 @@ typedef struct OnlineSnapshot {
     // That Identity Provider lets players sign in with Discord (its status's `discordSignIn`, read with its name this
     // run; online/signin.h). 0 until read, and for a server's own accounts.
     int discord_sign_in;
+    int identity_read;    // that status was read this run for the Identity Provider in accounts (discord_sign_in holds)
     char name[64];        // pin_name; "" when none
     uint32_t reloads;     // how often the settings were read since the start
     OnlineAccount acct;   // online/account.c

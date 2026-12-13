@@ -163,7 +163,7 @@ static void named_apply(OnlineSnapshot *s, void *arg) {
     const Named *n = arg;
     if (strcmp(s->accounts, n->accounts)) return;   // another server was chosen meanwhile
     snprintf(s->identity_name, sizeof s->identity_name, "%s", n->name);
-    s->discord_sign_in = n->discord;
+    s->discord_sign_in = n->discord, s->identity_read = 1;
     s->reloads++;
 }
 
@@ -193,7 +193,7 @@ typedef struct { int consent, has_pin, pin_is_key; char server[256], identity[25
 static void account_apply(OnlineSnapshot *s, void *arg) {
     const Account *a = arg;
     s->account_read = 1;
-    if (strcmp(s->accounts, a->accounts)) s->discord_sign_in = 0;   // another Identity Provider: asked again (job_reload)
+    if (strcmp(s->accounts, a->accounts)) s->discord_sign_in = s->identity_read = 0;   // another Identity Provider: asked again (job_reload)
     s->consent = a->consent, s->has_pin = a->has_pin, s->pin_is_key = a->pin_is_key;
     memcpy(s->server, a->server, sizeof s->server);
     memcpy(s->identity, a->identity, sizeof s->identity);
@@ -283,7 +283,7 @@ static void running_set(const OnlineHost *host) {   // host NULL: stopped
     g_state.rev++;
     g_state.running = g_running, g_state.where = host ? host->where : 0;
     if (host) {   // whatever a run before read may be another player's: empty until this one reads
-        g_state.account_read = g_state.consent = g_state.has_pin = g_state.pin_is_key = 0;
+        g_state.account_read = g_state.consent = g_state.has_pin = g_state.pin_is_key = g_state.identity_read = 0;
         g_state.server[0] = g_state.name[0] = 0;
         g_state.reloads = 0;
         memset(&g_state.acct, 0, sizeof g_state.acct);

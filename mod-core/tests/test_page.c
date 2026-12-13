@@ -3,9 +3,10 @@
 //
 //   test_page OUTDIR
 //
-// Each state with the view that leads to it: the three welcome steps (making a gamertag, signing in with a PIN, the
-// new PIN, the privacy policy, choosing a server, Discord, ready), the signed-in page and its rows, Advanced, the
-// questions, the alerts, and the lock while the game plays online. Which action each element calls.
+// Each state with the view that leads to it: the wizard signed out (Join via Discord and its browser step, Choose a
+// gamertag, Our rules with the policy at the side, Thank you), looking for a server, Advanced (a gamertag and PIN, a
+// new gamertag and its PIN, the servers), the account home and its rows, Privacy, the questions, the alerts, and the
+// lock while the game plays online. Which action each element calls.
 #undef NDEBUG
 #include "../src/infinity/inf_page.h"
 
@@ -177,6 +178,16 @@ static void u_document(void *c, const char *id, const char *text, unsigned len, 
     logf_("document %s|%u|%u", id, len, rev);
     html("<pre class=doc>%s</pre>", esc(text));
 }
+static int g_close_sidebar;   // the player closes the sidebar in the next build
+static int u_sidebar(void *c, const char *id, const char *title, const char *text, unsigned len, uint32_t rev) {
+    (void)c;
+    if (text) logf_("sidebar %s|%s|%u|%u", id, title, len, rev);
+    else logf_("sidebar %s|%s|loading", id, title);
+    html("<div class=side><h2>%s</h2><pre class=doc>%s</pre></div>", esc(title), text ? esc(text) : "...");
+    int closed = g_close_sidebar;
+    g_close_sidebar = 0;
+    return closed;
+}
 static int g_qr_size;
 static void u_qr(void *c, const uint8_t *m, int size, float width) {
     (void)c;
@@ -196,7 +207,7 @@ static InfUi g_ui = {
     .card = u_card, .field = u_field, .button = u_button, .row = u_row, .ask = u_ask, .list_begin = u_list_begin,
     .list_item = u_list_item, .list_end = u_list_end, .steps = u_steps, .image = u_image, .centered = u_centered,
     .avatar = u_avatar, .copy = u_copy, .play = u_play, .play_label = "Go race!", .hero = u_hero, .toggle = u_toggle,
-    .document = u_document, .privacy_notes = u_notes, .qr = u_qr,
+    .document = u_document, .privacy_notes = u_notes, .qr = u_qr, .sidebar = u_sidebar,
 };
 
 // ---- actions that record
@@ -288,6 +299,7 @@ static void save(const char *state) {
           "position:absolute;left:3px;top:3px;width:22px;height:22px;border-radius:50%;background:#cfd3dc}.sw.on{background:#2bd4ee}"
           ".sw.on::after{left:27px}.doc{white-space:pre-wrap;background:#11141b;border-radius:10px;padding:16px;font:15px/1.5 "
           "Consolas,monospace;color:#b9bfcc;max-height:220px;overflow:hidden}"
+          ".side{position:absolute;top:0;right:-380px;width:360px;bottom:0;background:#20242e;padding:16px;border-radius:16px}"
           ".dot{width:12px;height:12px;border-radius:50%;flex:none}.dot.ok{background:#5fd38d}.dot.warn{background:#f0b450}"
           ".dot.error{background:#ff7a7a}.dot.dim{background:#555}.dot.info{background:#6cb6ff}.dot.normal{background:#888}"
           ".b3{background:none;color:#8fd8ff;min-width:0;padding:6px}"
@@ -351,29 +363,259 @@ int main(int argc, char **argv) {
     SHOWS("busy|Connecting to Infinity...");
     LACKS("button");
 
-    // ---- step 1: a new gamertag. Create waits for three characters.
+    // ---- 1. Join via Discord: one button, Advanced aside, nothing else
     v = signed_out();
+    v.discord_sign_in = 1;
     build(&v, 1);
     SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
-    SHOWS("steps 1/3|Pick a gamertag");
-    SHOWS("button 3 inf.have_pin|");   // the ways aside are quiet
+    SHOWS("button 4 inf.discord_sign_in|Join via Discord");
+    SHOWS("button 3 inf.advanced|Advanced");
+    LACKS("steps");
+    LACKS("item ");
+    LACKS("inf.refresh");
+    LACKS("inf.name|");
+    LACKS("text ");
+    save("1-start");
+    // no server yet: the engine looks for one; a spinner where the button goes
+    v.has_server = 0, v.server_picking = 1;
+    build(&v, 0);
+    SHOWS("busy|Connecting to Infinity...");
+    LACKS("inf.discord_sign_in");
+    LACKS("item ");
     SHOWS("button 3 inf.advanced|");
-    SHOWS("button 1 off inf.create|Create");
-    LACKS("PIN|PIN=");   // no PIN field on the way to a new gamertag
-    press(&v, "inf.create");
+    save("1-connecting");
+    // a server, whose Identity Provider hasn't said yet whether it has Discord sign-in: the same
+    v.has_server = 1, v.server_picking = 0, v.discord_sign_in = 0, v.discord_asking = 1;
+    build(&v, 0);
+    SHOWS("busy|Connecting to Infinity...");
+    LACKS("inf.create");
+    // none answers: said, and Try again
+    v.has_server = 0, v.discord_asking = 0, v.server_none = 1;
+    build(&v, 0);
+    SHOWS("text error|No server answers right now. Check your connection.");
+    save("1-no-server");
+    press(&v, "inf.try_again");
+    DID("refresh");
+    v = signed_out();
+    v.discord_sign_in = 1;
+    press(&v, "inf.discord_sign_in");
+    DID("discord_sign_in");
+    v.busy = 1;   // the button waits while the account is busy
+    build(&v, 0);
+    SHOWS("button 4 off inf.discord_sign_in|");
+    v.busy = 0;
+
+    // ---- 1, in the browser: the code, and its page as a QR code for a phone
+    v.signin_state = INF_SIGNIN_STARTING;
+    build(&v, 0);
+    SHOWS("busy|Getting a code...");
+    SHOWS("button 3 inf.cancel|Cancel");
+    v.signin_state = INF_SIGNIN_WAITING;
+    snprintf(v.signin_code, sizeof v.signin_code, "K7Q2-M9XD");
+    snprintf(v.signin_url, sizeof v.signin_url, "https://accounts.infinity.example/link");
+    v.signin_seconds = 545;
+    build(&v, 0);
+    SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
+    SHOWS("text normal|Finish signing in in your browser.\nheading|K7Q2-M9XD\nbutton 0 inf.reopen|Open the browser again");
+    SHOWS("text dim|On your phone? Scan this.\nqr ");
+    assert(g_qr_size >= 21 && g_qr_size <= 57);
+    LACKS("text normal|https://");   // the QR code has it
+    LACKS("steps");
+    save("1-browser");
+    press(&v, "inf.reopen");
+    DID("discord_reopen");
+    g_ui.qr = NULL;   // a runtime that draws no QR code: the address
+    build(&v, 0);
+    SHOWS("text dim|On your phone? Open this address and type the code.\ntext normal|https://accounts.infinity.example/link");
+    LACKS("qr ");
+    g_ui.qr = u_qr;
+    v.signin_state = INF_SIGNIN_CONFIRMING;
+    build(&v, 0);
+    SHOWS("busy|Confirm in your browser...");
+    LACKS("inf.reopen");
+    press(&v, "inf.cancel");
+    DID("discord_cancel");
+
+    // ---- 2. Choose a gamertag (a new account): the @handle to start with; nothing is made yet
+    v.signin_state = INF_SIGNIN_CHOOSE;
+    snprintf(v.signin_suggested, sizeof v.signin_suggested, "nova_star");
+    snprintf(v.signin_discord_name, sizeof v.signin_discord_name, "Nova");
+    snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
+    build(&v, 0);
+    SHOWS("hero 0 dim 42|Choose a gamertag|\n");
+    SHOWS("field 1 inf.name|Gamertag=nova_star");
+    SHOWS("button 1 inf.continue|Continue");
+    LACKS("toggle");
+    LACKS("steps");
+    save("2-gamertag");
+    type(&v, "inf.name", "no");
+    SHOWS("button 1 off inf.continue|");   // three characters at least
+    type(&v, "inf.name", "nova_star");
+    press(&v, "inf.continue");
     DID("");
+
+    // ---- 3. Our rules: the policy at the side, and its switch
+    build(&v, 0);
+    SHOWS("hero 0 dim 42|Our rules|\n");
+    SHOWS("text normal|Accept the privacy policy to play online.");
+    SHOWS("button 0 inf.read_privacy|Read the privacy policy");
+    SHOWS("toggle inf.consent|I'm 18 or older and I accept the privacy policy=0");
+    LACKS("sidebar");
+    save("3-rules");
+    g_wanted = -1;
+    press(&v, "inf.read_privacy");
+    build(&v, 0);
+    SHOWS("sidebar inf.policy_side|Privacy policy|loading");
+    assert(g_wanted == 0);   // asked for the policy
+    static const char kPolicy[] = "# Privacy\n\nWe keep your gamertag, a hash of your PIN and your friends.\n";
+    v.policy_state = INF_POLICY_READY, v.policy_text = kPolicy, v.policy_len = sizeof kPolicy - 1, v.policy_rev = 7;
+    snprintf(v.policy_host, sizeof v.policy_host, "accounts.infinity.example");
+    build(&v, 0);
+    char want[120];
+    snprintf(want, sizeof want, "sidebar inf.policy_side|Privacy policy|%u|7", (unsigned)(sizeof kPolicy - 1));
+    SHOWS(want);
+    save("3-rules-policy");
+    g_close_sidebar = 1;
+    build(&v, 0);
+    build(&v, 0);
+    LACKS("sidebar");
+    // switched on: it goes on by itself, the account made now
+    press(&v, "inf.consent");
+    DID("discord_finish nova_star");
+    v.signin_state = INF_SIGNIN_FINISHING;
+    build(&v, 0);
+    SHOWS("busy|Saving your account...");
+    LACKS("toggle");
+    // the name refused: step 2 again, the reason on top; Continue tries at once (the rules are accepted)
+    v.signin_state = INF_SIGNIN_CHOOSE;
+    snprintf(v.error, sizeof v.error, "That gamertag is taken. Pick another.");
+    v.signin_name_error = 1;
+    build(&v, 0);
+    SHOWS("card error inf.error|That gamertag is taken.");
+    SHOWS("|Choose a gamertag|");
+    SHOWS("field 1 inf.name|Gamertag=nova_star");   // what was typed stays
+    type(&v, "inf.name", "Nova");
+    press(&v, "inf.continue");
+    DID("discord_finish Nova");
+    v.error[0] = 0, v.signin_name_error = 0;
+    v.signin_state = INF_SIGNIN_SAVING;
+    build(&v, 0);
+    SHOWS("busy|Saving your account...");
+    // saved: the consent is sent, then Thank you
+    v.signin_state = INF_SIGNIN_NONE;
+    v.signed_in = 1, v.consent_needed = 1, v.pin_is_key = 0, v.discord_linked = 1;
+    snprintf(v.name, sizeof v.name, "Nova");
+    build(&v, 0);
+    DID("accept");
+    v.busy = 1;
+    build(&v, 0);
+    SHOWS("busy|Saving your account...");
+    v.busy = 0, v.consent_needed = 0, v.consent_given = 1;
+
+    // ---- 4. Thank you: to the game; the page opened again is the account home
+    build(&v, 0);
+    SHOWS("hero 1 ok 42|Thank you!|You're ready to play!");
+    SHOWS("button 1 inf.done|Take me to the game");
+    LACKS("row ");
+    save("4-ready");
+    g_played = 0;
+    press(&v, "inf.done");
+    assert(g_played == 1);
+    build(&v, 0);
+    SHOWS("hero 2 ok 42|Nova|Online on INFINITY OFFICIAL");
+    // without a play button of the mod's: to the account home
+    inf_page_reset();
+    g_ui.play = NULL;
+    v.signed_in = 0, v.consent_given = 0;
+    build(&v, 1);
+    v.signed_in = 1, v.consent_given = 1;
+    build(&v, 0);
+    SHOWS("button 1 inf.done|See my account");
+    press(&v, "inf.done");
+    build(&v, 0);
+    SHOWS("hero 2 ok 42|Nova|");
+    assert(g_played == 1);
+    g_ui.play = u_play;
+
+    // a returning player (the account there already): 1, then Thank you; opened again, the home
+    inf_page_reset();
+    v = signed_out();
+    v.discord_sign_in = 1;
+    build(&v, 1);
+    v.signin_state = INF_SIGNIN_SAVING;
+    build(&v, 0);
+    SHOWS("busy|Saving your account...");
+    v.signin_state = INF_SIGNIN_NONE, v.signed_in = 1, v.consent_given = 1, v.pin_is_key = 1;
+    snprintf(v.name, sizeof v.name, "Nova");
+    build(&v, 0);
+    SHOWS("|Thank you!|");
+    build(&v, 1);
+    LACKS("Thank you!");
+    SHOWS("|Nova|Online on");
+    // one without the consent the server holds: Our rules, switched on: sent
+    inf_page_reset();
+    v.consent_given = 0, v.consent_needed = 1;
+    build(&v, 1);
+    SHOWS("|Our rules|");
+    press(&v, "inf.consent");
+    DID("accept");
+    // a runtime without a sidebar: the policy as a part of its own, with Back
+    inf_page_reset();
+    g_ui.sidebar = NULL;
+    v.policy_state = INF_POLICY_READY, v.policy_text = kPolicy, v.policy_len = sizeof kPolicy - 1, v.policy_rev = 7;
+    build(&v, 1);
+    press(&v, "inf.read_privacy");
+    build(&v, 0);
+    SHOWS("section|Privacy policy");
+    SHOWS("document inf.policy|");
+    LACKS("toggle");
+    press(&v, "inf.back");
+    build(&v, 0);
+    SHOWS("|Our rules|");
+    g_ui.sidebar = u_sidebar;
+    // a failed sign-in: the reason on top, and the button again
+    inf_page_reset();
+    v = signed_out();
+    v.discord_sign_in = 1;
+    snprintf(v.error, sizeof v.error, "Your Discord account is too new to play online. Try again in a few days.");
+    build(&v, 1);
+    SHOWS("card error inf.error|Your Discord account is too new");
+    SHOWS("button 4 inf.discord_sign_in|");
+    save("1-failed");
+
+    // ---- Advanced: a gamertag and its PIN (where Discord makes the new ones), a new gamertag, the servers
+    inf_page_reset();
+    v = signed_out();
+    v.discord_sign_in = 1;
+    build(&v, 1);
+    press(&v, "inf.advanced");
+    build(&v, 0);
+    SHOWS("button 0 inf.back|Back");
+    SHOWS("text dim|Sign in with your gamertag and PIN.");
+    SHOWS("field 2 inf.pin|PIN=");
+    SHOWS("button 1 off inf.sign_in|Sign in");
+    SHOWS("button 3 inf.new_gamertag|Make a new gamertag");
+    SHOWS("button 3 inf.servers|Servers");
+    LACKS("item ");
+    save("advanced");
     type(&v, "inf.name", "anarqz");
+    type(&v, "inf.pin", "123456");
+    press(&v, "inf.sign_in");
+    DID("sign_in anarqz 123456");
+    build(&v, 0);
+    SHOWS("field 2 inf.pin|PIN=\n");   // the PIN typed is not kept
+    press(&v, "inf.new_gamertag");
+    build(&v, 0);
+    LACKS("inf.pin|");
+    SHOWS("text dim|You'll get a 6-digit PIN: it's the key to your gamertag.");
     SHOWS("field 1 inf.name|Gamertag=anarqz");
-    SHOWS("button 1 inf.create|Create");
-    save("1-gamertag");
+    save("advanced-create");
     press(&v, "inf.create");
     DID("create anarqz");
-    // busy: the button waits
-    v.busy = 1;
+    v.busy = 1;   // busy: the button waits
     build(&v, 0);
     SHOWS("button 1 off inf.create|Create");
     v.busy = 0;
-
     // taken: the error on top; pressed, it goes to signing in with the PIN, the name kept
     snprintf(v.error, sizeof v.error, "anarqz is taken. If it's yours, sign in with its PIN.");
     v.name_taken = 1;
@@ -383,33 +625,18 @@ int main(int argc, char **argv) {
     press(&v, "inf.error");
     build(&v, 0);
     SHOWS("field 2 inf.pin|PIN=");
-    SHOWS("field 1 inf.name|Gamertag=anarqz");
     v.error[0] = 0, v.name_taken = 0;
+    // the servers: each one's name, region or "Playing here", players and round trip; pressed it is used, its action hides it
+    press(&v, "inf.servers");
     build(&v, 0);
-    SHOWS("button 1 off inf.sign_in|Sign in");
-    type(&v, "inf.pin", "123456");
-    save("1-sign-in");
-    press(&v, "inf.sign_in");
-    DID("sign_in anarqz 123456");
-    build(&v, 0);
-    SHOWS("field 2 inf.pin|PIN=\n");   // the PIN typed is not kept
-    press(&v, "inf.new_gamertag");
-    build(&v, 0);
-    LACKS("inf.pin|");
-    press(&v, "inf.have_pin");
-    build(&v, 0);
-    SHOWS("inf.pin|");
-    press(&v, "inf.new_gamertag");
-
-    // Advanced, before any gamertag: the list, an address, the directory; Back
-    press(&v, "inf.advanced");
-    build(&v, 0);
-    // each server: name, region or "Playing here", players and round trip; pressed it is used, its action hides it
+    SHOWS("section|Servers");
     SHOWS("item inf.srv.s0|INFINITY OFFICIAL|Playing here|42/200  38 ms|\n");
     SHOWS("item inf.srv.s1|Friends of Infinity|Europe|3/24  95 ms|Hide");
     SHOWS("toggle inf.closest|Closest first=1");
     SHOWS("item inf.hid.0|Old Server|||Show again");
-    LACKS("inf.delete");   // nothing to delete without a gamertag
+    LACKS("inf.delete");
+    LACKS("inf.disconnect");   // signed out: the wizard takes one again anyway
+    save("servers");
     press(&v, "inf.srv.s1");
     DID("use s1");
     press(&v, "inf.srv.s0");
@@ -421,63 +648,119 @@ int main(int argc, char **argv) {
     DID("closest 0");
     press(&v, "inf.hid.0");
     DID("show key-of-old");
+    press(&v, "inf.refresh");
+    DID("refresh");
     type(&v, "inf.address", "play.example.net:8443");
     press(&v, "inf.connect");
     DID("address play.example.net:8443");
     press(&v, "inf.back");
     build(&v, 0);
-    SHOWS("hero 0 dim 0|Welcome to Infinity!|");
-
-    // no server yet: the list instead of the gamertag
-    v.has_server = 0;
+    SHOWS("field 2 inf.pin|");   // back in Advanced
+    press(&v, "inf.back");
     build(&v, 0);
-    SHOWS("text normal|Choose a server to play online.");
-    LACKS("inf.name|");
-    save("1-no-server");
-    press(&v, "inf.refresh");
-    DID("refresh");
-    v.has_server = 1;
-
-    // the new PIN, once: shown big, copied, "Got it"
+    SHOWS("button 4 inf.discord_sign_in|");   // and back at the start
+    // a server without Discord sign-in: Advanced is the way in, a new gamertag first, and no Back
+    inf_page_reset();
+    v = signed_out();
+    build(&v, 1);
+    SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
+    SHOWS("button 1 off inf.create|Create");
+    SHOWS("button 3 inf.have_pin|I already have a PIN");
+    LACKS("inf.back|");
+    LACKS("inf.discord_sign_in");
+    // the new PIN, once: shown big, copied, "Got it"; then Our rules
     v = signed_in_as("anarqz");
-    v.pin_new = 1;
+    v.pin_new = 1, v.consent_needed = 1, v.consent_given = 0;
     snprintf(v.pin, sizeof v.pin, "482913");
     build(&v, 0);
-    SHOWS("steps 1/3|");
+    SHOWS("hero 0 warn 0|anarqz|");
     SHOWS("heading|482913");
-    save("1-new-pin");
+    save("advanced-pin");
     press(&v, "inf.copy");
     assert(strcmp(g_copied, "482913") == 0);
     press(&v, "inf.got_it");
     DID("pin_seen");
-
-    // the privacy policy: accepted in the step, or read on the page's Privacy part first
-    v = signed_in_as("anarqz");
-    v.consent_needed = 1, v.consent_given = 0;
+    v.pin_new = 0, v.pin[0] = 0;
     build(&v, 0);
-    SHOWS("text normal|Accept the privacy policy to play online.");
-    press(&v, "inf.accept");
+    SHOWS("|Our rules|");
+    press(&v, "inf.consent");
     DID("accept");
-    press(&v, "inf.read_policy");
+    // a server that wants Discord linked: that screen, with no Skip, even outside the wizard
+    inf_page_reset();
+    v = signed_in_as("anarqz");
+    build(&v, 1);
+    LACKS("inf.link_discord");   // signed in already and not asked: the home
+    v.discord_required = 1;
+    build(&v, 0);
+    SHOWS("text normal|Link your Discord account to start playing.");
+    LACKS("inf.skip");
+    press(&v, "inf.link_discord");
+    DID("link");
+    press(&v, "inf.linked_check");
+    DID("check");
+
+    // ---- signed in: the account home. Who and where, play, the mod's lines, a few rows
+    inf_page_reset();
+    v = signed_in_as("anarqz");
+    v.discord_linked = 1;
+    snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
+    g_ui.status = u_status;
+    build(&v, 1);
+    SHOWS("hero 2 ok 42|anarqz|Online on INFINITY OFFICIAL|42/200  38 ms");
+    SHOWS("button 1 inf.play|Go race!");
+    SHOWS("item mod.seat|Seat|In a room with 6 players||");
+    SHOWS("row inf.row.pin|PIN=******\nrow inf.row.privacy|Privacy=Accepted\nrow inf.row.servers|Servers=INFINITY OFFICIAL\nrow inf.row.sign_out|Sign out=");
+    LACKS("inf.row.discord");   // linked
+    LACKS("steps");
+    save("home");
+    press(&v, "inf.play");
+    press(&v, "inf.row.pin");
+    DID("show_pin 1");
+    v.pin_shown = 1;
+    snprintf(v.pin, sizeof v.pin, "482913");
+    build(&v, 0);
+    SHOWS("row inf.row.pin|PIN=482913");
+    press(&v, "inf.row.copy");
+    assert(strcmp(g_copied, "482913") == 0);
+    press(&v, "inf.row.pin");
+    DID("show_pin 0");
+    v.pin_shown = 0, v.pin[0] = 0;
+    // not linked: a row that links
+    v.discord_linked = 0, v.avatar_url[0] = 0;
+    build(&v, 0);
+    SHOWS("row inf.row.discord|Discord=Link Discord");
+    press(&v, "inf.row.discord");
+    DID("link+check");
+    // sign out asks first
+    press(&v, "inf.row.sign_out");
+    DID("");
+    SHOWS("ask inf.ask.sign_out|Sign out on this PC?");
+    save("sign-out");
+    B.answer = -1;
+    build(&v, 0);
+    DID("");
+    build(&v, 0);
+    LACKS("ask");
+    press(&v, "inf.row.sign_out");
+    B.answer = 1;
+    build(&v, 0);
+    DID("sign_out");
+
+    // ---- Privacy: the consent, deleting the gamertag, the policy
+    press(&v, "inf.row.privacy");
     build(&v, 0);
     SHOWS("section|Your consent");
-    SHOWS("item inf.pv.status|Not accepted|accounts.infinity.example||");
+    SHOWS("item inf.pv.status|Accepted|accounts.infinity.example||");
     SHOWS("text normal|Online play is for adults");   // the mod's notes
-    SHOWS("toggle inf.consent|I'm 18 or older and I accept the privacy policy=0");
+    SHOWS("toggle inf.consent|I'm 18 or older and I accept the privacy policy=1");
+    SHOWS("button 2 inf.delete|Delete my gamertag");
     SHOWS("section|Privacy policy");
-    assert(g_wanted == 0);   // asked for the policy
-    SHOWS("busy|Reading the privacy policy...");
-    // read: the document, whose policy it is
-    static const char kPolicy[] = "# Privacy\n\nWe keep your gamertag, a hash of your PIN and your friends.\n";
     v.policy_state = INF_POLICY_READY, v.policy_text = kPolicy, v.policy_len = sizeof kPolicy - 1, v.policy_rev = 7;
-    v.can_read_privacy = 1;
     build(&v, 0);
     SHOWS("text dim|The policy of accounts.infinity.example");
     SHOWS("document inf.policy|");
     LACKS("inf.policy_open");   // all of it is here
     save("privacy");
-    press(&v, "inf.consent");
-    DID("accept");
     // cut: the browser has the rest
     v.policy_truncated = 1;
     press(&v, "inf.policy_open");
@@ -496,179 +779,64 @@ int main(int argc, char **argv) {
     v.policy_state = INF_POLICY_NOT_PUBLISHED;
     build(&v, 0);
     SHOWS("text dim|accounts.infinity.example publishes no privacy policy of its own.");
-    // given: withdrawing asks first
-    v.consent_needed = 0, v.consent_given = 1;
-    build(&v, 0);
-    SHOWS("item inf.pv.status|Accepted|");
+    // withdrawing asks first
     press(&v, "inf.consent");
     DID("");
     SHOWS("ask inf.ask.withdraw|Withdraw your consent?");
     B.answer = 1;
     build(&v, 0);
     DID("withdraw");
-    // while busy, and without a gamertag, the switch waits
+    // not given: the switch gives it
+    v.consent_given = 0;
+    press(&v, "inf.consent");
+    DID("accept");
+    v.consent_given = 1;
+    // while busy the switch waits
     v.busy = 1;
     build(&v, 0);
     SHOWS("toggle off inf.consent|");
     v.busy = 0;
-    press(&v, "inf.back");
-    build(&v, 0);
-    LACKS("inf.consent");
-
-    // ---- step 2: Discord, after the welcome; skippable when the server doesn't ask for it
-    v = signed_in_as("anarqz");
-    build(&v, 0);
-    SHOWS("hero 0 warn 0|Welcome to Infinity!|anarqz");
-    SHOWS("steps 2/3|Link your Discord");
-    SHOWS("button 3 inf.skip|Skip for now");
-    save("2-discord");
-    press(&v, "inf.link_discord");
-    DID("link");
-    press(&v, "inf.linked_check");
-    DID("check");
-    // linked: the avatar, and step 3
-    v.discord_linked = 1;
-    snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
-    build(&v, 0);
-    SHOWS("hero 1 ok 42|anarqz|You're good to go!");   // the avatar pops in
-    SHOWS("steps 3/3|Ready");
-    SHOWS("text ok|Online on INFINITY OFFICIAL");
-    SHOWS("button 1 inf.play|Go race!");
-    SHOWS("button 3 inf.done|");
-    save("3-ready");
-    press(&v, "inf.play");
-    assert(g_played == 1);
-    press(&v, "inf.done");
-    build(&v, 0);
-    LACKS("steps");
-
-    // skipped: straight to ready, and it stays skipped
-    inf_page_reset();
-    v = signed_out();
-    build(&v, 1);
-    v = signed_in_as("anarqz");
-    build(&v, 0);
-    press(&v, "inf.skip");
-    build(&v, 0);
-    SHOWS("hero 1 ok 0|anarqz|You're good to go!");
-
-    // a server that wants Discord: the step comes back, with no Skip, even outside the welcome
-    inf_page_reset();
-    v = signed_in_as("anarqz");
-    build(&v, 1);
-    LACKS("steps");   // signed in already and not asked: the page, not the welcome
-    v.discord_required = 1;
-    build(&v, 0);
-    SHOWS("steps 2/3|Link your Discord");
-    SHOWS("text normal|Link your Discord account to start playing.");
-    LACKS("inf.skip");
-
-    // ---- signed in: who, where, the details
-    inf_page_reset();
-    v = signed_in_as("anarqz");
-    v.discord_linked = 1;
-    snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
-    g_ui.status = u_status;
-    build(&v, 1);
-    SHOWS("hero 2 ok 42|anarqz|Online on INFINITY OFFICIAL|42/200  38 ms");
-    SHOWS("item inf.st.server|Server|INFINITY OFFICIAL||\n");   // the numbers are in the banner
-    SHOWS("item inf.st.discord|Discord|Linked||\n");
-    SHOWS("item inf.st.privacy|Privacy|Accepted||\n");
-    SHOWS("item mod.seat|Seat|In a room with 6 players||");
-    SHOWS("row inf.row.manage|Manage=");
-    LACKS("inf.row.pin");   // the rest waits under Manage
-    LACKS("inf.row.sign_out");
-    save("signed-in");
-    press(&v, "inf.row.manage");
-    build(&v, 0);
-    SHOWS("row inf.row.pin|PIN=******");
-    SHOWS("row inf.row.sign_out|");
-    save("signed-in-manage");
-    press(&v, "inf.row.pin");
-    DID("show_pin 1");
-    v.pin_shown = 1;
-    snprintf(v.pin, sizeof v.pin, "482913");
-    build(&v, 0);
-    SHOWS("row inf.row.pin|PIN=482913");
-    press(&v, "inf.row.copy");
-    assert(strcmp(g_copied, "482913") == 0);
-    press(&v, "inf.row.pin");
-    DID("show_pin 0");
-    press(&v, "inf.row.check");
-    DID("check");
-    press(&v, "inf.st.privacy");   // the Privacy part, and back
-    build(&v, 0);
-    SHOWS("toggle inf.consent|");
-    press(&v, "inf.back");
-    // not linked: a warning dot, and the item links, or its action does
-    v.discord_linked = 0, v.avatar_url[0] = 0;
-    build(&v, 0);
-    SHOWS("item inf.st.discord|Discord|Not linked||Link Discord");
-    press(&v, "inf.st.discord");
-    DID("link+check");
-    B.press_ret = 2;
-    press(&v, "inf.st.discord");
-    DID("link+check");
-    // sign out asks first
-    press(&v, "inf.row.sign_out");
-    DID("");
-    SHOWS("ask inf.ask.sign_out|Sign out on this PC?");
-    save("sign-out");
-    B.answer = -1;
-    build(&v, 0);
-    DID("");
-    build(&v, 0);
-    LACKS("ask");
-    press(&v, "inf.row.sign_out");
-    B.answer = 1;
-    build(&v, 0);
-    DID("sign_out");
-
-    // Advanced (from the server's item): delete asks first, with the name
-    press(&v, "inf.st.server");
-    build(&v, 0);
-    SHOWS("button 2 inf.delete|Delete my gamertag");
+    // delete asks first, with the name
     press(&v, "inf.delete");
     SHOWS("ask inf.ask.delete|Delete anarqz?");
     B.answer = 1;
     build(&v, 0);
     DID("delete");
     build(&v, 0);
-    SHOWS("|anarqz|Online on");   // back on the page
-    press(&v, "inf.row.advanced");
+    SHOWS("|anarqz|Online on");   // back on the home
+
+    // ---- Servers from the home: the list, Disconnect, the directory
+    press(&v, "inf.row.servers");
     build(&v, 0);
-    save("advanced");
+    SHOWS("section|Servers");
     press(&v, "inf.disconnect");
     DID("disconnect");
     type(&v, "inf.directory", "https://dir.example.net");
     press(&v, "inf.directory_use");
     DID("directory https://dir.example.net");
-    build(&v, 1);   // opened again: the page, not Advanced, and Manage closed
+    build(&v, 1);   // opened again: the home, not Servers
     SHOWS("|anarqz|Online on");
-    LACKS("inf.row.pin");
 
     // ---- alerts on top, and the lock while the game plays online
     g_ui.alerts = u_alerts;
     v.locked = 1;
-    press(&v, "inf.row.manage");   // opening Manage is fine
     build(&v, 0);
     SHOWS("card warn mod.alert|Mods with cheats are on");
     SHOWS("card info inf.locked|You're playing online");
     SHOWS("row off inf.row.sign_out|");
+    SHOWS("row off inf.row.servers|");
     SHOWS("button 1 inf.play|Go race!");   // playing is still fine
     save("locked");
     press(&v, "inf.row.sign_out");
     DID("");
-    press(&v, "inf.st.server");
+    press(&v, "inf.row.servers");
     build(&v, 0);
     SHOWS("|anarqz|Online on");   // the server can't change now
     inf_page_reset();
     v = signed_out();
-    v.locked = 1;
+    v.discord_sign_in = 1, v.locked = 1;
     build(&v, 1);
-    SHOWS("button 1 off inf.create|Create");
-    type(&v, "inf.name", "someone");
-    SHOWS("Gamertag=\n");   // inert
+    SHOWS("button 4 off inf.discord_sign_in|");
 
     // ---- a runtime without a hero: a heading, and the avatar as an image
     g_ui.hero = NULL, g_ui.alerts = NULL;
@@ -678,10 +846,9 @@ int main(int argc, char **argv) {
     snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
     build(&v, 1);
     SHOWS("image 42\nheading|anarqz\ntext ok|Online on INFINITY OFFICIAL\ntext dim|42/200  38 ms");
-    SHOWS("item inf.st.server|Server|INFINITY OFFICIAL|42/200  38 ms|");   // no banner: the item has them
     // and without a switch: a row that says it
     g_ui.toggle = NULL;
-    press(&v, "inf.st.privacy");
+    press(&v, "inf.row.privacy");
     build(&v, 0);
     SHOWS("row inf.consent|I'm 18 or older and I accept the privacy policy=Accepted");
     press(&v, "inf.consent");
@@ -690,114 +857,18 @@ int main(int argc, char **argv) {
     build(&v, 0);
     DID("");
     v = signed_out();
+    v.discord_sign_in = 1;
     build(&v, 1);
     SHOWS("heading|Welcome to Infinity!");
 
-    // ---- Sign in with Discord: one button first, the gamertag and PIN as "other ways"
+    // ---- a device signed in with Discord: no PIN rows; signing out says Discord
     g_ui.hero = u_hero, g_ui.toggle = u_toggle;
     inf_page_reset();
-    v = signed_out();
-    v.discord_sign_in = 1;
-    build(&v, 1);
-    SHOWS("steps 1/3|Sign in");
-    SHOWS("button 4 inf.discord_sign_in|Sign in with Discord");
-    SHOWS("button 3 inf.other_ways|Other ways to sign in");
-    LACKS("inf.create");
-    save("discord-1-start");
-    press(&v, "inf.other_ways");
-    build(&v, 0);
-    SHOWS("button 1 off inf.create|Create");
-    SHOWS("button 3 inf.back_discord|Sign in with Discord");
-    press(&v, "inf.back_discord");
-    build(&v, 0);
-    SHOWS("button 4 inf.discord_sign_in|");
-    press(&v, "inf.discord_sign_in");
-    DID("discord_sign_in");
-    v.signin_state = INF_SIGNIN_STARTING;
-    build(&v, 0);
-    SHOWS("busy|Getting a code...");
-    SHOWS("button 3 inf.cancel|Cancel");
-    // the code, the page and its QR code; the browser again
-    v.signin_state = INF_SIGNIN_WAITING;
-    snprintf(v.signin_code, sizeof v.signin_code, "K7Q2-M9XD");
-    snprintf(v.signin_url, sizeof v.signin_url, "https://accounts.infinity.example/link");
-    v.signin_seconds = 545;
-    build(&v, 0);
-    SHOWS("text normal|Finish signing in in your browser.");
-    SHOWS("button 0 inf.reopen|Open the browser again");
-    SHOWS("text dim|On your phone? Scan this, or open the address below and type the code.");
-    SHOWS("qr ");
-    assert(g_qr_size >= 21 && g_qr_size <= 57);
-    SHOWS("text normal|https://accounts.infinity.example/link\nheading|K7Q2-M9XD\ntext dim|The code works for 10 more min.");
-    save("discord-2-code");
-    press(&v, "inf.reopen");
-    DID("discord_reopen");
-    g_ui.qr = NULL;   // a runtime that draws no QR code: the address only
-    build(&v, 0);
-    SHOWS("text dim|On your phone? Open this address and type the code.");
-    LACKS("qr ");
-    g_ui.qr = u_qr;
-    v.signin_state = INF_SIGNIN_CONFIRMING;
-    build(&v, 0);
-    SHOWS("busy|Confirm in your browser...");
-    LACKS("inf.reopen");
-    press(&v, "inf.cancel");
-    DID("discord_cancel");
-    // a new account: the suggested gamertag, kept or changed
-    v.signin_state = INF_SIGNIN_CHOOSE;
-    snprintf(v.signin_suggested, sizeof v.signin_suggested, "nova_star");
-    snprintf(v.signin_discord_name, sizeof v.signin_discord_name, "Nova");
-    build(&v, 0);
-    SHOWS("steps 2/3|Your gamertag");
-    SHOWS("text ok|Signed in as Nova on Discord.");
-    SHOWS("field 1 inf.name|Gamertag=nova_star");
-    SHOWS("button 1 inf.continue|Continue");
-    save("discord-3-gamertag");
-    press(&v, "inf.continue");
-    DID("discord_finish nova_star");
-    type(&v, "inf.name", "Nova");
-    press(&v, "inf.continue");
-    DID("discord_finish Nova");
-    snprintf(v.error, sizeof v.error, "That gamertag is taken. Pick another.");
-    v.signin_name_error = 1;
-    build(&v, 0);
-    SHOWS("card error inf.error|That gamertag is taken.");
-    SHOWS("field 1 inf.name|Gamertag=Nova");   // what was typed stays
-    v.error[0] = 0, v.signin_name_error = 0;
-    v.signin_state = INF_SIGNIN_FINISHING;
-    build(&v, 0);
-    SHOWS("button 1 off inf.continue|");
-    SHOWS("busy|Saving your account...");
-    // signed in: the privacy policy, then ready, with no Discord step (it is linked)
-    v.signin_state = INF_SIGNIN_NONE;
-    v.signed_in = 1, v.consent_needed = 1;
-    snprintf(v.name, sizeof v.name, "Nova");
-    build(&v, 0);
-    SHOWS("steps 2/3|Privacy");
-    SHOWS("button 1 inf.accept|Accept");
-    save("discord-4-privacy");
-    v.consent_needed = 0, v.consent_given = 1;
-    build(&v, 0);
-    SHOWS("steps 3/3|Ready");
-    LACKS("inf.link_discord|");
-    // a failure: the reason on top, and the button again
-    inf_page_reset();
-    v = signed_out();
-    v.discord_sign_in = 1;
-    snprintf(v.error, sizeof v.error, "Your Discord account is too new to play online. Try again in a few days.");
-    build(&v, 1);
-    SHOWS("card error inf.error|Your Discord account is too new");
-    SHOWS("button 4 inf.discord_sign_in|");
-    save("discord-failed");
-    // another device, signed in with a key: no PIN under Manage; signing out says Discord
-    inf_page_reset();
     v = signed_in_as("Nova");
-    v.pin_is_key = 1, v.discord_sign_in = 1, v.discord_linked = 1;
+    v.pin_is_key = 1, v.discord_sign_in = 1, v.discord_linked = 0;
     build(&v, 1);
-    press(&v, "inf.row.manage");
-    build(&v, 0);
     LACKS("inf.row.pin");
-    SHOWS("row inf.row.check|");
+    LACKS("inf.row.discord");   // signed in with it: linked
     press(&v, "inf.row.sign_out");
     build(&v, 0);
     SHOWS("ask inf.ask.sign_out|");

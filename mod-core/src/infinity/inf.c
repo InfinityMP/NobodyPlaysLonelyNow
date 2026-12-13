@@ -35,6 +35,9 @@ static size_t g_policy_len;
 static uint32_t g_policy_rev;   // policy_view's rev of the text held (+1; 0 none)
 static char g_policy_version[SEATAPI_PRIVACY_VERSION_MAX + 1];   // what the shown policy is, for the consent
 static char g_policy_url[300];  // where a browser reads it
+enum { PICK_NONE, PICK_ASKING, PICK_LIST, PICK_TAKEN, PICK_FAILED };
+static int g_pick;              // pick_server: where it is
+static int g_list_asked;        // the pick asked for the list
 
 static void discord_required(void) { STORE(&g_discord_told, 1); }
 
@@ -57,6 +60,7 @@ void inf_set_device_label(const char *label) { signin_set_device(label); }
 
 static void opened(void) {
     OnlineSnapshot s;
+    g_pick = PICK_NONE, g_list_asked = 0;   // a server is looked for again
     online_core_snapshot(&s);
     STORE(&g_errors_from, s.acct.seq);
     signin_clear_error();
@@ -184,6 +188,34 @@ static void privacy_view(const OnlineSnapshot *s, InfAccountView *v) {
     v->policy_truncated = pv.truncated;
 }
 
+// ---- no server chosen and nobody signed in: one is taken without asking (choosing one is the Servers part's). The
+// product's own server first, asked directly (the directory may be down); else, or when it doesn't answer, the first
+// the directory lists, once it is read (else the last list kept). Tried again with refresh_servers, and at every opening.
+
+static void pick_server(InfAccountView *v) {
+    if (v->has_server) g_pick = PICK_NONE, g_list_asked = 0;
+    if (v->has_server || v->signed_in || !v->ready || v->locked || g_pending_address[0]) return;
+    char base[256];
+    if (g_pick == PICK_NONE) {   // (the view read before the question is not its answer: from the next build on)
+        if (servers_base(SEATAPI_DEFAULT_SERVER, base, sizeof base) && base[0] && servers_check(base)) g_pick = PICK_ASKING;
+        else g_pick = PICK_LIST;
+    } else if (g_pick == PICK_ASKING) {
+        if (g_sv.typed_state == SERVERS_TYPED_OK && servers_same(g_sv.typed, SEATAPI_DEFAULT_SERVER))
+            g_pick = servers_use_address(g_sv.typed) == SERVERS_OK ? PICK_TAKEN : PICK_LIST;
+        else if (g_sv.typed_state != SERVERS_TYPED_CHECKING && g_sv.typed_state != SERVERS_TYPED_NONE)
+            g_pick = PICK_LIST;
+    }
+    if (g_pick == PICK_LIST && !g_list_asked && g_sv.state != SERVERS_READY) {
+        g_list_asked = servers_refresh();   // (its answer from the next build on)
+    } else if (g_pick == PICK_LIST && g_sv.state != SERVERS_LOADING && !(g_sv.busy && g_sv.state != SERVERS_READY)) {
+        // read (or not, and the last list stands): the first in the directory's own order, not the nearest
+        char id[16];
+        g_pick = servers_first(id) && servers_use(id) == SERVERS_OK ? PICK_TAKEN : PICK_FAILED;
+    }
+    v->server_picking = g_pick != PICK_FAILED;
+    v->server_none = g_pick == PICK_FAILED;
+}
+
 void inf_view(InfAccountView *v) {
     OnlineSnapshot s;
     online_core_snapshot(&s);
@@ -220,6 +252,7 @@ void inf_view(InfAccountView *v) {
     SigninView sv;
     signin_view(&sv);
     v->discord_sign_in = s.discord_sign_in && !v->locked;
+    v->discord_asking = !v->signed_in && s.accounts[0] && seatapi_is_identity(s.accounts) && !s.identity_read;
     switch (sv.state) {
     case SIGNIN_STARTING: v->signin_state = INF_SIGNIN_STARTING; break;
     case SIGNIN_WAITING: v->signin_state = INF_SIGNIN_WAITING; break;
@@ -279,6 +312,8 @@ void inf_view(InfAccountView *v) {
         numbers(o->detail, sizeof o->detail, r->seated, r->capacity, r->latency_ms);
         o->in_use = r->in_use;
     }
+
+    pick_server(v);
 
     // a typed address: used once it answers as a server of the product
     if (g_pending_address[0]) {
@@ -342,7 +377,7 @@ static void a_discord_sign_in(void *ctx) { (void)ctx, signin_start(); }
 static void a_discord_finish(void *ctx, const char *name) { (void)ctx, signin_finish(name); }
 static void a_discord_reopen(void *ctx) { (void)ctx, signin_reopen(); }
 static void a_discord_cancel(void *ctx) { (void)ctx, signin_cancel(); }
-static void a_refresh(void *ctx) { (void)ctx, servers_refresh(); }
+static void a_refresh(void *ctx) { (void)ctx, servers_refresh(), g_pick = g_pick == PICK_FAILED ? PICK_NONE : g_pick; }
 static void a_use_server(void *ctx, const char *id) { (void)ctx, servers_use(id); }
 static void a_hide_server(void *ctx, const char *id) { (void)ctx, servers_hide(id); }
 static void a_show_server(void *ctx, const char *id) { (void)ctx, servers_show(id); }

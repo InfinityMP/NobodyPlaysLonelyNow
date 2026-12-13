@@ -382,9 +382,10 @@ static void test_account(void) {
     assert(g_nlisted == 2 && listed(g_server) && listed(DEAD));
     assert(done(account_set_server("not an address", NULL)) == ACCOUNT_E_NO_SERVER && setting_is("seat", g_server));
 
-    // signing out forgets the account here; the profile stays on the server
+    // signing out forgets the account here; the profile stays on the server, and the server stays chosen
     assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT);
     assert(setting_none("pin_name") && setting_none("pin") && !snap().has_pin && !snap().name[0]);
+    assert(setting_is("seat", g_server) && snap().server[0]);
     assert(strstr(fake("GET", "/test/v1/state", NULL), "\"Nobody\""));
     assert(done(account_delete()) == ACCOUNT_E_NO_ACCOUNT);
     // deleting takes it from the server too
@@ -505,9 +506,9 @@ static void test_discord(void) {
     assert(online_core_start(&host));
     wait_read();
     assert(done(account_set_server(g_server, idp)) == ACCOUNT_SERVER_SET);
-    // the Identity Provider's status says it signs in with Discord
+    // the Identity Provider's status says it signs in with Discord (until it is read, the page waits for it)
     for (uint64_t until = plat_ms() + 10000; !snap().discord_sign_in && plat_ms() < until; plat_sleep_ms(5)) on_worker(job_nothing, NULL);
-    assert(snap().discord_sign_in && !snap().has_pin);
+    assert(snap().discord_sign_in && snap().identity_read && !snap().has_pin);
 
     // a new player: the code and the page, opened in the browser; the gamertag is chosen; a taken one is refused
     assert(signin_start());
