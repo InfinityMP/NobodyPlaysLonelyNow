@@ -192,7 +192,13 @@ static void a_open_privacy(void *ctx) { (void)ctx, open_link(g_privacy_url); }
 static void a_link_discord(void *ctx) { (void)ctx, open_link(g_discord_url); }
 static void a_check(void *ctx) { (void)ctx, account_check(), friends_wake(); }
 static void a_sign_out(void *ctx) { (void)ctx, account_sign_out(); }
-static void a_delete(void *ctx) { (void)ctx, account_delete(); }
+static void (*g_on_delete)(void);
+void inf_set_on_delete(void (*fn)(void)) { g_on_delete = fn; }
+static void a_delete(void *ctx) {
+    (void)ctx;
+    const int locked = online_core_setup_locked();   // refused then (a sentence in the view), nothing to forget
+    if (account_delete() && !locked && g_on_delete) g_on_delete();
+}
 static void a_show_pin(void *ctx, int on) { (void)ctx, account_show_pin(on); }
 static void a_disconnect(void *ctx) { (void)ctx, servers_disconnect(); }
 static void a_refresh(void *ctx) { (void)ctx, servers_refresh(); }
