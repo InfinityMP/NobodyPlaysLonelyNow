@@ -25,6 +25,8 @@ const ISS: &str = "https://id.example.net";
 const NOW_MS: u64 = 1_800_000_000_000;
 const GUILD: &str = "1561214669320880210";
 const MEMBER: &str = "1561214669320880999";
+/// Where the bot tells of ties.
+const EVENTS: &str = "1561214669320880555";
 /// A Discord account made in 2016.
 const OLD: &str = "175928847299117063";
 
@@ -34,6 +36,7 @@ struct FakeDiscord {
     users: Mutex<Vec<(String, DiscordUser)>>,
     joins: Mutex<Vec<(String, String, Vec<String>)>>,
     refuse_join: Mutex<bool>,
+    posts: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeDiscord {
@@ -66,6 +69,18 @@ impl DiscordApi for Fake {
         }
         Box::pin(async move { if refuse { Err("HTTP 403".into()) } else { Ok(()) } })
     }
+    fn post(&self, channel: &str, content: &str) -> BoxFut<Result<(), String>> {
+        self.0.posts.lock().unwrap().push((channel.into(), content.into()));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// What the bot posted in the events channel, once the background posts ran.
+async fn posted(t: &Idp) -> Vec<String> {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    t.discord.posts.lock().unwrap().iter().map(|(c, m)| format!("{c}: {m}")).collect()
 }
 
 struct Idp {
@@ -88,7 +103,8 @@ fn idp(agreement: Vec<String>) -> Idp {
     };
     let discord = Arc::new(FakeDiscord::default());
     let oauth = OAuth::new("1561214669320880001", ISS, Some(GUILD.into()), vec![MEMBER.into()], agreement, Arc::new(Fake(discord.clone())))
-        .with_rules_page(RulesPage { intro: Some("Read the rules.".into()), rules: vec!["No piracy & no keys.".into()], url: Some("https://discord.com/channels/1/2".into()) });
+        .with_rules_page(RulesPage { intro: Some("Read the rules.".into()), rules: vec!["No piracy & no keys.".into()], url: Some("https://discord.com/channels/1/2".into()) })
+        .with_events_channel(Some(EVENTS.into()));
     let accounts = Accounts::new(Registry::open(None, &["admin".into()], 365).unwrap(), None, Arc::new(move || c.load(Ordering::SeqCst)), Arc::new(NoSeats))
         .with_discord(Some(Arc::new(links)))
         .with_oauth(Some(Arc::new(oauth)));
@@ -218,6 +234,7 @@ async fn a_new_player_signs_in_with_discord_and_picks_a_gamertag() {
     let pin = v["pin"].as_str().unwrap().to_string();
     assert_eq!(pin.len(), 6);
     assert_eq!(t.registry.name_of_discord(OLD).as_deref(), Some("Anarqz"));
+    assert_eq!(posted(&t).await, vec![format!("{EVENTS}: npln tied {OLD} Anarqz signin")], "the server's bot is told");
     assert!(t.registry.rules_of("Anarqz").is_none()); // no agreement configured: nothing recorded
     assert!(t.registry.discord_avatar_of("Anarqz").unwrap().1.is_some());
     // over: the sign-in is gone
@@ -288,6 +305,8 @@ async fn a_second_device_signs_in_beside_the_first() {
     let mut bad = second_key.clone();
     bad.replace_range(42.., if second_key.ends_with('0') { "1" } else { "0" });
     assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": bad})).await.status, StatusCode::UNAUTHORIZED);
+    // signing in where it was tied already ties nothing new: one post, from the start
+    assert_eq!(posted(&t).await.len(), 1, "{:?}", posted(&t).await);
 }
 #[tokio::test]
 async fn refusals_end_the_sign_in_with_a_reason() {
@@ -411,6 +430,7 @@ async fn link_discord_ties_a_gamertag_made_with_a_pin() {
     assert_eq!((v["state"].as_str(), v["name"].as_str(), v["linked"].as_bool()), (Some("done"), Some("Teste"), Some(true)), "{v}");
     assert!(v["deviceKey"].is_null() && v["pin"].is_null(), "the game keeps the PIN it has");
     assert_eq!(t.registry.name_of_discord(OLD).as_deref(), Some("Teste"));
+    assert_eq!(posted(&t).await, vec![format!("{EVENTS}: npln tied {OLD} Teste link")]);
     assert!(t.registry.rules_of("Teste").is_some());
     assert_eq!(t.discord.joins.lock().unwrap().len(), 1, "joined the server too");
     // the PIN still signs in

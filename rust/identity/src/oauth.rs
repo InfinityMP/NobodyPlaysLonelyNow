@@ -87,6 +87,10 @@ pub trait DiscordApi: Send + Sync + 'static {
     /// The user into the guild (guilds.join), with these roles: a new member gets them with the join, one already
     /// there gets them one by one. Err: a sentence for the log.
     fn join(&self, guild: &str, user: &str, access_token: &str, roles: &[String]) -> BoxFut<Result<(), String>>;
+    /// One line in a channel, as the application's bot, pinging nobody. Err: a sentence for the log.
+    fn post(&self, _channel: &str, _content: &str) -> BoxFut<Result<(), String>> {
+        Box::pin(async { Err("this Discord can't post".into()) })
+    }
 }
 
 /// Discord's API over HTTPS.
@@ -174,6 +178,23 @@ impl DiscordApi for RealDiscord {
             }
         })
     }
+
+    fn post(&self, channel: &str, content: &str) -> BoxFut<Result<(), String>> {
+        let Some(bot) = self.bot_token.clone() else { return Box::pin(async { Err("post: no bot token".into()) }) };
+        let req = self
+            .http
+            .post(format!("{API}/channels/{channel}/messages"))
+            .header(header::AUTHORIZATION, format!("Bot {bot}"))
+            .json(&json!({"content": content, "allowed_mentions": {"parse": []}}));
+        Box::pin(async move {
+            let r = req.send().await.map_err(|e| format!("post: {e}"))?;
+            if r.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("post: HTTP {}", r.status().as_u16()))
+            }
+        })
+    }
 }
 
 /// `[discord] oauth_*`, its secrets read.
@@ -194,6 +215,9 @@ pub struct OAuth {
     pub rules_version: Option<String>,
     /// Above the agreement on the page: an introduction, rules quoted, a link to all of them.
     pub rules_page: RulesPage,
+    /// Where the bot posts `npln tied <discord id> <gamertag> <signin|link>` when a sign-in ties a gamertag (the
+    /// server's own bot reads it there: a welcome, say). `None`: nothing posted.
+    pub events_channel: Option<String>,
     pub api: Arc<dyn DiscordApi>,
     flows: Mutex<HashMap<String, Flow>>,
 }
@@ -213,6 +237,7 @@ impl OAuth {
             }),
             agreement,
             rules_page: RulesPage::default(),
+            events_channel: None,
             api,
             flows: Mutex::new(HashMap::new()),
         }
@@ -238,15 +263,44 @@ impl OAuth {
         if let Some(r) = cfg.oauth_join_roles.iter().find(|r| !config::snowflake(r)) {
             return Err(format!("[discord] oauth_join_roles {r:?}: role ids"));
         }
+        if let Some(c) = cfg.oauth_events_channel.as_deref() {
+            if !config::snowflake(c) {
+                return Err(format!("[discord] oauth_events_channel {c:?}: a channel id"));
+            }
+            if bot.is_none() {
+                return Err("[discord] oauth_events_channel needs oauth_bot_token_file (the bot posts there)".into());
+            }
+        }
         let guild = bot.as_ref().and(cfg.guild_id.clone());
         let api = RealDiscord::new(id, &secret, bot)?;
         let page = RulesPage { intro: cfg.oauth_agreement_intro.clone(), rules: cfg.oauth_rules.clone(), url: cfg.oauth_rules_url.clone() };
-        Ok(Some(Self::new(id, public_url, guild, cfg.oauth_join_roles.clone(), cfg.oauth_agreement.clone(), Arc::new(api)).with_rules_page(page)))
+        Ok(Some(
+            Self::new(id, public_url, guild, cfg.oauth_join_roles.clone(), cfg.oauth_agreement.clone(), Arc::new(api))
+                .with_rules_page(page)
+                .with_events_channel(cfg.oauth_events_channel.clone()),
+        ))
     }
 
     pub fn with_rules_page(mut self, page: RulesPage) -> Self {
         self.rules_page = page;
         self
+    }
+
+    pub fn with_events_channel(mut self, channel: Option<String>) -> Self {
+        self.events_channel = channel;
+        self
+    }
+
+    /// A sign-in tied `name` to `discord` (`via`: signin | link): told in the events channel, in the background (a
+    /// failure is only logged; the tie stands).
+    fn tied(&self, discord: &str, name: &str, via: &str) {
+        let Some(channel) = self.events_channel.clone() else { return };
+        let (api, line) = (self.api.clone(), format!("npln tied {discord} {name} {via}"));
+        tokio::spawn(async move {
+            if let Err(e) = api.post(&channel, &line).await {
+                eprintln!("identity: the tie of a gamertag wasn't posted to the events channel: {e}");
+            }
+        });
     }
 
     /// Discord's authorize page for a sign-in.
@@ -596,6 +650,7 @@ async fn finish(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socket
             let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
             o.with_flows(now, |m| m.remove(&b.poll_token));
             eprintln!("identity: {name} made by Discord sign-in, tied to its Discord account");
+            o.tied(&user.id, &name, "signin");
             no_store(json!({"state": "done", "name": name, "pin": pin, "avatarUrl": avatar_url, "created": true}))
         }
         Err(e) => registry_error(e),
@@ -795,6 +850,7 @@ async fn confirm(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socke
                 }
                 a.friends_changed();
                 eprintln!("identity: {spelling} tied to a Discord account (Link Discord)");
+                o.tied(&user.id, &spelling, "link");
                 let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
                 set(Stage::Linked { name: spelling.clone(), avatar_url });
                 page(StatusCode::OK, "Linked", &format!("<p><b>{}</b> is linked to your Discord account. You can go back to the game.</p>", esc(&spelling)))

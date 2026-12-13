@@ -50,6 +50,7 @@ spaceanimalsmp = "starfoxmp"
 # oauth_agreement_intro = "Read the rules, then tick every box."
 # oauth_rules = ["No piracy: ..."]                                      # rules quoted above the boxes
 # oauth_rules_url = "https://discord.com/channels/<guild>/<channel>"    # all the rules
+# oauth_events_channel = "1234567890123456789"                       # "npln tied <discord id> <gamertag> signin|link", for your bot
 
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.
