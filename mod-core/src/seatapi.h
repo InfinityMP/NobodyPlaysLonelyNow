@@ -228,6 +228,9 @@ typedef struct {
 // POST /seat/v1/discord/oauth/begin {device}: a sign-in starts. accounts must be an Identity Provider's accounts address;
 // device (what the game calls this device) may be NULL. 200 on success.
 SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, SeatApiSignin *out);
+// Link Discord: the same, {"mode":"link", name, pin} - the gamertag (made with a PIN) is tied to the Discord account
+// that logs in. 401 PIN_WRONG, 409 GAMERTAG_HAS_DISCORD (tied already) before any page.
+SeatApiResult seatapi_signin_begin_link(const char *accounts, const char *device, const char *name, const char *pin, SeatApiSignin *out);
 enum {
     SEATAPI_SIGNIN_WAITING = 1,     // the browser has not come back from Discord
     SEATAPI_SIGNIN_CONFIRMING,      // the browser shows the confirmation page
@@ -244,7 +247,9 @@ typedef struct {
     char secret[SEATAPI_SECRET_MAX + 1];            // DONE: what signs in where a PIN goes: this device's key, or pin
     char pin[SEATAPI_PIN_LEN + 1];                  // DONE after finish: the new gamertag's PIN (keep it unseen); else ""
     int created;                                    // DONE: the gamertag was made now
+    int linked;                                     // DONE of a Link Discord: name is tied (no secret: the PIN kept)
     char code[48], message[200];                    // FAILED
+    char gamertag[SEATAPI_NAME_MAX + 1];            // FAILED with DISCORD_HAS_GAMERTAG: the one that account has
 } SeatApiSigninState;
 // POST /seat/v1/discord/oauth/poll {pollToken}: where the sign-in is. 200 with out->state; 404 SIGN_IN_NOT_FOUND: over
 // or older than 10 minutes. DONE and FAILED come once.

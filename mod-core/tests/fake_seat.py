@@ -18,7 +18,9 @@ another spelling of its address (http://localhost:port) so that it is another id
 It signs in with Discord too, when POST /test/v1/config {discord: true} says so: /discord/oauth/begin, poll and finish,
 and the fake's own POST /test/v1/discord, the browser's part for the newest sign-in: {as: name} (a Discord account tied
 to that gamertag: this device gets a key), {username} (a new player: the gamertag is chosen), {fail: code}, or
-{drop: true} (forgotten, as a lapsed one). A device key signs in wherever the PIN does.
+{drop: true} (forgotten, as a lapsed one). A device key signs in wherever the PIN does. A Link Discord (begin {mode:
+"link", name, pin}: the PIN proven first) ends with {as: the same name} (tied: done, linked) or {as: another gamertag}
+(that Discord account has one: DISCORD_HAS_GAMERTAG).
 """
 import hashlib
 import json
@@ -48,7 +50,8 @@ REQUESTS = set() # (from, to): a friend request waiting
 AVATAR = {}      # name -> the avatarUrl an Identity Provider's list gives a friend tied to Discord
 ACTIVITY = {}    # name -> what an Identity Provider's list says of a friend who plays: {game, gameName?, server, joinable}
 DEVICES = {}     # device key -> name: the keys Discord sign-ins gave
-SIGNINS = {}     # poll token -> {code, device, state, ...}: the Discord sign-ins that run, the newest last
+SIGNINS = {}     # poll token -> {code, device, state, link, ...}: the Discord sign-ins that run, the newest last
+LINKED = set()   # gamertags made with a PIN that Link Discord tied
 CHANGES = [0]    # counts the changes of the two above: the friends list's cursor
 RESERVED = {"admin"}
 # name (lower case) -> what every profile and sign-in call about it answers: (status, code, headers)
@@ -230,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/test/v1/state":   # the fake's own: what the tests look at
                 return self.send(200, {"profiles": sorted(PROFILES), "presences": sorted(PRESENCE.values()),
                                        "devices": sorted(DEVICES.values()),
-                                       "signinDevices": [s["device"] for s in SIGNINS.values()],
+                                       "signinDevices": [s["device"] for s in SIGNINS.values()], "linked": sorted(LINKED),
                                        "accepted": sorted(n for n in ACCEPTED if accepted(n)), "calls": CALLS})
             m = re.match(r"^/seat/v1/profiles/([^/]+)$", p)
             if m:
@@ -270,6 +273,13 @@ class Handler(BaseHTTPRequestHandler):
                     del SIGNINS[poll]
                 elif b.get("fail"):
                     s.update(state="failed", failCode=b["fail"])
+                elif s.get("link") and canon(b.get("as", "")):   # Link Discord: tied, or that account has another
+                    has = canon(b["as"])
+                    if has == s["link"]:
+                        LINKED.add(has)
+                        s.update(state="linked", name=has)
+                    else:
+                        s.update(state="failed", failCode="DISCORD_HAS_GAMERTAG", gamertag=has)
                 elif canon(b.get("as", "")):
                     key = "d.%s.%s" % (uuid.uuid4().hex[:8], uuid.uuid4().hex)
                     DEVICES[key] = canon(b["as"])
@@ -278,9 +288,18 @@ class Handler(BaseHTTPRequestHandler):
                     s.update(state="choose", suggested=b.get("username", "Player"), discordName=b.get("username", "Player"))
                 return self.send(204)
             if p == "/seat/v1/discord/oauth/begin" and POLICY["discord"]:
+                link = None
+                if b.get("mode") == "link":   # the gamertag proven with its PIN first
+                    link = canon(str(b.get("name", "")))
+                    if not link:
+                        return self.error(404, "NOT_FOUND")
+                    if link in LINKED:
+                        return self.error(409, "GAMERTAG_HAS_DISCORD")
+                    if PROFILES.get(link) != str(b.get("pin", "")):
+                        return self.error(401, "PIN_WRONG")
                 poll = uuid.uuid4().hex
                 code = "".join(random.choice("23456789ABCDEFGHJKMNPQRSTUVWXYZ") for _ in range(8))
-                SIGNINS[poll] = {"code": code, "device": str(b.get("device", "")), "state": "waiting"}
+                SIGNINS[poll] = {"code": code, "device": str(b.get("device", "")), "state": "waiting", "link": link}
                 return self.send(200, {"shownCode": code[:4] + "-" + code[4:], "url": "http://%s/link" % self.headers["Host"],
                                        "pollToken": poll, "expiresIn": 600, "interval": 1})
             if p in ("/seat/v1/discord/oauth/poll", "/seat/v1/discord/oauth/finish") and POLICY["discord"]:
@@ -304,8 +323,14 @@ class Handler(BaseHTTPRequestHandler):
                 if s["state"] == "done":
                     del SIGNINS[poll]
                     return self.send(200, {"state": "done", "name": s["name"], "deviceKey": s["deviceKey"], "created": False})
+                if s["state"] == "linked":
+                    del SIGNINS[poll]
+                    return self.send(200, {"state": "done", "name": s["name"], "linked": True})
                 if s["state"] == "failed":
                     del SIGNINS[poll]
+                    if s.get("gamertag"):
+                        return self.send(200, {"state": "failed", "code": s["failCode"], "gamertag": s["gamertag"],
+                                               "message": "This Discord account already has a gamertag: %s" % s["gamertag"]})
                     return self.send(200, {"state": "failed", "code": s["failCode"], "message": "refused"})
                 return self.send(200, {"state": "waiting"})
             if p == "/test/v1/avatar":

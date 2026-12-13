@@ -141,6 +141,11 @@ static void signin_error(const SigninView *sv, char *out, size_t cap, int *name)
         snprintf(out, cap, "%s", INF_TR("inf.e.not_joined", "You couldn't be added to the Discord server. Try again."));
     else if (!strcmp(c, "DISCORD_UNREACHABLE")) snprintf(out, cap, "%s", INF_TR("inf.e.discord_down", "Discord didn't answer. Try again."));
     else if (!strcmp(c, "OFFLINE")) snprintf(out, cap, "%s", INF_TR("inf.e.offline", "The server doesn't answer. Check your connection."));
+    else if (!strcmp(c, "DISCORD_HAS_GAMERTAG") && sv->gamertag[0])
+        snprintf(out, cap, INF_TR("inf.e.discord_has", "This Discord account already has a gamertag: %s"), sv->gamertag);
+    else if (!strcmp(c, "GAMERTAG_HAS_DISCORD"))
+        snprintf(out, cap, "%s", INF_TR("inf.e.has_discord", "This gamertag is linked to a Discord account already."));
+    else if (!strcmp(c, "PIN_WRONG")) snprintf(out, cap, "%s", INF_TR("inf.e.pin_wrong", "Wrong PIN."));
     else if (!strcmp(c, "RATE_LIMITED") || sv->retry_after > 0)
         snprintf(out, cap, INF_TR("inf.e.wait", "Too many tries. Wait %d s."), sv->retry_after > 0 ? sv->retry_after : 60);
     else if (sv->error[0]) snprintf(out, cap, "%s", sv->error);   // the Identity Provider's own reason ("This Discord account already has a gamertag: Anarqz")
@@ -287,6 +292,8 @@ void inf_view(InfAccountView *v) {
     snprintf(v->signin_suggested, sizeof v->signin_suggested, "%s", sv.suggested);
     snprintf(v->signin_checked, sizeof v->signin_checked, "%s", sv.checked);
     snprintf(v->signin_discord_name, sizeof v->signin_discord_name, "%s", sv.discord_name);
+    v->signin_linking = sv.linking;
+    if (!strcmp(sv.error_code, "DISCORD_HAS_GAMERTAG")) snprintf(v->signin_has_gamertag, sizeof v->signin_has_gamertag, "%s", sv.gamertag);
     if (!v->avatar_url[0] && sv.avatar_url[0]) snprintf(v->avatar_url, sizeof v->avatar_url, "%s", sv.avatar_url);
     v->rev ^= sv.rev * 40503u;
     char why[200];
@@ -388,6 +395,7 @@ static void a_delete(void *ctx) {
 }
 static void a_show_pin(void *ctx, int on) { (void)ctx, account_show_pin(on); }
 static void a_discord_sign_in(void *ctx) { (void)ctx, signin_start(); }
+static void a_discord_link(void *ctx) { (void)ctx, signin_link(); }
 static void a_discord_check(void *ctx, const char *name) { (void)ctx, signin_check(name); }
 static void a_discord_finish(void *ctx, const char *name) { (void)ctx, signin_finish(name); }
 static void a_discord_reopen(void *ctx) { (void)ctx, signin_reopen(); }
@@ -423,7 +431,7 @@ const InfAccountActions *inf_actions(void) {
         .link_discord = a_link_discord, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete,
         .show_pin = a_show_pin, .refresh_servers = a_refresh, .watch_servers = a_watch, .use_server = a_use_server,
         .use_address = a_use_address, .set_directory = a_set_directory,
-        .discord_sign_in = a_discord_sign_in, .discord_check = a_discord_check, .discord_finish = a_discord_finish, .discord_reopen = a_discord_reopen,
+        .discord_sign_in = a_discord_sign_in, .discord_link = a_discord_link, .discord_check = a_discord_check, .discord_finish = a_discord_finish, .discord_reopen = a_discord_reopen,
         .discord_cancel = a_discord_cancel,
     };
     return &actions;

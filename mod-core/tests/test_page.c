@@ -241,12 +241,13 @@ static void a_want(void *c, int again) { (void)c, g_wanted = again; }
 static void a_address(void *c, const char *a) { (void)c, act("address %s", a); }
 static void a_dir(void *c, const char *a) { (void)c, act("directory %s", a); }
 static void a_dsign(void *c) { (void)c, act("discord_sign_in"); }
+static void a_dlink(void *c) { (void)c, act("discord_link"); }
 static void a_dfinish(void *c, const char *n) { (void)c, act("discord_finish %s", n); }
 static void a_dcheck(void *c, const char *n) { (void)c, act("discord_check %s", n); }
 static void a_dreopen(void *c) { (void)c, act("discord_reopen"); }
 static void a_dcancel(void *c) { (void)c, act("discord_cancel"); }
 static const InfAccountActions kActions = {
-    .discord_sign_in = a_dsign, .discord_check = a_dcheck, .discord_finish = a_dfinish, .discord_reopen = a_dreopen, .discord_cancel = a_dcancel,
+    .discord_sign_in = a_dsign, .discord_link = a_dlink, .discord_check = a_dcheck, .discord_finish = a_dfinish, .discord_reopen = a_dreopen, .discord_cancel = a_dcancel,
     .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept, .open_privacy = a_privacy,
     .link_discord = a_link, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete, .show_pin = a_show_pin,
     .refresh_servers = a_refresh, .watch_servers = a_watch, .use_server = a_use, .use_address = a_address,
@@ -762,10 +763,56 @@ int main(int argc, char **argv) {
     build(&v, 0);
     SHOWS("text normal|Link your Discord account to start playing.");
     LACKS("inf.skip");
+    SHOWS("button 3 inf.sign_out|Sign out");   // never a dead end
     press(&v, "inf.link_discord");
     DID("link");
     press(&v, "inf.linked_check");
     DID("check");
+    press(&v, "inf.sign_out");
+    SHOWS("ask inf.ask.sign_out|Sign out on this PC?");
+    B.answer = 1;
+    build(&v, 0);
+    DID("sign_out");
+    // where Discord is the way in: Link Discord through the browser, as Join with Discord (never the server's /link)
+    v.discord_idp = 1;
+    build(&v, 0);
+    SHOWS("button 4 inf.link_discord|Link Discord");
+    LACKS("inf.linked_check");
+    SHOWS("button 3 inf.sign_out|");
+    save("link-discord");
+    press(&v, "inf.link_discord");
+    DID("discord_link");
+    // it runs: the code and the QR code, signed in as they are
+    v.signin_state = INF_SIGNIN_WAITING, v.signin_linking = 1;
+    snprintf(v.signin_code, sizeof v.signin_code, "K7Q2-M9XD");
+    snprintf(v.signin_url, sizeof v.signin_url, "https://id.example.net/link?code=K7Q2M9XD");
+    build(&v, 0);
+    SHOWS("heading|K7Q2-M9XD");
+    SHOWS("qr ");
+    LACKS("inf.link_discord|");
+    press(&v, "inf.cancel");
+    DID("discord_cancel");
+    // refused: that Discord account has a gamertag; the reason on top, and Sign in as that one
+    v.signin_state = INF_SIGNIN_NONE, v.signin_code[0] = v.signin_url[0] = 0;
+    snprintf(v.error, sizeof v.error, "This Discord account already has a gamertag: Anarqz");
+    snprintf(v.signin_has_gamertag, sizeof v.signin_has_gamertag, "Anarqz");
+    build(&v, 0);
+    SHOWS("card error inf.error|This Discord account already has a gamertag: Anarqz");
+    SHOWS("button 1 inf.sign_in_as|Sign in as Anarqz");
+    LACKS("inf.link_discord|");
+    SHOWS("button 3 inf.sign_out|");
+    save("link-discord-has");
+    press(&v, "inf.sign_in_as");
+    DID("discord_sign_in");
+    // the home's Discord row, for a gamertag with a PIN that isn't linked: the same Link Discord
+    v.discord_required = 0, v.error[0] = 0, v.signin_has_gamertag[0] = 0;
+    build(&v, 0);
+    SHOWS("row inf.row.discord|Discord=Link Discord");
+    press(&v, "inf.row.discord");
+    DID("discord_link");
+    snprintf(v.signin_has_gamertag, sizeof v.signin_has_gamertag, "Anarqz");
+    build(&v, 0);
+    SHOWS("button 1 inf.sign_in_as|Sign in as Anarqz\nrow inf.row.discord|");
 
     // ---- signed in: the account home. Who and where, play, the mod's lines, a few rows
     inf_page_reset();

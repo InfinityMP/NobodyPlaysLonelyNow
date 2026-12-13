@@ -390,21 +390,47 @@ static void screen_pin(const InfUi *ui, const InfAccountView *v, const InfAccoun
     centered(ui, 0);
 }
 
+// Link Discord refused: that Discord account has a gamertag already. Signing in as that one (Join with Discord) is the
+// way on; this gamertag stays on the server, signed out here once that one is saved. 1 when shown.
+static int switch_to(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
+    if (!v->signin_has_gamertag[0] || !discord_offered(v, a)) return 0;
+    char label[80];
+    snprintf(label, sizeof label, INF_TR("inf.sign_in_as", "Sign in as %s"), v->signin_has_gamertag);
+    if (primary(ui, v, "inf.sign_in_as", label, !v->locked)) {
+        g.chose = 0, g.rules = 0;
+        a->discord_sign_in(a->ctx);
+    }
+    return 1;
+}
+
 static void screen_link_discord(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     hero(ui, v, INF_HERO_WELCOME, v->name, NULL, NULL);
     centered(ui, 1);
-    ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.link_discord_why", "Link your Discord account to start playing."));
-    if (v->can_link_discord && a->link_discord && primary(ui, v, "inf.link_discord", INF_TR("inf.link_discord", "Link Discord"), 1))
-        a->link_discord(a->ctx);
-    if (!v->busy && ui->button(ui->ctx, "inf.linked_check", INF_TR("inf.linked_check", "I linked it"), INF_BUTTON_NORMAL))
-        a->check(a->ctx);
+    if (!switch_to(ui, v, a)) {
+        ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.link_discord_why", "Link your Discord account to start playing."));
+        if (discord_offered(v, a) && a->discord_link) {   // through the browser, as Join with Discord
+            if (v->busy) off(ui, 1);
+            if (ui->button(ui->ctx, "inf.link_discord", INF_TR("inf.link_discord", "Link Discord"), INF_BUTTON_DISCORD) && !v->busy)
+                a->discord_link(a->ctx);
+            if (v->busy) off(ui, 0);
+        } else {   // the server's own way (its Discord server's /link with the PIN)
+            if (v->can_link_discord && a->link_discord && primary(ui, v, "inf.link_discord", INF_TR("inf.link_discord", "Link Discord"), 1))
+                a->link_discord(a->ctx);
+            if (!v->busy && ui->button(ui->ctx, "inf.linked_check", INF_TR("inf.linked_check", "I linked it"), INF_BUTTON_NORMAL))
+                a->check(a->ctx);
+        }
+    }
+    // never a dead end: another gamertag is a sign-out away
+    if (!v->locked && ui->button(ui->ctx, "inf.sign_out", INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_QUIET)) g.asking = ASK_SIGN_OUT;
     centered(ui, 0);
 }
 
 static void welcome(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     if (v->locked) off(ui, 1);
-    if (!v->signed_in) {
-        const int s = v->signin_state;
+    const int s = v->signin_state;
+    if (v->signed_in && s != INF_SIGNIN_NONE) {   // signed in: Link Discord, or Sign in as another (no CHOOSE)
+        screen_browser(ui, v, a);
+    } else if (!v->signed_in) {
         if (s == INF_SIGNIN_CHOOSE && v->error[0]) g.rules = 0, g.checking = 0;   // the name (or the server) refused it: step 2 again
         if (s == INF_SIGNIN_CHOOSE && g.checking && v->signin_checked[0] && !strcmp(v->signin_checked, g.name))
             g.rules = 1, g.checking = 0;   // free: Our rules
@@ -437,13 +463,24 @@ static void home(const InfUi *ui, const InfAccountView *v, const InfAccountActio
         centered(ui, 0);
     }
     if (ui->status) ui->status(ui);   // the mod's (its seat), in a list of its own when it has lines
-    // a gamertag with a PIN: its Discord while it isn't linked, and the PIN (a device signed in with Discord has a key)
-    const int can_link = v->can_link_discord && a->link_discord;
-    if (!v->pin_is_key && !v->discord_linked && !g.via_discord &&
-        ui->row(ui->ctx, "inf.row.discord", INF_TR("inf.discord", "Discord"),
-                can_link ? INF_TR("inf.link_discord", "Link Discord") : INF_TR("inf.not_linked", "Not linked"))) {
-        if (can_link) a->link_discord(a->ctx);
-        a->check(a->ctx);
+    // a gamertag with a PIN: its Discord while it isn't linked (through the browser where Discord is the way in, else
+    // the server's own way), and the PIN (a device signed in with Discord has a key)
+    const int browser = discord_offered(v, a) && a->discord_link;
+    const int can_link = browser || (v->can_link_discord && a->link_discord);
+    if (!v->pin_is_key && !v->discord_linked && !g.via_discord) {
+        if (v->signin_has_gamertag[0]) {   // refused: that Discord account has one; sign in as it
+            centered(ui, 1);
+            switch_to(ui, v, a);
+            centered(ui, 0);
+        }
+        if (ui->row(ui->ctx, "inf.row.discord", INF_TR("inf.discord", "Discord"),
+                    can_link ? INF_TR("inf.link_discord", "Link Discord") : INF_TR("inf.not_linked", "Not linked")) && !v->busy) {
+            if (browser) a->discord_link(a->ctx);
+            else {
+                if (can_link) a->link_discord(a->ctx);
+                a->check(a->ctx);
+            }
+        }
     }
     const int pin = !v->pin_is_key && !v->discord_idp;   // (where Discord is the way in, the PIN is a hidden key)
     if (pin && ui->row(ui->ctx, "inf.row.pin", INF_TR("inf.pin", "PIN"), v->pin_shown && v->pin[0] ? v->pin : "******"))
@@ -599,7 +636,7 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
     if (g.advanced) advanced(ui, v, a);
     else if (g.part == PART_PRIVACY) privacy(ui, v, a);
     else if (g.part == PART_POLICY) policy_part(ui, v, a);
-    else if (needs_gamertag(v) || discord_step(v) || g.welcome) welcome(ui, v, a);
+    else if (needs_gamertag(v) || discord_step(v) || g.welcome || v->signin_state != INF_SIGNIN_NONE) welcome(ui, v, a);
     else home(ui, v, a);
     policy_sidebar(ui, v, a);
     questions(ui, v, a);

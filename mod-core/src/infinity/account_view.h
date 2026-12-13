@@ -88,6 +88,8 @@ typedef struct InfAccountView {
     char signin_checked[INF_NAME_MAX + 1];     // CHOOSE: the gamertag discord_check found free
     char signin_discord_name[64];              // CHOOSE: the Discord account's display name
     int signin_name_error;       // CHOOSE: error says why the gamertag was refused (taken, reserved, invalid)
+    int signin_linking;          // the sign-in running is a Link Discord of the gamertag signed in
+    char signin_has_gamertag[INF_NAME_MAX + 1];   // Link Discord refused: the gamertag that Discord account has
 
     // Privacy: the policy is the one of whoever keeps the accounts (the server, or the Identity Provider it names)
     int consent_given;           // the player's consent stands for the policy in force
@@ -131,6 +133,9 @@ typedef struct InfAccountActions {
     void (*set_directory)(void *ctx, const char *address);           // "" back to the default
     // Sign in with Discord (NULL: not offered)
     void (*discord_sign_in)(void *ctx);                              // a sign-in starts: the page opens in the browser
+    // Link Discord for the gamertag signed in with its PIN, through the browser as a sign-in (where Discord is the way
+    // in); refused with signin_has_gamertag, discord_sign_in signs in as that one. NULL: not offered
+    void (*discord_link)(void *ctx);
     void (*discord_check)(void *ctx, const char *name);              // CHOOSE: is this gamertag free? (NULL: not asked)
     void (*discord_finish)(void *ctx, const char *name);             // CHOOSE: this gamertag
     void (*discord_reopen)(void *ctx);                               // WAITING: the page again, in the browser

@@ -593,6 +593,36 @@ static void test_discord(void) {
     plat_sleep_ms(200);
     assert(!snap().has_pin);
 
+    // Link Discord: a gamertag made with a PIN, tied through the browser; its PIN stays, a hidden key from then on
+    assert(!signin_link());   // nobody signed in: nothing to link
+    assert(!account_failed(done(account_use_pin("Luz", "333333"))) && !snap().discord_made);   // (restored, if it lapsed)
+    assert(signin_link());
+    v = wait_signin(SIGNIN_WAITING);
+    assert(v.linking && v.code[0]);
+    v = browser("{\"as\":\"Luz\"}", SIGNIN_IDLE);
+    assert(!v.error_code[0]);
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"linked\": [\"Luz\"]"));
+    assert(!strcmp(snap().name, "Luz") && snap().discord_made && !snap().pin_is_key && setting_is(DISCORD_KEY, "1"));
+    assert(h_get(NULL, "pin", pin, sizeof pin) && !strcmp(pin, "333333"));   // the same PIN, kept
+    // tied already: refused at the start
+    assert(signin_link());
+    v = wait_signin(SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "GAMERTAG_HAS_DISCORD"));
+    // a Discord account that has a gamertag of its own: refused, named; nothing changes
+    assert(!account_failed(done(account_use_pin("Rafa", "222222"))) && !snap().discord_made && setting_none(DISCORD_KEY));
+    assert(signin_link());
+    wait_signin(SIGNIN_WAITING);
+    v = browser("{\"as\":\"Nova\"}", SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "DISCORD_HAS_GAMERTAG") && !strcmp(v.gamertag, "Nova") && strstr(v.error, "Nova"));
+    assert(!strcmp(snap().name, "Rafa") && !snap().discord_made);
+    // a PIN that isn't the gamertag's any more: refused before any page
+    h_set(NULL, "pin", "999999");
+    assert(signin_link());
+    v = wait_signin(SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "PIN_WRONG") && !v.code[0]);
+    h_set(NULL, "pin", "222222");
+    signin_clear_error();
+
     online_core_stop();
     assert(signin_threads() == 0 && !signin_start());
     snprintf(json, sizeof json, "{\"discord\":false}");

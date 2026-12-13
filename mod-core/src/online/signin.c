@@ -18,6 +18,7 @@ static char g_accounts[300];                         // the Identity Provider it
 static char g_finish[SEATAPI_NAME_MAX + 1];          // a name to finish with, for the thread
 static char g_check[SEATAPI_NAME_MAX + 1];           // a name to look up, for the thread
 static int g_reopen;                                 // open the page again, for the thread
+static int g_link;                                   // the run is a Link Discord (the gamertag and PIN read at its start)
 static uint32_t g_run;                               // counts signin_start / cancel: a request of an older run is dropped
 static uint64_t g_expires_ms, g_interval_ms = 2000;
 static char g_device[48];
@@ -70,6 +71,7 @@ static void end_locked(const char *code, const char *message, int retry_after) {
     snprintf(g_view.error_code, sizeof g_view.error_code, "%s", code ? code : "");
     snprintf(g_view.error, sizeof g_view.error, "%s", message ? message : "");
     g_view.retry_after = retry_after;
+    g_view.gamertag[0] = 0;
     g_view.rev++;
 }
 
@@ -92,11 +94,20 @@ static void open_page(const char *url) {
 }
 
 // A sign-in's start: the code, and the page in the browser.
-static void do_begin(uint32_t run, const char *accounts) {
+static void do_begin(uint32_t run, const char *accounts, int link) {
     SeatApiSignin b;
-    SeatApiResult r = seatapi_signin_begin(accounts, signin_device(), &b);
+    SeatApiResult r;
+    if (link) {   // the gamertag in use and its PIN prove it is the player's
+        char name[SEATAPI_NAME_MAX + 1] = "", pin[SEATAPI_SECRET_MAX + 1] = "";
+        online_core_setting_get("pin_name", name, sizeof name);
+        online_core_setting_get("pin", pin, sizeof pin);
+        r = seatapi_signin_begin_link(accounts, signin_device(), name, pin, &b);
+        memset(pin, 0, sizeof pin);
+    } else {
+        r = seatapi_signin_begin(accounts, signin_device(), &b);
+    }
     if (r.status != 200) {
-        online_core_log("signin: not started (%d %s)", r.status, r.code);
+        online_core_log("signin: %s not started (%d %s)", link ? "Link Discord" : "a sign-in", r.status, r.code);
         end_run(run, r.code, r.message, r.retry_after);
         return;
     }
@@ -157,12 +168,16 @@ static void apply(uint32_t run, const SeatApiResult *r, const SeatApiSigninState
         plat_unlock(&g_lock);
         if (!mine) return;
         changed();
+        // Link Discord: the gamertag in use, tied; kept with its PIN, as a Discord one from now on
+        char pin[SEATAPI_SECRET_MAX + 1] = "";
+        if (st->linked) online_core_setting_get("pin", pin, sizeof pin);
         // the account's one action slot may be taken a moment (a check that runs): a few tries
         int queued = 0;
         for (int i = 0; i < 50 && !queued && !plat_load(&g_quit); i++) {
-            queued = account_take_signin(st->name, st->secret);
+            queued = account_take_signin(st->name, st->linked ? pin : st->secret);
             if (!queued) pause_ms(100);
         }
+        memset(pin, 0, sizeof pin);
         // SAVING until the account's action ended, so the page goes from the sign-in straight to the account
         for (int i = 0; queued && i < 600 && !plat_load(&g_quit); i++) {
             OnlineSnapshot s;
@@ -170,13 +185,19 @@ static void apply(uint32_t run, const SeatApiResult *r, const SeatApiSigninState
             if (!s.running || s.acct.busy != ACCOUNT_OP_DISCORD) break;
             pause_ms(50);
         }
-        online_core_log("signin: done (%s)%s", st->created ? "a gamertag made" : "a device key", queued ? "" : ", but not saved");
+        online_core_log("signin: done (%s)%s", st->linked ? "linked" : st->created ? "a gamertag made" : "a device key", queued ? "" : ", but not saved");
         end_run(run, queued ? "" : "NOT_SAVED", queued ? "" : "the account could not be saved", 0);
         return;
     }
     if (st->state == SEATAPI_SIGNIN_FAILED) {
         online_core_log("signin: failed (%s)", st->code);
-        end_run(run, st->code, st->message, 0);
+        plat_lock(&g_lock);
+        if (run == g_run) {
+            end_locked(st->code, st->message, 0);
+            snprintf(g_view.gamertag, sizeof g_view.gamertag, "%s", st->gamertag);   // (DISCORD_HAS_GAMERTAG)
+        }
+        plat_unlock(&g_lock);
+        changed();
         return;
     }
     plat_lock(&g_lock);
@@ -224,7 +245,7 @@ static void service(void *arg) {
         char accounts[300], poll[SEATAPI_SIGNIN_TOKEN_MAX + 1], finish[SEATAPI_NAME_MAX + 1], check[SEATAPI_NAME_MAX + 1], url[300];
         plat_lock(&g_lock);
         const uint32_t run = g_run;
-        const int state = g_view.state, reopen = g_reopen;
+        const int state = g_view.state, reopen = g_reopen, link = g_link;
         const uint64_t expires = g_expires_ms, interval = g_interval_ms;
         snprintf(accounts, sizeof accounts, "%s", g_accounts);
         snprintf(poll, sizeof poll, "%s", g_poll);
@@ -237,7 +258,7 @@ static void service(void *arg) {
 
         const uint64_t now = plat_ms();
         if (state == SIGNIN_STARTING) {
-            do_begin(run, accounts);
+            do_begin(run, accounts, link);
             next_poll = plat_ms() + interval;
         } else if ((state == SIGNIN_WAITING || state == SIGNIN_CONFIRMING) && now >= expires) {
             end_run(run, "EXPIRED", "the code is older than 10 minutes", 0);
@@ -306,7 +327,7 @@ static int ensure_thread(void) {
     return on;
 }
 
-int signin_start(void) {
+static int start(int link) {
     char accounts[300];
     if (!online_core_running() || online_core_setup_locked() || !online_core_accounts(accounts, sizeof accounts) ||
         !seatapi_is_identity(accounts) || !ensure_thread())
@@ -315,13 +336,24 @@ int signin_start(void) {
     g_run++;
     end_locked("", "", 0);
     snprintf(g_accounts, sizeof g_accounts, "%s", accounts);
+    g_link = link;
     g_view.state = SIGNIN_STARTING;
+    g_view.linking = link;
     g_view.avatar_url[0] = 0;
     g_view.rev++;
     plat_unlock(&g_lock);
     plat_event_set(g_wake);
     changed();
     return 1;
+}
+
+int signin_start(void) { return start(0); }
+
+int signin_link(void) {
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    if (!s.has_pin || !s.name[0] || s.pin_is_key) return 0;   // a gamertag with its PIN, signed in
+    return start(1);
 }
 
 int signin_check(const char *name) {

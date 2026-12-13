@@ -8,6 +8,10 @@
 //   then              the account is saved as any sign-in saves it (online/account.h: account_take_signin): the gamertag,
 //                     and what signs it in, a device key or (a gamertag made now) its PIN, kept unseen
 //
+// signin_link: Link Discord for the gamertag signed in with its PIN, the same way (the PIN proves it at the start).
+// Done, the gamertag is tied and saved as a Discord one (its PIN a hidden key from then on); refused with
+// DISCORD_HAS_GAMERTAG, the view names the gamertag that Discord account has (signin_start signs in as that one).
+//
 // The requests run on a thread of the service's own (a sign-in waits up to 10 minutes; the core's worker never waits
 // for it). The functions below only copy state and wake that thread: any thread, no I/O. It is offered when the
 // accounts' Identity Provider says so (OnlineSnapshot.discord_sign_in).
@@ -44,6 +48,8 @@ typedef struct SigninView {
     char error_code[48];
     char error[200];
     int retry_after;                                // seconds, with RATE_LIMITED / CREATE_WAIT
+    int linking;                                    // the sign-in running (or the last) is a Link Discord
+    char gamertag[SEATAPI_NAME_MAX + 1];            // DISCORD_HAS_GAMERTAG: the gamertag that Discord account has
 } SigninView;
 
 // What the device is called in the account's device list ("Windows PC"; NULL or "": the system's guess). Copied.
@@ -56,6 +62,9 @@ void signin_set_opener(void (*open_url)(const char *url));
 // A sign-in starts (the one running, if any, is dropped). 1 started; 0 when the core does not run or the account can't
 // change now (online_core_setup_locked).
 int signin_start(void);
+// Link Discord for the gamertag in use, signed in with its PIN (not a device key). 1 started; 0 as signin_start, or
+// when there is no such gamertag.
+int signin_link(void);
 // Whether name is free, before it is asked for (CHOOSE): CHECKING, then CHOOSE again with checked = name, or with
 // error_code NAME_REGISTERED / NAME_RESERVED / NAME_INVALID. A server that can't be asked counts as free (the finish
 // says it then). A name that is no gamertag: NAME_INVALID at once, 0. 1 asked.

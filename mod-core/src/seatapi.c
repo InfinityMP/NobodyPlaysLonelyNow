@@ -788,16 +788,25 @@ static int signin_token_ok(const char *t) {
     return n && n <= SEATAPI_SIGNIN_TOKEN_MAX && lower_hex(t, (int)n);
 }
 
-SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, SeatApiSignin *s) {
-    char json[200], label[100], out[1024];
+static SeatApiResult signin_begin(const char *accounts, const char *device, const char *name, const char *pin, SeatApiSignin *s) {
+    char json[300], label[100], out[1024];
     memset(s, 0, sizeof *s);
     if (!seatapi_is_identity(accounts)) {
         SeatApiResult r = {400, 0, "IDENTITY_LOCAL", "only an Identity Provider signs in with Discord"};
         return r;
     }
     json_escape(device ? device : "", 40, label, sizeof label);
-    snprintf(json, sizeof json, "{\"device\":\"%s\"}", label);
+    if (name) {   // (a gamertag and six digits: nothing to escape)
+        if (!seatapi_name_ok(name) || !pin || !six_digits(pin)) {
+            SeatApiResult r = {400, 0, "PIN_INVALID", "Link Discord needs the gamertag's PIN"};
+            return r;
+        }
+        snprintf(json, sizeof json, "{\"device\":\"%s\",\"mode\":\"link\",\"name\":\"%s\",\"pin\":\"%s\"}", label, name, pin);
+    } else {
+        snprintf(json, sizeof json, "{\"device\":\"%s\"}", label);
+    }
     SeatApiResult r = call("POST", accounts, "/seat/v1/discord/oauth/begin", NULL, json, out, sizeof out);
+    memset(json, 0, sizeof json);   // it held the PIN
     if (r.status != 200) return r;
     long long v;
     seatapi_json_str(out, "shownCode", s->code, sizeof s->code);
@@ -819,6 +828,14 @@ SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, Sea
     return r;
 }
 
+SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, SeatApiSignin *s) {
+    return signin_begin(accounts, device, NULL, NULL, s);
+}
+
+SeatApiResult seatapi_signin_begin_link(const char *accounts, const char *device, const char *name, const char *pin, SeatApiSignin *s) {
+    return signin_begin(accounts, device, name ? name : "", pin, s);
+}
+
 int seatapi_signin_parse(const char *body, SeatApiSigninState *o) {
     char state[16] = "", url[SEATAPI_AVATAR_URL_MAX + 1] = "", shown[200] = "";
     memset(o, 0, sizeof *o);
@@ -834,6 +851,11 @@ int seatapi_signin_parse(const char *body, SeatApiSigninState *o) {
     } else if (!strcmp(state, "done")) {
         o->state = SEATAPI_SIGNIN_DONE;
         seatapi_json_bool(body, "created", &o->created);
+        seatapi_json_bool(body, "linked", &o->linked);
+        if (o->linked) {   // Link Discord: the gamertag tied; the game keeps the PIN it has
+            if (!seatapi_json_str(body, "name", o->name, sizeof o->name) || !seatapi_name_ok(o->name)) return memset(o, 0, sizeof *o), 0;
+            return 1;
+        }
         // a gamertag the Discord account had: this device's key; one made now: its PIN
         if (!seatapi_json_str(body, "deviceKey", o->secret, sizeof o->secret) || !seatapi_is_device_key(o->secret)) {
             o->secret[0] = 0;
@@ -846,6 +868,7 @@ int seatapi_signin_parse(const char *body, SeatApiSigninState *o) {
         o->state = SEATAPI_SIGNIN_FAILED;
         if (!seatapi_json_str(body, "code", o->code, sizeof o->code)) snprintf(o->code, sizeof o->code, "FAILED");
         if (seatapi_json_str(body, "message", shown, sizeof shown)) plain_text(shown, o->message, sizeof o->message);
+        if (!seatapi_json_str(body, "gamertag", o->gamertag, sizeof o->gamertag) || !seatapi_name_ok(o->gamertag)) o->gamertag[0] = 0;
     } else return 0;
     return 1;
 }
