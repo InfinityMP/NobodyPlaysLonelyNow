@@ -76,12 +76,13 @@ pub trait GameRules: Send + Sync + 'static {
         mode
     }
 
-    /// Whether matchmade lobbies of `mode` fill up before another one opens: one takes players in every state but a
-    /// match, whoever left it, and a search that finds it in a match waits for the match to end. By default a lobby
-    /// takes players as the server's policy says, and a search that finds none open opens another. Where this is true
-    /// the server's policy has no say in it: its `rejoin`, `join_window_secs`, `capacity` and `maxu` are ignored. The
-    /// window for newcomers between two matches ([`Self::rejoin_window_secs`]) still holds: a search that comes after
-    /// it waits for the next match's end.
+    /// Whether matchmade lobbies of `mode` fill up before another one opens: one takes players in every state,
+    /// whoever left it, during a match too (a late join: the game itself tells the newcomer a match is on and seats it
+    /// in the next one; a room of `mode` takes them by its id then as well), unless the match is stuck. By default a
+    /// lobby takes players as the server's policy says, and a search that finds none open opens another. Where this is
+    /// true the server's policy has no say in it: its `rejoin`, `join_window_secs`, `capacity` and `maxu` are ignored.
+    /// The window for newcomers between two matches ([`Self::rejoin_window_secs`]) still holds: a search that comes
+    /// after it waits, and is seated when the next match starts.
     fn fills_lobbies(&self, mode: &str) -> bool {
         let _ = mode;
         false

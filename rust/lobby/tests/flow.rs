@@ -1730,30 +1730,62 @@ fn a_search_right_after_a_verdict_joins_the_lobby() {
 }
 
 /// Live 2026-12-12 (suspected): newcomers seated during the vote or the loading of the next race brought whole
-/// lobbies down. A search after the first seconds between two matches waits, in the same lobby, for the next verdict.
+/// lobbies down. A search after the first seconds between two matches waits, in the same lobby, and is seated as soon
+/// as the next match starts (the game shows it its own "a race is on" note), never after that match.
 #[test]
-fn a_search_past_the_window_waits_for_the_next_verdict_in_the_same_lobby() {
+fn a_search_past_the_window_is_seated_when_the_next_match_starts() {
     let w = world(windowed());
-    let (a, b, session) = after_a_match(&w);
+    let (a, _b, session) = after_a_match(&w);
     w.advance(20.0);
     let mut c = sign_in(&w, &dev_ticket("Caio"));
     search(&w, &mut c, "fill");
     assert_eq!(assigned_to(&mut c), None, "not during the vote");
-    w.advance(30.0);
-    assert_eq!(assigned_to(&mut c), None);
-    assert_eq!(w.core.counts()["fill"].lobbies, 1, "no second lobby for it");
-    write(&w, &a, "docs/Match/start", Fields::new().with("round", Value::Int(2)), None);
-    w.advance(60.0);
-    assert_eq!(assigned_to(&mut c), None, "nor during the match");
     let mut d = sign_in(&w, &dev_ticket("Duda"));
     search(&w, &mut d, "fill");
-    assert_eq!(w.core.counts()["fill"].lobbies, 1, "one lobby fills before another opens");
-    write(&w, &b, "docs/Match/end", Fields::new().with("round", Value::Int(2)), None);
+    w.advance(30.0);
+    assert_eq!(assigned_to(&mut c), None, "nor while the next match loads");
+    assert_eq!(w.core.counts()["fill"].lobbies, 1, "no second lobby for them");
+    write(&w, &a, "docs/Match/start", Fields::new().with("round", Value::Int(2)), None);
     w.advance(0.5);
-    assert_eq!(assigned_to(&mut c).as_deref(), Some(session.as_str()), "seated at the next verdict");
-    assert_eq!(assigned_to(&mut d).as_deref(), Some(session.as_str()));
+    assert_eq!(assigned_to(&mut c).as_deref(), Some(session.as_str()), "seated as the match starts");
+    assert_eq!(assigned_to(&mut d).as_deref(), Some(session.as_str()), "everyone waiting, in their order");
     let n = w.core.counts()["fill"];
-    assert_eq!((n.lobbies, n.players), (1, 4));
+    assert_eq!((n.lobbies, n.players, n.in_event), (1, 4, 1));
+}
+
+/// A search that finds the lobby in a match is seated at once, a late join; one in a stuck match opens a lobby.
+#[test]
+fn a_search_during_a_match_joins_it_at_once() {
+    let w = world(windowed());
+    let (a, _b, session) = after_a_match(&w);
+    w.advance(5.0);
+    write(&w, &a, "docs/Match/start", Fields::new().with("round", Value::Int(2)), None);
+    w.advance(90.0);
+    let mut c = sign_in(&w, &dev_ticket("Caio"));
+    search(&w, &mut c, "fill");
+    assert_eq!(assigned_to(&mut c).as_deref(), Some(session.as_str()), "in the race being played");
+    join_session(&w, &mut c);
+    let n = w.core.counts()["fill"];
+    assert_eq!((n.lobbies, n.players, n.in_event), (1, 3, 1));
+    // a match running past STUCK_MATCH_SECS takes nobody: a lobby of its own
+    w.advance(lobby::lobbies::STUCK_MATCH_SECS);
+    let mut d = sign_in(&w, &dev_ticket("Duda"));
+    search(&w, &mut d, "fill");
+    assert_eq!(assigned_to(&mut d), None);
+    assert_eq!(w.core.counts()["fill"].lobbies, 2);
+}
+
+/// A game that doesn't fill its lobbies keeps a search out of a match: a lobby of its own.
+#[test]
+fn a_game_that_doesnt_fill_its_lobbies_takes_nobody_during_a_match() {
+    let w = world(Policy::default());
+    let (a, _b, _) = after_a_match_of(&w, "versus");
+    write(&w, &a, "docs/Match/start", Fields::new().with("round", Value::Int(2)), None);
+    w.advance(30.0);
+    let mut c = sign_in(&w, &dev_ticket("Caio"));
+    search(&w, &mut c, "versus");
+    assert_eq!(assigned_to(&mut c), None);
+    assert_eq!(w.core.counts()["versus"].lobbies, 2);
 }
 
 #[test]
@@ -1776,4 +1808,24 @@ fn a_room_takes_players_by_id_only_right_after_a_verdict() {
     let late = sign_in(&w, &dev_ticket("Caio"));
     assert_eq!(join(&late), Err(9), "the vote has begun");
     assert_eq!(w.core.counts()["room"].players, 2);
+}
+
+/// A room of a game that fills its lobbies takes a player by its id during a match too, not in the vote.
+#[test]
+fn a_room_of_a_game_that_fills_its_lobbies_takes_players_during_a_match() {
+    let w = world(windowed());
+    let mut host = sign_in(&w, &dev_ticket("Ana"));
+    let (gs_name, _) = create_room(&w, &host, "fill-room");
+    join_session(&w, &mut host);
+    let join = |p: &Player| {
+        let player = Msg::new().bytes(1, "tenants/current/users/current");
+        w.unary(p.conn, &format!("{GSS}JoinGameSession"), Some(&p.token), &Msg::new().bytes(1, &gs_name).msg(3, &player).into_bytes())
+    };
+    write(&w, &host, "docs/Match/start", Fields::new().with("round", Value::Int(1)), None);
+    w.advance(60.0);
+    assert!(join(&sign_in(&w, &dev_ticket("Bia"))).is_ok(), "during the match");
+    write(&w, &host, "docs/Match/end", Fields::new().with("round", Value::Int(1)), None);
+    w.advance(20.0);
+    assert_eq!(join(&sign_in(&w, &dev_ticket("Caio"))), Err(9), "the vote has begun");
+    assert_eq!(w.core.counts()["fill-room"].players, 2);
 }
