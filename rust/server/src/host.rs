@@ -22,6 +22,7 @@ pub fn usage() -> String {
         "\
 usage: server host [--public-ip IPV4] [--name NAME] [--capacity N] [--turn-port PORT]
                   [--seat-bind ADDR:PORT] [--endpoint URL] [--identity URL]
+                  [--beholder URL] [--region TAG] [--privacy FILE]
                   [--data DIR] [--init-only]
 
   --public-ip   the IPv4 address players reach this machine at (asked on the
@@ -36,6 +37,12 @@ usage: server host [--public-ip IPV4] [--name NAME] [--capacity N] [--turn-port 
   --identity    use the accounts of this Identity Provider (https://...) instead
                 of this server's own ({e}_IDENTITY); none: its own again. Players
                 must then add this server by exactly the --endpoint address
+  --beholder    list this server in that public server directory, e.g.
+                https://beholder.example.net; the address players reach must
+                then be public; none: not listed again
+  --region      a short tag in the server list, e.g. eu-west; none: no tag
+  --privacy     the server's privacy policy, a Markdown file in the data
+                folder, e.g. privacy.md; none: the built-in policy again
   --data        data folder ({e}_DATA; default: {id}-data next to this program)
   --init-only   create the data folder and config, then exit
 Settings are remembered in <data>/host.toml. <data>/server.local.toml, if there,
@@ -56,11 +63,14 @@ struct Host {
     endpoint: String,
     /// The Identity Provider whose accounts the players use; empty: this server's own.
     identity: String,
+    beholder: String,
+    region: String,
+    privacy: String,
 }
 
 impl Default for Host {
     fn default() -> Self {
-        Self { public_ip: None, name: product::get().id.into(), capacity: 50, turn_port: 3478, seat_bind: "0.0.0.0:7000".into(), endpoint: String::new(), identity: String::new() }
+        Self { public_ip: None, name: product::get().id.into(), capacity: 50, turn_port: 3478, seat_bind: "0.0.0.0:7000".into(), endpoint: String::new(), identity: String::new(), beholder: String::new(), region: String::new(), privacy: String::new() }
     }
 }
 
@@ -79,6 +89,9 @@ impl Host {
                 "seat_bind" => h.seat_bind = v.into(),
                 "endpoint" => h.endpoint = v.into(),
                 "identity" => h.identity = v.into(),
+                "beholder" => h.beholder = v.into(),
+                "region" => h.region = v.into(),
+                "privacy" => h.privacy = v.into(),
                 _ => {}
             }
         }
@@ -89,9 +102,10 @@ impl Host {
         let ip = self.public_ip.map(|i| i.to_string()).unwrap_or_default();
         let text = format!(
             "# {} host settings (`server host --help`). server.toml is written from these on every start.\n\
-             public_ip = \"{ip}\"\nname = \"{}\"\ncapacity = {}\nturn_port = {}\nseat_bind = \"{}\"\nendpoint = \"{}\"\nidentity = \"{}\"\n",
+             public_ip = \"{ip}\"\nname = \"{}\"\ncapacity = {}\nturn_port = {}\nseat_bind = \"{}\"\nendpoint = \"{}\"\nidentity = \"{}\"\n\
+             beholder = \"{}\"\nregion = \"{}\"\nprivacy = \"{}\"\n",
             product::get().name,
-            self.name, self.capacity, self.turn_port, self.seat_bind, self.endpoint, self.identity
+            self.name, self.capacity, self.turn_port, self.seat_bind, self.endpoint, self.identity, self.beholder, self.region, self.privacy
         );
         std::fs::write(path, text)?;
         Ok(())
@@ -112,10 +126,42 @@ impl Host {
         }
         self.seat_bind.parse::<std::net::SocketAddr>().map_err(|_| "seat-bind must look like 0.0.0.0:7000")?;
         let plain = |c: char| c.is_ascii_alphanumeric() || ":/.-_[]".contains(c);
-        for (what, url) in [("endpoint", &self.endpoint), ("identity", &self.identity)] {
+        for (what, url) in [("endpoint", &self.endpoint), ("identity", &self.identity), ("beholder", &self.beholder)] {
             if !url.is_empty() && !(config::base_url(url) && url.chars().all(plain)) {
                 return Err(format!("{what} must look like https://play.example.net, without a path").into());
             }
+        }
+        if self.region.len() > 16 || !self.region.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("the region may use up to 16 letters, digits and -".into());
+        }
+        if self.privacy.starts_with('.') || !self.privacy.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            return Err("privacy must be the name of a file in the data folder, like privacy.md".into());
+        }
+        Ok(())
+    }
+
+    fn check_privacy(&self, data: &Path) -> Res<()> {
+        let file = data.join(&self.privacy);
+        if !self.privacy.is_empty() && !std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err(format!("{}: the privacy policy (--privacy) is missing or empty", file.display()).into());
+        }
+        Ok(())
+    }
+
+    fn check_listing(&self, ip: Ipv4Addr) -> Res<()> {
+        if self.beholder.is_empty() {
+            return Ok(());
+        }
+        if !gateway::turn::is_public(ip) {
+            let var = product::get().env("PUBLIC_IP");
+            return Err(format!(
+                "{ip} is not a public address, and a listed server must be reachable from the internet: \
+                 set --public-ip ({var}) to your public IPv4, or --beholder none"
+            )
+            .into());
+        }
+        if !beholder::wire::valid_endpoint(&self.endpoint(ip)) {
+            return Err(format!("{} can't be listed: the endpoint must be a public http(s)://host[:port]", self.endpoint(ip)).into());
         }
         Ok(())
     }
@@ -150,7 +196,7 @@ fn parse(args: &[String]) -> Res<Opts> {
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{a} needs a value\n\n{}", usage()));
         match a.as_str() {
-            "--public-ip" | "--name" | "--capacity" | "--turn-port" | "--seat-bind" | "--endpoint" | "--identity" => {
+            "--public-ip" | "--name" | "--capacity" | "--turn-port" | "--seat-bind" | "--endpoint" | "--identity" | "--beholder" | "--region" | "--privacy" => {
                 flags.push((a[2..].to_string(), value()?))
             }
             "--data" => data = Some(PathBuf::from(value()?)),
@@ -168,6 +214,7 @@ fn parse(args: &[String]) -> Res<Opts> {
     };
     std::fs::create_dir_all(data.join("keys"))?;
     let mut host = Host::load(&data.join("host.toml"))?;
+    let or_none = |v: &str| if v.trim().eq_ignore_ascii_case("none") { String::new() } else { v.trim().to_string() };
     for (k, v) in flags {
         match k.as_str() {
             "public-ip" => host.public_ip = Some(v.trim().parse().map_err(|_| format!("--public-ip: {v:?} is not an IPv4 address"))?),
@@ -175,11 +222,17 @@ fn parse(args: &[String]) -> Res<Opts> {
             "capacity" => host.capacity = v.trim().parse().map_err(|_| format!("--capacity: {v:?} is not a number"))?,
             "turn-port" => host.turn_port = v.trim().parse().map_err(|_| format!("--turn-port: {v:?} is not a port"))?,
             "seat-bind" => host.seat_bind = v.trim().to_string(),
-            "endpoint" | "identity" => {
+            "endpoint" | "identity" | "beholder" => {
                 let url = v.trim().trim_end_matches('/');
                 let url = if url.eq_ignore_ascii_case("none") { String::new() } else { url.to_string() };
-                *(if k == "endpoint" { &mut host.endpoint } else { &mut host.identity }) = url;
+                *(match k.as_str() {
+                    "endpoint" => &mut host.endpoint,
+                    "identity" => &mut host.identity,
+                    _ => &mut host.beholder,
+                }) = url;
             }
+            "region" => host.region = or_none(&v),
+            "privacy" => host.privacy = or_none(&v),
             _ => unreachable!(),
         }
     }
@@ -350,10 +403,19 @@ key = "keys/lobby-key.pem"
         // The lobby asks the seat server over loopback.
         roster = format!("127.0.0.1:{}", h.port()),
     );
+    if !h.privacy.is_empty() {
+        toml += &format!("\n[privacy]\nfile = \"{}\"\n", h.privacy);
+    }
     if !h.identity.is_empty() {
+        toml += &format!("\n[identity]\nurl = \"{}\"\n", h.identity);
+    }
+    if !h.identity.is_empty() || !h.beholder.is_empty() {
         // Without a beholder_url this announces nothing: it is what players' identity tokens are addressed to.
         // [announce] stays the last table, so that an install script can append `beholder_url = ...` after --init-only.
-        toml += &format!("\n[identity]\nurl = \"{}\"\n\n[announce]\nendpoint = \"{}\"\n", h.identity, h.endpoint(ip));
+        toml += &format!("\n[announce]\nendpoint = \"{}\"\n", h.endpoint(ip));
+    }
+    if !h.beholder.is_empty() {
+        toml += &format!("beholder_url = \"{}\"\nregion = \"{}\"\n", h.beholder, h.region);
     }
     toml
 }
@@ -391,6 +453,8 @@ fn prepare(opts: &mut Opts) -> Res<PathBuf> {
         opts.host.public_ip = Some(ask_public_ip()?);
     }
     opts.host.validate()?;
+    opts.host.check_listing(opts.host.public_ip.unwrap())?;
+    opts.host.check_privacy(&opts.data)?;
     opts.host.save(&opts.data.join("host.toml"))?;
     let public_key = ensure_keys(&opts.data, &opts.host.name)?;
     let cfg = opts.data.join("server.toml");
@@ -410,6 +474,9 @@ pub async fn run(args: &[String], rules: Arc<dyn lobby::GameRules>) -> Res<()> {
     println!("players add this server in the {} mod: {}", product::get().name, h.endpoint(ip));
     if !h.identity.is_empty() {
         println!("players' accounts are {}'s: the server only works by exactly that address", h.identity);
+    }
+    if !h.beholder.is_empty() {
+        println!("listed in the server list of {}", h.beholder);
     }
     println!(
         "open (and on a home router, forward to this machine): TCP {port}, 8905, 8906; UDP {}, 8907, 10025, 49152-49407",
@@ -435,7 +502,7 @@ mod tests {
     fn host_settings_round_trip() {
         let dir = std::env::temp_dir().join(format!("npln-host-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let h = Host { public_ip: Some("203.0.113.7".parse().unwrap()), name: "LAN party".into(), capacity: 8, turn_port: 3479, seat_bind: "127.0.0.1:7100".into(), endpoint: "https://play.example.net".into(), identity: "https://id.example.net".into() };
+        let h = Host { public_ip: Some("203.0.113.7".parse().unwrap()), name: "LAN party".into(), capacity: 8, turn_port: 3479, seat_bind: "127.0.0.1:7100".into(), endpoint: "https://play.example.net".into(), identity: "https://id.example.net".into(), beholder: "https://beholder.example.net".into(), region: "eu-west".into(), privacy: "privacy.md".into() };
         h.save(&dir.join("host.toml")).unwrap();
         assert_eq!(Host::load(&dir.join("host.toml")).unwrap(), h);
         let toml = server_toml(&h, "203.0.113.7".parse().unwrap(), "k1:abc");
@@ -530,6 +597,59 @@ mod tests {
         assert!(start(&[]).unwrap_err().to_string().contains("server.local.toml"));
         std::fs::write(dir.join("server.local.toml"), "[seats]\ncapacity = 0\n").unwrap();
         assert!(start(&[]).unwrap_err().to_string().contains("seats.capacity"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn listed_only_with_a_beholder_and_a_public_address() {
+        let dir = std::env::temp_dir().join(format!("npln-host-listed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = |args: &[&str]| {
+            let args: Vec<String> = ["--data", dir.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
+            prepare(&mut parse(&args).unwrap()).map(|p| config::ServerConfig::load(p).unwrap())
+        };
+        let listed = start(&["--public-ip", "1.2.3.4", "--beholder", "https://beholder.example.net/", "--region", "eu-west"]).unwrap();
+        assert_eq!(listed.announce.beholder_url, "https://beholder.example.net");
+        assert_eq!(listed.announce.endpoint, "http://1.2.3.4:7000");
+        assert_eq!(listed.announce.region, "eu-west");
+        assert!(listed.announce.name.is_empty(), "the list shows [server] name");
+        let again = start(&[]).unwrap();
+        assert_eq!((again.announce.beholder_url.as_str(), again.announce.region.as_str()), ("https://beholder.example.net", "eu-west"));
+        let both = start(&["--identity", "https://id.example.net"]).unwrap();
+        assert_eq!((both.identity.url.as_str(), both.announce.beholder_url.as_str()), ("https://id.example.net", "https://beholder.example.net"));
+        let text = std::fs::read_to_string(dir.join("server.toml")).unwrap();
+        assert_eq!(text.matches("[announce]").count(), 1);
+        for private in ["192.168.1.5", "10.0.0.2", "100.64.0.1", "127.0.0.1"] {
+            let err = start(&["--public-ip", private]).unwrap_err().to_string();
+            assert!(err.contains("not a public address"), "{private}: {err}");
+        }
+        assert!(start(&["--region", "eu west"]).unwrap_err().to_string().contains("region"));
+        let off = start(&["--beholder", "none", "--identity", "none", "--region", "none", "--public-ip", "192.168.1.5"]).unwrap();
+        assert!(off.announce.beholder_url.is_empty() && off.announce.endpoint.is_empty() && off.announce.region.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_privacy_policy_is_the_file_named_by_privacy() {
+        let dir = std::env::temp_dir().join(format!("npln-host-privacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = |extra: &[&str]| {
+            let args = ["--data", dir.to_str().unwrap(), "--public-ip", "198.51.100.4"];
+            let args: Vec<String> = args.iter().chain(extra).map(|a| a.to_string()).collect();
+            prepare(&mut parse(&args).unwrap()).map(|p| config::ServerConfig::load(p).unwrap())
+        };
+        std::fs::write(dir.join("privacy.md"), "# Privacy\n").unwrap();
+        assert!(start(&[]).unwrap().privacy.file.is_none(), "only when asked");
+        assert_eq!(start(&["--privacy", "privacy.md"]).unwrap().privacy.file, Some(dir.join("privacy.md")));
+        assert_eq!(start(&[]).unwrap().privacy.file, Some(dir.join("privacy.md")), "kept across starts");
+        assert!(start(&["--privacy", "policy.md"]).unwrap_err().to_string().contains("missing or empty"));
+        std::fs::write(dir.join("privacy.md"), "").unwrap();
+        assert!(start(&[]).unwrap_err().to_string().contains("missing or empty"));
+        for bad in ["../privacy.md", "/etc/passwd", ".privacy.md", "my privacy.md"] {
+            assert!(start(&["--privacy", bad]).unwrap_err().to_string().contains("a file in the data folder"), "{bad}");
+        }
+        assert!(start(&["--privacy", "none"]).unwrap().privacy.file.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
