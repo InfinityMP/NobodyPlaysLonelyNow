@@ -15,6 +15,8 @@ use lobby::{Core, CoreConfig, GameRules, GroupWrite, Out, Policy, SessionRules, 
 /// - a member writes its name into `docs/Profile/<its ussid>`, and nobody else's;
 /// - `docs/Party/<n>` says whom its writer follows (`leader`), or that it follows nobody;
 /// - a Player's `build` attribute names its build; every build but "b1" reads the session's size in its assignment;
+/// - lobbies of the modes `fill*` fill up before another opens; between two `fill-ten` matches only the first 10 s
+///   take newcomers;
 /// - modes named `Closed*` are not run; `party` and `side` sessions hold 8 and are held together (`side` and
 ///   `side-teams` beside `party`);
 /// - a match opens with `docs/Match/start` and ends with `docs/Match/end`, with `docs/Result/current` as the
@@ -40,6 +42,12 @@ impl GameRules for Example {
     }
     fn supports_mode(&self, mode: &str) -> bool {
         !mode.starts_with("Closed")
+    }
+    fn fills_lobbies(&self, mode: &str) -> bool {
+        mode.starts_with("fill")
+    }
+    fn rejoin_window_secs(&self, mode: &str) -> Option<f64> {
+        (mode == "fill-ten").then_some(10.0)
     }
     fn dual_sessions(&self, mode: &str) -> bool {
         mode == "party" || self.side_session(mode)
@@ -670,22 +678,60 @@ fn rooms_stay_with_their_build() {
         &Msg::new().bytes(1, "tenants/current").msg(2, &Msg::new().bytes(2, &gs_name)).0).unwrap();
     let room_id = wire::str_field(&a, 1).unwrap().unwrap().rsplit('/').next().unwrap().to_owned();
 
-    // The b1 player (known from its search) can't find or join it; a player of an unknown build can.
+    // The b1 player (known from its search) finds it by its Room ID, but the join (its own Player) is refused; a
+    // player of an unknown build gets in.
     let mut o = old;
     search_with(&w, &mut o, "race", &build_player("b1")).unwrap();
     let lookup = Msg::new().bytes(1, format!("tenants/current/GameSessionShortAliases/{room_id}")).into_bytes();
-    assert_eq!(w.unary(o.conn, &format!("{GSS}GetGameSessionShortAlias"), Some(&o.token), &lookup), Err(5));
+    let found = w.unary(o.conn, &format!("{GSS}GetGameSessionShortAlias"), Some(&o.token), &lookup).expect("another build's room id answers");
+    assert_eq!(wire::str_field(&found, 2).unwrap().as_deref(), Some(gs_name.as_str()));
     let join = |p: &Player, build: &str| {
         w.unary(p.conn, &format!("{GSS}JoinGameSession"), Some(&p.token),
             &Msg::new().bytes(1, &gs_name).msg(3, &build_player(build)).into_bytes())
     };
-    assert_eq!(join(&o, "b1"), Err(5));
+    assert_eq!(join(&o, "b1"), Err(5), "the join refuses the other build");
     let batch = Msg::new().bytes(2, &gs_name).into_bytes();
     let listed = |p: &Player| wire::repeated_bytes(&w.unary(p.conn, &format!("{GSS}BatchGetGameSessions"), Some(&p.token), &batch).unwrap(), 1).unwrap().len();
     assert_eq!(listed(&o), 0, "a friend's other-build room is hidden");
     assert!(w.unary(new.conn, &format!("{GSS}GetGameSessionShortAlias"), Some(&new.token), &lookup).is_ok(), "unknown build: allowed");
     assert!(join(&new, "b2").is_ok());
     assert_eq!(listed(&new), 1);
+
+    // The b1 game closes and the same player starts a b2 game: its old build is forgotten, the room is listed and
+    // the join with the b2 Player gets in.
+    w.core.connection_closed(o.conn);
+    let o = sign_in(&w, &dev_ticket("Bia"));
+    assert_eq!(listed(&o), 1, "the build of a game that went away is not held against the next one");
+    assert!(join(&o, "b2").is_ok());
+}
+
+/// A user whose last session stream ends forgets its build too (its game may be gone before the connection is).
+#[test]
+fn the_build_of_a_finished_session_is_forgotten() {
+    let w = world(Policy::default());
+    let mut host = sign_in(&w, &dev_ticket("Ana"));
+    let mut o = sign_in(&w, &dev_ticket("Bia"));
+    let session = Msg::new().msg(11, &Fields::new().with("title", Value::str("x")).encode());
+    let room = |p: &Player, build: &str| {
+        let ticket = Msg::new().bytes(2, "tenants/current/matchmakingConfigs/room").msg(3, &build_player(build)).msg(6, &session);
+        let reply = w.unary(p.conn, &format!("{GSS}CreateGameSessionCreationTicket"), Some(&p.token), &Msg::new().bytes(1, "tenants/current").msg(2, &ticket).0).unwrap();
+        let ct = wire::str_field(&reply, 1).unwrap().unwrap();
+        let (_, mut rx) = w.call(p.conn, &format!("{GSS}TrackGameSessionCreationTicket"), Some(&p.token), Some(&Msg::new().bytes(1, &ct).0), true);
+        let Out::Message(created) = &drain(&mut rx)[0] else { panic!() };
+        wire::str_field(wire::bytes_field(created, 6).unwrap().unwrap(), 1).unwrap().unwrap()
+    };
+    let b2_room = room(&host, "b2");
+    join_session(&w, &mut host);
+    // Bia plays a b1 room of her own: the b2 room is hidden from her.
+    room(&o, "b1");
+    join_session(&w, &mut o);
+    let batch = Msg::new().bytes(2, &b2_room).into_bytes();
+    let listed = |p: &Player| wire::repeated_bytes(&w.unary(p.conn, &format!("{GSS}BatchGetGameSessions"), Some(&p.token), &batch).unwrap(), 1).unwrap().len();
+    assert_eq!(listed(&o), 0);
+    // Her session ends (the stream half-closes): the build is no longer hers.
+    let (sid, _) = o.kus.take().unwrap();
+    w.core.half_closed(o.gs_conn, sid);
+    assert_eq!(listed(&o), 1);
 }
 
 /// The game refreshes its NPLN token before it expires, on a new connection, and
@@ -1602,4 +1648,132 @@ fn a_deeply_nested_write_is_refused_and_the_lobby_goes_on() {
     // the lobby still answers
     let b = sign_in(&w, &dev_ticket("bia"));
     assert_ne!(b.token, p.token);
+}
+
+/// A server that lets newcomers in only in the first 15 s between two matches.
+fn windowed() -> Policy {
+    Policy { rejoin_window_secs: Some(15.0), ..Policy::default() }
+}
+
+/// Without a window (the default), a lobby between events takes newcomers all the time.
+#[test]
+fn without_a_window_a_lobby_between_events_takes_newcomers() {
+    let w = world(Policy::default());
+    let (_a, _b, session) = after_a_match(&w);
+    w.advance(100.0);
+    let mut c = sign_in(&w, &dev_ticket("Caio"));
+    search(&w, &mut c, "fill");
+    assert_eq!(assigned_to(&mut c), Some(session));
+}
+
+/// A game's own window holds when the server sets none, and a server's setting wins over it.
+#[test]
+fn a_games_own_window_holds_unless_the_server_sets_one() {
+    let w = world(Policy::default());
+    let (_a, _b, _) = after_a_match_of(&w, "fill-ten");
+    w.advance(12.0);
+    let mut c = sign_in(&w, &dev_ticket("Caio"));
+    search(&w, &mut c, "fill-ten");
+    assert_eq!(assigned_to(&mut c), None, "past the game's 10 s");
+    assert_eq!(w.core.counts()["fill-ten"].lobbies, 1);
+
+    let w = world(windowed());
+    let (_a, _b, session) = after_a_match_of(&w, "fill-ten");
+    w.advance(12.0);
+    let mut c = sign_in(&w, &dev_ticket("Caio"));
+    search(&w, &mut c, "fill-ten");
+    assert_eq!(assigned_to(&mut c), Some(session), "the server's 15 s");
+}
+
+/// Two players of a `fill` lobby whose first match just ended: (players, session name).
+fn after_a_match(w: &World) -> (Player, Player, String) {
+    after_a_match_of(w, "fill")
+}
+
+fn after_a_match_of(w: &World, mode: &str) -> (Player, Player, String) {
+    let (mut a, mut b) = (sign_in(w, &dev_ticket("Ana")), sign_in(w, &dev_ticket("Bia")));
+    search(w, &mut a, mode);
+    search(w, &mut b, mode);
+    w.advance(11.0);
+    let session = assigned_to(&mut a).expect("assigned");
+    assert_eq!(assigned_to(&mut b).as_deref(), Some(session.as_str()));
+    join_session(w, &mut a);
+    join_session(w, &mut b);
+    write(w, &a, "docs/Match/start", Fields::new().with("round", Value::Int(1)), None);
+    write(w, &b, "docs/Match/end", Fields::new().with("round", Value::Int(1)), None);
+    assert_eq!(w.core.counts()[mode].intermission, 1);
+    (a, b, session)
+}
+
+/// The session a search was assigned to, if its tracker got the assignment (messages that only say it goes on are
+/// skipped).
+fn assigned_to(p: &mut Player) -> Option<String> {
+    let out = drain(p.track.as_mut().unwrap());
+    out.iter().find_map(|o| match o {
+        Out::Message(m) if wire::varint_field(m, 5).unwrap() == Some(3) => {
+            Some(wire::str_field(wire::bytes_field(m, 7).unwrap().unwrap(), 1).unwrap().unwrap())
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn a_search_right_after_a_verdict_joins_the_lobby() {
+    let w = world(windowed());
+    let (_a, _b, session) = after_a_match(&w);
+    w.advance(5.0);
+    let mut c = sign_in(&w, &dev_ticket("Caio"));
+    search(&w, &mut c, "fill");
+    assert_eq!(assigned_to(&mut c), Some(session));
+    let n = w.core.counts()["fill"];
+    assert_eq!((n.lobbies, n.players), (1, 3));
+}
+
+/// Live 2026-12-12 (suspected): newcomers seated during the vote or the loading of the next race brought whole
+/// lobbies down. A search after the first seconds between two matches waits, in the same lobby, for the next verdict.
+#[test]
+fn a_search_past_the_window_waits_for_the_next_verdict_in_the_same_lobby() {
+    let w = world(windowed());
+    let (a, b, session) = after_a_match(&w);
+    w.advance(20.0);
+    let mut c = sign_in(&w, &dev_ticket("Caio"));
+    search(&w, &mut c, "fill");
+    assert_eq!(assigned_to(&mut c), None, "not during the vote");
+    w.advance(30.0);
+    assert_eq!(assigned_to(&mut c), None);
+    assert_eq!(w.core.counts()["fill"].lobbies, 1, "no second lobby for it");
+    write(&w, &a, "docs/Match/start", Fields::new().with("round", Value::Int(2)), None);
+    w.advance(60.0);
+    assert_eq!(assigned_to(&mut c), None, "nor during the match");
+    let mut d = sign_in(&w, &dev_ticket("Duda"));
+    search(&w, &mut d, "fill");
+    assert_eq!(w.core.counts()["fill"].lobbies, 1, "one lobby fills before another opens");
+    write(&w, &b, "docs/Match/end", Fields::new().with("round", Value::Int(2)), None);
+    w.advance(0.5);
+    assert_eq!(assigned_to(&mut c).as_deref(), Some(session.as_str()), "seated at the next verdict");
+    assert_eq!(assigned_to(&mut d).as_deref(), Some(session.as_str()));
+    let n = w.core.counts()["fill"];
+    assert_eq!((n.lobbies, n.players), (1, 4));
+}
+
+#[test]
+fn a_room_takes_players_by_id_only_right_after_a_verdict() {
+    let w = world(windowed());
+    let mut host = sign_in(&w, &dev_ticket("Ana"));
+    let (gs_name, _) = create_room(&w, &host, "room");
+    join_session(&w, &mut host);
+    let join = |p: &Player| {
+        let player = Msg::new().bytes(1, "tenants/current/users/current");
+        w.unary(p.conn, &format!("{GSS}JoinGameSession"), Some(&p.token), &Msg::new().bytes(1, &gs_name).msg(3, &player).into_bytes())
+    };
+    write(&w, &host, "docs/Match/start", Fields::new().with("round", Value::Int(1)), None);
+    let early = sign_in(&w, &dev_ticket("Bia"));
+    assert_eq!(join(&early), Err(9), "not during a match");
+    write(&w, &host, "docs/Match/end", Fields::new().with("round", Value::Int(1)), None);
+    w.advance(5.0);
+    assert!(join(&early).is_ok(), "right after the verdict");
+    w.advance(15.0);
+    let late = sign_in(&w, &dev_ticket("Caio"));
+    assert_eq!(join(&late), Err(9), "the vote has begun");
+    assert_eq!(w.core.counts()["room"].players, 2);
 }

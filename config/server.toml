@@ -65,6 +65,7 @@ gamesync_host = "gamesync.npln.nintendo.net"  # advertised; the patch redirects 
 # maxu = 2                     # __gs/f maxu; default = capacity 
 # friend_join_public = false   # friends may join a matchmade lobby between events
 # rejoin = true                # a lobby between events takes new searchers (false = never)
+# rejoin_window_secs = 15      # ...only this long after the verdict, also in lobbies that fill (unset = the game's own; 0 = all the time)
 # join_window_secs = 0         # an assigned lobby still takes players this long (0 = never)
 
 [privacy]

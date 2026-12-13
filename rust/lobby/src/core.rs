@@ -389,7 +389,7 @@ impl Core {
                 if !allowed {
                     warn!(?key, ?rule, "stream over its rate limit: ended");
                     sends.push((key, exhausted("stream messages")));
-                    s.stream_ended(key, now);
+                    s.stream_ended(key, "rate limit", now);
                     s.flush(sends);
                     return;
                 }
@@ -429,7 +429,7 @@ impl Core {
                 Kind::RoomTrack => s.room_track(key, &body, now, &mut sends),
                 Kind::KeepUserSession | Kind::PresenceKeepAlive => {
                     sends.push((key, Out::ok()));
-                    s.stream_ended(key, now);
+                    s.stream_ended(key, "half-close", now);
                 }
             }
             s.flush(sends);
@@ -439,7 +439,7 @@ impl Core {
     /// RST_STREAM from the client.
     pub fn reset(&self, conn: ConnId, stream: StreamId) {
         self.run(|s, now| {
-            s.stream_ended((conn, stream), now);
+            s.stream_ended((conn, stream), "reset", now);
             s.streams.remove(&(conn, stream));
             s.flush(Sends::new());
         })
@@ -449,11 +449,16 @@ impl Core {
         self.run(|s, now| {
             let keys: Vec<StreamKey> = s.streams.keys().filter(|k| k.0 == conn).copied().collect();
             for key in keys {
-                s.stream_ended(key, now);
+                s.stream_ended(key, "connection closed", now);
                 s.streams.remove(&key);
             }
             if let Some(user) = s.conn_user.remove(&conn) {
-                s.pending_social |= !s.conn_user.values().any(|u| *u == user);
+                let last = !s.conn_user.values().any(|u| *u == user);
+                s.pending_social |= last;
+                let uid = users::tail(&user).to_owned();
+                if last && !s.session_user.values().any(|u| *u == uid) {
+                    s.forget_game(&uid, "last connection closed");
+                }
             }
             s.banned_conns.remove(&conn);
             s.gs_conns.remove(&conn);
@@ -1245,6 +1250,10 @@ impl State {
                     if let Some((doc, kind)) = lobby.docs.update(name, fields.clone(), mask.as_deref(), *exists, Some(&writer), now as u64) {
                         publish(lobby, &doc, kind, sends);
                     }
+                    if name == crate::lobbies::GS_META {
+                        info!(lobby = %lobby.id, user = %writer, state = lobby.state.as_str(), participation_closed = lobby.participation_closed(),
+                              fields = ?fields, "participation flag written");
+                    }
                     let made = lobby.rules.on_write(name, &fields, &members, now);
                     if !made.is_empty() {
                         info!(lobby = %lobby.id, documents = made.len(), after = %name, "the game's rules answered a write");
@@ -1306,6 +1315,7 @@ impl State {
             seat.streams.insert(key);
             seat.connected_at.get_or_insert(now);
             seat.streamless_since = None;
+            seat.stream_end = None;
         }
         for tid in &frame.removed {
             lobby.watchers.retain(|w| !(w.stream == key && w.target_id == *tid));
@@ -1563,6 +1573,12 @@ impl State {
             }
         }
         info!(lobby = %a.lobby, recipients = a.recipients.len(), members = members.len(), late = a.late, "assignment sent");
+        if let Some(l) = self.mm.lobbies.get(&a.lobby).filter(|_| a.late) {
+            let users: Vec<&str> = a.recipients.iter().filter_map(|t| self.mm.tickets.get(t)).map(|t| t.uid()).collect();
+            let (since_verdict, since_event_start) = l.event_timing(now);
+            info!(lobby = %a.lobby, mode = %l.mode, users = %users.join(","), state = l.state.as_str(), players = l.players(),
+                  since_verdict = %since_verdict, since_event_start = %since_event_start, "late join");
+        }
         if let Some(l) = self.mm.lobbies.get(&a.lobby) {
             room_order(l, if a.late { "late join" } else { "assignment" });
         }
@@ -1586,7 +1602,16 @@ impl State {
         }
     }
 
-    /// The caller's last known build.
+    /// Forget the build a user's Players showed once its game is gone (its last session stream or connection
+    /// ended): the next game it starts may be another build, and an old value would hide that build's sessions from
+    /// it. The next ticket, room or join notes it again.
+    fn forget_game(&mut self, uid: &str, why: &str) {
+        if let Some(g) = self.games.remove(uid) {
+            debug!(user = %uid, game = g, why, "build forgotten");
+        }
+    }
+
+    /// The caller's last known build (forgotten when its game went away: [`Self::forget_game`]).
     fn caller_game(&self, key: StreamKey) -> Option<&'static str> {
         self.caller(key).and_then(|u| self.games.get(users::tail(&u)).copied())
     }
@@ -1723,7 +1748,7 @@ impl State {
             lobby: &lobby.id.to_string(),
             players: lobby.players(),
             capacity: lobby.capacity,
-            joinable: lobby.accepts_join(&self.mm.policy, 1),
+            joinable: lobby.accepts_join(&self.mm.policy, 1, now),
             password: room.is_some_and(|r| !r.password.is_empty()),
             attributes: room.map_or(&[][..], |r| &r.attributes),
             members: &refs,
@@ -1824,15 +1849,23 @@ impl State {
         Ok(msgs::short_alias(&tenant, alias, &lobby_id.to_string(), now as u64))
     }
 
+    /// The room with a Room ID, whatever the caller's build: the build the lobby remembers for a user is the last one
+    /// any of its Players showed, which may be another game's; the join (with the joiner's own Player) refuses another
+    /// build ("join refused: other build").
     fn alias_get(&self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
         let alias = msgs::resource_id(body, 1).unwrap_or_default();
-        let game = self.caller_game(key);
-        let Some(lobby) = self.mm.room_by_alias(&alias).filter(|l| l.same_game(game)) else {
+        let Some(lobby) = self.mm.room_by_alias(&alias) else {
             let known: Vec<&str> = self.mm.lobbies.values().filter_map(|l| l.room.as_ref()?.alias.as_deref()).collect();
             let name = crate::wire::str_field(body, 1).ok().flatten().unwrap_or_default();
             warn!(asked = %alias, name = %name, ?known, body = %body.iter().map(|b| format!("{b:02x}")).collect::<String>(), "room id lookup: no such room");
             return Err(Out::status(code::NOT_FOUND, "no room with this id"));
         };
+        let game = self.caller_game(key);
+        if !lobby.same_game(game) {
+            let uid = self.caller_uid(key).map(|(u, _)| u).unwrap_or_default();
+            info!(lobby = %lobby.id, room_id = %alias, user = %uid, game = game.unwrap_or("unknown"), lobby_game = lobby.game.unwrap_or("unknown"),
+                  "room id lookup: other build");
+        }
         let tenant = lobby.seats.first().map_or("tenants/current".to_owned(), |s| users::tenant(&s.user).to_owned());
         Ok(msgs::short_alias(&tenant, &alias, &lobby.id.to_string(), now as u64))
     }
@@ -1889,12 +1922,15 @@ impl State {
                         return Err(Out::status(code::PERMISSION_DENIED, "wrong password"));
                     }
                 }
-                if !lobby.accepts_join(&self.mm.policy, players) {
+                if !lobby.accepts_join(&self.mm.policy, players, now) {
+                    let (since_verdict, since_event_start) = lobby.event_timing(now);
+                    info!(lobby = %lobby_id, user = %uid, state = lobby.state.as_str(), since_verdict = %since_verdict, since_event_start = %since_event_start,
+                          participation_closed = lobby.participation_closed(), "join refused: not taking players now");
                     return Err(Out::status(code::FAILED_PRECONDITION, "this session is not taking players now"));
                 }
             }
         }
-        let (seated, mode) = self.mm.lobbies.get(&lobby_id).map_or((false, String::new()), |l| (l.seat(&uid).is_some(), l.mode.clone()));
+        let (seated, mode, state) = self.mm.lobbies.get(&lobby_id).map_or((false, String::new(), LobbyState::Open), |l| (l.seat(&uid).is_some(), l.mode.clone(), l.state));
         if !seated {
             self.leave_current(&uid, &mode, now, sends);
             let ussid = self.users.number(&uid);
@@ -1907,7 +1943,9 @@ impl State {
                 let doc = user_session_document(&us_name(&*self.rules, &lobby.mode, seat.ussid), &uid, seat.ussid, seat.join_seq, seat.team.as_deref(), &lobby_id.to_string(), now as u64);
                 publish(lobby, &doc, ChangeKind::Added, sends);
             }
-            info!(lobby = %lobby_id, user = %uid, players = lobby.players(), "joined by id");
+            let (since_verdict, since_event_start) = lobby.event_timing(now);
+            info!(lobby = %lobby_id, user = %uid, players = lobby.players(), state = state.as_str(), since_verdict = %since_verdict,
+                  since_event_start = %since_event_start, "joined by id");
             room_order(lobby, "join");
         }
         let lobby = self.mm.lobbies.get(&lobby_id).expect("exists");
@@ -1921,7 +1959,8 @@ impl State {
 
     // ---- leaving ----------------------------------------------------------------------------
 
-    fn stream_ended(&mut self, key: StreamKey, now: f64) {
+    /// `how`: how it ended ("half-close", "reset", "connection closed", ...), kept on a seat for the leave's log line.
+    fn stream_ended(&mut self, key: StreamKey, how: &'static str, now: f64) {
         self.presence_rate.remove(&key);
         self.friend_wait.remove(&key);
         let Some(kind) = self.streams.get(&key).map(|s| s.kind) else { return };
@@ -1942,11 +1981,13 @@ impl State {
                     if let Some(seat) = lobby.seat_mut(&uid) {
                         if seat.streams.remove(&key) && seat.streams.is_empty() {
                             seat.streamless_since = Some(now);
+                            seat.stream_end = Some(how);
                         }
                     }
                 }
                 if !self.session_user.values().any(|u| *u == uid) {
                     self.solos.remove(&uid);
+                    self.forget_game(&uid, "last session stream ended");
                 }
             }
             Kind::PresenceKeepAlive => {
@@ -1970,6 +2011,12 @@ impl State {
         let Some(lobby) = self.mm.lobbies.get_mut(&lobby_id) else { return };
         let Some(seat) = lobby.seat(uid) else { return };
         let (ussid, streams) = (seat.ussid, seat.streams.clone());
+        // For the log: whether the game's mesh host goes (the lowest join_seq), and how its session ended.
+        let (join_seq, mesh_host) = (seat.join_seq, lobby.mesh_host().is_some_and(|h| h.join_seq == seat.join_seq));
+        let how = if !seat.streams.is_empty() { "streams open" } else { seat.stream_end.unwrap_or("no stream") };
+        let streamless = seat.streamless_since.map_or_else(|| "-".to_owned(), |t| format!("{:.1}", now - t));
+        let state = lobby.state;
+        let (since_verdict, since_event_start) = lobby.event_timing(now);
         let deferred: Vec<Write> = seat.deferments.values().flatten().cloned().collect();
         let t = now as u64;
         for w in deferred {
@@ -2008,7 +2055,8 @@ impl State {
         let was_host = lobby.host.as_deref() == Some(uid);
         let lobby_mode = lobby.mode.clone();
         self.mm.remove_seat(lobby_id, uid);
-        info!(lobby = %lobby_id, mode = %lobby_mode, user = %uid, reason, "seat left");
+        info!(lobby = %lobby_id, mode = %lobby_mode, user = %uid, reason, join_seq, how, streamless_secs = %streamless, mesh_host,
+              state = state.as_str(), since_verdict = %since_verdict, since_event_start = %since_event_start, "seat left");
         if let Some(l) = self.mm.lobbies.get(&lobby_id) {
             room_order(l, "leave");
         }
@@ -2109,7 +2157,7 @@ impl State {
         let mut keys: Vec<StreamKey> = self.streams.keys().filter(|k| conns.contains(&k.0)).copied().collect();
         keys.sort_unstable();
         for k in keys {
-            self.stream_ended(k, now);
+            self.stream_ended(k, "banned", now);
             sends.push((k, Out::status(code::PERMISSION_DENIED, ban_message())));
         }
         if self.social.presences.get(uid).is_some_and(|p| p.online) {
@@ -2185,9 +2233,9 @@ impl State {
 
 // ---- lobby-level helpers (no access to other lobbies) ----------------------------------------
 
-/// One line per membership change: who is in the lobby by ussid (the lowest, marked `*`, is the
-/// game's mesh host) and the join order. A game crash record (UTC time, lobby id, ussid) is
-/// matched to its room with it.
+/// One line per membership change: who is in the lobby by ussid (the game's mesh host, the earliest
+/// join still here = the lowest `upcsid`, marked `*`) and the join order. A game crash record (UTC
+/// time, lobby id, ussid) is matched to its room with it.
 fn room_order(lobby: &Lobby, after: &str) {
     let (by_ussid, join_order) = lobby.order();
     info!(lobby = %lobby.id, mode = %lobby.mode, after, seats = lobby.seats.len(), players = lobby.players(), by_ussid = %by_ussid, join_order = %join_order, "room order");
@@ -2209,12 +2257,12 @@ fn publish_made(lobby: &mut Lobby, made: Vec<Document>, now: f64, sends: &mut Se
     lobby.refresh_state(now);
 }
 
-/// Every member with a lower user-session number (`upcsid` = ussid) than `uid` (and still here) has
-/// its document in `collection`, so the newcomer's snapshot contains them. The game makes the lowest
-/// `upcsid` among the `__pus` documents it holds the mesh host: ordering by join order instead let two
-/// players both see themselves as the lowest and both host (deadlock: "waiting for other players").
-/// A late joiner with a lower number than the host would still elect itself; the full fix is a
-/// per-lobby number.
+/// Every member who joined the lobby before `uid` (lower `join_seq`, which is the `upcsid` the game
+/// sees) and is still here has its document in `collection`, so the newcomer's snapshot contains them.
+/// The game makes the lowest `upcsid` among the `__pus` documents it holds the mesh host; answering
+/// before the earlier members' documents are there let two players both see themselves as the lowest
+/// and both host (deadlock: "waiting for other players"). `upcsid` is per lobby, so a late joiner
+/// always has the highest one and never elects itself.
 fn earlier_members_present(lobby: &Lobby, uid: &str, collection: &str) -> bool {
     let Some(me) = lobby.seat(uid) else { return true };
     let have = lobby.docs.ids_in(collection);

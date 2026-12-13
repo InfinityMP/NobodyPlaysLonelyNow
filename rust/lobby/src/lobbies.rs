@@ -7,9 +7,10 @@
 //! - into a new GATHERING lobby when every lobby of the mode is full or past its join window.
 //!
 //! Where the game fills its lobbies ([`GameRules::fills_lobbies`]), a new lobby opens only when every other one is
-//! full. An assigned lobby takes players whenever no match is played, also after its first player left; a search that
-//! finds only lobbies in a match waits, with its seat kept, for the fullest of them; and a lobby still gathering
-//! folds into one that has room again.
+//! full. An assigned lobby takes players whenever no match is played (between two matches, where the game or the
+//! server sets a window, only that long after the verdict: [`Policy::rejoin_window_secs`]), also after its first player
+//! left; a search that finds only lobbies in a match, or past that window, waits, with its seat kept, for the fullest
+//! of them; and a lobby still gathering folds into one that has room again.
 //!
 //! A gathering lobby is assigned (one match assignment to every seat) when it reaches its
 //! capacity, or [`Policy::min_start`] players and [`Policy::gather_secs`] have passed since. Where the game gives
@@ -30,9 +31,12 @@ pub type LobbyId = Uuid;
 pub type TicketId = Uuid;
 pub type StreamKey = (ConnId, StreamId);
 
-/// A match that runs longer than this is stuck: no search waits for it to end. The longest seen live, Mario Kart
-/// World's knockout tours, take about ten minutes.
+/// A match that runs longer than this is stuck: no search waits for it to end. The longest match seen live (a knockout
+/// tour) takes about ten minutes.
 pub const STUCK_MATCH_SECS: f64 = 900.0;
+
+/// The session's mutable settings a game writes itself; its `cp` = participation closed.
+pub const GS_META: &str = "docs/__gs/m";
 
 /// Matchmaking rules. Defaults use only client behaviour seen working live.
 #[derive(Clone, Debug)]
@@ -49,6 +53,13 @@ pub struct Policy {
     pub join_window_secs: f64,
     /// Lobbies between events take players (always, where the game fills its lobbies).
     pub rejoin: bool,
+    /// Seconds after a match's final verdict during which a lobby between events takes players, also where the game
+    /// fills its lobbies (0 = the whole time between events). `None`: the game's own number
+    /// ([`GameRules::rejoin_window_secs`]), else 0. A game may need it: where a member who appears during
+    /// the vote or the loading of the next race can raise `0x8b738f76` / `0x11173fe5` on the others, the game's rules can give
+    /// 15 s, well inside the ~127 s from a verdict to the next race and the 30 s vote timer. A search that comes after
+    /// the window waits for the next match's end, in the same lobby.
+    pub rejoin_window_secs: Option<f64>,
     /// `__gs/f` `maxu`; `None` = the lobby capacity.
     pub maxu: Option<u32>,
     /// Seconds a seat may go without any KeepUserSession stream before it counts as left
@@ -70,6 +81,7 @@ impl Default for Policy {
             gather_secs: 10.0,
             join_window_secs: 0.0,
             rejoin: true,
+            rejoin_window_secs: None,
             maxu: None,
             leave_grace_secs: 5.0,
             connect_timeout_secs: 120.0,
@@ -184,6 +196,8 @@ pub struct Seat {
     /// When it opened its first KeepUserSession stream.
     pub connected_at: Option<f64>,
     pub streamless_since: Option<f64>,
+    /// How its last KeepUserSession stream ended ("half-close", "reset", "connection closed", ...), for the log.
+    pub stream_end: Option<&'static str>,
     /// Deferment name -> writes to run when the seat ends.
     pub deferments: BTreeMap<String, Vec<Write>>,
 }
@@ -213,8 +227,14 @@ pub struct Lobby {
     pub closed: bool,
     /// Fills up before another lobby opens ([`GameRules::fills_lobbies`]); never a room.
     pub fills: bool,
+    /// The game's window for newcomers between events ([`GameRules::rejoin_window_secs`]).
+    pub rejoin_window_secs: Option<f64>,
     /// When the match being played started.
     event_since: Option<f64>,
+    /// When the last match started (its first referee request, for a game that has one); kept after it ended.
+    pub event_started_at: Option<f64>,
+    /// When the last match's verdict went final: the start of the time between events ([`Policy::rejoin_window_secs`]).
+    pub event_ended_at: Option<f64>,
     /// `__gs/f` `rs`.
     pub secret: [u8; 32],
     pub docs: Store,
@@ -242,20 +262,44 @@ pub struct Room {
 
 impl Lobby {
     /// The members for the "room order" log line (matching game crash records to a lobby):
-    /// `ussid:user` sorted by ussid, the lowest (the game's mesh host) marked `*`, and the ussids
-    /// in join order.
+    /// `ussid:user` sorted by ussid, the game's mesh host marked `*`, and the ussids in join order. The mesh host is
+    /// the member with the lowest `upcsid`, which is the join order in the lobby ([`Seat::join_seq`]), not the ussid.
     pub fn order(&self) -> (String, String) {
+        let host = self.mesh_host().map(|s| s.ticket);
         let mut by: Vec<&Seat> = self.seats.iter().collect();
         by.sort_by_key(|s| s.ussid);
         let by_ussid = by
             .iter()
-            .enumerate()
-            .map(|(i, s)| format!("{}{}:{}", s.ussid, if i == 0 { "*" } else { "" }, s.uid()))
+            .map(|s| format!("{}{}:{}", s.ussid, if Some(s.ticket) == host { "*" } else { "" }, s.uid()))
             .collect::<Vec<_>>()
             .join(",");
         let mut joined: Vec<&Seat> = self.seats.iter().collect();
         joined.sort_by_key(|s| s.join_seq);
         (by_ussid, joined.iter().map(|s| s.ussid.to_string()).collect::<Vec<_>>().join(","))
+    }
+
+    /// The member the game makes its mesh host: the lowest `upcsid` = the earliest join still here.
+    pub fn mesh_host(&self) -> Option<&Seat> {
+        self.seats.iter().min_by_key(|s| s.join_seq)
+    }
+
+    /// A member wrote `__gs/m` with `cp` true, which looks like the game closing its session to new players. Only
+    /// logged: any member can write it, and it has never been seen written live.
+    pub fn participation_closed(&self) -> bool {
+        self.docs.get(GS_META).is_some_and(|d| d.fields.get("cp") == Some(&crate::value::Value::Bool(true)))
+    }
+
+    /// Between events, whether the last verdict is recent enough for a newcomer ([`Policy::rejoin_window_secs`], else
+    /// the game's own number). A lobby that never had a verdict counts as just after one.
+    pub fn in_rejoin_window(&self, policy: &Policy, now: f64) -> bool {
+        let window = policy.rejoin_window_secs.or(self.rejoin_window_secs).unwrap_or(0.0);
+        window <= 0.0 || self.event_ended_at.map_or(true, |t| now - t < window)
+    }
+
+    /// Seconds since the last final verdict and since the last match started, for the log ("-" = none yet).
+    pub fn event_timing(&self, now: f64) -> (String, String) {
+        let ago = |t: Option<f64>| t.map_or_else(|| "-".to_owned(), |t| format!("{:.1}", now - t));
+        (ago(self.event_ended_at), ago(self.event_started_at))
     }
 
     fn new(mode: &str, game: Option<&'static str>, capacity: usize, rules: &dyn GameRules, now: f64) -> Self {
@@ -274,7 +318,10 @@ impl Lobby {
             host: None,
             closed: false,
             fills: rules.fills_lobbies(mode),
+            rejoin_window_secs: rules.rejoin_window_secs(mode),
             event_since: None,
+            event_started_at: None,
+            event_ended_at: None,
             secret: rand::random(),
             docs: Store::default(),
             rules: rules.session(&id.to_string(), mode, game),
@@ -290,8 +337,12 @@ impl Lobby {
     }
 
     /// Whether a JoinGameSession (a room by its Room ID, or a friend's `SessionId`) may enter.
-    pub fn accepts_join(&self, policy: &Policy, players: usize) -> bool {
-        let between_events = matches!(self.state, State::Open | State::Intermission);
+    pub fn accepts_join(&self, policy: &Policy, players: usize, now: f64) -> bool {
+        let between_events = match self.state {
+            State::Open => true,
+            State::Intermission => self.in_rejoin_window(policy, now),
+            State::Gathering | State::InEvent => false,
+        };
         let allowed = if self.room.is_some() { true } else { policy.friend_join_public };
         allowed && between_events && !self.closed && self.players() + players <= self.capacity
     }
@@ -347,17 +398,23 @@ impl Lobby {
         match self.state {
             State::Gathering => true,
             State::Open => self.fills || self.assigned_at.is_some_and(|t| now - t < policy.join_window_secs),
-            State::Intermission => self.fills || policy.rejoin,
+            State::Intermission => (self.fills || policy.rejoin) && self.in_rejoin_window(policy, now),
             State::InEvent => false,
         }
     }
 
-    /// Whether a search may wait for this lobby: it takes players again once its match is over.
-    fn worth_waiting(&self, now: f64) -> bool {
+    /// Whether a search may wait for this lobby: it takes players again once its match is over. Between events but
+    /// past the window for newcomers, it waits for the end of the next match: one lobby fills before another opens.
+    fn worth_waiting(&self, policy: &Policy, now: f64) -> bool {
         self.fills
             && !self.closed
-            && self.state == State::InEvent
-            && self.event_since.map_or(true, |t| now - t < STUCK_MATCH_SECS)
+            && match self.state {
+                State::InEvent => self.event_since.map_or(true, |t| now - t < STUCK_MATCH_SECS),
+                State::Intermission => {
+                    !self.in_rejoin_window(policy, now) && self.event_ended_at.map_or(true, |t| now - t < STUCK_MATCH_SECS)
+                }
+                State::Gathering | State::Open => false,
+            }
     }
 
     /// Its original host left. A lobby that fills goes on taking players: the members choose the host among
@@ -385,6 +442,7 @@ impl Lobby {
             streams: HashSet::new(),
             connected_at: None,
             streamless_since: None,
+            stream_end: None,
             deferments: BTreeMap::new(),
         });
         if self.host.is_none() {
@@ -446,10 +504,14 @@ impl Lobby {
         self.state = if self.rules.in_event() {
             if self.state != State::InEvent {
                 self.event_since = Some(now);
+                self.event_started_at = Some(now);
             }
             State::InEvent
         } else if self.state == State::InEvent {
             self.event_since = None;
+            self.event_ended_at = Some(now);
+            tracing::info!(lobby = %self.id, mode = %self.mode, players = self.players(),
+                           match_secs = %self.event_started_at.map_or_else(|| "-".to_owned(), |t| format!("{:.1}", now - t)), "verdict final: between events");
             State::Intermission
         } else {
             self.state
@@ -687,7 +749,7 @@ impl Matchmaker {
                 && together.iter().all(|t| l.seat(t.uid()).is_none())
         };
         let takes = |l: &Lobby| l.joinable(&self.policy, players, now) && fits(l);
-        let later = |l: &Lobby| l.worth_waiting(now) && fits(l);
+        let later = |l: &Lobby| l.worth_waiting(&self.policy, now) && fits(l);
         // Its group's lobby, then the one it waits for: a seat is kept for it there, so it does not move into a lobby
         // that opened since for someone who had no room.
         for l in [prefer, ticket.waiting.map(|w| w.lobby)].into_iter().flatten().filter_map(|id| self.lobbies.get(&id)) {
@@ -979,17 +1041,53 @@ mod tests {
     }
 
     #[test]
-    fn room_order_marks_the_lowest_ussid_and_keeps_join_order() {
+    fn room_order_marks_the_first_joined_as_mesh_host_and_keeps_join_order() {
         let mut m = mm();
         for (n, (name, ussid)) in [("a", 7u32), ("b", 2), ("c", 5)].into_iter().enumerate() {
             let t = m.create(&format!("tenants/t/users/{}", crate::users::ticket_user_id(name)), "race", vec![], 1);
             m.track(t, (n as u64 + 1, 1), |_| ussid, 0.0, None);
         }
-        let l = m.lobbies.values().next().unwrap();
-        let (by, join) = l.order();
-        let ids: Vec<&str> = by.split(',').map(|e| e.split(':').next().unwrap()).collect();
-        assert_eq!(ids, vec!["2*", "5", "7"]);
-        assert_eq!(join, "7,2,5");
+        let ids = |m: &Matchmaker| {
+            let (by, join) = m.lobbies.values().next().unwrap().order();
+            (by.split(',').map(|e| e.split(':').next().unwrap().to_owned()).collect::<Vec<_>>(), join)
+        };
+        assert_eq!(ids(&m), (vec!["2".into(), "5".into(), "7*".into()], "7,2,5".into()), "the lowest join_seq hosts, not the lowest ussid");
+        // The host leaves: the next to have joined hosts.
+        let l = *m.lobbies.keys().next().unwrap();
+        m.remove_seat(l, &crate::users::ticket_user_id("a"));
+        assert_eq!(ids(&m), (vec!["2*".into(), "5".into()], "2,5".into()));
+    }
+
+    /// A lobby between two matches of a game that fills its lobbies: newcomers only shortly after the verdict, and
+    /// a search past that waits for it (never a lobby of its own).
+    #[test]
+    fn between_events_only_the_window_after_the_verdict_takes_players() {
+        let mut l = Lobby::new("versus", None, 3, &NoRules, 0.0);
+        l.fills = true;
+        l.state = State::Intermission;
+        l.event_ended_at = Some(100.0);
+        // By default no window: the whole time between events, as before.
+        assert!(l.joinable(&Policy::default(), 1, 500.0));
+        let p = Policy { rejoin_window_secs: Some(15.0), ..Policy::default() };
+        assert!(l.joinable(&p, 1, 114.0));
+        assert!(!l.worth_waiting(&p, 114.0));
+        assert!(!l.joinable(&p, 1, 115.0));
+        assert!(l.worth_waiting(&p, 115.0), "past the window: wait in this lobby");
+        assert!(!l.worth_waiting(&p, 100.0 + STUCK_MATCH_SECS), "nobody waits for good");
+        // The game's own window, when the server sets none; a server's setting wins (0 = the whole time).
+        l.rejoin_window_secs = Some(15.0);
+        assert!(!l.joinable(&Policy::default(), 1, 120.0));
+        assert!(l.joinable(&Policy { rejoin_window_secs: Some(0.0), ..Policy::default() }, 1, 500.0));
+        // A room by its id: the same window.
+        l.room = Some(Room::default());
+        assert!(l.accepts_join(&p, 1, 110.0));
+        assert!(!l.accepts_join(&p, 1, 120.0));
+        // The game's "participation closed" is only logged: any member could write it.
+        l.docs.put(crate::value::Document::new(GS_META, crate::value::Fields::new().with("cp", crate::value::Value::Bool(true)), 0));
+        assert!(l.participation_closed());
+        assert!(l.accepts_join(&p, 1, 110.0), "still joinable");
+        assert!(l.joinable(&p, 1, 110.0), "still joinable");
+        assert!(!l.worth_waiting(&p, 110.0), "nobody is parked because of it");
     }
 
     #[test]

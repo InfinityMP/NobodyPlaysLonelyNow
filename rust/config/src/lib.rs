@@ -451,6 +451,9 @@ pub struct LobbyPolicy {
     pub friend_join_public: Option<bool>,
     /// Lobbies between events take new players (unverified).
     pub rejoin: Option<bool>,
+    /// Seconds after a match's final verdict a lobby between events takes new players, also where the game fills its
+    /// lobbies (unset = the game's own number, else none; 0 = the whole time between events).
+    pub rejoin_window_secs: Option<f64>,
     /// Seconds after assignment an open lobby still takes players (0 = never).
     pub join_window_secs: Option<f64>,
 }

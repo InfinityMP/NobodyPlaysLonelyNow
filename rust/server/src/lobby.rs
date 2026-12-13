@@ -106,6 +106,9 @@ fn policy(p: &config::LobbyPolicy, rules: &dyn lobby::GameRules) -> lobby::Polic
     if let Some(v) = p.rejoin {
         out.rejoin = v;
     }
+    if p.rejoin_window_secs.is_some() {
+        out.rejoin_window_secs = p.rejoin_window_secs;
+    }
     if let Some(v) = p.join_window_secs {
         out.join_window_secs = v;
     }
