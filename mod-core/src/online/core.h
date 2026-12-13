@@ -105,7 +105,7 @@ void online_core_snapshot(OnlineSnapshot *out);
 typedef void (*OnlineEdit)(OnlineSnapshot *s, void *arg);
 void online_core_edit(OnlineEdit edit, void *arg);
 
-// Something that follows the state (the welcome's home card, ui/page_welcome.c): fn() runs after every
+// Something that follows the state (a mod's home card, say): fn() runs after every
 // online_core_edit, on the thread that edited (the worker, a service's thread), with no lock of the core held. It must
 // be cheap and must not call online_core_edit. Kept for the process's life; the same fn twice is one. 1 kept, 0 when 4
 // are there already.
