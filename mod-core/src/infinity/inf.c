@@ -66,6 +66,16 @@ static void opened(void) {
     signin_clear_error();
     servers_load();
     friends_wake();
+    // the page has no "closest first" switch and no hiding any more: always nearest first, nothing hidden (read once
+    // the settings and files are, so from the second opening on at the latest)
+    servers_view(&g_sv, 0);
+    if (g_sv.loaded) {
+        if (!g_sv.closest) servers_set_closest(1);
+        HiddenEntry hidden[8];
+        for (int n; (n = servers_hidden_list(hidden, 8)) > 0;)
+            for (int i = 0; i < n; i++)
+                if (servers_show(hidden[i].id) != SERVERS_OK) return;
+    }
 }
 
 void inf_page(const InfUi *ui) {
@@ -133,6 +143,7 @@ static void signin_error(const SigninView *sv, char *out, size_t cap, int *name)
     else if (!strcmp(c, "OFFLINE")) snprintf(out, cap, "%s", INF_TR("inf.e.offline", "The server doesn't answer. Check your connection."));
     else if (!strcmp(c, "RATE_LIMITED") || sv->retry_after > 0)
         snprintf(out, cap, INF_TR("inf.e.wait", "Too many tries. Wait %d s."), sv->retry_after > 0 ? sv->retry_after : 60);
+    else if (sv->error[0]) snprintf(out, cap, "%s", sv->error);   // the Identity Provider's own reason ("This Discord account already has a gamertag: Anarqz")
     else snprintf(out, cap, "%s", INF_TR("inf.e.server", "Something went wrong. Try again in a moment."));
 }
 
@@ -244,11 +255,10 @@ void inf_view(InfAccountView *v) {
     v->consent_needed = v->signed_in && !s.consent;
     v->pin_is_key = v->signed_in && (s.pin_is_key || s.discord_made);   // with Discord: no PIN shown, linked
 
-    // Sign in with Discord: offered while the Identity Provider has it, the account can change and nobody is signed in
-    // (a sign-in that runs goes on to its end)
+    // Sign in with Discord: while the Identity Provider has it (a sign-in that runs goes on to its end)
     SigninView sv;
     signin_view(&sv);
-    v->discord_sign_in = s.discord_sign_in && !v->locked;
+    v->discord_idp = s.discord_sign_in;
     // not known yet whether there is Discord sign-in: its Identity Provider hasn't answered (asked again meanwhile), or
     // the server hasn't said it keeps its own accounts (asked; one that names an Identity Provider is followed)
     if (!v->signed_in && v->has_server && seatapi_is_identity(s.accounts)) {
@@ -270,7 +280,7 @@ void inf_view(InfAccountView *v) {
     case SIGNIN_CHECKING: v->signin_state = INF_SIGNIN_CHECKING; break;
     default: v->signin_state = INF_SIGNIN_NONE; break;
     }
-    if (v->signin_state != INF_SIGNIN_NONE) v->discord_sign_in = 1;
+    if (v->signin_state != INF_SIGNIN_NONE) v->discord_idp = 1;
     snprintf(v->signin_code, sizeof v->signin_code, "%s", sv.code);
     snprintf(v->signin_url, sizeof v->signin_url, "%s", sv.url);
     v->signin_seconds = sv.seconds_left;
@@ -299,28 +309,23 @@ void inf_view(InfAccountView *v) {
     v->can_read_privacy = g_open_url && v->policy_url[0];
     plat_unlock(&g_lock);
 
-    // Advanced
+    // Advanced: the servers that answer now (not yet measured counts as answering), the official ones first, each
+    // nearest first; a list kept from before as it is
     snprintf(v->directory, sizeof v->directory, "%s", g_sv.beholder);
-    v->closest = g_sv.closest;
-    HiddenEntry hidden[INF_HIDDEN_ROWS];
-    const int nh = servers_hidden_list(hidden, INF_HIDDEN_ROWS);
-    for (int i = nh - 1; i >= 0; i--) {   // the newest first
-        InfHiddenRow *o = &v->hidden[v->nhidden++];
-        snprintf(o->id, sizeof o->id, "%s", hidden[i].id);
-        snprintf(o->name, sizeof o->name, "%s", hidden[i].name[0] ? hidden[i].name : hidden[i].address);
-    }
+    snprintf(v->directory_default, sizeof v->directory_default, "%s", g_sv.default_beholder);
     v->list_busy = g_sv.busy || g_sv.state == SERVERS_LOADING;
     if (g_sv.state == SERVERS_FAILED) snprintf(v->list_note, sizeof v->list_note, "%s", INF_TR("inf.list_failed", "The server list can't be read right now."));
-    else if (g_sv.state == SERVERS_CACHED) snprintf(v->list_note, sizeof v->list_note, "%s", INF_TR("inf.list_cached", "The directory doesn't answer: this is the last list."));
-    for (int i = 0; i < g_sv.nrows && v->nrows < INF_SERVER_ROWS; i++) {
-        const ServerRow *r = &g_sv.rows[i];
-        InfServerRow *o = &v->rows[v->nrows++];
-        snprintf(o->id, sizeof o->id, "%s", r->id);
-        snprintf(o->name, sizeof o->name, "%s", r->name[0] ? r->name : r->host);
-        snprintf(o->region, sizeof o->region, "%s", r->region);
-        numbers(o->detail, sizeof o->detail, r->seated, r->capacity, r->latency_ms);
-        o->in_use = r->in_use;
-    }
+    for (int official = 1; official >= 0; official--)
+        for (int i = 0; i < g_sv.nrows && v->nrows < INF_SERVER_ROWS; i++) {
+            const ServerRow *r = &g_sv.rows[i];
+            if (r->official != official || r->online == 0) continue;
+            InfServerRow *o = &v->rows[v->nrows++];
+            snprintf(o->id, sizeof o->id, "%s", r->id);
+            snprintf(o->name, sizeof o->name, "%s", r->name[0] ? r->name : r->host);
+            snprintf(o->address, sizeof o->address, "%s", r->host);
+            numbers(o->detail, sizeof o->detail, r->seated, r->capacity, r->latency_ms);
+            o->official = r->official, o->in_use = r->in_use;
+        }
 
     pick_server(v);
 
@@ -381,7 +386,6 @@ static void a_delete(void *ctx) {
     if (account_delete() && !locked && g_on_delete) g_on_delete();
 }
 static void a_show_pin(void *ctx, int on) { (void)ctx, account_show_pin(on); }
-static void a_disconnect(void *ctx) { (void)ctx, servers_disconnect(); }
 static void a_discord_sign_in(void *ctx) { (void)ctx, signin_start(); }
 static void a_discord_check(void *ctx, const char *name) { (void)ctx, signin_check(name); }
 static void a_discord_finish(void *ctx, const char *name) { (void)ctx, signin_finish(name); }
@@ -392,10 +396,15 @@ static void a_refresh(void *ctx) {
     servers_refresh(), servers_probe();
     if (g_pick == PICK_FAILED) g_pick = PICK_NONE;
 }
+static uint64_t g_watched;   // when watch_servers last read the list (the building thread's)
+static void a_watch(void *ctx, int entered) {
+    (void)ctx;
+    const uint64_t now = plat_ms();
+    if (!entered && g_watched && now - g_watched < 30000) return;
+    g_watched = now;
+    servers_refresh();
+}
 static void a_use_server(void *ctx, const char *id) { (void)ctx, servers_use(id); }
-static void a_hide_server(void *ctx, const char *id) { (void)ctx, servers_hide(id); }
-static void a_show_server(void *ctx, const char *id) { (void)ctx, servers_show(id); }
-static void a_set_closest(void *ctx, int on) { (void)ctx, servers_set_closest(on); }
 static void a_use_address(void *ctx, const char *address) {
     (void)ctx;
     snprintf(g_pending_address, sizeof g_pending_address, "%s", address);
@@ -411,8 +420,7 @@ const InfAccountActions *inf_actions(void) {
         .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept,
         .withdraw_privacy = a_withdraw, .want_policy = a_want_policy, .open_privacy = a_open_privacy,
         .link_discord = a_link_discord, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete,
-        .show_pin = a_show_pin, .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use_server,
-        .hide_server = a_hide_server, .show_server = a_show_server, .set_closest = a_set_closest,
+        .show_pin = a_show_pin, .refresh_servers = a_refresh, .watch_servers = a_watch, .use_server = a_use_server,
         .use_address = a_use_address, .set_directory = a_set_directory,
         .discord_sign_in = a_discord_sign_in, .discord_check = a_discord_check, .discord_finish = a_discord_finish, .discord_reopen = a_discord_reopen,
         .discord_cancel = a_discord_cancel,

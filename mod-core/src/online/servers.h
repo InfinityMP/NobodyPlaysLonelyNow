@@ -116,6 +116,7 @@ typedef struct ServerRow {
     char name[97], region[49], version[49], host[96];
     int capacity, seated, queued, latency_ms, online;   // as ServerEntry; latency and online -1 when closest is off
     int in_use;           // the server in the mod's settings
+    int official;         // ServerEntry.official
     // host[:port] of the Identity Provider it names ("" when its own accounts), and whether the account in use is
     // kept there already: choosing it asks the player for nothing
     char identity_host[96];
@@ -130,6 +131,7 @@ typedef struct ServersView {
     int note;             // SERVERS_NOTE_*: why the list is cached or missing
     char note_detail[120];   // what the transport said ("HTTP 503", "timed out"); "" when nothing
     char beholder[256];   // the setting as typed ("" for the default)
+    char default_beholder[256];   // what "" means: the provider's (servers_set_default_beholder), else the release's
     int beholder_ok;      // the address in use may be asked
     char selected[256];   // the server in the mod's settings ("" when none)
     int typed_state;      // SERVERS_TYPED_*

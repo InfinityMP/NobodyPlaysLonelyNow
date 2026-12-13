@@ -15,9 +15,9 @@ enum { FORM_AUTO, FORM_SIGN_IN, FORM_CREATE };
 // the building thread's
 static struct {
     int part;            // PART_*
-    int form;            // FORM_*: what "Other ways" shows
+    int form;            // FORM_*: the gamertag and PIN, or a new gamertag (an Identity Provider without Discord)
     int asking;          // ASK_*
-    int other_ways;      // signed out: Advanced (a gamertag and PIN, a new gamertag, the servers) instead of Discord
+    int other_ways;      // signed out: Advanced (the servers) instead of the start
     int via_discord;     // the account came from a Discord sign-in on this page: it is linked already
     int chose;           // the gamertag field was filled with the suggestion of this CHOOSE
     int rules;           // the new gamertag was chosen: Our rules shows
@@ -33,6 +33,7 @@ static struct {
     char pin[INF_PIN_LEN + 1];
     char address[256];
     char directory[256];
+    int adv_was, adv_now;   // Advanced was on screen in the last build, in this one (entered: read the list again)
 } g;
 
 void inf_page_reset(void) { memset(&g, 0, sizeof g); }
@@ -48,7 +49,8 @@ static int needs_gamertag(const InfAccountView *v) { return !v->signed_in || v->
 static int discord_step(const InfAccountView *v) {
     return v->signed_in && !v->discord_linked && v->discord_required && !g.via_discord && !v->pin_is_key;
 }
-static int discord_offered(const InfAccountView *v, const InfAccountActions *a) { return v->discord_sign_in && a->discord_sign_in; }
+// the Identity Provider has Discord sign-in (and the mod offers it): the only way in then, no PIN anywhere
+static int discord_offered(const InfAccountView *v, const InfAccountActions *a) { return v->discord_idp && a->discord_sign_in; }
 
 static void centered(const InfUi *ui, int on) {
     if (ui->centered) ui->centered(ui->ctx, on);
@@ -97,51 +99,114 @@ static void play(const InfUi *ui) {
     if (ui->play && ui->button(ui->ctx, "inf.play", play_label(ui), INF_BUTTON_PRIMARY)) ui->play(ui->ctx);
 }
 // ---- the top: alerts
-static void alerts(const InfUi *ui, const InfAccountView *v) {
+static void alerts(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     if (ui->alerts) ui->alerts(ui);
     if (v->locked)
         ui->card(ui->ctx, "inf.locked", INF_TR("inf.locked", "You're playing online"),
                  INF_TR("inf.locked_text", "Account changes wait until you leave online play."), INF_TONE_INFO);
     // "taken: if it's yours, sign in with its PIN" - pressed, it goes there
-    if (v->error[0] && ui->card(ui->ctx, "inf.error", v->error, "", INF_TONE_ERROR) && v->name_taken && !v->signed_in)
-        g.other_ways = 1, g.form = FORM_SIGN_IN;
+    if (v->error[0] && ui->card(ui->ctx, "inf.error", v->error, "", INF_TONE_ERROR) && v->name_taken && !v->signed_in &&
+        !discord_offered(v, a))
+        g.other_ways = 0, g.form = FORM_SIGN_IN;
 }
 
-// ---- the servers, where the player picks one (the Servers part). Each: its name, its region (or "Playing here", with a green dot), its players and round trip. Pressed, it is used;
-// its action hides it.
-static void server_list(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
-    ui->list_begin(ui->ctx, "inf.servers", v->list_busy ? INF_TR("inf.looking", "Looking for servers...") : v->list_note);
+// ---- Advanced: the servers that answer now, official ones then community ones (pressed, one is used at once; the one
+// in use in green), then other settings: a server by its address, the directory the list comes from. The list is read
+// again on entering and every so often (watch_servers); a list kept from before is shown as it is.
+static void server_section(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a, int official) {
+    ui->section(ui->ctx, official ? INF_TR("inf.official_servers", "Official servers") : INF_TR("inf.community_servers", "Community servers"));
+    int n = 0;
+    for (int i = 0; i < v->nrows; i++) n += v->rows[i].official == official;
+    if (!n) {
+        ui->text(ui->ctx, INF_TONE_DIM, official ? INF_TR("inf.no_official", "No official servers right now")
+                                                 : INF_TR("inf.no_community", "No community servers right now"));
+        return;
+    }
+    ui->list_begin(ui->ctx, official ? "inf.official" : "inf.community", "");
     for (int i = 0; i < v->nrows; i++) {
         const InfServerRow *r = &v->rows[i];
+        if (r->official != official) continue;
         char id[40];
         snprintf(id, sizeof id, "inf.srv.%s", r->id);
-        const char *sub = r->in_use ? INF_TR("inf.in_use", "Playing here") : r->region[0] ? r->region : NULL;
-        const int got = ui->list_item(ui->ctx, id, r->name, sub, r->detail, r->in_use ? INF_TONE_OK : INF_TONE_DIM,
-                                      r->in_use || !a->hide_server ? NULL : INF_TR("inf.hide", "Hide"));
-        if (got == 1 && !r->in_use) a->use_server(a->ctx, r->id);
-        if (got == 2 && !r->in_use && a->hide_server) a->hide_server(a->ctx, r->id);
+        if (ui->list_item(ui->ctx, id, r->name, r->address[0] ? r->address : NULL, r->detail[0] ? r->detail : NULL,
+                          r->in_use ? INF_TONE_OK : INF_TONE_DIM, NULL) &&
+            !r->in_use && !v->locked)
+            a->use_server(a->ctx, r->id);
     }
     ui->list_end(ui->ctx);
-    if (v->list_note[0] && v->nrows) ui->text(ui->ctx, INF_TONE_DIM, v->list_note);
-    if (!v->list_busy && ui->button(ui->ctx, "inf.refresh", INF_TR("inf.refresh", "Refresh"), INF_BUTTON_NORMAL))
-        a->refresh_servers(a->ctx);
-    int closest = v->closest;
-    if (a->set_closest && toggle(ui, "inf.closest", INF_TR("inf.closest", "Closest first"), NULL, &closest,
-                                 INF_TR("inf.on", "On"), INF_TR("inf.off", "Off")))
-        a->set_closest(a->ctx, closest);
-    if (v->nhidden && a->show_server) {
-        ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.hidden", "Hidden servers"));
-        ui->list_begin(ui->ctx, "inf.hidden", "");
-        for (int i = 0; i < v->nhidden; i++) {
-            char id[40];
-            snprintf(id, sizeof id, "inf.hid.%d", i);
-            if (ui->list_item(ui->ctx, id, v->hidden[i].name, NULL, NULL, INF_TONE_DIM, INF_TR("inf.show_again", "Show again")))
-                a->show_server(a->ctx, v->hidden[i].id);
-        }
-        ui->list_end(ui->ctx);
+}
+
+static void server_lists(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
+    if (!v->nrows && (v->list_busy || v->list_note[0])) {   // nothing to show yet: one line
+        if (v->list_busy) ui->busy(ui->ctx, INF_TR("inf.looking", "Looking for servers..."));
+        else ui->text(ui->ctx, INF_TONE_DIM, v->list_note);
+        return;
+    }
+    server_section(ui, v, a, 1);
+    server_section(ui, v, a, 0);
+}
+
+static void other_settings(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a, int entered) {
+    ui->section(ui->ctx, INF_TR("inf.other_settings", "Other settings"));
+    // a server by its address: used once it answers as one of the product's (its errors come on top)
+    if (ui->field(ui->ctx, "inf.address", INF_TR("inf.direct", "Direct connection"), "host:port", g.address, sizeof g.address,
+                  INF_FIELD_ADDRESS) &&
+        g.address[0] && !v->locked)
+        a->use_address(a->ctx, g.address);
+    // the directory, its address typed in (the default's when none was set); changed, it is used and read
+    const char *now = v->directory[0] ? v->directory : v->directory_default;
+    if (entered || !g.directory[0]) snprintf(g.directory, sizeof g.directory, "%s", now);
+    if (ui->field(ui->ctx, "inf.directory", INF_TR("inf.directory", "Directory listing"), v->directory_default, g.directory,
+                  sizeof g.directory, INF_FIELD_ADDRESS) &&
+        a->set_directory) {
+        const char *want = !g.directory[0] || !strcmp(g.directory, v->directory_default) ? "" : g.directory;
+        if (strcmp(want, v->directory) != 0) a->set_directory(a->ctx, want);
+        if (!g.directory[0]) snprintf(g.directory, sizeof g.directory, "%s", v->directory_default);
     }
 }
 
+// ---- the gamertag and its PIN, a new gamertag: the first screen where the Identity Provider has no Discord sign-in
+// (a network of its own may run without Discord). Where it has it, Discord is the only way in: no PIN is asked for or
+// shown anywhere (it stays the device's hidden key).
+static void pin_block(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
+    if (!v->has_server) return;
+    centered(ui, 1);
+    const int create = g.form != FORM_SIGN_IN;   // a new gamertag first
+    if (!create) ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.sign_in_with_pin", "Sign in with your gamertag and PIN."));
+    ui->field(ui->ctx, "inf.name", INF_TR("inf.gamertag", "Gamertag"), create ? INF_TR("inf.e.name", "3 to 16 letters, digits, _ or -.") : NULL,
+              g.name, sizeof g.name, INF_FIELD_NAME);
+    const int name_ok = strlen(g.name) >= 3;
+    if (create) {
+        ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.pin_explain", "You'll get a 6-digit PIN: it's the key to your gamertag."));
+        if (primary(ui, v, "inf.create", INF_TR("inf.create", "Create"), name_ok)) a->create(a->ctx, g.name);
+        if (ui->button(ui->ctx, "inf.have_pin", INF_TR("inf.have_pin", "I already have a PIN"), INF_BUTTON_QUIET)) g.form = FORM_SIGN_IN;
+    } else {
+        ui->field(ui->ctx, "inf.pin", INF_TR("inf.pin", "PIN"), NULL, g.pin, sizeof g.pin, INF_FIELD_PIN);
+        if (primary(ui, v, "inf.sign_in", INF_TR("inf.sign_in", "Sign in"), name_ok && strlen(g.pin) == INF_PIN_LEN)) {
+            a->sign_in(a->ctx, g.name, g.pin);
+            memset(g.pin, 0, sizeof g.pin);
+        }
+        if (ui->button(ui->ctx, "inf.new_gamertag", INF_TR("inf.new_gamertag", "Make a new gamertag"), INF_BUTTON_QUIET)) g.form = FORM_CREATE;
+    }
+    centered(ui, 0);
+}
+
+// Signed out (the welcome banner first) or in. Back last: to the home, or to the start.
+static void advanced(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
+    const int entered = !g.adv_was || ui->opened;
+    g.adv_now = 1;
+    if (a->watch_servers) a->watch_servers(a->ctx, entered);
+    if (!v->signed_in) hero(ui, v, INF_HERO_WELCOME, hello(), NULL, NULL);
+
+    if (v->locked) off(ui, 1);
+    server_lists(ui, v, a);
+    other_settings(ui, v, a, entered);
+    if (v->locked) off(ui, 0);
+    if (ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) {
+        if (v->signed_in) g.part = PART_MAIN;
+        else g.other_ways = 0;
+    }
+}
 // ---- the privacy policy at the side (the runtime's sidebar; without one, a part with Back)
 static void policy_body(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a);
 
@@ -185,18 +250,20 @@ static int no_server(const InfUi *ui, const InfAccountView *v, const InfAccountA
 static void screen_start(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     hero(ui, v, INF_HERO_WELCOME, hello(), NULL, NULL);
     centered(ui, 1);
-    if (!no_server(ui, v, a)) {
-        if (v->busy) off(ui, 1);
-        if (ui->button(ui->ctx, "inf.discord_sign_in", INF_TR("inf.join_discord", "Join with Discord"), INF_BUTTON_DISCORD) && !v->busy) {
+    if (!no_server(ui, v, a) && discord_offered(v, a)) {
+        if (v->busy || v->locked) off(ui, 1);
+        if (ui->button(ui->ctx, "inf.discord_sign_in", INF_TR("inf.join_discord", "Join with Discord"), INF_BUTTON_DISCORD) && !v->busy &&
+            !v->locked) {
             g.chose = 0, g.rules = 0;
             a->discord_sign_in(a->ctx);
         }
-        if (v->busy) off(ui, 0);
+        if (v->busy || v->locked) off(ui, 0);
+    } else if (v->has_server && !v->discord_asking && !v->server_none) {
+        centered(ui, 0);
+        pin_block(ui, v, a);
+        centered(ui, 1);
     }
-    if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) {
-        g.other_ways = 1, g.form = FORM_AUTO;   // (empty: nothing of the Discord step comes along)
-        memset(g.name, 0, sizeof g.name), memset(g.pin, 0, sizeof g.pin);
-    }
+    if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.other_ways = 1;
     centered(ui, 0);
 }
 
@@ -307,39 +374,6 @@ static void screen_ready(const InfUi *ui, const InfAccountView *v) {
 }
 
 // ---- Advanced (signed out): a gamertag and its PIN, a new gamertag (the server makes its PIN), the servers
-static void screen_advanced(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
-    const int discord = discord_offered(v, a);
-    hero(ui, v, INF_HERO_WELCOME, hello(), NULL, NULL);
-
-    centered(ui, 1);
-    if (!v->has_server) {
-        no_server(ui, v, a);
-    } else {
-        // signing in first where Discord makes the new gamertags; else a new gamertag first
-        const int create = g.form == FORM_CREATE || (g.form == FORM_AUTO && !discord);
-        if (!create) ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.sign_in_with_pin", "Sign in with your gamertag and PIN."));
-        ui->field(ui->ctx, "inf.name", INF_TR("inf.gamertag", "Gamertag"), create ? INF_TR("inf.e.name", "3 to 16 letters, digits, _ or -.") : NULL,
-                  g.name, sizeof g.name, INF_FIELD_NAME);
-        const int name_ok = strlen(g.name) >= 3;
-        if (create) {
-            ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.pin_explain", "You'll get a 6-digit PIN: it's the key to your gamertag."));
-            if (primary(ui, v, "inf.create", INF_TR("inf.create", "Create"), name_ok)) a->create(a->ctx, g.name);
-            if (ui->button(ui->ctx, "inf.have_pin", INF_TR("inf.have_pin", "I already have a PIN"), INF_BUTTON_QUIET)) g.form = FORM_SIGN_IN;
-        } else {
-            ui->field(ui->ctx, "inf.pin", INF_TR("inf.pin", "PIN"), NULL, g.pin, sizeof g.pin, INF_FIELD_PIN);
-            if (primary(ui, v, "inf.sign_in", INF_TR("inf.sign_in", "Sign in"), name_ok && strlen(g.pin) == INF_PIN_LEN)) {
-                a->sign_in(a->ctx, g.name, g.pin);
-                memset(g.pin, 0, sizeof g.pin);
-            }
-            if (ui->button(ui->ctx, "inf.new_gamertag", INF_TR("inf.new_gamertag", "Make a new gamertag"), INF_BUTTON_QUIET)) g.form = FORM_CREATE;
-        }
-    }
-    if (!v->locked && ui->button(ui->ctx, "inf.servers", INF_TR("inf.servers", "Servers"), INF_BUTTON_QUIET)) g.part = PART_SERVERS;
-    // last, back to the start, when it was opened from there (not where there is no Discord sign-in: it is the start)
-    if (g.other_ways && ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) g.other_ways = 0;
-    centered(ui, 0);
-}
-
 // ---- signed in, before the end of the wizard: the new PIN of a gamertag made under Advanced (once), and Discord where
 // the server wants it linked
 static void screen_pin(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
@@ -378,8 +412,8 @@ static void welcome(const InfUi *ui, const InfAccountView *v, const InfAccountAc
         } else if (s != INF_SIGNIN_NONE) {
             g.via_discord = 1;   // (forgotten again if it ends without an account: inf_page_build)
             screen_browser(ui, v, a);
-        } else if (g.other_ways || (v->has_server && !v->discord_asking && !v->server_none && !discord_offered(v, a))) {
-            screen_advanced(ui, v, a);
+        } else if (g.other_ways) {
+            advanced(ui, v, a);
         } else {
             screen_start(ui, v, a);
         }
@@ -410,9 +444,10 @@ static void home(const InfUi *ui, const InfAccountView *v, const InfAccountActio
         if (can_link) a->link_discord(a->ctx);
         a->check(a->ctx);
     }
-    if (!v->pin_is_key && ui->row(ui->ctx, "inf.row.pin", INF_TR("inf.pin", "PIN"), v->pin_shown && v->pin[0] ? v->pin : "******"))
+    const int pin = !v->pin_is_key && !v->discord_idp;   // (where Discord is the way in, the PIN is a hidden key)
+    if (pin && ui->row(ui->ctx, "inf.row.pin", INF_TR("inf.pin", "PIN"), v->pin_shown && v->pin[0] ? v->pin : "******"))
         a->show_pin(a->ctx, !v->pin_shown);
-    if (!v->pin_is_key && v->pin_shown && v->pin[0] && ui->copy && ui->row(ui->ctx, "inf.row.copy", INF_TR("inf.copy_pin", "Copy PIN"), NULL))
+    if (pin && v->pin_shown && v->pin[0] && ui->copy && ui->row(ui->ctx, "inf.row.copy", INF_TR("inf.copy_pin", "Copy PIN"), NULL))
         ui->copy(ui->ctx, v->pin);
     if (ui->row(ui->ctx, "inf.row.privacy", INF_TR("inf.privacy", "Privacy"),
                 v->consent_given ? INF_TR("inf.accepted", "Accepted") : INF_TR("inf.not_accepted", "Not accepted")))
@@ -420,31 +455,6 @@ static void home(const InfUi *ui, const InfAccountView *v, const InfAccountActio
     if (v->locked) off(ui, 1);
     if (ui->row(ui->ctx, "inf.row.advanced", INF_TR("inf.advanced", "Advanced"), NULL) && !v->locked) g.part = PART_SERVERS;   // the servers
     if (ui->row(ui->ctx, "inf.row.sign_out", INF_TR("inf.sign_out", "Sign out"), NULL) && !v->locked) g.asking = ASK_SIGN_OUT;
-    if (v->locked) off(ui, 0);
-}
-
-// ---- Servers: the list, an address, the directory
-static void servers(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
-    if (ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) {
-        g.part = PART_MAIN;
-        return;
-    }
-    if (v->locked) off(ui, 1);
-    ui->section(ui->ctx, INF_TR("inf.servers", "Servers"));
-    server_list(ui, v, a);
-    ui->field(ui->ctx, "inf.address", INF_TR("inf.server_address", "Server address"), "host:port", g.address, sizeof g.address,
-              INF_FIELD_ADDRESS);
-    if (g.address[0] && ui->button(ui->ctx, "inf.connect", INF_TR("inf.connect", "Connect"), INF_BUTTON_NORMAL))
-        a->use_address(a->ctx, g.address);
-    if (v->has_server && v->signed_in && a->disconnect &&
-        ui->button(ui->ctx, "inf.disconnect", INF_TR("inf.disconnect", "Disconnect"), INF_BUTTON_NORMAL))
-        a->disconnect(a->ctx);
-    if (ui->opened || (!g.directory[0] && v->directory[0])) snprintf(g.directory, sizeof g.directory, "%s", v->directory);
-    ui->field(ui->ctx, "inf.directory", INF_TR("inf.directory_default", "Server directory (default)"), NULL, g.directory,
-              sizeof g.directory, INF_FIELD_ADDRESS);
-    if (strcmp(g.directory, v->directory) != 0 &&
-        ui->button(ui->ctx, "inf.directory_use", INF_TR("inf.directory_use", "Use this directory"), INF_BUTTON_NORMAL))
-        a->set_directory(a->ctx, g.directory);
     if (v->locked) off(ui, 0);
 }
 
@@ -548,7 +558,7 @@ static void questions(const InfUi *ui, const InfAccountView *v, const InfAccount
     int answer;
     if (g.asking == ASK_SIGN_OUT) {
         answer = ui->ask(ui->ctx, "inf.ask.sign_out", INF_TR("inf.sign_out_q", "Sign out on this PC?"),
-                         v->discord_sign_in ? INF_TR("inf.sign_out_discord", "Your gamertag stays on the server. Sign in again with Discord.")
+                         v->discord_idp ? INF_TR("inf.sign_out_discord", "Your gamertag stays on the server. Sign in again with Discord.")
                                             : INF_TR("inf.sign_out_text", "Your gamertag stays on the server. Sign in again with its PIN."),
                          INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_NORMAL);
         if (answer > 0) a->sign_out(a->ctx);
@@ -581,9 +591,10 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
     if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.via_discord = 0, g.chose = 0, g.rules = 0, g.checking = 0;
     if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE && !g.other_ways) g.consent = g.consent_sent = 0;
     if (v->signed_in) g.other_ways = 0;
+    g.adv_was = g.adv_now, g.adv_now = 0;
 
-    alerts(ui, v);
-    if (g.part == PART_SERVERS) servers(ui, v, a);
+    alerts(ui, v, a);
+    if (g.part == PART_SERVERS) advanced(ui, v, a);
     else if (g.part == PART_PRIVACY) privacy(ui, v, a);
     else if (g.part == PART_POLICY) policy_part(ui, v, a);
     else if (needs_gamertag(v) || discord_step(v) || g.welcome) welcome(ui, v, a);

@@ -231,12 +231,10 @@ static void a_check(void *c) { (void)c, act("%scheck", g_act[0] == 'l' ? "link+"
 static void a_sign_out(void *c) { (void)c, act("sign_out"); }
 static void a_delete(void *c) { (void)c, act("delete"); }
 static void a_show_pin(void *c, int on) { (void)c, act("show_pin %d", on); }
-static void a_disconnect(void *c) { (void)c, act("disconnect"); }
 static void a_refresh(void *c) { (void)c, act("refresh"); }
+static int g_watch[2];   // watch_servers calls: [0] in a build, [1] entered
+static void a_watch(void *c, int entered) { (void)c, g_watch[0]++, g_watch[1] += entered; }
 static void a_use(void *c, const char *id) { (void)c, act("use %s", id); }
-static void a_hide(void *c, const char *id) { (void)c, act("hide %s", id); }
-static void a_show(void *c, const char *id) { (void)c, act("show %s", id); }
-static void a_closest(void *c, int on) { (void)c, act("closest %d", on); }
 static void a_withdraw(void *c) { (void)c, act("withdraw"); }
 static int g_wanted = -1;
 static void a_want(void *c, int again) { (void)c, g_wanted = again; }
@@ -251,8 +249,8 @@ static const InfAccountActions kActions = {
     .discord_sign_in = a_dsign, .discord_check = a_dcheck, .discord_finish = a_dfinish, .discord_reopen = a_dreopen, .discord_cancel = a_dcancel,
     .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept, .open_privacy = a_privacy,
     .link_discord = a_link, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete, .show_pin = a_show_pin,
-    .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use, .use_address = a_address,
-    .set_directory = a_dir, .hide_server = a_hide, .show_server = a_show, .set_closest = a_closest,
+    .refresh_servers = a_refresh, .watch_servers = a_watch, .use_server = a_use, .use_address = a_address,
+    .set_directory = a_dir,
     .withdraw_privacy = a_withdraw, .want_policy = a_want,
 };
 
@@ -333,19 +331,21 @@ static InfAccountView signed_out(void) {
     snprintf(v.server_detail, sizeof v.server_detail, "42/200  38 ms");
     snprintf(v.policy_host, sizeof v.policy_host, "accounts.infinity.example");
     snprintf(v.policy_url, sizeof v.policy_url, "https://accounts.infinity.example/privacy");
-    v.closest = 1;
-    v.nrows = 2;
+    snprintf(v.directory_default, sizeof v.directory_default, "https://beholder.anarqz.dev");
+    v.nrows = 3;
     snprintf(v.rows[0].id, sizeof v.rows[0].id, "s0");
     snprintf(v.rows[0].name, sizeof v.rows[0].name, "INFINITY OFFICIAL");
-    snprintf(v.rows[0].detail, sizeof v.rows[0].detail, "42/200  38 ms");
-    v.rows[0].in_use = 1;
+    snprintf(v.rows[0].address, sizeof v.rows[0].address, "216.238.102.237:7000");
+    snprintf(v.rows[0].detail, sizeof v.rows[0].detail, "42/200 · 38 ms");
+    v.rows[0].official = 1, v.rows[0].in_use = 1;
     snprintf(v.rows[1].id, sizeof v.rows[1].id, "s1");
     snprintf(v.rows[1].name, sizeof v.rows[1].name, "Friends of Infinity");
-    snprintf(v.rows[1].detail, sizeof v.rows[1].detail, "3/24  95 ms");
-    snprintf(v.rows[1].region, sizeof v.rows[1].region, "Europe");
-    v.nhidden = 1;
-    snprintf(v.hidden[0].id, sizeof v.hidden[0].id, "key-of-old");
-    snprintf(v.hidden[0].name, sizeof v.hidden[0].name, "Old Server");
+    snprintf(v.rows[1].address, sizeof v.rows[1].address, "friends.example.net:7000");
+    snprintf(v.rows[1].detail, sizeof v.rows[1].detail, "3/24 · 95 ms");
+    snprintf(v.rows[2].id, sizeof v.rows[2].id, "s2");
+    snprintf(v.rows[2].name, sizeof v.rows[2].name, "Late Night Racers");
+    snprintf(v.rows[2].address, sizeof v.rows[2].address, "203.0.113.9:7000");
+    snprintf(v.rows[2].detail, sizeof v.rows[2].detail, "12/50 · 140 ms");
     return v;
 }
 static InfAccountView signed_in_as(const char *name) {
@@ -368,7 +368,7 @@ int main(int argc, char **argv) {
 
     // ---- 1. Join via Discord: one button, Advanced aside, nothing else
     v = signed_out();
-    v.discord_sign_in = 1;
+    v.discord_idp = 1;
     build(&v, 1);
     SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
     SHOWS("button 4 inf.discord_sign_in|Join with Discord");
@@ -388,7 +388,7 @@ int main(int argc, char **argv) {
     SHOWS("button 3 inf.advanced|");
     save("1-connecting");
     // a server, whose Identity Provider hasn't said yet whether it has Discord sign-in: the same
-    v.has_server = 1, v.server_picking = 0, v.discord_sign_in = 0, v.discord_asking = 1;
+    v.has_server = 1, v.server_picking = 0, v.discord_idp = 0, v.discord_asking = 1;
     build(&v, 0);
     SHOWS("busy|Connecting to Infinity...");
     LACKS("inf.create");
@@ -400,7 +400,7 @@ int main(int argc, char **argv) {
     press(&v, "inf.try_again");
     DID("refresh");
     v = signed_out();
-    v.discord_sign_in = 1;
+    v.discord_idp = 1;
     press(&v, "inf.discord_sign_in");
     DID("discord_sign_in");
     v.busy = 1;   // the button waits while the account is busy
@@ -562,7 +562,7 @@ int main(int argc, char **argv) {
     // a returning player (the account there already): 1, then Thank you; opened again, the home
     inf_page_reset();
     v = signed_out();
-    v.discord_sign_in = 1;
+    v.discord_idp = 1;
     build(&v, 1);
     v.signin_state = INF_SIGNIN_SAVING;
     build(&v, 0);
@@ -598,40 +598,115 @@ int main(int argc, char **argv) {
     // a failed sign-in: the reason on top, and the button again
     inf_page_reset();
     v = signed_out();
-    v.discord_sign_in = 1;
+    v.discord_idp = 1;
     snprintf(v.error, sizeof v.error, "Your Discord account is too new to play online. Try again in a few days.");
     build(&v, 1);
     SHOWS("card error inf.error|Your Discord account is too new");
     SHOWS("button 4 inf.discord_sign_in|");
     save("1-failed");
 
-    // ---- Advanced: a gamertag and its PIN (where Discord makes the new ones), a new gamertag, the servers
+    // ---- Advanced: only the servers that answer, official then community (pressed: used at once), and Other settings
     inf_page_reset();
     v = signed_out();
-    v.discord_sign_in = 1;
+    v.discord_idp = 1;
     build(&v, 1);
+    g_watch[0] = g_watch[1] = 0;
+    press(&v, "inf.advanced");
+    assert(g_watch[0] == 0);   // (the press itself, on the start screen)
+    build(&v, 0);
+    assert(g_watch[0] == 1 && g_watch[1] == 1);   // entered: the list is read again
+    build(&v, 0);
+    assert(g_watch[0] == 2 && g_watch[1] == 1);   // then on the engine's timer
+    SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
+    SHOWS("section|Official servers\nlist inf.official|\nitem inf.srv.s0|INFINITY OFFICIAL|216.238.102.237:7000|42/200 · 38 ms|\n");
+    SHOWS("section|Community servers\nlist inf.community|\nitem inf.srv.s1|Friends of Infinity|friends.example.net:7000|3/24 · 95 ms|\n"
+          "item inf.srv.s2|Late Night Racers|203.0.113.9:7000|12/50 · 140 ms|\n");
+    SHOWS("section|Other settings\nfield 3 inf.address|Direct connection=\nfield 3 inf.directory|Directory listing=https://beholder.anarqz.dev\n"
+          "button 0 inf.back|Back");   // Back last
+    LACKS("inf.name|");   // no gamertag and PIN here (INF_ADVANCED_PIN)
+    LACKS("inf.new_gamertag");
+    LACKS("inf.refresh");
+    LACKS("toggle");
+    LACKS("Hide");
+    LACKS("inf.disconnect");
+    LACKS("text dim");   // no note under a list
+    save("advanced");
+    press(&v, "inf.srv.s1");
+    DID("use s1");
+    press(&v, "inf.srv.s0");
+    DID("");   // the one in use already
+    // Direct connection: leaving the field (Enter) connects
+    type(&v, "inf.address", "play.example.net:8443");
+    DID("address play.example.net:8443");
+    // the directory: the default typed in; changed, it is used (and read); the default again, or cleared: ""
+    type(&v, "inf.directory", "https://dir.example.net");
+    DID("directory https://dir.example.net");
+    snprintf(v.directory, sizeof v.directory, "https://dir.example.net");
+    build(&v, 0);
+    SHOWS("field 3 inf.directory|Directory listing=https://dir.example.net");
+    type(&v, "inf.directory", "https://beholder.anarqz.dev");
+    DID("directory ");
+    v.directory[0] = 0;
+    type(&v, "inf.directory", "");
+    DID("");   // the default already
+    build(&v, 0);
+    SHOWS("field 3 inf.directory|Directory listing=https://beholder.anarqz.dev");   // typed in again
+    // empty sections: one dim line each
+    InfAccountView few = v;
+    few.nrows = 1;
+    few.rows[0] = v.rows[1];
+    build(&few, 0);
+    SHOWS("section|Official servers\ntext dim|No official servers right now\nsection|Community servers\nlist inf.community|");
+    few.nrows = 1, few.rows[0] = v.rows[0];
+    build(&few, 0);
+    SHOWS("section|Community servers\ntext dim|No community servers right now\nsection|Other settings");
+    save("advanced-empty");
+    // no list yet: one line instead of the sections; while it is read, a spinner
+    few.nrows = 0, few.list_busy = 1;
+    build(&few, 0);
+    SHOWS("busy|Looking for servers...\nsection|Other settings");
+    LACKS("Official servers");
+    few.list_busy = 0;
+    snprintf(few.list_note, sizeof few.list_note, "The server list can't be read right now.");
+    build(&few, 0);
+    SHOWS("text dim|The server list can't be read right now.\nsection|Other settings");
+    // Back: the start again
+    press(&v, "inf.back");
+    build(&v, 0);
+    SHOWS("button 4 inf.discord_sign_in|");
+    // ---- an Identity Provider without Discord sign-in (a network of its own): the gamertag and PIN on the first
+    // screen, a new gamertag first; Advanced is the servers alone there too
+    inf_page_reset();
+    v = signed_out();
+    build(&v, 1);
+    SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
+    SHOWS("field 1 inf.name|Gamertag=\n");
+    SHOWS("button 1 off inf.create|Create");
+    SHOWS("button 3 inf.have_pin|I already have a PIN");
+    SHOWS("button 3 inf.advanced|Advanced");
+    LACKS("section|");
+    LACKS("inf.discord_sign_in");
+    save("1-start-pin");
+    press(&v, "inf.have_pin");
+    build(&v, 0);
+    SHOWS("text dim|Sign in with your gamertag and PIN.\nfield 1 inf.name|Gamertag=\nfield 2 inf.pin|PIN=");
+    SHOWS("button 3 inf.new_gamertag|Make a new gamertag");
     press(&v, "inf.advanced");
     build(&v, 0);
-    SHOWS("button 0 inf.back|Back");
-    SHOWS("text dim|Sign in with your gamertag and PIN.\nfield 1 inf.name|Gamertag=\n");   // empty
-    SHOWS("field 2 inf.pin|PIN=");
-    SHOWS("button 1 off inf.sign_in|Sign in");
-    SHOWS("button 3 inf.new_gamertag|Make a new gamertag");
-    SHOWS("button 3 inf.servers|Servers");
-    LACKS("item ");
-    save("advanced");
-    type(&v, "inf.name", "anarqz");
-    type(&v, "inf.pin", "123456");
-    press(&v, "inf.sign_in");
-    DID("sign_in anarqz 123456");
+    SHOWS("section|Official servers");
+    LACKS("inf.name|");
+    LACKS("inf.create");
+    press(&v, "inf.back");
     build(&v, 0);
-    SHOWS("field 2 inf.pin|PIN=\n");   // the PIN typed is not kept
     press(&v, "inf.new_gamertag");
+    // not known yet whether the Identity Provider has Discord: neither way shows
+    v.discord_asking = 1;
     build(&v, 0);
-    LACKS("inf.pin|");
-    SHOWS("text dim|You'll get a 6-digit PIN: it's the key to your gamertag.");
-    SHOWS("field 1 inf.name|Gamertag=anarqz");
-    save("advanced-create");
+    SHOWS("busy|Connecting to Infinity...");
+    LACKS("inf.name|");
+    LACKS("inf.discord_sign_in");
+    v.discord_asking = 0;
+    type(&v, "inf.name", "anarqz");
     press(&v, "inf.create");
     DID("create anarqz");
     v.busy = 1;   // busy: the button waits
@@ -646,51 +721,13 @@ int main(int argc, char **argv) {
     SHOWS("hero 0 error 0|");   // the ring says it too
     press(&v, "inf.error");
     build(&v, 0);
-    SHOWS("field 2 inf.pin|PIN=");
-    v.error[0] = 0, v.name_taken = 0;
-    // the servers: each one's name, region or "Playing here", players and round trip; pressed it is used, its action hides it
-    press(&v, "inf.servers");
+    SHOWS("field 1 inf.name|Gamertag=anarqz\nfield 2 inf.pin|PIN=");
+    type(&v, "inf.pin", "123456");
+    press(&v, "inf.sign_in");
+    DID("sign_in anarqz 123456");
     build(&v, 0);
-    SHOWS("section|Servers");
-    SHOWS("item inf.srv.s0|INFINITY OFFICIAL|Playing here|42/200  38 ms|\n");
-    SHOWS("item inf.srv.s1|Friends of Infinity|Europe|3/24  95 ms|Hide");
-    SHOWS("toggle inf.closest|Closest first=1");
-    SHOWS("item inf.hid.0|Old Server|||Show again");
-    LACKS("inf.delete");
-    LACKS("inf.disconnect");   // signed out: the wizard takes one again anyway
-    save("servers");
-    press(&v, "inf.srv.s1");
-    DID("use s1");
-    press(&v, "inf.srv.s0");
-    DID("");   // the one in use already
-    B.press_ret = 2;
-    press(&v, "inf.srv.s1");
-    DID("hide s1");
-    press(&v, "inf.closest");
-    DID("closest 0");
-    press(&v, "inf.hid.0");
-    DID("show key-of-old");
-    press(&v, "inf.refresh");
-    DID("refresh");
-    type(&v, "inf.address", "play.example.net:8443");
-    press(&v, "inf.connect");
-    DID("address play.example.net:8443");
-    press(&v, "inf.back");
-    build(&v, 0);
-    SHOWS("field 2 inf.pin|");   // back in Advanced
-    press(&v, "inf.back");
-    build(&v, 0);
-    SHOWS("button 4 inf.discord_sign_in|");   // and back at the start
-    // a server without Discord sign-in: Advanced is the way in, a new gamertag first, and no Back
-    inf_page_reset();
-    v = signed_out();
-    build(&v, 1);
-    SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
-    SHOWS("button 1 off inf.create|Create");
-    SHOWS("button 3 inf.have_pin|I already have a PIN");
-    LACKS("inf.back|");
-    LACKS("inf.discord_sign_in");
-    // the new PIN, once: shown big, copied, "Got it"; then Our rules
+    SHOWS("field 2 inf.pin|PIN=\n");   // the PIN typed is not kept
+    v.error[0] = 0, v.name_taken = 0;    // the new PIN, once: shown big, copied, "Got it"; then Our rules
     v = signed_in_as("anarqz");
     v.pin_new = 1, v.consent_needed = 1, v.consent_given = 0;
     snprintf(v.pin, sizeof v.pin, "482913");
@@ -827,16 +864,28 @@ int main(int argc, char **argv) {
     build(&v, 0);
     SHOWS("|anarqz|Online on");   // back on the home
 
-    // ---- Advanced from the home: the server list, Disconnect, the directory
+    // ---- where Discord is the way in, no PIN row, even for a gamertag that has one
+    v.discord_idp = 1;
+    build(&v, 0);
+    LACKS("inf.row.pin");
+    LACKS("inf.row.copy");
+    v.discord_idp = 0;
+
+    // ---- Advanced from the home: the same, without the banner; Back to the home
     press(&v, "inf.row.advanced");
     build(&v, 0);
-    SHOWS("section|Servers");
-    press(&v, "inf.disconnect");
-    DID("disconnect");
-    type(&v, "inf.directory", "https://dir.example.net");
-    press(&v, "inf.directory_use");
-    DID("directory https://dir.example.net");
-    build(&v, 1);   // opened again: the home, not Servers
+    SHOWS("section|Official servers\nlist inf.official|");
+    LACKS("hero");
+    LACKS("inf.disconnect");
+    SHOWS("button 0 inf.back|Back");
+    save("advanced-signed-in");
+    press(&v, "inf.srv.s2");
+    DID("use s2");
+    press(&v, "inf.back");
+    build(&v, 0);
+    SHOWS("|anarqz|Online on");
+    press(&v, "inf.row.advanced");
+    build(&v, 1);   // opened again: the home, not Advanced
     SHOWS("|anarqz|Online on");
 
     // ---- alerts on top, and the lock while the game plays online
@@ -856,7 +905,7 @@ int main(int argc, char **argv) {
     SHOWS("|anarqz|Online on");   // the server can't change now
     inf_page_reset();
     v = signed_out();
-    v.discord_sign_in = 1, v.locked = 1;
+    v.discord_idp = 1, v.locked = 1;
     build(&v, 1);
     SHOWS("button 4 off inf.discord_sign_in|");
 
@@ -879,7 +928,7 @@ int main(int argc, char **argv) {
     build(&v, 0);
     DID("");
     v = signed_out();
-    v.discord_sign_in = 1;
+    v.discord_idp = 1;
     build(&v, 1);
     SHOWS("heading|Welcome to Infinity!");
 
@@ -887,7 +936,7 @@ int main(int argc, char **argv) {
     g_ui.hero = u_hero, g_ui.toggle = u_toggle;
     inf_page_reset();
     v = signed_in_as("Nova");
-    v.pin_is_key = 1, v.discord_sign_in = 1, v.discord_linked = 0;
+    v.pin_is_key = 1, v.discord_idp = 1, v.discord_linked = 0;
     build(&v, 1);
     LACKS("inf.row.pin");
     LACKS("inf.row.discord");   // signed in with it: linked

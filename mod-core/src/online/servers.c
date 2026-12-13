@@ -1291,6 +1291,7 @@ void servers_view(ServersView *out, int limit) {
     out->note = S.note;
     snprintf(out->note_detail, sizeof out->note_detail, "%s", S.note_detail);
     snprintf(out->beholder, sizeof out->beholder, "%s", S.beholder);
+    snprintf(out->default_beholder, sizeof out->default_beholder, "%s", g_default_beholder[0] ? g_default_beholder : SERVERS_DEFAULT_BEHOLDER);
     snprintf(out->selected, sizeof out->selected, "%s", core.server);
     out->typed_state = S.typed_state;
     snprintf(out->typed, sizeof out->typed, "%s", S.typed);
@@ -1331,6 +1332,7 @@ void servers_view(ServersView *out, int limit) {
         r->latency_ms = S.closest ? e->latency_ms : -1;   // a measure taken while it was on is not shown
         r->online = S.closest ? e->online : -1;
         r->in_use = core.server[0] && servers_same(core.server, e->address);
+        r->official = e->official;
         if (e->identity[0])
             snprintf(r->identity_host, sizeof r->identity_host, "%s", url_split(e->identity, &u) ? u.authority : e->identity);
         char accounts[300];

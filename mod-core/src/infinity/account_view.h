@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-enum { INF_NAME_MAX = 16, INF_PIN_LEN = 6, INF_SERVER_ROWS = 8, INF_HIDDEN_ROWS = 8 };
+enum { INF_NAME_MAX = 16, INF_PIN_LEN = 6, INF_SERVER_ROWS = 16 };
 // the server's privacy policy, as far as it was read
 enum {
     INF_POLICY_NONE,             // not asked (want_policy asks)
@@ -38,18 +38,15 @@ enum {
     INF_SIGNIN_CHECKING,         // CHOOSE still: whether the gamertag is free is being asked
 };
 
+// A server that answers now (one that didn't is left out), nearest first
 typedef struct InfServerRow {
-    char id[16];                 // what use_server and hide_server take
-    char name[97];
-    char region[49];             // "" when the list says none
-    char detail[64];             // a short line: players and round trip ("3/12 · 40 ms"); "" when unknown
+    char id[16];                 // what use_server takes
+    char name[97];               // its name, or its host
+    char address[96];            // host:port
+    char detail[64];             // a short line: players and round trip ("25/50 · 27 ms"); "" when unknown
+    int official;                // the directory says it is an official server of the network
     int in_use;
 } InfServerRow;
-
-typedef struct InfHiddenRow {
-    char id[129];                // what show_server takes
-    char name[97];
-} InfHiddenRow;
 
 typedef struct InfAccountView {
     uint32_t rev;                // changes whenever anything below does
@@ -79,8 +76,9 @@ typedef struct InfAccountView {
     int can_read_privacy;        // open_privacy opens the policy in a browser (else that is not offered)
     int pin_is_key;              // signed in with Discord (a key, or a gamertag made with it): no PIN shown, Discord linked
 
-    // Sign in with Discord: offered when the network has it (discord_sign_in); the gamertag and PIN are "other ways"
-    int discord_sign_in;
+    // The Identity Provider has Sign in with Discord: then it is the only way in (no PIN asked for or shown: it stays
+    // the device's hidden key). Without it (a network of its own may run without Discord), the gamertag and its PIN.
+    int discord_idp;
     int discord_asking;          // the server's Identity Provider hasn't said yet whether it has it
     int signin_state;            // INF_SIGNIN_*
     char signin_code[17];        // "K7Q2-M9XD", while WAITING or CONFIRMING
@@ -102,14 +100,12 @@ typedef struct InfAccountView {
     int policy_truncated;        // cut: the browser has the rest
 
     // Advanced
-    char directory[256];         // the server directory in use ("" the default)
+    char directory[256];         // the server directory as the player set it ("" the default)
+    char directory_default[256]; // the default one's address (the product's)
     int list_busy;               // the list is being read or measured
-    char list_note[120];         // why the list is missing or old; "" when fine
-    int closest;                 // the list is nearest first (else the directory's order)
+    char list_note[120];         // there is no list at all (the directory doesn't answer and none was kept); "" else
     int nrows;
-    InfServerRow rows[INF_SERVER_ROWS];
-    int nhidden;                 // servers the player hid
-    InfHiddenRow hidden[INF_HIDDEN_ROWS];
+    InfServerRow rows[INF_SERVER_ROWS];   // the official ones first
 } InfAccountView;
 
 typedef struct InfAccountActions {
@@ -126,12 +122,10 @@ typedef struct InfAccountActions {
     void (*sign_out)(void *ctx);                                     // on this device: the gamertag stays on the server
     void (*delete_profile)(void *ctx);                               // on the server: anyone may take the name then
     void (*show_pin)(void *ctx, int on);                             // the kept PIN in the view (pin_shown), or not
-    void (*disconnect)(void *ctx);                                   // no server chosen any more
-    void (*refresh_servers)(void *ctx);
+    void (*refresh_servers)(void *ctx);                              // the list again, now (and a server looked for)
+    // Advanced is on screen (each build; entered: its first): the list is read again then, and every so often after
+    void (*watch_servers)(void *ctx, int entered);
     void (*use_server)(void *ctx, const char *row_id);
-    void (*hide_server)(void *ctx, const char *row_id);              // off the list (not the one in use)
-    void (*show_server)(void *ctx, const char *hidden_id);           // back on it
-    void (*set_closest)(void *ctx, int on);
     void (*use_address)(void *ctx, const char *address);             // a server typed by its address
     void (*set_directory)(void *ctx, const char *address);           // "" back to the default
     // Sign in with Discord (NULL: not offered)
