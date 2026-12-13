@@ -21,6 +21,7 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 SRC = HERE / "src"
 TESTS = HERE / "tests"
+I18N = HERE / "i18n"   # the shared catalog: <lang>.json, flat {key: text}, of the texts the core's own pages show
 UPDATER_SH = HERE / "package" / "updater.sh"   # ships as <id>-updater.sh beside <id>-updater on Linux
 DEFAULT_ZIG = pathlib.Path.home() / "tools" / "zig-x86_64-windows-0.15.2" / "zig.exe"
 WARN = ["-Wall", "-Wextra", "-Werror", "-std=c11"]
@@ -241,9 +242,74 @@ def test_updater(zig, build):
         return subprocess.run(cmd, env=env).returncode
 
 
+# ---- the shared catalog (i18n/<lang>.json): what the overlay (src/infinity/) shows, translated once for every mod. A
+# mod merges these files into its own catalogs, under its own texts (the mod wins on a clash), in the runtime's spelling
+# of the language. The texts are plain Unicode in logical order (NFC): a runtime that wants Arabic or Devanagari shaped
+# ahead does it when it merges.
+CATALOG_LANGS = ["en", "ja", "fr", "de", "it", "es", "nl", "pt", "pt-BR", "ru", "zh-Hans", "zh-Hant", "ko", "es-419", "ca",
+                 "gl", "eu", "pl", "tr", "uk", "th", "vi", "id", "ar", "hi"]
+CATALOG_SOURCES = ["infinity"]   # folders under src/ whose INF_TR("key", "English") texts the catalog holds
+NEVER_TRANSLATED = ["PIN", "Discord", "Infinity"]   # names: where the English has one, every language keeps it
+
+
+def catalog_texts():
+    """{key: English} from the code: every INF_TR("key", "English") under CATALOG_SOURCES."""
+    import re
+    pat = re.compile(r'INF_TR\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)')
+    texts = {}
+    for folder in CATALOG_SOURCES:
+        for f in sorted((SRC / folder).glob("*.c")):
+            for key, en in pat.findall(f.read_text(encoding="utf-8")):
+                en = en.encode("utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8")
+                if texts.get(key, en) != en:
+                    raise SystemExit(f"catalog: {key} has two English texts in the code")
+                texts[key] = en
+    return texts
+
+
+def check_catalog():
+    """The catalog against the code: every language has every key and nothing else, each text non-empty, NFC, at most
+    4095 bytes, with the English's printf conversions in the same order and its names untranslated; en.json is the
+    code's English. Returns the problems (one line each)."""
+    import json
+    import re
+    import unicodedata
+    conv = re.compile(r"%[-+ #0]*\d*(?:\.\d+)?(?:l|ll|z)?[sdiuxXcfg%]")
+    code = catalog_texts()
+    problems = []
+    for lang in CATALOG_LANGS:
+        path = I18N / f"{lang}.json"
+        if not path.exists():
+            problems.append(f"{lang}: no {path.name}")
+            continue
+        table = json.loads(path.read_text(encoding="utf-8"))
+        for key in sorted(set(code) - set(table)):
+            problems.append(f"{lang}: {key} missing")
+        for key in sorted(set(table) - set(code)):
+            problems.append(f"{lang}: {key} is in no code")
+        for key, text in table.items():
+            if key not in code:
+                continue
+            en = code[key]
+            if lang == "en" and text != en:
+                problems.append(f"en: {key} differs from the code")
+            if not text or len(text.encode("utf-8")) > 4095 or unicodedata.normalize("NFC", text) != text:
+                problems.append(f"{lang}: {key} empty, too long or not NFC")
+            if conv.findall(text) != conv.findall(en):
+                problems.append(f"{lang}: {key} conversions {conv.findall(text)} differ from the English {conv.findall(en)}")
+            for name in NEVER_TRANSLATED:
+                if name in en and name not in text:
+                    problems.append(f"{lang}: {key} lost the name {name}")
+    return problems
+
+
 def run_tests(zig, build):
-    """Both: the failures."""
-    failures = test_modules(zig, build)
+    """Both, and the catalog: the failures."""
+    problems = check_catalog()
+    for line in problems:
+        print(f"catalog: {line}", flush=True)
+    print(f"catalog: {'OK' if not problems else f'{len(problems)} problem(s)'} ({len(CATALOG_LANGS)} languages)", flush=True)
+    failures = test_modules(zig, build) + (1 if problems else 0)
     code = test_updater(zig, build)
     print(f"test_updater: {'OK' if code == 0 else f'failed ({code})'}", flush=True)
     return failures + (code != 0)
