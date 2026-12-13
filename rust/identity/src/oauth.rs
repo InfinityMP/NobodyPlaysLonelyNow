@@ -15,7 +15,7 @@
 //!                                           a gamertag tied to them: a device key for this device (others stay)
 //!                                           none: "choose", with a suggested gamertag
 //!  POST .../oauth/poll {pollToken}        -> waiting | confirming | choose | done {name, deviceKey} | failed
-//!  POST .../oauth/finish {pollToken, name} -> done {name, deviceKey, pin}: the gamertag made, tied to that Discord account
+//!  POST .../oauth/finish {pollToken, name} -> done {name, pin}: the gamertag made, tied to that Discord account
 //! ```
 //!
 //! The confirmation page is the guard against a sent link: whoever completes a login gives the game that began it
@@ -483,9 +483,9 @@ struct FinishBody {
     name: String,
 }
 
-/// The gamertag of a "choose" sign-in, made and tied to its Discord account: `{"state": "done", "name", "deviceKey",
-/// "pin", "avatarUrl", "created": true}`; the device signs in with its key, the PIN is the account's own (kept,
-/// unseen, to recover it).
+/// The gamertag of a "choose" sign-in, made and tied to its Discord account: `{"state": "done", "name", "pin",
+/// "avatarUrl", "created": true}`. The device that made it signs in with the PIN, as every build of every game can
+/// (the mod keeps it unseen); devices that sign in later get a device key each.
 /// Refused, the sign-in stays at "choose" for another name: 400 `NAME_INVALID`, 409 `NAME_REGISTERED`, 403
 /// `NAME_RESERVED`, 403 `BANNED`, 429 `CREATE_WAIT` (30 minutes after a delete or untie), 429 `RATE_LIMITED`. 409
 /// `SIGN_IN_STATE` when it is not at "choose".
@@ -496,11 +496,11 @@ async fn finish(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socket
     // Some(None): a sign-in, not at "choose"
     let user = o.with_flows(now, |m| {
         m.get(&b.poll_token).map(|f| match &f.stage {
-            Stage::Choose { user, .. } => Some((user.clone(), f.device.clone())),
+            Stage::Choose { user, .. } => Some(user.clone()),
             _ => None,
         })
     });
-    let (user, device) = match user {
+    let user = match user {
         Some(Some(u)) => u,
         Some(None) => return error(StatusCode::CONFLICT, "SIGN_IN_STATE", "this sign-in is not waiting for a gamertag"),
         None => return gone(),
@@ -528,15 +528,11 @@ async fn finish(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socket
             if let Some(v) = &o.rules_version {
                 let _ = a.registry().set_rules(&name, v, now / 1000);
             }
-            let device_key = match a.registry().add_device(&name, &device, now / 1000) {
-                Ok(k) => k,
-                Err(e) => return registry_error(e),
-            };
             a.friends_changed();
             let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
             o.with_flows(now, |m| m.remove(&b.poll_token));
             eprintln!("identity: {name} made by Discord sign-in, tied to its Discord account");
-            no_store(json!({"state": "done", "name": name, "deviceKey": device_key, "pin": pin, "avatarUrl": avatar_url, "created": true}))
+            no_store(json!({"state": "done", "name": name, "pin": pin, "avatarUrl": avatar_url, "created": true}))
         }
         Err(e) => registry_error(e),
     }

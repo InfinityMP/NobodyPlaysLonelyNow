@@ -197,9 +197,10 @@ The link token (`link_token_file`, 32+ characters) is the only secret: the bot h
 
 ## Sign in with Discord (`[discord] oauth_*`)
 
-A player makes or recovers their gamertag with one Discord login and types no PIN. Each device gets a key of its own,
-which the mod sends wherever a PIN goes, so seats, lobbies, friends and voice see no difference. The gamertag still
-has its PIN: the mod keeps it, unseen, as the account's fallback. `GET /identity/v1/status` says `"discordSignIn":
+A player makes or recovers their gamertag with one Discord login and types no PIN. The device that makes the gamertag
+keeps its PIN, unseen (it signs in with every build of every game, and it is the account's fallback). Each device that
+signs in later gets a key of its own. The mod sends either wherever a PIN goes, so seats, lobbies, friends and voice
+see no difference. `GET /identity/v1/status` says `"discordSignIn":
 true` when it is on.
 
 1. **The game starts it.** `POST /identity/v1/discord/oauth/begin {"device"}` (what the game calls the device, for
@@ -230,8 +231,9 @@ true` when it is on.
 
    `done` and `failed` come once; after them, or after 10 minutes, the answer is `404 SIGN_IN_NOT_FOUND`.
 6. **At `choose`,** the player keeps or edits the name, and the game sends
-   `POST /identity/v1/discord/oauth/finish {"pollToken", "name"}`. The answer is `done {"name", "deviceKey", "pin",
-   "avatarUrl", "created": true}`: the gamertag is registered and tied to that Discord account. A refused name keeps
+   `POST /identity/v1/discord/oauth/finish {"pollToken", "name"}`. The answer is `done {"name", "pin", "avatarUrl",
+   "created": true}`: the gamertag is registered and tied to that Discord account, and this device signs in with its
+   PIN. A refused name keeps
    the sign-in at `choose`, with the errors of a registration (`NAME_INVALID`, `NAME_REGISTERED`, `NAME_RESERVED`,
    `BANNED`) and those of the bot's register (`CREATE_WAIT`, ten an hour per Discord account).
 

@@ -214,22 +214,18 @@ async fn a_new_player_signs_in_with_discord_and_picks_a_gamertag() {
     assert_eq!(f.status, StatusCode::OK, "{}", f.text);
     let v = f.json();
     assert_eq!((v["state"].as_str(), v["name"].as_str(), v["created"].as_bool()), (Some("done"), Some("Anarqz"), Some(true)));
-    let (key, pin) = (v["deviceKey"].as_str().unwrap().to_string(), v["pin"].as_str().unwrap().to_string());
-    assert!(key.starts_with("d.") && key.len() == 43, "{key}");
+    assert!(v["deviceKey"].is_null(), "the device that made it keeps the PIN");
+    let pin = v["pin"].as_str().unwrap().to_string();
     assert_eq!(pin.len(), 6);
     assert_eq!(t.registry.name_of_discord(OLD).as_deref(), Some("Anarqz"));
     assert!(t.registry.rules_of("Anarqz").is_none()); // no agreement configured: nothing recorded
     assert!(t.registry.discord_avatar_of("Anarqz").unwrap().1.is_some());
     // over: the sign-in is gone
     assert_eq!(poll(&t, &token).await.status, StatusCode::NOT_FOUND);
-    // the game signs in with its device key where a PIN goes; the PIN (kept unseen) signs in too
-    let p = post(&t.app, "/identity/v1/presence", json!({"name": "Anarqz", "pin": key})).await;
+    // the game signs in with the PIN, as ever (tied: the gate lets it in)
+    let p = post(&t.app, "/identity/v1/presence", json!({"name": "Anarqz", "pin": pin})).await;
     assert_eq!(p.status, StatusCode::OK, "{}", p.text);
-    assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "Anarqz", "pin": pin})).await.status, StatusCode::OK);
-    // a key with one digit changed: a wrong PIN
-    let mut bad = key.clone();
-    bad.replace_range(42.., if key.ends_with('0') { "1" } else { "0" });
-    assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "Anarqz", "pin": bad})).await.status, StatusCode::UNAUTHORIZED);
+    assert!(t.registry.devices("Anarqz").is_empty());
 }
 
 async fn bearer_get(t: &Idp, uri: &str, token: &str) -> Got {
@@ -247,9 +243,16 @@ async fn a_second_device_signs_in_beside_the_first() {
     let (token, page) = to_confirmation(&t, "c1", "Windows PC").await;
     confirm(&t, &page, 0).await;
     let f = post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "anarqz"})).await;
-    let first_key = f.json()["deviceKey"].as_str().unwrap().to_string();
-    let first = post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": first_key})).await.json();
+    let first_pin = f.json()["pin"].as_str().unwrap().to_string();
+    let first = post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": first_pin})).await.json();
     let first_token = first["token"].as_str().unwrap().to_string();
+    // a laptop signs in the same way: a key of its own
+    t.discord.login("c3", OLD, "anarqz", None);
+    let (token3, page) = to_confirmation(&t, "c3", "Windows PC").await;
+    confirm(&t, &page, 0).await;
+    let first_key = poll(&t, &token3).await.json()["deviceKey"].as_str().unwrap().to_string();
+    let laptop = post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": first_key})).await.json();
+    let laptop_token = laptop["token"].as_str().unwrap().to_string();
 
     t.discord.login("c2", OLD, "anarqz", None);
     let (token, page) = to_confirmation(&t, "c2", "Steam Deck").await;
@@ -263,8 +266,9 @@ async fn a_second_device_signs_in_beside_the_first() {
     assert_ne!(second_key, first_key);
     let second = post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": second_key})).await.json();
     let second_token = second["token"].as_str().unwrap().to_string();
-    // the first device is still signed in
+    // the others are still signed in
     assert_eq!(bearer_get(&t, "/identity/v1/friends", &first_token).await.status, StatusCode::OK);
+    assert_eq!(bearer_get(&t, "/identity/v1/friends", &laptop_token).await.status, StatusCode::OK);
 
     // both are listed, the asking one marked; removing the first signs it out
     let list = bearer_get(&t, "/identity/v1/devices", &second_token).await.json();
@@ -276,9 +280,14 @@ async fn a_second_device_signs_in_beside_the_first() {
     let id = desk["id"].as_str().unwrap();
     let r = Request::builder().method("DELETE").uri(format!("/identity/v1/devices/{id}")).header("authorization", format!("Bearer {second_token}")).body(Body::empty()).unwrap();
     assert_eq!(t.app.clone().oneshot(r).await.unwrap().status(), StatusCode::NO_CONTENT);
-    assert_eq!(bearer_get(&t, "/identity/v1/friends", &first_token).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(bearer_get(&t, "/identity/v1/friends", &laptop_token).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": first_key})).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(bearer_get(&t, "/identity/v1/friends", &second_token).await.status, StatusCode::OK);
+    assert_eq!(bearer_get(&t, "/identity/v1/friends", &first_token).await.status, StatusCode::OK, "the PIN device stays");
+    // a key with one digit changed: a wrong PIN
+    let mut bad = second_key.clone();
+    bad.replace_range(42.., if second_key.ends_with('0') { "1" } else { "0" });
+    assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": bad})).await.status, StatusCode::UNAUTHORIZED);
 }
 #[tokio::test]
 async fn refusals_end_the_sign_in_with_a_reason() {
