@@ -108,7 +108,7 @@ static int u_row(void *c, const char *id, const char *label, const char *value) 
 }
 static int u_ask(void *c, const char *id, const char *title, const char *text, const char *yes, int style) {
     (void)c;
-    logf_("ask %s|%s", id, title);
+    logf_("ask %s|%s|%s|%s|%d", id, title, text, yes, style);
     html("<div class=ask><div><h1>%s</h1><p>%s</p><button class=b%d>%s</button><button class=b0>Cancel</button></div></div>",
          esc(title), esc(text), style == 2 ? 2 : 1, esc(yes));
     int a = B.answer;
@@ -779,6 +779,14 @@ int main(int argc, char **argv) {
     SHOWS("button 4 inf.link_discord|Link Discord");
     LACKS("inf.linked_check");
     SHOWS("button 3 inf.sign_out|");
+    // signing out of a gamertag no Discord account has, where Discord is the only way in, loses it: said so
+    press(&v, "inf.sign_out");
+    SHOWS("ask inf.ask.sign_out|Sign out of anarqz?|anarqz isn't linked to Discord, so once you sign out you can't sign in to it again. Link Discord first to keep it.|Sign out anyway|2");
+    B.answer = -1;   // Cancel
+    build(&v, 0);
+    DID("");
+    build(&v, 0);
+    LACKS("ask ");
     save("link-discord");
     press(&v, "inf.link_discord");
     DID("discord_link");
@@ -818,6 +826,10 @@ int main(int argc, char **argv) {
     SHOWS("row inf.row.privacy|");
     LACKS("inf.row.discord");
     LACKS("inf.row.pin");
+    press(&v, "inf.row.sign_out");   // linked: the usual question
+    SHOWS("ask inf.ask.sign_out|Sign out on this PC?|Your gamertag stays on the server. Sign in again with Discord.|Sign out|0");
+    B.answer = -1;
+    build(&v, 0);
 
     // ---- signed in: the account home. Who and where, play, the mod's lines, a few rows
     inf_page_reset();

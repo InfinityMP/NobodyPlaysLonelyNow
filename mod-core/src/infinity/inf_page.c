@@ -588,7 +588,16 @@ static void questions(const InfUi *ui, const InfAccountView *v, const InfAccount
     }
     char title[120];
     int answer;
-    if (g.asking == ASK_SIGN_OUT) {
+    if (g.asking == ASK_SIGN_OUT && v->discord_idp && !v->discord_linked && !v->pin_is_key) {
+        // a gamertag made with a PIN, not linked, where Discord is the only way in: signed out, it is out of reach
+        char q[96], text[300];
+        snprintf(q, sizeof q, INF_TR("inf.sign_out_of_q", "Sign out of %s?"), v->name);
+        snprintf(text, sizeof text,
+                 INF_TR("inf.sign_out_unlinked", "%s isn't linked to Discord, so once you sign out you can't sign in to it again. Link Discord first to keep it."),
+                 v->name);
+        answer = ui->ask(ui->ctx, "inf.ask.sign_out", q, text, INF_TR("inf.sign_out_anyway", "Sign out anyway"), INF_BUTTON_DANGER);
+        if (answer > 0) a->sign_out(a->ctx);
+    } else if (g.asking == ASK_SIGN_OUT) {
         answer = ui->ask(ui->ctx, "inf.ask.sign_out", INF_TR("inf.sign_out_q", "Sign out on this PC?"),
                          v->discord_idp ? INF_TR("inf.sign_out_discord", "Your gamertag stays on the server. Sign in again with Discord.")
                                             : INF_TR("inf.sign_out_text", "Your gamertag stays on the server. Sign in again with its PIN."),
