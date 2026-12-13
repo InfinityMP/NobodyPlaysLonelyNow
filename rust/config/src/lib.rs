@@ -149,8 +149,9 @@ pub struct IdentityConfig {
     pub discord: Option<DiscordCfg>,
 }
 
-/// `[discord]` (docs/identity-provider.md, "Discord links"). The Identity Provider never calls Discord: the network's
-/// Discord bot calls it (`/identity/v1/discord/*`, bearer = the link token) to tie and untie gamertags.
+/// `[discord]` (docs/identity-provider.md, "Discord links"). The network's Discord bot calls the Identity Provider
+/// (`/identity/v1/discord/*`, bearer = the link token) to tie and untie gamertags. With `oauth_client_id`, players also
+/// sign in with Discord, and only then does the Identity Provider call Discord (the login, and the join).
 #[derive(Debug, Deserialize)]
 pub struct DiscordCfg {
     /// File with the token the Discord bot sends (a long random string, the same one the bot is given).
@@ -173,6 +174,35 @@ pub struct DiscordCfg {
     /// server", with `invite_url`.
     #[serde(default)]
     pub required_message: Option<String>,
+    /// Sign in with Discord (identity::oauth): the Discord application's id. Unset: off. Its redirect, registered in
+    /// Discord's developer portal, is `{identity.public_url}/discord/callback`.
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    /// File with that application's client secret (needed with `oauth_client_id`).
+    #[serde(default)]
+    pub oauth_client_secret_file: Option<PathBuf>,
+    /// File with the token of that application's own bot, in the Discord server with Create Instant Invite (and
+    /// Manage Roles for `oauth_join_roles`): it adds players who sign in to the server (guilds.join). Unset: no join.
+    #[serde(default)]
+    pub oauth_bot_token_file: Option<PathBuf>,
+    /// The Discord server players join (needed with `oauth_bot_token_file`).
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    /// Role ids a player gets when they sign in (the server's Member role), so the bot's role check keeps their tie.
+    #[serde(default)]
+    pub oauth_join_roles: Vec<String>,
+    /// Statements a player agrees to on the sign-in page, each a box to tick (the server's rules).
+    #[serde(default)]
+    pub oauth_agreement: Vec<String>,
+    /// Shown above the agreement on the sign-in page.
+    #[serde(default)]
+    pub oauth_agreement_intro: Option<String>,
+    /// Rules quoted on the sign-in page, one each.
+    #[serde(default)]
+    pub oauth_rules: Vec<String>,
+    /// Where all the rules are (https), linked from the sign-in page.
+    #[serde(default)]
+    pub oauth_rules_url: Option<String>,
 }
 
 fn d_discord_age() -> u64 { 7 }
@@ -237,6 +267,17 @@ impl IdentityConfig {
         cfg.privacy.file = cfg.privacy.file.map(|p| resolve(base, &p));
         if let Some(d) = cfg.discord.as_mut() {
             d.link_token_file = resolve(base, &d.link_token_file);
+            d.oauth_client_secret_file = d.oauth_client_secret_file.take().map(|p| resolve(base, &p));
+            d.oauth_bot_token_file = d.oauth_bot_token_file.take().map(|p| resolve(base, &p));
+            if d.oauth_agreement.len() > 8 || d.oauth_agreement.iter().any(|s| s.trim().is_empty() || s.len() > 300) {
+                return Err(ConfigError::Invalid("discord.oauth_agreement: at most 8 statements of 1..300 characters"));
+            }
+            if d.oauth_rules.len() > 12 || d.oauth_rules.iter().chain(d.oauth_agreement_intro.iter()).any(|s| s.trim().is_empty() || s.len() > 600) {
+                return Err(ConfigError::Invalid("discord.oauth_rules and oauth_agreement_intro: at most 12 rules, each 1..600 characters"));
+            }
+            if !d.oauth_rules_url.as_deref().is_none_or(|u| u.starts_with("https://") && u.len() <= 200) {
+                return Err(ConfigError::Invalid("discord.oauth_rules_url must be https://... (at most 200 characters)"));
+            }
             if !d.invite_url.as_deref().is_none_or(|u| u.starts_with("https://") && u.len() <= 80) {
                 return Err(ConfigError::Invalid("discord.invite_url must be https://... (at most 80 characters)"));
             }

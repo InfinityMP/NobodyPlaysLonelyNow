@@ -122,8 +122,9 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 ## Discord links (`[discord]`)
 
 Optional, off by default: an Identity Provider without `[discord]` keeps gamertag and PIN alone, exactly as before, and
-so does every game server with its own accounts. It is there to keep cheaters out, not to make another network: no
-web page, no sign-in in a browser, and the Identity Provider never calls Discord.
+so does every game server with its own accounts. It is there to keep cheaters out, not to make another network. With
+links alone the Identity Provider never calls Discord; players may also sign in with Discord ("Sign in with Discord",
+below), which is off until `oauth_client_id` is set.
 
 - **Linking is a command in the network's Discord server.** The player types `/link gamertag pin` there (only they see
   the answer). The Discord bot checks the account is a member with the server's role (the one its rules give) and at
@@ -191,8 +192,66 @@ web page, no sign-in in a browser, and the Identity Provider never calls Discord
   initials. The signed-in player's own avatar comes at the top of the same answer as `myAvatarUrl` (its own key, so a
   friend's `avatarUrl` is never taken for it; mod-core `SeatApiFriends.my_avatar_url`), absent when not tied.
 
-The link token (`link_token_file`, 32+ characters) is the only secret: the bot has the same one. The Identity Provider
-holds no Discord token or secret.
+The link token (`link_token_file`, 32+ characters) is the only secret: the bot has the same one. Without
+`oauth_client_id`, the Identity Provider holds no Discord token or secret.
+
+## Sign in with Discord (`[discord] oauth_*`)
+
+A player makes or recovers their gamertag with one Discord login and types no PIN. Each device gets a key of its own,
+which the mod sends wherever a PIN goes, so seats, lobbies, friends and voice see no difference. The gamertag still
+has its PIN: the mod keeps it, unseen, as the account's fallback. `GET /identity/v1/status` says `"discordSignIn":
+true` when it is on.
+
+1. **The game starts it.** `POST /identity/v1/discord/oauth/begin {"device"}` (what the game calls the device, for
+   the device list; optional) answers `{"code", "shownCode", "url", "pollToken", "expiresIn": 600, "interval": 2}`.
+   The game shows the code (`K7Q2-M9XD`) and a QR code of `url` (`{public_url}/link?code=…`), and opens `url` in the
+   browser. Twenty starts per address per 10 minutes.
+2. **The browser goes to Discord.** `GET /link?code=` sends it to Discord's authorize page (scopes `identify`, and
+   `guilds.join` with a bot token) with a single-use `state`; `GET /link` alone is a box to type the code into (on a
+   phone). Opening it again gives a new state, and the old one stops working.
+3. **Back from Discord** (`GET /discord/callback`, the redirect to register in the developer portal): the code is
+   exchanged and the user read, and the browser shows a confirmation page naming the Discord account and the code
+   the game shows: *Sign in on the game showing this code?* That page is the guard against a link sent to someone
+   else, since whoever confirms gives the game that began it their gamertag. Its form is a single-use POST
+   (`/discord/confirm`) with every box of `oauth_agreement` to tick, under `oauth_agreement_intro`, the rules quoted in
+   `oauth_rules` and a link to `oauth_rules_url`.
+4. **Confirmed.** The Discord account must not be banned and must be `min_account_age_days` old. With
+   `oauth_bot_token_file`, the player is added to `guild_id` with the roles of `oauth_join_roles` (the role the bot's
+   role check wants, so the tie lasts); if that fails, the sign-in fails (`NOT_JOINED`). Then:
+   - a Discord account with a gamertag gets a new device key for this device. Its other devices stay signed in.
+   - one with none moves to `choose`, with a gamertag suggested from the Discord username (what a gamertag can't hold
+     becomes `_`; `2`, `3`, … when taken).
+5. **The game polls** `POST /identity/v1/discord/oauth/poll {"pollToken"}` every `interval` seconds. The answer is one of:
+   - `waiting` or `confirming`;
+   - `choose {"suggested", "discordName", "avatarUrl"}`;
+   - `done {"name", "deviceKey", "avatarUrl", "created": false}`;
+   - `failed {"code", "message"}`, where the code is `CANCELLED`, `BANNED`, `DISCORD_TOO_NEW`, `NOT_JOINED`,
+     `DISCORD_UNREACHABLE` or `RATE_LIMITED`.
+
+   `done` and `failed` come once; after them, or after 10 minutes, the answer is `404 SIGN_IN_NOT_FOUND`.
+6. **At `choose`,** the player keeps or edits the name, and the game sends
+   `POST /identity/v1/discord/oauth/finish {"pollToken", "name"}`. The answer is `done {"name", "deviceKey", "pin",
+   "avatarUrl", "created": true}`: the gamertag is registered and tied to that Discord account. A refused name keeps
+   the sign-in at `choose`, with the errors of a registration (`NAME_INVALID`, `NAME_REGISTERED`, `NAME_RESERVED`,
+   `BANNED`) and those of the bot's register (`CREATE_WAIT`, ten an hour per Discord account).
+
+Nothing of Discord is kept past the request. The access token serves for the user and the join, then is dropped,
+and no refresh token is asked for. What stays is what a link keeps: the Discord id and the avatar's hash. With
+`oauth_agreement`, the gamertag also keeps the SHA-256 of the statements and when they were agreed to
+(`profiles.rules_version`, `rules_at`), so a change of the rules can be told apart. The pages send no script, can't
+be framed, and send no referrer. Every page is limited to 30 per address per 10 minutes, and ten sign-ins per Discord
+account per hour.
+
+**Devices.** A device key is `d.<8 hex>.<32 hex>`. Its 128 random bits are stored as a SHA-256 in `device_keys`, so
+checking one costs no Argon2. A gamertag keeps up to 8 keys; a ninth sign-in drops the one unused the longest. A
+signed-in player lists them with `GET /identity/v1/devices` (bearer), which answers `{"devices": [{"id", "label",
+"created", "lastSeen", "current"}]}`, and signs one out for good with `DELETE /identity/v1/devices/{id}`: its key
+stops working and its sign-ins end. A device key deletes the profile as the PIN does. The keys go with the profile.
+
+`oauth_client_secret_file` and `oauth_bot_token_file` hold the Discord application's secret and its own bot's token.
+Use an application of its own for sign-in, not the links bot's. Its bot needs only Create Instant Invite, plus Manage
+Roles with its role above those of `oauth_join_roles`, because Discord adds a member only with a bot of the
+application the player authorized.
 
 ## Compatibility
 

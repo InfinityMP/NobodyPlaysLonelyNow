@@ -8,7 +8,8 @@
 //! - `GET /identity/v1/friends/names` with `Authorization: Bearer <identity token>`: the token's player's friends,
 //!   for the server it was addressed to (the lobby gives the game its players' friends): `friends` by name, and
 //!   `friendAccounts` the same with their account ids.
-//! - `GET /identity/v1/status`: who this Identity Provider is, for a launcher and a server checking an address.
+//! - `GET /identity/v1/status`: who this Identity Provider is, for a launcher and a server checking an address
+//!   (`discordSignIn`: the routes of [`crate::oauth`] are on).
 //! - `POST /identity/v1/seats/check {"aud", "tokens"}`: a game server asks which of its seated players no longer play
 //!   (see [`seats_check`]), every 30 s, and ends their seats.
 
@@ -74,6 +75,7 @@ pub fn router(provider: Provider) -> Router {
     crate::http::router(provider.accounts.clone(), PREFIX)
         .merge(own)
         .merge(crate::discord::router(provider.accounts.clone(), PREFIX))
+        .merge(crate::oauth::router(provider.accounts.clone(), PREFIX))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
 }
 
@@ -91,6 +93,8 @@ async fn status(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<Socket
         "version": product::get().version,
         "tokenTtlSecs": s.issuer.ttl_secs(),
         "privacy": {"version": privacy.version, "enforced": privacy.enforce},
+        // players can make and recover a gamertag with a Discord login (`crate::oauth`)
+        "discordSignIn": a.oauth().is_some(),
     }));
     r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
     r

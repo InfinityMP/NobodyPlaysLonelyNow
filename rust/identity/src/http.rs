@@ -97,6 +97,8 @@ pub struct Accounts {
     seats: Arc<dyn Seats>,
     /// `[discord]`: gamertags play once the Discord bot has tied them to a Discord account in the server.
     discord: Option<Arc<DiscordLinks>>,
+    /// `[discord] oauth_*`: players sign in with Discord (`crate::oauth`).
+    oauth: Option<Arc<crate::oauth::OAuth>>,
     clock: Clock,
 }
 
@@ -117,8 +119,19 @@ impl Accounts {
             game_aliases: Arc::default(),
             seats,
             discord: None,
+            oauth: None,
             clock,
         }
+    }
+
+    /// Let players sign in with Discord (needs [`Self::with_discord`] for its rules).
+    pub fn with_oauth(mut self, oauth: Option<Arc<crate::oauth::OAuth>>) -> Self {
+        self.oauth = oauth;
+        self
+    }
+
+    pub fn oauth(&self) -> Option<&Arc<crate::oauth::OAuth>> {
+        self.oauth.as_ref()
     }
 
     /// Take Discord links from the bot, and let only tied gamertags play while `required` (default: no Discord).
@@ -353,6 +366,8 @@ pub const PUBLIC_PATHS: &[&str] = &[
     "/friends/:name/accept",
     "/friends/:name",
     "/reports",
+    "/devices",
+    "/devices/:id",
 ];
 
 /// The accounts' routes, under `prefix` (e.g. `/seat/v1`), and the policy's text at `/privacy`.
@@ -375,6 +390,8 @@ pub fn public_router(accounts: Accounts, prefix: &str) -> Router {
         .route(&p("/friends/:name/accept"), post(friend_accept))
         .route(&p("/friends/:name"), delete(friend_remove))
         .route(&p("/reports"), get(report_get).post(report_file).delete(report_withdraw))
+        .route(&p("/devices"), get(devices_list))
+        .route(&p("/devices/:id"), delete(device_remove))
         .with_state(accounts)
 }
 
@@ -824,7 +841,7 @@ async fn presence_sign_in(
         return r;
     }
     let (name, pin) = (b.name.clone(), b.pin.clone());
-    let login = s.hashing(move |r| r.login(&name, &pin, now / 1000).map(|n| (r.pin_hash(&n), n))).await;
+    let login = s.hashing(move |r| r.login_cred(&name, &pin, now / 1000).map(|(n, cred)| (Some(cred), n))).await;
     match login {
         Ok((Some(hash), display)) => {
             if let Err(r) = s.discord_gate(&display) {
@@ -884,6 +901,39 @@ async fn activity_clear(State(s): State<Accounts>, h: HeaderMap) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The devices signed in with Discord (each its own key): `{"devices": [{"id", "label", "created", "lastSeen",
+/// "current"}]}`, the latest used first; `current`: the one asking.
+async fn devices_list(State(s): State<Accounts>, h: HeaderMap) -> Response {
+    let (_, who) = match me(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let here = Registry::device_of_cred(&who.pin_hash);
+    let list: Vec<_> = s
+        .registry
+        .devices(&who.name)
+        .into_iter()
+        .map(|d| json!({"id": d.id, "label": d.label, "created": d.created, "lastSeen": d.last_seen, "current": Some(d.id.as_str()) == here}))
+        .collect();
+    no_store(json!({"devices": list}))
+}
+
+/// A device signs out for good: its key no longer signs in, and its sign-ins end now. 404 `NOT_FOUND`.
+async fn device_remove(State(s): State<Accounts>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    let (_, who) = match me(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match s.registry.remove_device(&who.name, &id) {
+        Ok(()) => {
+            // its sign-ins fail `me` from now on; the friends long-poll learns at once
+            s.friends_changed();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => registry_error(e),
+    }
+}
+
 /// The presence behind the bearer token, still bound to the profile's
 /// current PIN; else 401 (sign in again).
 #[allow(clippy::result_large_err)]
@@ -895,7 +945,7 @@ pub(crate) fn me(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response>
         s.presence.lock().unwrap().end_name(&who.name);
         return Err(registry_error(RegistryError::Banned));
     }
-    if s.registry.pin_hash(&who.name).as_deref() != Some(who.pin_hash.as_str()) {
+    if !s.registry.cred_live(&who.name, &who.pin_hash) {
         s.presence.lock().unwrap().end(&token);
         return Err(unauthorized());
     }

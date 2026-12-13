@@ -113,6 +113,39 @@ pub fn valid_pin(pin: &str) -> bool {
     pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Device keys a gamertag holds at most; one more drops the one unused the longest.
+pub const MAX_DEVICES: usize = 8;
+
+/// A device key, `d.<id>.<secret>` (8 and 32 hex digits): what a Discord sign-in gives the device it ran on, which
+/// it sends where a PIN goes. 128 random bits, so stored as a SHA-256 (no Argon2: nothing to guess).
+fn parse_device_key(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix("d.")?;
+    let (id, secret) = rest.split_once('.')?;
+    let hex = |t: &str, n: usize| t.len() == n && t.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    (hex(id, 8) && hex(secret, 32)).then_some((id, secret))
+}
+
+fn sha_hex(s: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a sign-in by a device key is bound to (as a PIN sign-in is bound to the PIN's hash): it ends with the key.
+fn device_cred(id: &str, hash: &str) -> String {
+    format!("device:{id}:{hash}")
+}
+
+/// A device that signed in with Discord.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    pub id: String,
+    /// What the game called it ("Windows PC", "Steam Deck").
+    pub label: String,
+    pub created: u64,
+    pub last_seen: u64,
+}
+
 /// One row, as stored.
 struct Row {
     name: String,
@@ -356,6 +389,23 @@ impl Registry {
         if !has_col("profiles", "discord_avatar")? {
             conn.execute_batch("ALTER TABLE profiles ADD COLUMN discord_avatar TEXT;")?;
         }
+        // The Discord server's rules, as agreed to on the Discord sign-in page (`[discord] oauth_agreement`): the
+        // SHA-256 of their text, and when. Gone with the profile.
+        if !has_col("profiles", "rules_version")? {
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN rules_version TEXT; ALTER TABLE profiles ADD COLUMN rules_at INTEGER;")?;
+        }
+        // Device keys (Discord sign-in): each device its own, beside the PIN. Gone with the profile.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS device_keys (
+                 key       TEXT NOT NULL REFERENCES profiles(key) ON DELETE CASCADE,
+                 id        TEXT NOT NULL,
+                 hash      TEXT NOT NULL,      -- SHA-256 of the secret
+                 label     TEXT NOT NULL,
+                 created   INTEGER NOT NULL,
+                 last_seen INTEGER NOT NULL,
+                 PRIMARY KEY (key, id)
+             ) WITHOUT ROWID;",
+        )?;
         let r = Self {
             db: Mutex::new(conn),
             path: db_path,
@@ -491,36 +541,134 @@ impl Registry {
     /// Check a PIN. On success returns the registered spelling and marks the
     /// profile as used.
     pub fn login(&self, name: &str, pin: &str, now: u64) -> Result<String, RegistryError> {
+        self.login_cred(name, pin, now).map(|(n, _)| n)
+    }
+
+    /// [`Self::login`] with the PIN or a device key; also what the sign-in is bound to (see [`Self::cred_live`]).
+    pub fn login_cred(&self, name: &str, secret: &str, now: u64) -> Result<(String, String), RegistryError> {
         if self.banned_name(name) {
             return Err(RegistryError::Banned);
         }
         let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
-        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
-            return Err(RegistryError::WrongPin);
-        }
+        let cred = self.check_secret(&row, &names::key(name), secret, now)?;
         if now.saturating_sub(row.last_seen) >= SEEN_GRANULARITY {
             let db = self.db.lock().unwrap();
             db.execute("UPDATE profiles SET last_seen = ?2 WHERE key = ?1", params![names::key(name), now as i64])?;
         }
-        Ok(row.name)
+        Ok((row.name, cred))
     }
 
-    /// The owner deletes their profile: the name becomes free.
+    /// The PIN or a device key of `row`: what a sign-in with it is bound to, else `WrongPin`.
+    fn check_secret(&self, row: &Row, key: &str, secret: &str, now: u64) -> Result<String, RegistryError> {
+        if let Some((id, s)) = parse_device_key(secret) {
+            let db = self.db.lock().unwrap();
+            let stored: Option<(String, i64)> = db
+                .query_row("SELECT hash, last_seen FROM device_keys WHERE key = ?1 AND id = ?2", params![key, id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let hash = sha_hex(s);
+            return match stored {
+                Some((h, seen)) if h == hash => {
+                    if now.saturating_sub(seen as u64) >= SEEN_GRANULARITY {
+                        db.execute("UPDATE device_keys SET last_seen = ?3 WHERE key = ?1 AND id = ?2", params![key, id, now as i64])?;
+                    }
+                    Ok(device_cred(id, &h))
+                }
+                _ => Err(RegistryError::WrongPin),
+            };
+        }
+        if valid_pin(secret) && pin_ok(secret, &row.pin_hash) {
+            Ok(row.pin_hash.clone())
+        } else {
+            Err(RegistryError::WrongPin)
+        }
+    }
+
+    /// Whether a sign-in bound to `cred` ([`Self::login_cred`]) still holds: the PIN unchanged, the device key kept.
+    pub fn cred_live(&self, name: &str, cred: &str) -> bool {
+        let db = self.db.lock().unwrap();
+        Self::cred_row(&db, &names::key(name), cred).is_some()
+    }
+
+    /// (created, uid) of the profile `key` while `cred` signs it in.
+    fn cred_row(db: &Connection, key: &str, cred: &str) -> Option<(i64, String)> {
+        db.query_row(
+            "SELECT created, uid FROM profiles p WHERE key = ?1 AND (pin_hash = ?2 OR EXISTS
+                 (SELECT 1 FROM device_keys d WHERE d.key = p.key AND 'device:' || d.id || ':' || d.hash = ?2))",
+            params![key, cred],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// The owner deletes their profile (with its PIN or a device key): the name becomes free.
     pub fn delete(&self, name: &str, pin: &str, now: u64) -> Result<(), RegistryError> {
         let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
-        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
-            return Err(RegistryError::WrongPin);
-        }
-        // Only the row whose PIN was checked (not a re-registration since).
-        let db = self.db.lock().unwrap();
         let key = names::key(name);
-        let created: Option<i64> =
-            db.query_row("SELECT created FROM profiles WHERE key = ?1 AND pin_hash = ?2", params![key, row.pin_hash], |r| r.get(0)).optional()?;
-        let n = db.execute("DELETE FROM profiles WHERE key = ?1 AND pin_hash = ?2", params![key, row.pin_hash])?;
-        if let (true, Some(c)) = (n > 0, created) {
-            db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, c])?;
+        let cred = self.check_secret(&row, &key, pin, now)?;
+        // Only the row whose secret was checked (not a re-registration since).
+        let db = self.db.lock().unwrap();
+        let Some((created, uid)) = Self::cred_row(&db, &key, &cred) else { return Ok(()) };
+        if db.execute("DELETE FROM profiles WHERE key = ?1 AND uid = ?2", params![key, uid])? > 0 {
+            db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, created])?;
         }
         Ok(())
+    }
+
+    /// A new device key for `name` (a Discord sign-in on a device), shown once. Past [`MAX_DEVICES`], the key unused
+    /// the longest goes.
+    pub fn add_device(&self, name: &str, label: &str, now: u64) -> Result<String, RegistryError> {
+        let key = names::key(name);
+        let mut b = [0u8; 20];
+        rand::rngs::OsRng.fill(&mut b);
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let (id, secret) = hex.split_at(8);
+        let label: String = clean_text(label, 40).replace('\n', " ");
+        let label = if label.is_empty() { "Device".to_string() } else { label };
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&key], |r| r.get::<_, i64>(0))? == 0 {
+            return Err(RegistryError::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM device_keys WHERE key = ?1 AND id IN
+                 (SELECT id FROM device_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC LIMIT -1 OFFSET ?2)",
+            params![key, (MAX_DEVICES - 1) as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO device_keys (key, id, hash, label, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![key, id, sha_hex(secret), label, now as i64],
+        )?;
+        tx.commit()?;
+        Ok(format!("d.{id}.{secret}"))
+    }
+
+    /// The devices that signed `name` in with Discord, the latest used first.
+    pub fn devices(&self, name: &str) -> Vec<Device> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut st) = db.prepare("SELECT id, label, created, last_seen FROM device_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC") else {
+            return vec![];
+        };
+        st.query_map([names::key(name)], |r| {
+            Ok(Device { id: r.get(0)?, label: r.get(1)?, created: r.get::<_, i64>(2)? as u64, last_seen: r.get::<_, i64>(3)? as u64 })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    /// A device of `name` signs out for good (its key no longer signs in). `NotFound`: no such device.
+    pub fn remove_device(&self, name: &str, id: &str) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        match db.execute("DELETE FROM device_keys WHERE key = ?1 AND id = ?2", params![names::key(name), id])? {
+            0 => Err(RegistryError::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    /// The device id a sign-in bound to `cred` came from (`None`: the PIN).
+    pub fn device_of_cred(cred: &str) -> Option<&str> {
+        cred.strip_prefix("device:").and_then(|r| r.split(':').next())
     }
 
     /// Admin: a new PIN for an existing name.
@@ -537,7 +685,26 @@ impl Registry {
         }
     }
 
-    /// The Discord account `name` is tied to (`[discord]`).
+    /// `name` agreed to the rules of version `version` (the SHA-256 of their text) at `now` (seconds).
+    pub fn set_rules(&self, name: &str, version: &str, now: u64) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        match db.execute("UPDATE profiles SET rules_version = ?2, rules_at = ?3 WHERE key = ?1", params![names::key(name), version, now as i64])? {
+            0 => Err(RegistryError::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    /// The version of the rules `name` agreed to, and when. `None`: never (or no such profile).
+    pub fn rules_of(&self, name: &str) -> Option<(String, u64)> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT rules_version, rules_at FROM profiles WHERE key = ?1 AND rules_version IS NOT NULL", [names::key(name)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     /// The Discord account a gamertag is tied to and its avatar as the bot last sent it (`None` inside: Discord's
     /// default picture). `None`: not tied.
     pub fn discord_avatar_of(&self, name: &str) -> Option<(String, Option<String>)> {
@@ -964,14 +1131,11 @@ impl Registry {
         db.query_row("SELECT key FROM profiles WHERE uid = ?1", [uid], |r| r.get(0)).optional().ok().flatten()
     }
 
-    /// The account id of `name` while its PIN hash is `pin_hash`: the profile that signed in, not a later owner of
-    /// the name.
-    pub fn uid_signed_in(&self, name: &str, pin_hash: &str) -> Option<String> {
+    /// The account id of `name` while the sign-in bound to `cred` (its PIN hash, or a device key) holds: the profile
+    /// that signed in, not a later owner of the name.
+    pub fn uid_signed_in(&self, name: &str, cred: &str) -> Option<String> {
         let db = self.db.lock().unwrap();
-        db.query_row("SELECT uid FROM profiles WHERE key = ?1 AND pin_hash = ?2", params![names::key(name), pin_hash], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+        Self::cred_row(&db, &names::key(name), cred).map(|(_, uid)| uid)
     }
 
     /// The accepted friends of the account `uid`, as (name, uid), alphabetical. `None`: no such account (any more).
@@ -1314,6 +1478,40 @@ mod tests {
         assert_eq!(r.login("ANA", wrong, 10), Err(RegistryError::WrongPin));
         assert_eq!(r.login("bia", &pin, 10), Err(RegistryError::NotFound));
         assert_eq!(r.register("ANA", 10, false), Err(RegistryError::Taken));
+    }
+
+    #[test]
+    fn device_keys_sign_in_beside_the_pin() {
+        let r = reg();
+        let pin = r.register("Ana", 0, false).unwrap();
+        let k1 = r.add_device("ana", "Windows PC", 10).unwrap();
+        let (name, cred) = r.login_cred("ana", &k1, 20).unwrap();
+        assert_eq!(name, "Ana");
+        assert!(r.cred_live("ana", &cred) && r.uid_signed_in("ana", &cred).is_some());
+        assert_eq!(Registry::device_of_cred(&cred), Some(&k1[2..10]));
+        assert!(r.login("ana", &pin, 20).is_ok(), "the PIN still signs in");
+        assert_eq!(r.login("bia", &k1, 20), Err(RegistryError::NotFound));
+        assert_eq!(r.login("ana", "d.00000000.00000000000000000000000000000000", 20), Err(RegistryError::WrongPin));
+        // past the cap, the key unused the longest goes (k1 was used at 20)
+        let mut keys = vec![];
+        for i in 0..MAX_DEVICES {
+            keys.push(r.add_device("ana", &format!("PC {i}"), 30 + i as u64).unwrap());
+        }
+        assert_eq!(r.devices("ana").len(), MAX_DEVICES);
+        assert_eq!(r.login("ana", &k1, 100), Err(RegistryError::WrongPin));
+        assert!(!r.cred_live("ana", &cred), "its sign-in ended with it");
+        assert!(r.login("ana", &keys[0], 100).is_ok());
+        // removed: no longer signs in
+        let id = &keys[1][2..10];
+        r.remove_device("ana", id).unwrap();
+        assert_eq!(r.login("ana", &keys[1], 100), Err(RegistryError::WrongPin));
+        assert_eq!(r.remove_device("ana", id), Err(RegistryError::NotFound));
+        // the owner deletes with a device key; the keys go with the profile
+        r.delete("ana", &keys[2], 100).unwrap();
+        assert!(!r.exists("ana", 100));
+        r.register("Ana", 200, false).unwrap();
+        assert!(r.devices("ana").is_empty());
+        assert_eq!(r.login("ana", &keys[3], 200), Err(RegistryError::WrongPin));
     }
 
     #[test]

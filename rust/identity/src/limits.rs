@@ -66,6 +66,12 @@ pub const PIN_RESET_PER_DISCORD: Limit = Limit { max: 1, window_ms: 30 * 60_000 
 pub const REGISTER_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
 /// After a Discord account deletes or unties its gamertag, it makes no new one for 30 minutes (recorded on the delete).
 pub const CREATE_AFTER_DROP: Limit = Limit { max: 1, window_ms: 30 * 60_000 };
+/// Discord sign-ins started per address (each holds a code for 10 minutes).
+pub const OAUTH_BEGIN_PER_IP: Limit = Limit { max: 20, window_ms: 600_000 };
+/// The sign-in pages per address: a code typed, back from Discord, confirmed (codes aren't guessed here).
+pub const OAUTH_PAGE_PER_IP: Limit = Limit { max: 30, window_ms: 600_000 };
+/// Discord sign-ins of a Discord account that has a gamertag (each makes it a new PIN).
+pub const SIGN_IN_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
 /// A game server asking whether its seated players still play (every 30 s, in batches).
 pub const SEAT_CHECKS_PER_IP: Limit = Limit { max: 30, window_ms: 60_000 };
 

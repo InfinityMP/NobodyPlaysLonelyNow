@@ -40,6 +40,16 @@ spaceanimalsmp = "starfoxmp"
 # invite_url = "https://discord.gg/..."  # optional: named in the refusal players read
 # min_account_age_days = 7
 # required = false                       # true: a gamertag not tied to Discord can't sign in or get tokens
+# Sign in with Discord (docs/identity-provider.md). Unset oauth_client_id: off. Redirect: {public_url}/discord/callback
+# oauth_client_id = "1234567890123456789"                              # the sign-in Discord application's id
+# oauth_client_secret_file = "../scratch/keys/discord-oauth-secret.txt"
+# oauth_bot_token_file = "../scratch/keys/discord-oauth-bot.txt"       # that application's bot: adds players to guild_id
+# guild_id = "1234567890123456789"
+# oauth_join_roles = ["1234567890123456789"]                           # given with the join (the role the bot's check wants)
+# oauth_agreement = ["I'll follow the rules."]                          # boxes to tick on the sign-in page
+# oauth_agreement_intro = "Read the rules, then tick every box."
+# oauth_rules = ["No piracy: ..."]                                      # rules quoted above the boxes
+# oauth_rules_url = "https://discord.com/channels/<guild>/<channel>"    # all the rules
 
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.

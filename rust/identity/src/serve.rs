@@ -29,12 +29,17 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         Some(d) => Some(Arc::new(DiscordLinks::from_config(d)?)),
         None => None,
     };
+    let oauth = match &cfg.discord {
+        Some(d) => crate::oauth::OAuth::from_config(d, &cfg.identity.public_url)?.map(Arc::new),
+        None => None,
+    };
     let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats))
         .with_privacy(policy)
         .with_games(cfg.games.clone())
         .with_game_aliases(cfg.game_aliases.clone())
         .with_stats_token(stats_token)
-        .with_discord(discord);
+        .with_discord(discord)
+        .with_oauth(oauth);
     let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
     let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone()).with_audiences(cfg.token.audiences.clone());
 
@@ -96,6 +101,16 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
             }
         ),
         None => println!("discord links: off (gamertag and PIN)"),
+    }
+    if let Some(o) = provider.accounts().oauth() {
+        println!(
+            "discord sign-in: on, redirect {}; {}",
+            o.redirect_uri,
+            match &o.guild_id {
+                Some(g) => format!("players join server {g}{}", if o.join_roles.is_empty() { String::new() } else { format!(" with {} role(s)", o.join_roles.len()) }),
+                None => "no join (no oauth_bot_token_file)".to_string(),
+            }
+        );
     }
     let p = provider.accounts().privacy();
     println!(

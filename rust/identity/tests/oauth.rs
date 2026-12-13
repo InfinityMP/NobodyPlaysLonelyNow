@@ -1,0 +1,364 @@
+//! Sign in with Discord (identity::oauth) through the Identity Provider's router, with a Discord that answers from
+//! memory: a new player confirms a suggested gamertag, a second device gets a new PIN, the old one signs out, and the
+//! refusals (cancelled, banned, too new, a name taken, a confirmation that isn't one).
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use ed25519_dalek::SigningKey;
+use http_body_util::BodyExt;
+use identity::discord::DiscordLinks;
+use identity::http::{Accounts, NoSeats};
+use identity::oauth::{BoxFut, DiscordApi, DiscordUser, OAuth, RulesPage};
+use identity::provider::{router, Provider};
+use identity::registry::Registry;
+use identity::token::Issuer;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const ISS: &str = "https://id.example.net";
+const NOW_MS: u64 = 1_800_000_000_000;
+const GUILD: &str = "1561214669320880210";
+const MEMBER: &str = "1561214669320880999";
+/// A Discord account made in 2016.
+const OLD: &str = "175928847299117063";
+
+/// Discord, from memory: an authorization code is the user it logs in.
+#[derive(Default)]
+struct FakeDiscord {
+    users: Mutex<Vec<(String, DiscordUser)>>,
+    joins: Mutex<Vec<(String, String, Vec<String>)>>,
+    refuse_join: Mutex<bool>,
+}
+
+impl FakeDiscord {
+    fn login(&self, code: &str, id: &str, username: &str, global: Option<&str>) {
+        let u = DiscordUser { id: id.into(), username: username.into(), global_name: global.map(str::to_string), avatar: Some("1269e74af4df7417b13759eae50c83dc".into()) };
+        self.users.lock().unwrap().push((code.into(), u));
+    }
+}
+
+/// What the Identity Provider holds; the test keeps the other handle.
+struct Fake(Arc<FakeDiscord>);
+
+impl DiscordApi for Fake {
+    fn exchange(&self, code: &str, redirect_uri: &str) -> BoxFut<Result<String, String>> {
+        assert_eq!(redirect_uri, "https://id.example.net/discord/callback");
+        let known = self.0.users.lock().unwrap().iter().any(|(c, _)| c == code);
+        let token = format!("access-{code}");
+        Box::pin(async move { if known { Ok(token) } else { Err("bad code".into()) } })
+    }
+    fn me(&self, access_token: &str) -> BoxFut<Result<DiscordUser, String>> {
+        let code = access_token.trim_start_matches("access-").to_string();
+        let u = self.0.users.lock().unwrap().iter().find(|(c, _)| *c == code).map(|(_, u)| u.clone());
+        Box::pin(async move { u.ok_or_else(|| "no user".into()) })
+    }
+    fn join(&self, guild: &str, user: &str, access_token: &str, roles: &[String]) -> BoxFut<Result<(), String>> {
+        assert!(access_token.starts_with("access-"));
+        let refuse = *self.0.refuse_join.lock().unwrap();
+        if !refuse {
+            self.0.joins.lock().unwrap().push((guild.into(), user.into(), roles.to_vec()));
+        }
+        Box::pin(async move { if refuse { Err("HTTP 403".into()) } else { Ok(()) } })
+    }
+}
+
+struct Idp {
+    app: Router,
+    registry: Arc<Registry>,
+    discord: Arc<FakeDiscord>,
+    clock: Arc<AtomicU64>,
+}
+
+fn idp(agreement: Vec<String>) -> Idp {
+    let clock = Arc::new(AtomicU64::new(NOW_MS));
+    let c = clock.clone();
+    let links = DiscordLinks {
+        token: "a-long-random-link-token-for-the-bot-0123456789".into(),
+        invite_url: None,
+        min_account_age_days: 7,
+        required: true,
+        delete_untied_after_hours: 24,
+        custom_message: None,
+    };
+    let discord = Arc::new(FakeDiscord::default());
+    let oauth = OAuth::new("1561214669320880001", ISS, Some(GUILD.into()), vec![MEMBER.into()], agreement, Arc::new(Fake(discord.clone())))
+        .with_rules_page(RulesPage { intro: Some("Read the rules.".into()), rules: vec!["No piracy & no keys.".into()], url: Some("https://discord.com/channels/1/2".into()) });
+    let accounts = Accounts::new(Registry::open(None, &["admin".into()], 365).unwrap(), None, Arc::new(move || c.load(Ordering::SeqCst)), Arc::new(NoSeats))
+        .with_discord(Some(Arc::new(links)))
+        .with_oauth(Some(Arc::new(oauth)));
+    let registry = accounts.registry().clone();
+    let issuer = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600);
+    let app = router(Provider::new(accounts, issuer, "Infinity Official")).layer(MockConnectInfo("198.51.100.7:4000".parse::<SocketAddr>().unwrap()));
+    Idp { app, registry, discord, clock }
+}
+
+struct Got {
+    status: StatusCode,
+    location: Option<String>,
+    text: String,
+}
+
+impl Got {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or(Value::Null)
+    }
+}
+
+async fn send(app: &Router, method: &str, uri: &str, ctype: &str, body: String) -> Got {
+    let r = Request::builder().method(method).uri(uri).header("content-type", ctype).body(Body::from(body)).unwrap();
+    let res = app.clone().oneshot(r).await.unwrap();
+    let status = res.status();
+    let location = res.headers().get("location").map(|v| v.to_str().unwrap().to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    Got { status, location, text: String::from_utf8_lossy(&bytes).into_owned() }
+}
+
+async fn post(app: &Router, uri: &str, body: Value) -> Got {
+    send(app, "POST", uri, "application/json", body.to_string()).await
+}
+
+async fn get(app: &Router, uri: &str) -> Got {
+    send(app, "GET", uri, "text/plain", String::new()).await
+}
+
+/// The query parameter `key` of a URL.
+fn param(url: &str, key: &str) -> String {
+    let q = url.split_once('?').map_or("", |(_, q)| q);
+    q.split('&').find_map(|kv| kv.strip_prefix(&format!("{key}="))).unwrap_or_default().to_string()
+}
+
+/// The confirmation page's form token.
+fn form_token(html: &str) -> String {
+    let at = html.find("name=form value='").expect("a confirmation form") + "name=form value='".len();
+    html[at..].split('\'').next().unwrap().to_string()
+}
+
+/// A sign-in up to the confirmation page: (pollToken, the page).
+async fn to_confirmation(t: &Idp, discord_code: &str, device: &str) -> (String, Got) {
+    let b = post(&t.app, "/identity/v1/discord/oauth/begin", json!({"device": device})).await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.text);
+    let v = b.json();
+    let (code, poll) = (v["code"].as_str().unwrap().to_string(), v["pollToken"].as_str().unwrap().to_string());
+    assert_eq!(v["url"], format!("{ISS}/link?code={code}"));
+    assert_eq!(v["shownCode"].as_str().unwrap().len(), 9);
+    assert_eq!(post(&t.app, "/identity/v1/discord/oauth/poll", json!({"pollToken": poll})).await.json()["state"], "waiting");
+    // the QR code's address: on to Discord, with a state
+    let l = get(&t.app, &format!("/link?code={}", code.to_lowercase())).await;
+    assert_eq!(l.status, StatusCode::FOUND, "{}", l.text);
+    let to = l.location.unwrap();
+    assert!(to.starts_with("https://discord.com/oauth2/authorize?"), "{to}");
+    assert_eq!(param(&to, "scope"), "identify+guilds.join");
+    let first = param(&to, "state");
+    // opened again (a reload, the QR code scanned twice): a new state, and the first is gone
+    let to = get(&t.app, &format!("/link?code={code}")).await.location.unwrap();
+    let state = param(&to, "state");
+    assert_ne!(state, first);
+    assert_eq!(get(&t.app, &format!("/discord/callback?code={discord_code}&state={first}")).await.status, StatusCode::NOT_FOUND);
+    let page = get(&t.app, &format!("/discord/callback?code={discord_code}&state={state}")).await;
+    // the state is single use
+    assert_eq!(get(&t.app, &format!("/discord/callback?code={discord_code}&state={state}")).await.status, StatusCode::NOT_FOUND);
+    (poll, page)
+}
+
+async fn confirm(t: &Idp, page: &Got, agree: usize) -> Got {
+    let mut body = format!("form={}", form_token(&page.text));
+    for i in 1..=agree {
+        body.push_str(&format!("&agree={i}"));
+    }
+    send(&t.app, "POST", "/discord/confirm", "application/x-www-form-urlencoded", body).await
+}
+
+async fn poll(t: &Idp, token: &str) -> Got {
+    post(&t.app, "/identity/v1/discord/oauth/poll", json!({"pollToken": token})).await
+}
+
+#[tokio::test]
+async fn a_new_player_signs_in_with_discord_and_picks_a_gamertag() {
+    let t = idp(vec![]);
+    let s = get(&t.app, "/identity/v1/status").await.json();
+    assert_eq!(s["discordSignIn"], true);
+
+    t.discord.login("c1", OLD, "anarqz", Some("Anarqz"));
+    let (token, page) = to_confirmation(&t, "c1", "PC").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.text.contains("Anarqz") && page.text.contains("@anarqz"), "{}", page.text);
+    assert!(page.text.contains("pick your gamertag in the game"));
+    assert_eq!(poll(&t, &token).await.json()["state"], "confirming");
+
+    let done = confirm(&t, &page, 0).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text);
+    assert_eq!(t.discord.joins.lock().unwrap().as_slice(), &[(GUILD.to_string(), OLD.to_string(), vec![MEMBER.to_string()])]);
+    let v = poll(&t, &token).await.json();
+    assert_eq!(v["state"], "choose", "{v}");
+    assert_eq!(v["suggested"], "anarqz"); // the handle, not the display name
+    assert_eq!(v["discordName"], "Anarqz");
+    assert!(v["avatarUrl"].as_str().unwrap().starts_with("https://cdn.discordapp.com/avatars/"));
+
+    // a taken name: still choosing
+    let p = post(&t.app, "/identity/v1/profiles", json!({"name": "Taken_1"})).await;
+    assert_eq!(p.status, StatusCode::CREATED);
+    let f = post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "taken_1"})).await;
+    assert_eq!((f.status, f.json()["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NAME_REGISTERED")));
+    let f = post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "a b"})).await;
+    assert_eq!(f.json()["error"]["code"], "NAME_INVALID");
+    assert_eq!(poll(&t, &token).await.json()["state"], "choose");
+
+    // the player changed it
+    let f = post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "Anarqz"})).await;
+    assert_eq!(f.status, StatusCode::OK, "{}", f.text);
+    let v = f.json();
+    assert_eq!((v["state"].as_str(), v["name"].as_str(), v["created"].as_bool()), (Some("done"), Some("Anarqz"), Some(true)));
+    let (key, pin) = (v["deviceKey"].as_str().unwrap().to_string(), v["pin"].as_str().unwrap().to_string());
+    assert!(key.starts_with("d.") && key.len() == 43, "{key}");
+    assert_eq!(pin.len(), 6);
+    assert_eq!(t.registry.name_of_discord(OLD).as_deref(), Some("Anarqz"));
+    assert!(t.registry.rules_of("Anarqz").is_none()); // no agreement configured: nothing recorded
+    assert!(t.registry.discord_avatar_of("Anarqz").unwrap().1.is_some());
+    // over: the sign-in is gone
+    assert_eq!(poll(&t, &token).await.status, StatusCode::NOT_FOUND);
+    // the game signs in with its device key where a PIN goes; the PIN (kept unseen) signs in too
+    let p = post(&t.app, "/identity/v1/presence", json!({"name": "Anarqz", "pin": key})).await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.text);
+    assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "Anarqz", "pin": pin})).await.status, StatusCode::OK);
+    // a key with one digit changed: a wrong PIN
+    let mut bad = key.clone();
+    bad.replace_range(42.., if key.ends_with('0') { "1" } else { "0" });
+    assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "Anarqz", "pin": bad})).await.status, StatusCode::UNAUTHORIZED);
+}
+
+async fn bearer_get(t: &Idp, uri: &str, token: &str) -> Got {
+    let r = Request::builder().uri(uri).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+    let res = t.app.clone().oneshot(r).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    Got { status, location: None, text: String::from_utf8_lossy(&bytes).into_owned() }
+}
+
+#[tokio::test]
+async fn a_second_device_signs_in_beside_the_first() {
+    let t = idp(vec![]);
+    t.discord.login("c1", OLD, "anarqz", None);
+    let (token, page) = to_confirmation(&t, "c1", "Windows PC").await;
+    confirm(&t, &page, 0).await;
+    let f = post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "anarqz"})).await;
+    let first_key = f.json()["deviceKey"].as_str().unwrap().to_string();
+    let first = post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": first_key})).await.json();
+    let first_token = first["token"].as_str().unwrap().to_string();
+
+    t.discord.login("c2", OLD, "anarqz", None);
+    let (token, page) = to_confirmation(&t, "c2", "Steam Deck").await;
+    assert!(page.text.contains("Your gamertag <b>anarqz</b> signs in there too"), "{}", page.text);
+    let done = confirm(&t, &page, 0).await;
+    assert!(done.text.contains("Welcome back"), "{}", done.text);
+    let v = poll(&t, &token).await.json();
+    assert_eq!((v["state"].as_str(), v["name"].as_str(), v["created"].as_bool()), (Some("done"), Some("anarqz"), Some(false)));
+    assert!(v["pin"].is_null(), "an existing gamertag's PIN is never sent again");
+    let second_key = v["deviceKey"].as_str().unwrap().to_string();
+    assert_ne!(second_key, first_key);
+    let second = post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": second_key})).await.json();
+    let second_token = second["token"].as_str().unwrap().to_string();
+    // the first device is still signed in
+    assert_eq!(bearer_get(&t, "/identity/v1/friends", &first_token).await.status, StatusCode::OK);
+
+    // both are listed, the asking one marked; removing the first signs it out
+    let list = bearer_get(&t, "/identity/v1/devices", &second_token).await.json();
+    let devices = list["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2, "{list}");
+    let desk = devices.iter().find(|d| d["label"] == "Windows PC").unwrap();
+    assert_eq!(desk["current"], false);
+    assert_eq!(devices.iter().find(|d| d["label"] == "Steam Deck").unwrap()["current"], true);
+    let id = desk["id"].as_str().unwrap();
+    let r = Request::builder().method("DELETE").uri(format!("/identity/v1/devices/{id}")).header("authorization", format!("Bearer {second_token}")).body(Body::empty()).unwrap();
+    assert_eq!(t.app.clone().oneshot(r).await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(bearer_get(&t, "/identity/v1/friends", &first_token).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "anarqz", "pin": first_key})).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(bearer_get(&t, "/identity/v1/friends", &second_token).await.status, StatusCode::OK);
+}
+#[tokio::test]
+async fn refusals_end_the_sign_in_with_a_reason() {
+    let t = idp(vec![]);
+    // cancelled at Discord
+    let b = post(&t.app, "/identity/v1/discord/oauth/begin", json!({})).await.json();
+    let to = get(&t.app, &format!("/link?code={}", b["code"].as_str().unwrap())).await.location.unwrap();
+    let c = get(&t.app, &format!("/discord/callback?error=access_denied&state={}", param(&to, "state"))).await;
+    assert!(c.text.contains("Cancelled"));
+    let v = poll(&t, b["pollToken"].as_str().unwrap()).await.json();
+    assert_eq!((v["state"].as_str(), v["code"].as_str()), (Some("failed"), Some("CANCELLED")));
+
+    // a Discord account a day old
+    let young = (((NOW_MS - 86_400_000) - 1_420_070_400_000) << 22).to_string();
+    t.discord.login("y", &young, "newbie", None);
+    let (token, page) = to_confirmation(&t, "y", "PC").await;
+    assert_eq!(confirm(&t, &page, 0).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(poll(&t, &token).await.json()["code"], "DISCORD_TOO_NEW");
+
+    // a banned one
+    t.registry.ban_discord(OLD, "test", "", NOW_MS / 1000).unwrap();
+    t.discord.login("b", OLD, "anarqz", None);
+    let (token, page) = to_confirmation(&t, "b", "PC").await;
+    confirm(&t, &page, 0).await;
+    assert_eq!(poll(&t, &token).await.json()["code"], "BANNED");
+
+    // the server couldn't be joined
+    let other = "275928847299117063";
+    *t.discord.refuse_join.lock().unwrap() = true;
+    t.discord.login("j", other, "someone", None);
+    let (token, page) = to_confirmation(&t, "j", "PC").await;
+    confirm(&t, &page, 0).await;
+    assert_eq!(poll(&t, &token).await.json()["code"], "NOT_JOINED");
+    assert!(t.registry.name_of_discord(other).is_none());
+
+    // a code Discord doesn't know: Discord didn't answer
+    let (token, page) = to_confirmation(&t, "unknown", "PC").await;
+    assert_eq!(page.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(poll(&t, &token).await.json()["code"], "DISCORD_UNREACHABLE");
+}
+
+#[tokio::test]
+async fn a_confirmation_needs_its_token_and_the_agreement() {
+    let t = idp(vec!["I won't use pirated copies.".into(), "I'll be kind.".into()]);
+    t.discord.login("c1", OLD, "anarqz", None);
+    let (token, page) = to_confirmation(&t, "c1", "PC").await;
+    assert_eq!(page.text.matches("name=agree value=").count(), 2);
+    assert!(page.text.contains("<li>No piracy &amp; no keys.</li>") && page.text.contains("href='https://discord.com/channels/1/2'"), "{}", page.text);
+    // the same box twice is not both
+    let twice = format!("form={}&agree=1&agree=1", form_token(&page.text));
+    assert_eq!(send(&t.app, "POST", "/discord/confirm", "application/x-www-form-urlencoded", twice).await.status, StatusCode::BAD_REQUEST);
+    // a forged or replayed form: nothing
+    let forged = send(&t.app, "POST", "/discord/confirm", "application/x-www-form-urlencoded", "form=0123".into()).await;
+    assert_eq!(forged.status, StatusCode::NOT_FOUND);
+    // one box of two
+    assert_eq!(confirm(&t, &page, 1).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(poll(&t, &token).await.json()["state"], "confirming");
+    assert_eq!(confirm(&t, &page, 2).await.status, StatusCode::OK);
+    assert_eq!(poll(&t, &token).await.json()["state"], "choose");
+    // the same form again: used
+    assert_eq!(confirm(&t, &page, 2).await.status, StatusCode::NOT_FOUND);
+    // the agreement is kept on the gamertag, with its version
+    post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "anarqz"})).await;
+    let (version, at) = t.registry.rules_of("anarqz").expect("agreed");
+    assert_eq!(version.len(), 64);
+    assert_eq!(at, NOW_MS / 1000);
+}
+
+#[tokio::test]
+async fn codes_last_ten_minutes_and_finish_only_when_choosing() {
+    let t = idp(vec![]);
+    let b = post(&t.app, "/identity/v1/discord/oauth/begin", json!({})).await.json();
+    let (code, token) = (b["code"].as_str().unwrap().to_string(), b["pollToken"].as_str().unwrap().to_string());
+    let f = post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "anarqz"})).await;
+    assert_eq!(f.json()["error"]["code"], "SIGN_IN_STATE");
+    t.clock.fetch_add(10 * 60_000 + 1, Ordering::SeqCst);
+    assert_eq!(get(&t.app, &format!("/link?code={code}")).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(poll(&t, &token).await.status, StatusCode::NOT_FOUND);
+    // the page without a code: a box for it
+    let p = get(&t.app, "/link").await;
+    assert!(p.status == StatusCode::OK && p.text.contains("name=code"));
+    assert!(!p.text.contains("<script"));
+}

@@ -10,6 +10,7 @@ pub mod guessing;
 pub mod http;
 pub mod limits;
 pub mod names;
+pub mod oauth;
 pub mod presence;
 pub mod privacy;
 pub mod provider;
