@@ -709,7 +709,7 @@ int main(int argc, char **argv) {
     SHOWS("hero 2 ok 42|anarqz|Online on INFINITY OFFICIAL|42/200  38 ms");
     SHOWS("button 1 inf.play|Go race!");
     SHOWS("item mod.seat|Seat|In a room with 6 players||");
-    SHOWS("row inf.row.pin|PIN=******\nrow inf.row.privacy|Privacy=Accepted\nrow inf.row.servers|Servers=INFINITY OFFICIAL\nrow inf.row.sign_out|Sign out=");
+    SHOWS("row inf.row.pin|PIN=******\nrow inf.row.privacy|Privacy=Accepted\nrow inf.row.advanced|Advanced=\nrow inf.row.sign_out|Sign out=");
     LACKS("inf.row.discord");   // linked
     LACKS("steps");
     save("home");
@@ -805,8 +805,8 @@ int main(int argc, char **argv) {
     build(&v, 0);
     SHOWS("|anarqz|Online on");   // back on the home
 
-    // ---- Servers from the home: the list, Disconnect, the directory
-    press(&v, "inf.row.servers");
+    // ---- Advanced from the home: the server list, Disconnect, the directory
+    press(&v, "inf.row.advanced");
     build(&v, 0);
     SHOWS("section|Servers");
     press(&v, "inf.disconnect");
@@ -824,12 +824,12 @@ int main(int argc, char **argv) {
     SHOWS("card warn mod.alert|Mods with cheats are on");
     SHOWS("card info inf.locked|You're playing online");
     SHOWS("row off inf.row.sign_out|");
-    SHOWS("row off inf.row.servers|");
+    SHOWS("row off inf.row.advanced|");
     SHOWS("button 1 inf.play|Go race!");   // playing is still fine
     save("locked");
     press(&v, "inf.row.sign_out");
     DID("");
-    press(&v, "inf.row.servers");
+    press(&v, "inf.row.advanced");
     build(&v, 0);
     SHOWS("|anarqz|Online on");   // the server can't change now
     inf_page_reset();

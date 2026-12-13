@@ -206,6 +206,12 @@ static void test_parse(void) {
     char written[2048];
     size_t wl = servers_serialize(two, 2, written, sizeof written);
     assert(wl > 0 && servers_parse(written, wl, two, 2) == 2 && !strcmp(two[0].identity, "https://id.example.org"));
+    // official: only the listing's own true; kept with the list
+    const char *off = "{\"items\":[{\"publicKey\":\"a\",\"endpoint\":\"https://a.example.org\",\"official\":\"true\"},"
+                      "{\"publicKey\":\"b\",\"endpoint\":\"https://b.example.org\",\"official\":true}]}";
+    assert(servers_parse(off, strlen(off), two, 2) == 2 && !two[0].official && two[1].official);
+    wl = servers_serialize(two, 2, written, sizeof written);
+    assert(wl > 0 && servers_parse(written, wl, two, 2) == 2 && !two[0].official && two[1].official);
 
     // not a list
     const char *notlist[] = {"", "[]", "{}", "{\"items\":{}}", "{\"items\":[1,", "{\"items\":[{\"a\":}]}", "not json"};

@@ -382,7 +382,8 @@ static void welcome(const InfUi *ui, const InfAccountView *v, const InfAccountAc
     if (v->locked) off(ui, 0);
 }
 
-// ---- signed in: the account home. Who and where in the banner, play, the mod's own lines; then a few rows.
+// ---- signed in: the account home. Who and where in the banner, play, the mod's own lines; then a few rows (the
+// server list, community servers too, only under Advanced).
 static void home(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     char line[160];
     snprintf(line, sizeof line, INF_TR("inf.on_server", "Online on %s"), v->server_name);
@@ -413,7 +414,7 @@ static void home(const InfUi *ui, const InfAccountView *v, const InfAccountActio
                 v->consent_given ? INF_TR("inf.accepted", "Accepted") : INF_TR("inf.not_accepted", "Not accepted")))
         g.part = PART_PRIVACY;
     if (v->locked) off(ui, 1);
-    if (ui->row(ui->ctx, "inf.row.servers", INF_TR("inf.servers", "Servers"), v->server_name) && !v->locked) g.part = PART_SERVERS;
+    if (ui->row(ui->ctx, "inf.row.advanced", INF_TR("inf.advanced", "Advanced"), NULL) && !v->locked) g.part = PART_SERVERS;   // the servers
     if (ui->row(ui->ctx, "inf.row.sign_out", INF_TR("inf.sign_out", "Sign out"), NULL) && !v->locked) g.asking = ASK_SIGN_OUT;
     if (v->locked) off(ui, 0);
 }

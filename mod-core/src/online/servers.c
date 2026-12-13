@@ -399,6 +399,9 @@ int servers_parse(const char *json, size_t len, ServerEntry *out, int max) {
         if (!e.name[0]) snprintf(e.name, sizeof e.name, "%s", e.address);
         if (js_member(eb, ee, "region", &fb, &fe)) js_str(fb, fe, e.region, sizeof e.region, 1, 32);
         if (js_member(eb, ee, "version", &fb, &fe)) js_str(fb, fe, e.version, sizeof e.version, 1, 32);
+        e.official = js_member(eb, ee, "official", &fb, &fe) && fe - fb == 4 && !memcmp(fb, "true", 4);
+        char own[256];
+        if (servers_base(SEATAPI_DEFAULT_SERVER, own, sizeof own) && own[0] && servers_same(own, e.address)) e.official = 1;
         // an address by the same rules as the endpoint's, or none (a malformed one is no reason to drop the row)
         if (!js_member(eb, ee, "identity", &fb, &fe) || *fb != '"' || js_str(fb, fe, raw, sizeof raw, 0, 0) < 1 ||
             !servers_endpoint(raw, e.identity, sizeof e.identity) || servers_same(e.identity, e.address))
@@ -464,6 +467,7 @@ size_t servers_serialize(const ServerEntry *list, int n, char *out, size_t cap) 
         out_raw(&o, ",\"seated\":"), out_num(&o, e->seated);
         out_raw(&o, ",\"queued\":"), out_num(&o, e->queued);
         if (e->identity[0]) out_raw(&o, ",\"identity\":"), out_str(&o, e->identity);
+        if (e->official) out_raw(&o, ",\"official\":true");
         out_raw(&o, "}");
     }
     out_raw(&o, "]}\n");
@@ -1383,13 +1387,11 @@ int servers_use(const char *row_id) {
     return at < 0 ? SERVERS_NO_SUCH : select_base(base, identity);
 }
 
-int servers_first(char out[16]) {
+int servers_first_official(char out[16]) {
     int found = 0;
     plat_lock_shared(&g_lock);
     for (int i = 0; i < S.nlist && !found; i++) {
-        int hidden = 0;
-        for (int h = 0; h < S.nhidden && !hidden; h++) hidden = servers_hidden_is(&S.hidden[h], &S.list[i]);
-        if (hidden || S.list[i].online == 0) continue;
+        if (!S.list[i].official || S.list[i].online == 0) continue;
         servers_row_id(servers_entry_id(&S.list[i]), out);
         found = 1;
     }
