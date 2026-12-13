@@ -462,7 +462,7 @@ async fn friends_see_each_others_discord_avatar_from_discord() {
     let (st, r) = avatars(&app, json!([{"discordId": OLD, "avatar": HASH}, {"discordId": made(40), "avatar": HASH}])).await;
     assert_eq!((st, r["changed"].as_u64()), (StatusCode::OK, Some(1)), "{r}");
     let r = friends_of(&app, &bia).await;
-    assert!(r["cursor"].as_u64().unwrap() > cursor, "{r}");
+    assert_ne!(r["cursor"].as_u64().unwrap(), cursor, "{r}");
     assert_eq!(r["friends"][0]["avatarUrl"], format!("https://cdn.discordapp.com/avatars/{OLD}/{HASH}.png?size=64"));
     // The same again changes nothing; a server avatar wins when the bot sends one.
     assert_eq!(avatars(&app, json!([{"discordId": OLD, "avatar": HASH}])).await.1["changed"], 0);

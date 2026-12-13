@@ -29,11 +29,15 @@ static int32_t g_on, g_quit, g_threads;
 static PlatThread *g_thread;
 static PlatEvent *g_wake;             // auto-reset, made once: stop, an action ended, the account may have changed
 static void (*g_changed)(void);
-static int g_min_gap_ms = 1000, g_ms_per_s = 1000;
+// Polls at least 5 s apart: a long poll answers only a change to this player's list, and a server that answers
+// every poll at once (an old one woke them all for any change anywhere) is asked at this pace, never once a second.
+static int g_min_gap_ms = 5000, g_ms_per_s = 1000;
+static uint64_t g_note_until;         // g_lock: when a rate limit's wait ends (plat_ms), for the note's minutes
+static int g_refused;                 // the service's thread: sign-ins refused in a row with this account
 
 void friends_on_changed(void (*fn)(void)) { g_changed = fn; }
 void friends_set_pace(int min_gap_ms, int ms_per_second) {
-    g_min_gap_ms = min_gap_ms >= 0 ? min_gap_ms : 1000;
+    g_min_gap_ms = min_gap_ms >= 0 ? min_gap_ms : 5000;
     g_ms_per_s = ms_per_second > 0 ? ms_per_second : 1000;
 }
 int friends_threads(void) { return (int)plat_load(&g_threads); }
@@ -87,7 +91,12 @@ static void changed(void) {
 void friends_view(FriendsView *out) {
     plat_lock_shared(&g_lock);
     *out = g_view;
+    uint64_t until = g_note_until;
     plat_unlock_shared(&g_lock);
+    if (out->note == FRIENDS_E_RATE_LIMITED && until) {   // the wait left now, not the one the server first said
+        uint64_t now = plat_ms();
+        out->note_seconds = until > now ? (int)((until - now + 999) / 1000) : 0;
+    }
 }
 
 uint32_t friends_rev(void) {
@@ -132,6 +141,7 @@ static void note_set(FriendsNote note, const SeatApiResult *r, const char *name,
     if (poll && (g_view.busy || (g_view.note != FRIENDS_NOTE_NONE && !g_note_is_poll))) return;
     g_view.note = note;
     g_view.note_seconds = r && r->retry_after > 0 ? r->retry_after : 0;
+    g_note_until = g_view.note_seconds ? plat_ms() + (uint64_t)g_view.note_seconds * 1000u : 0;
     snprintf(g_view.note_name, sizeof g_view.note_name, "%s", name ? name : "");
     snprintf(g_view.note_detail, sizeof g_view.note_detail, "%s", r && note == FRIENDS_E_REFUSED ? r->message : "");
     g_note_is_poll = poll;
@@ -282,7 +292,14 @@ static uint64_t failed(const SeatApiResult *r, int *fails) {
         wait = 5 << (*fails < 5 ? *fails : 5);
         if (wait > 120) wait = 120;
         ++*fails;
-    } else wait = 60;   // refused: the player has something to change first
+    } else {
+        // refused (a wrong PIN, no profile, a ban, the policy): the player has something to change first, and the same
+        // account asked again only counts against it (each wrong PIN does). 1, 2, 4 ... 30 min; another account, or a
+        // list that comes, starts over.
+        wait = 60 << (g_refused < 5 ? g_refused : 5);
+        if (wait > 1800) wait = 1800;
+        g_refused++;
+    }
     plat_lock(&g_lock);
     int first = !g_note_is_poll || g_view.note != (int)note;
     note_set(note, r, NULL, 1);
@@ -339,7 +356,7 @@ static void service(void *arg) {
         plat_unlock_shared(&g_lock);
         if (!ident_same(&now, &was)) {
             presence_end();
-            token[0] = cursor[0] = 0, retry_at = 0, fails = lapsed = 0;
+            token[0] = cursor[0] = 0, retry_at = 0, fails = lapsed = 0, g_refused = 0;
                     plat_lock(&g_lock);
             g_id = now;
             g_view.loaded = g_view.online = 0;
@@ -389,7 +406,8 @@ static void service(void *arg) {
             if (!strcmp(g_token, token)) g_token[0] = 0;
             plat_unlock(&g_lock);
             cursor[0] = 0;
-            if (++lapsed > 2) retry_at = seconds_from(plat_ms(), 5);
+            // a server that takes the sign-in and refuses its token every time: 5, 10, 20 ... 300 s, never every 5 s
+            if (++lapsed > 2) retry_at = seconds_from(plat_ms(), lapsed - 3 < 6 ? 5 << (lapsed - 3) : 300);
             continue;
         }
         if (r.status != 200) {
@@ -397,7 +415,7 @@ static void service(void *arg) {
             retry_at = failed(&r, &fails);
             continue;
         }
-        fails = lapsed = 0;
+        fails = lapsed = g_refused = 0;
         list_apply(&list);
         changed();
         // a server without the long poll answers at once with the cursor it was given (or none): asked every 10 s then

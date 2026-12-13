@@ -968,8 +968,18 @@ struct Since {
 /// How long a friends long-poll waits for a change.
 const LONG_POLL_MS: u64 = 25_000;
 
+/// The cursor of a friends answer: a fingerprint of what it shows (53 bits: a JSON number any client reads exactly).
+/// Two answers that show the same have the same cursor, so a long poll wakes only for a change to this player's own
+/// list, never for one elsewhere on the server.
+fn friends_cursor(answer: &serde_json::Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    answer.to_string().hash(&mut h);
+    h.finish() & ((1u64 << 53) - 1)
+}
+
 /// Friends with their state, and requests both ways. With `?since=<cursor>`
-/// from the last answer, waits (up to 25 s) until something changes.
+/// from the last answer, waits (up to 25 s) until this player's list changes.
 async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: HeaderMap) -> Response {
     let (token, who) = match member(&s, &h) {
         Ok(x) => x,
@@ -978,19 +988,39 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
     if let Err(w) = s.limiter.lock().unwrap().take(&format!("fget:{token}"), limits::FRIENDS_GET_PER_TOKEN, s.now()) {
         return too_many(w);
     }
+    let mut seen = s.epoch();
+    let mut answer = match friends_answer(&s, &who) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let mut cursor = friends_cursor(&answer);
     if let Some(since) = q.since {
+        // The server-wide counter says something changed somewhere; only this player's answer says whether it was
+        // theirs. Built again only when the counter moved.
         let until = s.now() + LONG_POLL_MS;
-        while s.epoch() == since && s.now() < until {
+        while cursor == since && s.now() < until {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let epoch = s.epoch();
+            if epoch != seen {
+                seen = epoch;
+                answer = match friends_answer(&s, &who) {
+                    Ok(a) => a,
+                    Err(r) => return r,
+                };
+                cursor = friends_cursor(&answer);
+            }
         }
         // Keep the presence fresh across the wait.
         s.presence.lock().unwrap().touch(&token, s.now());
     }
-    let cursor = s.epoch();
-    let lists = match s.registry.friend_lists(&who.name) {
-        Ok(l) => l,
-        Err(e) => return registry_error(e),
-    };
+    answer["cursor"] = json!(cursor);
+    no_store(answer)
+}
+
+/// What a friends answer shows, without its cursor.
+#[allow(clippy::result_large_err)]
+fn friends_answer(s: &Accounts, who: &Who) -> Result<serde_json::Value, Response> {
+    let lists = s.registry.friend_lists(&who.name).map_err(registry_error)?;
     let now = s.now();
     // The seats' states first, then the presences: no two locks held at once.
     let seat_states: Vec<Option<&'static str>> = lists.friends.iter().map(|name| s.seats.state_of(name)).collect();
@@ -1032,7 +1062,6 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
     friends.sort_by_key(|(rank, name, _)| (*rank, crate::names::key(name)));
     let list = |v: Vec<(String, u64)>| v.into_iter().map(|(name, since)| json!({"name": name, "since": since})).collect::<Vec<_>>();
     let mut answer = json!({
-        "cursor": cursor,
         "friends": friends.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>(),
         "incoming": list(lists.incoming),
         "outgoing": list(lists.outgoing),
@@ -1042,7 +1071,7 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
     if let Some((id, avatar)) = s.registry.discord_avatar_of(&who.name) {
         answer["myAvatarUrl"] = json!(crate::discord::avatar_url(&id, avatar.as_deref()));
     }
-    no_store(answer)
+    Ok(answer)
 }
 
 #[derive(Deserialize)]
@@ -1074,7 +1103,7 @@ async fn invite_send(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<Invi
         Err(r) => return r,
     };
     let now = s.now();
-    if let Err(w) = s.limiter.lock().unwrap().take(&format!("fadd:{}", who.key), limits::FRIEND_ADD_PER_NAME, now) {
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("invite:{}", who.key), limits::INVITE_PER_NAME, now) {
         return too_many(w);
     }
     if b.data.is_empty() || b.data.len() > INVITE_MAX_HEX || !b.data.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -1141,11 +1170,20 @@ async fn friend_request(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<F
         Err(r) => return r,
     };
     let now = s.now();
-    if let Err(w) = s.limiter.lock().unwrap().take(&format!("fadd:{}", who.key), limits::FRIEND_ADD_PER_NAME, now) {
-        return too_many(w);
+    let add_key = format!("fadd:{}", who.key);
+    {
+        let mut l = s.limiter.lock().unwrap();
+        let wait = l.wait_ms(&add_key, limits::FRIEND_ADD_PER_NAME, now);
+        if wait > 0 {
+            return too_many(wait);
+        }
+        if let Err(w) = l.take(&format!("ftry:{}", who.key), limits::FRIEND_TRY_PER_NAME, now) {
+            return too_many(w);
+        }
     }
     match s.registry.request_friend(&who.name, b.name.trim(), now / 1000) {
         Ok((outcome, name)) => {
+            s.limiter.lock().unwrap().record(&add_key, limits::FRIEND_ADD_PER_NAME, now);   // only one that went out
             s.friends_changed();
             let state = match outcome {
                 crate::registry::Requested::Pending => "pending",

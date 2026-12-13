@@ -173,6 +173,64 @@ async fn a_friend_who_changes_games_ends_the_wait_for_a_change() {
     assert_eq!((r["friends"][0]["game"].as_str(), r["friends"][0]["gameName"].as_str()), (Some("mkwmp"), Some("MKW")));
 }
 
+/// The wait ends for a change to the player's own list only: strangers signing in, playing and befriending each other
+/// elsewhere on the server keep it waiting (every device used to ask again on each of those).
+#[tokio::test]
+async fn a_stranger_s_change_never_ends_the_wait() {
+    let app = app(Policy::default());
+    let (ana, bia) = (sign_up(&app, "Ana").await, sign_up(&app, "Bia").await);
+    befriend(&app, &ana, &bia, "Bia", "Ana").await;
+    let (_, r) = call(&app, "GET", "/identity/v1/friends", Some(&bia), None).await;
+    let cursor = r["cursor"].as_u64().unwrap();
+    assert!(cursor < 1 << 53, "a number every client reads exactly");
+    let (_, again) = call(&app, "GET", "/identity/v1/friends", Some(&bia), None).await;
+    assert_eq!(again["cursor"].as_u64(), Some(cursor), "the same list, the same cursor");
+    let uri = format!("/identity/v1/friends?since={cursor}");
+    let held = tokio::spawn({
+        let (app, bia) = (app.clone(), bia.clone());
+        async move { call(&app, "GET", &uri, Some(&bia), None).await.1 }
+    });
+    // strangers: a sign-in, a game, a friendship between them
+    let (cid, dee) = (sign_up(&app, "Cid").await, sign_up(&app, "Dee").await);
+    let body = json!({"game": "starfoxmp", "server": SF});
+    assert_eq!(call(&app, "PUT", "/identity/v1/presence/activity", Some(&cid), Some(body)).await.0, StatusCode::NO_CONTENT);
+    befriend(&app, &cid, &dee, "Dee", "Cid").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    assert!(!held.is_finished(), "nothing of Bia's changed");
+    // her friend plays: that answers
+    let body = json!({"game": "mkwmp", "server": MKW});
+    assert_eq!(call(&app, "PUT", "/identity/v1/presence/activity", Some(&ana), Some(body)).await.0, StatusCode::NO_CONTENT);
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), held).await.expect("the change answers").unwrap();
+    assert_eq!(r["friends"][0]["game"].as_str(), Some("mkwmp"));
+    assert_ne!(r["cursor"].as_u64(), Some(cursor));
+}
+
+/// Invitations have their own count, and a refused request (an unknown name) is no request sent: neither uses up
+/// "Add a friend". Refused tries still have a ceiling of their own.
+#[tokio::test]
+async fn invitations_and_refused_requests_leave_add_a_friend_free() {
+    let app = app(Policy::default());
+    let (ana, bia, cid) = (sign_up(&app, "Ana").await, sign_up(&app, "Bia").await, sign_up(&app, "Cid").await);
+    befriend(&app, &ana, &bia, "Bia", "Ana").await;
+    for i in 0..25 {
+        let (st, r) = call(&app, "POST", "/identity/v1/invites", Some(&ana), Some(json!({"data": "01", "game": "mkwmp"}))).await;
+        assert_eq!(st, StatusCode::OK, "invite {i}: {r}");
+    }
+    for i in 0..30 {
+        let (st, _) = call(&app, "POST", "/identity/v1/friends", Some(&ana), Some(json!({"name": format!("Nobody{i}")}))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "try {i}");
+    }
+    let (st, r) = call(&app, "POST", "/identity/v1/friends", Some(&ana), Some(json!({"name": "Cid"}))).await;
+    assert_eq!((st, r["state"].as_str()), (StatusCode::OK, Some("pending")), "{r}");
+    let _ = cid;
+    // 1 + 30 + 1 tries so far: the 61st try in the hour is refused
+    for i in 32..60 {
+        assert_eq!(call(&app, "POST", "/identity/v1/friends", Some(&ana), Some(json!({"name": format!("Nobody{i}")}))).await.0, StatusCode::NOT_FOUND);
+    }
+    let (st, r) = call(&app, "POST", "/identity/v1/friends", Some(&ana), Some(json!({"name": "Nobody60"}))).await;
+    assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("RATE_LIMITED")), "{r}");
+}
+
 /// A token lasts a few minutes past its profile: it never opens the next owner of the name's friends.
 #[tokio::test]
 async fn a_deleted_profile_s_token_is_not_the_next_owner_s() {
