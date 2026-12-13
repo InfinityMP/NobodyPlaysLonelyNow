@@ -1753,9 +1753,10 @@ fn a_search_past_the_window_is_seated_when_the_next_match_starts() {
     assert_eq!((n.lobbies, n.players, n.in_event), (1, 4, 1));
 }
 
-/// A search that finds the lobby in a match is seated at once, a late join; one in a stuck match opens a lobby.
+/// A search that finds the lobby in a match waits, its seat kept, and is seated when the match ends (a newcomer in a
+/// race broke it for the racers); one in a stuck match opens a lobby.
 #[test]
-fn a_search_during_a_match_joins_it_at_once() {
+fn a_search_during_a_match_is_seated_when_it_ends() {
     let w = world(windowed());
     let (a, _b, session) = after_a_match(&w);
     w.advance(5.0);
@@ -1763,10 +1764,15 @@ fn a_search_during_a_match_joins_it_at_once() {
     w.advance(90.0);
     let mut c = sign_in(&w, &dev_ticket("Caio"));
     search(&w, &mut c, "fill");
-    assert_eq!(assigned_to(&mut c).as_deref(), Some(session.as_str()), "in the race being played");
+    assert_eq!(assigned_to(&mut c), None, "not into the race being played");
+    assert_eq!(w.core.counts()["fill"].lobbies, 1, "no second lobby for it");
+    write(&w, &a, "docs/Match/end", Fields::new().with("round", Value::Int(2)), None);
+    w.advance(0.5);
+    assert_eq!(assigned_to(&mut c).as_deref(), Some(session.as_str()), "seated as the match ends");
     join_session(&w, &mut c);
     let n = w.core.counts()["fill"];
-    assert_eq!((n.lobbies, n.players, n.in_event), (1, 3, 1));
+    assert_eq!((n.lobbies, n.players), (1, 3));
+    write(&w, &a, "docs/Match/start", Fields::new().with("round", Value::Int(3)), None);
     // a match running past STUCK_MATCH_SECS takes nobody: a lobby of its own
     w.advance(lobby::lobbies::STUCK_MATCH_SECS);
     let mut d = sign_in(&w, &dev_ticket("Duda"));
@@ -1810,9 +1816,10 @@ fn a_room_takes_players_by_id_only_right_after_a_verdict() {
     assert_eq!(w.core.counts()["room"].players, 2);
 }
 
-/// A room of a game that fills its lobbies takes a player by its id during a match too, not in the vote.
+/// A room of a game that fills its lobbies takes a player by its id at a match's start too, not later in it, nor in
+/// the vote.
 #[test]
-fn a_room_of_a_game_that_fills_its_lobbies_takes_players_during_a_match() {
+fn a_room_of_a_game_that_fills_its_lobbies_takes_players_at_a_matchs_start() {
     let w = world(windowed());
     let mut host = sign_in(&w, &dev_ticket("Ana"));
     let (gs_name, _) = create_room(&w, &host, "fill-room");
@@ -1822,8 +1829,10 @@ fn a_room_of_a_game_that_fills_its_lobbies_takes_players_during_a_match() {
         w.unary(p.conn, &format!("{GSS}JoinGameSession"), Some(&p.token), &Msg::new().bytes(1, &gs_name).msg(3, &player).into_bytes())
     };
     write(&w, &host, "docs/Match/start", Fields::new().with("round", Value::Int(1)), None);
+    w.advance(1.0);
+    assert!(join(&sign_in(&w, &dev_ticket("Bia"))).is_ok(), "at the match's start");
     w.advance(60.0);
-    assert!(join(&sign_in(&w, &dev_ticket("Bia"))).is_ok(), "during the match");
+    assert_eq!(join(&sign_in(&w, &dev_ticket("Dani"))), Err(9), "not later in the match");
     write(&w, &host, "docs/Match/end", Fields::new().with("round", Value::Int(1)), None);
     w.advance(20.0);
     assert_eq!(join(&sign_in(&w, &dev_ticket("Caio"))), Err(9), "the vote has begun");
