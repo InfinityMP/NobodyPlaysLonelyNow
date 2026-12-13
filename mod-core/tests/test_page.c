@@ -635,9 +635,18 @@ int main(int argc, char **argv) {
     DID("use s1");
     press(&v, "inf.srv.s0");
     DID("");   // the one in use already
-    // Direct connection: leaving the field (Enter) connects
+    // Direct connection: leaving the field (Enter) connects; emptied once the server is in use (kept while refused)
     type(&v, "inf.address", "play.example.net:8443");
     DID("address play.example.net:8443");
+    v.address_pending = 1;
+    build(&v, 0);
+    SHOWS("field 3 inf.address|Direct connection=play.example.net:8443");
+    snprintf(v.error, sizeof v.error, "That address doesn't answer as a server.");
+    build(&v, 0);
+    SHOWS("field 3 inf.address|Direct connection=play.example.net:8443");   // refused: still there to fix
+    v.error[0] = 0, v.address_pending = 0;   // another try, used
+    build(&v, 0);
+    SHOWS("field 3 inf.address|Direct connection=\n");
     // the directory: the default typed in; changed, it is used (and read); the default again, or cleared: ""
     type(&v, "inf.directory", "https://dir.example.net");
     DID("directory https://dir.example.net");
@@ -884,6 +893,30 @@ int main(int argc, char **argv) {
     press(&v, "inf.back");
     build(&v, 0);
     SHOWS("|anarqz|Online on");
+    // a server where the player has no profile, chosen in Advanced: signed out there, still in Advanced; Back goes to
+    // the start (not the home it came from), and so does an opening
+    InfAccountView home_v = v;
+    press(&v, "inf.row.advanced");
+    type(&v, "inf.address", "127.0.0.1:7100");
+    DID("address 127.0.0.1:7100");
+    InfAccountView out = signed_out();
+    out.discord_idp = 1;
+    build(&out, 0);
+    SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
+    SHOWS("section|Official servers");
+    press(&out, "inf.back");
+    build(&out, 0);
+    SHOWS("button 4 inf.discord_sign_in|Join with Discord");
+    LACKS("section|");
+    press(&out, "inf.advanced");
+    build(&out, 1);   // opened again: the start, not Advanced
+    SHOWS("button 4 inf.discord_sign_in|");
+    LACKS("section|");
+    out.discord_idp = 0;   // an old server with its own accounts: the gamertag and PIN
+    build(&out, 0);
+    SHOWS("button 1 off inf.create|Create");
+    v = home_v;
+    build(&v, 1);
     press(&v, "inf.row.advanced");
     build(&v, 1);   // opened again: the home, not Advanced
     SHOWS("|anarqz|Online on");

@@ -8,7 +8,7 @@
 const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2)));
 #define INF_TR(key, en) npln_tr(key, en)
 
-enum { PART_MAIN, PART_SERVERS, PART_PRIVACY, PART_POLICY };
+enum { PART_MAIN, PART_PRIVACY, PART_POLICY };
 enum { ASK_NONE, ASK_SIGN_OUT, ASK_DELETE, ASK_WITHDRAW };
 enum { FORM_AUTO, FORM_SIGN_IN, FORM_CREATE };
 
@@ -17,7 +17,7 @@ static struct {
     int part;            // PART_*
     int form;            // FORM_*: the gamertag and PIN, or a new gamertag (an Identity Provider without Discord)
     int asking;          // ASK_*
-    int other_ways;      // signed out: Advanced (the servers) instead of the start
+    int advanced;        // Advanced is open (over the start or the home, whichever the account is now): Back closes it
     int via_discord;     // the account came from a Discord sign-in on this page: it is linked already
     int chose;           // the gamertag field was filled with the suggestion of this CHOOSE
     int rules;           // the new gamertag was chosen: Our rules shows
@@ -33,6 +33,7 @@ static struct {
     char pin[INF_PIN_LEN + 1];
     char address[256];
     char directory[256];
+    int address_sent;   // Direct connection: 1 sent, 2 being checked (then emptied once used)
     int adv_was, adv_now;   // Advanced was on screen in the last build, in this one (entered: read the list again)
 } g;
 
@@ -107,7 +108,7 @@ static void alerts(const InfUi *ui, const InfAccountView *v, const InfAccountAct
     // "taken: if it's yours, sign in with its PIN" - pressed, it goes there
     if (v->error[0] && ui->card(ui->ctx, "inf.error", v->error, "", INF_TONE_ERROR) && v->name_taken && !v->signed_in &&
         !discord_offered(v, a))
-        g.other_ways = 0, g.form = FORM_SIGN_IN;
+        g.advanced = 0, g.form = FORM_SIGN_IN;
 }
 
 // ---- Advanced: the servers that answer now, official ones then community ones (pressed, one is used at once; the one
@@ -149,10 +150,14 @@ static void server_lists(const InfUi *ui, const InfAccountView *v, const InfAcco
 static void other_settings(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a, int entered) {
     ui->section(ui->ctx, INF_TR("inf.other_settings", "Other settings"));
     // a server by its address: used once it answers as one of the product's (its errors come on top)
+    if (g.address_sent && v->address_pending) g.address_sent = 2;   // (being checked, or refused: kept to fix)
+    if (g.address_sent == 2 && !v->address_pending) memset(g.address, 0, sizeof g.address), g.address_sent = 0;   // used
     if (ui->field(ui->ctx, "inf.address", INF_TR("inf.direct", "Direct connection"), "host:port", g.address, sizeof g.address,
                   INF_FIELD_ADDRESS) &&
         g.address[0] && !v->locked)
-        a->use_address(a->ctx, g.address);
+        a->use_address(a->ctx, g.address), g.address_sent = 1;
+
+
     // the directory, its address typed in (the default's when none was set); changed, it is used and read
     const char *now = v->directory[0] ? v->directory : v->directory_default;
     if (entered || !g.directory[0]) snprintf(g.directory, sizeof g.directory, "%s", now);
@@ -202,10 +207,7 @@ static void advanced(const InfUi *ui, const InfAccountView *v, const InfAccountA
     server_lists(ui, v, a);
     other_settings(ui, v, a, entered);
     if (v->locked) off(ui, 0);
-    if (ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) {
-        if (v->signed_in) g.part = PART_MAIN;
-        else g.other_ways = 0;
-    }
+    if (ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) g.advanced = 0, g.part = PART_MAIN;
 }
 // ---- the privacy policy at the side (the runtime's sidebar; without one, a part with Back)
 static void policy_body(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a);
@@ -263,7 +265,7 @@ static void screen_start(const InfUi *ui, const InfAccountView *v, const InfAcco
         pin_block(ui, v, a);
         centered(ui, 1);
     }
-    if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.other_ways = 1;
+    if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.advanced = 1;
     centered(ui, 0);
 }
 
@@ -412,8 +414,6 @@ static void welcome(const InfUi *ui, const InfAccountView *v, const InfAccountAc
         } else if (s != INF_SIGNIN_NONE) {
             g.via_discord = 1;   // (forgotten again if it ends without an account: inf_page_build)
             screen_browser(ui, v, a);
-        } else if (g.other_ways) {
-            advanced(ui, v, a);
         } else {
             screen_start(ui, v, a);
         }
@@ -453,7 +453,7 @@ static void home(const InfUi *ui, const InfAccountView *v, const InfAccountActio
                 v->consent_given ? INF_TR("inf.accepted", "Accepted") : INF_TR("inf.not_accepted", "Not accepted")))
         g.part = PART_PRIVACY;
     if (v->locked) off(ui, 1);
-    if (ui->row(ui->ctx, "inf.row.advanced", INF_TR("inf.advanced", "Advanced"), NULL) && !v->locked) g.part = PART_SERVERS;   // the servers
+    if (ui->row(ui->ctx, "inf.row.advanced", INF_TR("inf.advanced", "Advanced"), NULL) && !v->locked) g.advanced = 1;   // the servers
     if (ui->row(ui->ctx, "inf.row.sign_out", INF_TR("inf.sign_out", "Sign out"), NULL) && !v->locked) g.asking = ASK_SIGN_OUT;
     if (v->locked) off(ui, 0);
 }
@@ -584,17 +584,16 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
         return;
     }
     if (ui->opened) {   // signed in already: the account home; else the wizard, to its last step
-        g.part = PART_MAIN, g.asking = ASK_NONE, g.sidebar = 0;
+        g.part = PART_MAIN, g.asking = ASK_NONE, g.sidebar = 0, g.advanced = 0;
         g.welcome = needs_gamertag(v);
     }
     if (needs_gamertag(v)) g.welcome = 1;
     if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.via_discord = 0, g.chose = 0, g.rules = 0, g.checking = 0;
-    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE && !g.other_ways) g.consent = g.consent_sent = 0;
-    if (v->signed_in) g.other_ways = 0;
+    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.consent = g.consent_sent = 0;
     g.adv_was = g.adv_now, g.adv_now = 0;
 
     alerts(ui, v, a);
-    if (g.part == PART_SERVERS) advanced(ui, v, a);
+    if (g.advanced) advanced(ui, v, a);
     else if (g.part == PART_PRIVACY) privacy(ui, v, a);
     else if (g.part == PART_POLICY) policy_part(ui, v, a);
     else if (needs_gamertag(v) || discord_step(v) || g.welcome) welcome(ui, v, a);

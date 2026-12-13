@@ -337,10 +337,11 @@ void inf_view(InfAccountView *v) {
             g_pending_address[0] = 0;
         } else if (g_sv.typed_state != SERVERS_TYPED_CHECKING && g_sv.typed_state != SERVERS_TYPED_NONE &&
                    g_sv.typed_state != SERVERS_TYPED_OK) {
-            typed_error(g_sv.typed_state, v->error, sizeof v->error);
+            typed_error(g_sv.typed_state, v->error, sizeof v->error);   // (said while it stands: until another is typed)
         }
         v->list_busy |= g_sv.typed_state == SERVERS_TYPED_CHECKING;
     }
+    v->address_pending = g_pending_address[0] != 0;   // (a refused one too: its error stands)
 }
 
 // ---- the actions

@@ -103,6 +103,7 @@ typedef struct InfAccountView {
     char directory[256];         // the server directory as the player set it ("" the default)
     char directory_default[256]; // the default one's address (the product's)
     int list_busy;               // the list is being read or measured
+    int address_pending;         // an address use_address took is not used yet: being checked, or refused (error says why)
     char list_note[120];         // there is no list at all (the directory doesn't answer and none was kept); "" else
     int nrows;
     InfServerRow rows[INF_SERVER_ROWS];   // the official ones first
