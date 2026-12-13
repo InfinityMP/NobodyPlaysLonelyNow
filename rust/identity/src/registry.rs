@@ -215,6 +215,13 @@ const SCHEMA: &str = "
     );
 ";
 
+/// What [`Registry::link_check`] found.
+enum Linkable {
+    /// Tied to that Discord account already: its spelling.
+    Already(String),
+    Row(Row),
+}
+
 fn discord_has(name: &str) -> RegistryError {
     RegistryError::Discord("DISCORD_HAS_GAMERTAG", format!("this Discord account already has a gamertag: {name}"))
 }
@@ -731,31 +738,54 @@ impl Registry {
     /// Tie a gamertag registered before `[discord]` to the Discord account of whoever proves it is theirs with its PIN.
     /// Returns the registered spelling. The gamertag counts as used.
     pub fn link_discord(&self, name: &str, pin: &str, discord: &str, now: u64) -> Result<String, RegistryError> {
+        let row = match self.link_check(name, discord, now)? {
+            Linkable::Already(name) => return Ok(name),
+            Linkable::Row(row) => row,
+        };
+        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
+            return Err(RegistryError::WrongPin);
+        }
+        self.tie(name, &row.name, &row.pin_hash, discord, now)
+    }
+
+    /// [`Self::link_discord`] for a sign-in that proved the PIN earlier (Link Discord in the game, through the
+    /// browser): `pin_hash` is what [`Self::pin_hash`] said then. Refused with `NotFound` when the PIN changed since.
+    pub fn link_discord_proven(&self, name: &str, pin_hash: &str, discord: &str, now: u64) -> Result<String, RegistryError> {
+        let row = match self.link_check(name, discord, now)? {
+            Linkable::Already(name) => return Ok(name),
+            Linkable::Row(row) => row,
+        };
+        if row.pin_hash != pin_hash {
+            return Err(RegistryError::NotFound);
+        }
+        self.tie(name, &row.name, &row.pin_hash, discord, now)
+    }
+
+    /// Whether `name` may be tied to `discord`: the same tie already, or its row.
+    fn link_check(&self, name: &str, discord: &str, now: u64) -> Result<Linkable, RegistryError> {
         if self.banned_name(name) || self.banned_discord(discord) {
             return Err(RegistryError::Banned);
         }
         let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
         // Before the PIN: a tied gamertag can't be tied again, so /link never tells whether a PIN is right for one.
         match (self.discord_of(name), self.name_of_discord(discord)) {
-            (Some(d), _) if d == discord => return Ok(row.name),
-            (Some(_), _) => {
-                return Err(RegistryError::Discord("GAMERTAG_HAS_DISCORD", format!("{} belongs to another Discord account", row.name)))
-            }
-            (None, Some(has)) => return Err(discord_has(&has)),
-            (None, None) => {}
+            (Some(d), _) if d == discord => Ok(Linkable::Already(row.name)),
+            (Some(_), _) => Err(RegistryError::Discord("GAMERTAG_HAS_DISCORD", format!("{} belongs to another Discord account", row.name))),
+            (None, Some(has)) => Err(discord_has(&has)),
+            (None, None) => Ok(Linkable::Row(row)),
         }
-        if !valid_pin(pin) || !pin_ok(pin, &row.pin_hash) {
-            return Err(RegistryError::WrongPin);
-        }
+    }
+
+    fn tie(&self, name: &str, spelling: &str, pin_hash: &str, discord: &str, now: u64) -> Result<String, RegistryError> {
         let db = self.db.lock().unwrap();
         // Only the row whose PIN was checked, and only if nobody tied it since.
         match db.execute(
             "UPDATE profiles SET discord_id = ?3, last_seen = ?4, untied_since = NULL, discord_avatar = NULL
              WHERE key = ?1 AND pin_hash = ?2 AND discord_id IS NULL",
-            params![names::key(name), row.pin_hash, discord, now as i64],
+            params![names::key(name), pin_hash, discord, now as i64],
         ) {
             Ok(0) => Err(RegistryError::NotFound),
-            Ok(_) => Ok(row.name),
+            Ok(_) => Ok(spelling.to_string()),
             Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => Err(discord_has("another gamertag")),
             Err(e) => Err(e.into()),
         }

@@ -371,3 +371,73 @@ async fn codes_last_ten_minutes_and_finish_only_when_choosing() {
     assert!(p.status == StatusCode::OK && p.text.contains("name=code"));
     assert!(!p.text.contains("<script"));
 }
+
+/// Link Discord: a gamertag made with a PIN, tied through the same browser flow.
+async fn link_to_confirmation(t: &Idp, name: &str, pin: &str, discord_code: &str) -> (String, Got) {
+    let b = post(&t.app, "/identity/v1/discord/oauth/begin", json!({"device": "PC", "mode": "link", "name": name, "pin": pin})).await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.text);
+    let v = b.json();
+    let (code, poll) = (v["code"].as_str().unwrap().to_string(), v["pollToken"].as_str().unwrap().to_string());
+    let to = get(&t.app, &format!("/link?code={code}")).await.location.unwrap();
+    let page = get(&t.app, &format!("/discord/callback?code={discord_code}&state={}", param(&to, "state"))).await;
+    (poll, page)
+}
+
+#[tokio::test]
+async fn link_discord_ties_a_gamertag_made_with_a_pin() {
+    let t = idp(vec!["I'll be kind.".into()]);
+    let made = post(&t.app, "/identity/v1/profiles", json!({"name": "Teste"})).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
+    let pin = made.json()["pin"].as_str().unwrap().to_string();
+
+    // a wrong PIN: refused before any browser, counted
+    let wrong = if pin == "000000" { "111111" } else { "000000" };
+    let b = post(&t.app, "/identity/v1/discord/oauth/begin", json!({"mode": "link", "name": "Teste", "pin": wrong})).await;
+    assert_eq!((b.status, b.json()["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("PIN_WRONG")), "{}", b.text);
+    let b = post(&t.app, "/identity/v1/discord/oauth/begin", json!({"mode": "link", "name": "Nobody", "pin": pin})).await;
+    assert_eq!(b.status, StatusCode::NOT_FOUND, "{}", b.text);
+    let b = post(&t.app, "/identity/v1/discord/oauth/begin", json!({"mode": "steal", "name": "Teste", "pin": pin})).await;
+    assert_eq!(b.json()["error"]["code"], "BAD_MODE");
+
+    // the page says what is linked to whom; confirmed, it is tied
+    t.discord.login("l1", OLD, "anarqz", Some("Anarqz"));
+    let (token, page) = link_to_confirmation(&t, "teste", &pin, "l1").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert!(page.text.contains("Link <b>Teste</b> to @anarqz"), "{}", page.text);
+    assert!(page.text.contains("<button>Link</button>") && page.text.contains("name=agree value=1"));
+    let done = confirm(&t, &page, 1).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text);
+    let v = poll(&t, &token).await.json();
+    assert_eq!((v["state"].as_str(), v["name"].as_str(), v["linked"].as_bool()), (Some("done"), Some("Teste"), Some(true)), "{v}");
+    assert!(v["deviceKey"].is_null() && v["pin"].is_null(), "the game keeps the PIN it has");
+    assert_eq!(t.registry.name_of_discord(OLD).as_deref(), Some("Teste"));
+    assert!(t.registry.rules_of("Teste").is_some());
+    assert_eq!(t.discord.joins.lock().unwrap().len(), 1, "joined the server too");
+    // the PIN still signs in
+    assert_eq!(post(&t.app, "/identity/v1/presence", json!({"name": "Teste", "pin": pin})).await.status, StatusCode::OK);
+    // tied: no second link
+    let b = post(&t.app, "/identity/v1/discord/oauth/begin", json!({"mode": "link", "name": "Teste", "pin": pin})).await;
+    assert_eq!(b.json()["error"]["code"], "GAMERTAG_HAS_DISCORD");
+}
+
+#[tokio::test]
+async fn link_discord_refuses_a_discord_account_that_has_a_gamertag() {
+    let t = idp(vec![]);
+    // Anarqz, made with Discord sign-in
+    t.discord.login("c1", OLD, "anarqz", None);
+    let (token, page) = to_confirmation(&t, "c1", "PC").await;
+    confirm(&t, &page, 0).await;
+    post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "Anarqz"})).await;
+    // Teste, made with a PIN, linked to the same Discord account: said at once, nothing tied
+    let pin = post(&t.app, "/identity/v1/profiles", json!({"name": "Teste"})).await.json()["pin"].as_str().unwrap().to_string();
+    t.discord.login("l1", OLD, "anarqz", None);
+    let (token, page) = link_to_confirmation(&t, "Teste", &pin, "l1").await;
+    assert_eq!(page.status, StatusCode::CONFLICT, "{}", page.text);
+    assert!(page.text.contains("already has a gamertag: Anarqz"), "{}", page.text);
+    assert!(!page.text.contains("name=form"), "no confirmation to send");
+    let v = poll(&t, &token).await.json();
+    assert_eq!((v["state"].as_str(), v["code"].as_str(), v["gamertag"].as_str()), (Some("failed"), Some("DISCORD_HAS_GAMERTAG"), Some("Anarqz")), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("Anarqz"));
+    assert_eq!(t.registry.name_of_discord(OLD).as_deref(), Some("Anarqz"));
+    assert!(t.registry.discord_of("Teste").is_none());
+}

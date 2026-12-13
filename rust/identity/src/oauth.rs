@@ -25,6 +25,12 @@
 //!
 //! The rules of `/link` and `/register` hold: the account's age, its ban, one gamertag per Discord account, the wait
 //! after a delete or untie.
+//!
+//! Link Discord: a gamertag made with a PIN (where Discord sign-in isn't the only way) is tied to a Discord account the
+//! same way. `begin {"mode": "link", "name", "pin"}` proves the gamertag first (a wrong PIN is refused there, counted as
+//! a sign-in counts it); the page says "Link <gamertag> to @them"; confirmed, the gamertag is tied, and the poll says
+//! `done {"name", "linked": true}` (the game keeps its PIN, a hidden key from then on). A Discord account that has a
+//! gamertag already ties no other: `failed {"code": "DISCORD_HAS_GAMERTAG", "gamertag"}`, and nothing changes.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -283,10 +289,18 @@ struct Flow {
     code: String,
     /// What the game calls the device it runs on, for the device list.
     device: String,
+    /// Link Discord: the gamertag to tie, its PIN proven at the start.
+    link: Option<LinkOf>,
     /// Set when the browser went to Discord: what Discord gives back, once.
     state: Option<String>,
     created_ms: u64,
     stage: Stage,
+}
+
+struct LinkOf {
+    name: String,
+    /// The PIN's hash when it was proven: a PIN changed since ties nothing.
+    pin_hash: String,
 }
 
 enum Stage {
@@ -299,7 +313,10 @@ enum Stage {
     /// A Discord account with no gamertag: the game confirms or changes the suggested one.
     Choose { user: DiscordUser, suggested: String },
     Done { name: String, device_key: String, avatar_url: String },
-    Failed { code: &'static str, message: String },
+    /// Link Discord: the gamertag is tied.
+    Linked { name: String, avatar_url: String },
+    /// `gamertag`: with DISCORD_HAS_GAMERTAG, the one the Discord account has.
+    Failed { code: &'static str, message: String, gamertag: Option<String> },
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -397,12 +414,21 @@ struct BeginBody {
     /// What the game calls the device ("Windows PC", "Steam Deck"); the device list shows it.
     #[serde(default)]
     device: Option<String>,
+    /// "link": Link Discord for `name`, proven with `pin`; else a sign-in.
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    pin: Option<String>,
 }
 
 /// A sign-in starts: `{"code", "shownCode", "url", "pollToken", "expiresIn", "interval"}`. Body (optional):
-/// `{"device"}`. 429 per address; 503 `BUSY` when full.
+/// `{"device"}`; Link Discord: `{"device", "mode": "link", "name", "pin"}` (401 `PIN_WRONG`, counted as a sign-in's;
+/// 404 `NOT_FOUND`; 409 `GAMERTAG_HAS_DISCORD` when it is tied already). 429 per address; 503 `BUSY` when full.
 async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Option<Json<BeginBody>>) -> Response {
-    let device = body.map(|Json(b)| b).unwrap_or_default().device.unwrap_or_default();
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    let device = b.device.clone().unwrap_or_default();
     let now = a.now();
     let ip = client_ip(peer, &h);
     if let Err(w) = a.limiter().lock().unwrap().take(&format!("oauthbegin:{ip}"), limits::OAUTH_BEGIN_PER_IP, now) {
@@ -411,13 +437,21 @@ async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketA
     if a.registry().banned_ip(&ip, now / 1000) {
         return registry_error(crate::registry::RegistryError::Banned);
     }
+    let link = match b.mode.as_deref() {
+        None | Some("") | Some("signin") => None,
+        Some("link") => match prove(&a, &ip, b.name.as_deref().unwrap_or(""), b.pin.as_deref().unwrap_or(""), now).await {
+            Ok(l) => Some(l),
+            Err(r) => return r,
+        },
+        Some(_) => return error(StatusCode::BAD_REQUEST, "BAD_MODE", "mode is \"link\" or none"),
+    };
     let o = oauth(&a);
     let (code, poll) = (new_code(), random_hex(32));
     let full = o.with_flows(now, |m| {
         if m.len() >= MAX_FLOWS {
             return true;
         }
-        m.insert(poll.clone(), Flow { code: code.clone(), device: device.clone(), state: None, created_ms: now, stage: Stage::Waiting });
+        m.insert(poll.clone(), Flow { code: code.clone(), device: device.clone(), link, state: None, created_ms: now, stage: Stage::Waiting });
         false
     });
     if full {
@@ -433,6 +467,30 @@ async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketA
     }))
 }
 
+/// Link Discord's start: the gamertag is untied, and the PIN is its own (wrong ones wait and count, as a sign-in's).
+#[allow(clippy::result_large_err)]
+async fn prove(a: &Accounts, ip: &str, name: &str, pin: &str, now: u64) -> Result<LinkOf, Response> {
+    use crate::registry::RegistryError;
+    let name = name.trim().to_string();
+    a.ban_gate(ip, &name)?;
+    a.pin_wait(ip, &name, now)?;
+    if a.registry().discord_of(&name).is_some() {
+        return Err(error(StatusCode::CONFLICT, "GAMERTAG_HAS_DISCORD", "this gamertag is linked to a Discord account already"));
+    }
+    let (n, p) = (name.clone(), pin.trim().to_string());
+    match a.hashing(move |r| r.login(&n, &p, now / 1000)).await {
+        Ok(spelling) => match a.registry().pin_hash(&spelling) {
+            Some(pin_hash) => Ok(LinkOf { name: spelling, pin_hash }),
+            None => Err(registry_error(RegistryError::NotFound)),
+        },
+        Err(RegistryError::WrongPin) => {
+            a.pin_failed(ip, &name, now);
+            Err(registry_error(RegistryError::WrongPin))
+        }
+        Err(e) => Err(registry_error(e)),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PollBody {
@@ -441,7 +499,9 @@ struct PollBody {
 
 /// Where a sign-in is: `{"state": "waiting" | "confirming"}`; `{"state": "choose", "suggested", "discordName",
 /// "avatarUrl"}`; `{"state": "done", "name", "deviceKey", "avatarUrl", "created": false}` (a gamertag the Discord
-/// account had: this device's key, which signs in where a PIN does) and `{"state": "failed", "code", "message"}`, each
+/// account had: this device's key, which signs in where a PIN does); Link Discord: `{"state": "done", "name",
+/// "linked": true, "avatarUrl"}`; and `{"state": "failed", "code", "message"}` (with `"gamertag"` for
+/// DISCORD_HAS_GAMERTAG), each
 /// once (the sign-in is over then). 404 `SIGN_IN_NOT_FOUND`: unknown or past its 10 minutes.
 async fn poll(State(a): State<Accounts>, Json(b): Json<PollBody>) -> Response {
     let now = a.now();
@@ -462,9 +522,13 @@ async fn poll(State(a): State<Accounts>, Json(b): Json<PollBody>) -> Response {
             Stage::Done { name, device_key, avatar_url } => {
                 json!({"state": "done", "name": name, "deviceKey": device_key, "avatarUrl": avatar_url, "created": false})
             }
-            Stage::Failed { code, message } => json!({"state": "failed", "code": code, "message": message}),
+            Stage::Linked { name, avatar_url } => json!({"state": "done", "name": name, "linked": true, "avatarUrl": avatar_url}),
+            Stage::Failed { code, message, gamertag } => match gamertag {
+                Some(g) => json!({"state": "failed", "code": code, "message": message, "gamertag": g}),
+                None => json!({"state": "failed", "code": code, "message": message}),
+            },
         };
-        if matches!(fl.stage, Stage::Done { .. } | Stage::Failed { .. }) {
+        if matches!(fl.stage, Stage::Done { .. } | Stage::Linked { .. } | Stage::Failed { .. }) {
             m.remove(&b.poll_token);
         }
         no_store(body)
@@ -599,16 +663,17 @@ async fn callback(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Sock
     let found = o.with_flows(now, |m| {
         let (poll, fl) = m.iter_mut().find(|(_, f)| f.state.as_deref() == Some(state.as_str()))?;
         fl.state = None;
-        Some((poll.clone(), fl.code.clone()))
+        Some((poll.clone(), fl.code.clone(), fl.link.as_ref().map(|l| l.name.clone())))
     });
-    let Some((poll, code)) = found else { return expired_page() };
-    let fail = |code_: &'static str, message: &str| {
+    let Some((poll, code, linking)) = found else { return expired_page() };
+    let fail_with = |code_: &'static str, message: &str, gamertag: Option<String>| {
         o.with_flows(now, |m| {
             if let Some(fl) = m.get_mut(&poll) {
-                fl.stage = Stage::Failed { code: code_, message: message.to_string() };
+                fl.stage = Stage::Failed { code: code_, message: message.to_string(), gamertag };
             }
         })
     };
+    let fail = |code_: &'static str, message: &str| fail_with(code_, message, None);
     if q.error.is_some() || q.code.is_none() {
         fail("CANCELLED", "the Discord login was cancelled");
         return page(StatusCode::OK, "Cancelled", "<p>Nothing changed. You can close this page and start again in the game.</p>");
@@ -630,7 +695,18 @@ async fn callback(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Sock
     };
     let form = random_hex(24);
     let tied = a.registry().name_of_discord(&user.id);
-    let body = confirm_form(&o, &user, &shown_code(&code), tied.as_deref(), &form);
+    // Link Discord, with a Discord account that has a gamertag of its own already: said now, nothing changes
+    if let (Some(name), Some(has)) = (&linking, &tied) {
+        if !names::key(name).eq(&names::key(has)) {
+            let message = format!("This Discord account already has a gamertag: {has}");
+            fail_with("DISCORD_HAS_GAMERTAG", &message, Some(has.clone()));
+            return page(StatusCode::CONFLICT, "Already has a gamertag", &format!("<p>{}. Nothing changed: sign in as {} in the game instead.</p>", esc(&message), esc(has)));
+        }
+    }
+    let body = match &linking {
+        Some(name) => link_form(&o, &user, &shown_code(&code), name, &form),
+        None => confirm_form(&o, &user, &shown_code(&code), tied.as_deref(), &form),
+    };
     o.with_flows(now, |m| {
         if let Some(fl) = m.get_mut(&poll) {
             fl.stage = Stage::Confirming { form, user, access };
@@ -667,11 +743,13 @@ async fn confirm(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socke
             return Some(Err(()));
         }
         match std::mem::replace(&mut fl.stage, Stage::Working) {
-            Stage::Confirming { user, access, .. } => Some(Ok((poll.clone(), user, access, fl.device.clone()))),
+            Stage::Confirming { user, access, .. } => {
+                Some(Ok((poll.clone(), user, access, fl.device.clone(), fl.link.as_ref().map(|l| (l.name.clone(), l.pin_hash.clone())))))
+            }
             _ => None,
         }
     });
-    let (poll, user, access, device) = match taken {
+    let (poll, user, access, device, link) = match taken {
         Some(Ok(x)) => x,
         Some(Err(())) => return page(StatusCode::BAD_REQUEST, "One more thing", "<p>Tick every box to sign in. Go back to the previous page.</p>"),
         None => return expired_page(),
@@ -683,10 +761,11 @@ async fn confirm(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socke
             }
         })
     };
-    let refuse = |code: &'static str, message: String, title: &str| {
-        set(Stage::Failed { code, message: message.clone() });
+    let refuse_with = |code: &'static str, message: String, title: &str, gamertag: Option<String>| {
+        set(Stage::Failed { code, message: message.clone(), gamertag });
         page(StatusCode::FORBIDDEN, title, &format!("<p>{}</p>", esc(&message)))
     };
+    let refuse = |code: &'static str, message: String, title: &str| refuse_with(code, message, title, None);
     let d = a.discord().cloned();
     if a.registry().banned_discord(&user.id) {
         return refuse("BANNED", "This Discord account is banned from Infinity.".into(), "Not allowed");
@@ -705,6 +784,30 @@ async fn confirm(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socke
         }
     }
     drop(access);
+    if let Some((name, pin_hash)) = link {
+        // Link Discord: the gamertag proven at the start, tied now
+        use crate::registry::RegistryError;
+        return match a.registry().link_discord_proven(&name, &pin_hash, &user.id, now / 1000) {
+            Ok(spelling) => {
+                let _ = a.registry().set_discord_avatars(&[(user.id.clone(), user.avatar.clone())]);
+                if let Some(v) = &o.rules_version {
+                    let _ = a.registry().set_rules(&spelling, v, now / 1000);
+                }
+                a.friends_changed();
+                eprintln!("identity: {spelling} tied to a Discord account (Link Discord)");
+                let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
+                set(Stage::Linked { name: spelling.clone(), avatar_url });
+                page(StatusCode::OK, "Linked", &format!("<p><b>{}</b> is linked to your Discord account. You can go back to the game.</p>", esc(&spelling)))
+            }
+            Err(RegistryError::Discord("DISCORD_HAS_GAMERTAG", _)) => {
+                let has = a.registry().name_of_discord(&user.id).unwrap_or_else(|| "another gamertag".into());
+                refuse_with("DISCORD_HAS_GAMERTAG", format!("This Discord account already has a gamertag: {has}"), "Already has a gamertag", Some(has))
+            }
+            Err(RegistryError::Banned) => refuse("BANNED", format!("{name} is banned."), "Not allowed"),
+            Err(RegistryError::Discord(code, message)) => refuse(code, message, "Not linked"),
+            Err(_) => refuse("LINK_FAILED", format!("{name} couldn't be linked (its PIN changed, or it is gone). Try again from the game."), "Not linked"),
+        };
+    }
     let _ = a.registry().set_discord_avatars(&[(user.id.clone(), user.avatar.clone())]);
     let Some(tied) = a.registry().name_of_discord(&user.id) else {
         // new here: the game confirms the gamertag
@@ -843,6 +946,14 @@ fn confirm_form(o: &OAuth, user: &DiscordUser, code: &str, tied: Option<&str>, f
         user = esc(&user.username),
         code = esc(code),
     )
+}
+
+/// Link Discord's confirmation: the gamertag and the Discord account it is tied to, the code, the agreement.
+fn link_form(o: &OAuth, user: &DiscordUser, code: &str, name: &str, form: &str) -> String {
+    let page = confirm_form(o, user, code, None, form);
+    page.replacen("<p>Sign in on the game showing this code?</p>", &format!("<p>Link <b>{}</b> to @{} on the game showing this code?</p>", esc(name), esc(&user.username)), 1)
+        .replacen("<p class=dim>You'll pick your gamertag in the game next.</p>", "<p class=dim>One Discord account has one gamertag: this one, from now on.</p>", 1)
+        .replacen("<button>Sign in</button>", "<button>Link</button>", 1)
 }
 
 fn expired_page() -> Response {
