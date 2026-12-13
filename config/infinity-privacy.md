@@ -1,31 +1,35 @@
 # Infinity privacy policy
 
-This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 12 December 2026.
+This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 13 December 2026.
 
 ## Who can use it
 
 Only people **18 or older**. The mod asks you to confirm it before it registers a gamertag, signs in or plays. If you're under 18, please don't use Infinity.
 
-To play on the official servers you also need a **Discord account** that is at least 7 days old, has a verified email address, and is a member of the Infinity Discord server (having accepted its rules).
+To play on the official servers you also need a **Discord account** that is at least 7 days old, has a verified email address, and is a member of the Infinity Discord server (having accepted its rules). Signing in with Discord makes you a member once you accept the rules.
 
 ## One account for several games
 
-Your gamertag, PIN and friends are kept in one place, Infinity, and work in every game that uses it. Infinity started empty: accounts made on an official server before Infinity were not copied here. If the mod has the gamertag and PIN of such an account saved on your computer, it registers them here for you the first time it uses Infinity, unless someone else has taken the name. Friends, friend requests and reports don't come along.
+Your gamertag, what signs it in (its PIN, and a key for each device you signed in with Discord) and your friends are kept in one place, Infinity, and work in every game that uses it. Infinity started empty: accounts made on an official server before Infinity were not copied here. If the mod has the gamertag and PIN of such an account saved on your computer, it registers them here for you the first time it uses Infinity, unless someone else has taken the name. Friends, friend requests and reports don't come along.
 
 ## Your Discord account
 
-You tie your gamertag to your Discord account in the Infinity Discord server, with the bot's `/link` command and your gamertag's PIN. Only you see the command, your PIN and the answer. The bot passes your Discord account's **id**, the gamertag and the PIN to Infinity, which checks the PIN; the bot doesn't keep the PIN. Once the gamertag is tied, the bot welcomes you in the server's #welcome channel with a picture of your Discord avatar, your Discord username and the gamertag, which the server's members can see; it reads the avatar and username only to draw that picture and keeps neither.
+The simplest way in is **Sign in with Discord** in the mod. It opens Infinity's page in your browser (or on your phone, with the code the mod shows), where you log in at Discord and let Infinity see your account's basic details and add you to the Infinity Discord server. Discord then tells Infinity your Discord account's **id**, **username**, **display name** and **avatar**, and gives it a key to act for you. Infinity shows them on a confirmation page with the Discord server's rules. When you tick each rule and confirm, it adds you to the Infinity Discord server with the role its rules give, and records which version of the rules you agreed to and when. It uses Discord's key only for that, and doesn't keep it. A new player then picks a gamertag (the mod suggests the Discord username): it is tied to your Discord account, and the mod saves its PIN on your computer. If your Discord account already has a gamertag, the mod gets a **device key** instead: a key for that computer alone, beside your PIN. Your username and display name are only shown during the sign-in, and are not kept.
+
+You can also tie your gamertag to your Discord account in the Infinity Discord server, with the bot's `/link` command and your gamertag's PIN. Only you see the command, your PIN and the answer. The bot passes your Discord account's **id**, the gamertag and the PIN to Infinity, which checks the PIN; the bot doesn't keep the PIN. Once the gamertag is tied, the bot welcomes you in the server's #welcome channel with a picture of your Discord avatar, your Discord username and the gamertag, which the server's members can see; it reads the avatar and username only to draw that picture and keeps neither.
 
 You can also make a gamertag in the Infinity Discord server, in **#my-account**: the bot passes your Discord account's **id** and the gamertag you chose to Infinity, which makes it, ties it to your Discord account and gives you its PIN, shown only to you; the bot doesn't keep the PIN. In #my-account you can also see your gamertag, get a new PIN, or delete your gamertag.
 
-Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. A gamertag that stays untied is deleted (see "How long it's kept"). Infinity itself doesn't get your Discord name, email address or anything else from Discord, and it never contacts Discord itself.
+Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. A gamertag that stays untied is deleted (see "How long it's kept"). Infinity also keeps your Discord **avatar**: a short code that points to Discord's own copy of the picture, so your friends' lists can show it. It never gets your email address, and it contacts Discord only during a Discord sign-in.
 
 ## What Infinity keeps
 
 In its database:
 
 - your **gamertag** and a **hash of your PIN** (Argon2id; the PIN itself is never stored);
-- your **Discord account's id**, once your gamertag is tied to it;
+- your **Discord account's id** and its **avatar** code, once your gamertag is tied to it;
+- for each device you signed in with Discord: a **hash of its key** (never the key itself), the device's name the mod sends (such as "Windows PC" or "Steam Deck"), and when it was made and last used. At most 8 per gamertag: a ninth replaces the one unused the longest;
+- **which version of the Discord server's rules you agreed to** on the Discord sign-in page, and when;
 - an **account number**: a random number made for your account. It stays the same until the account is deleted and is never given to anyone else;
 - when you registered and when you last signed in;
 - **which version of this policy you accepted and when**;
@@ -45,7 +49,7 @@ A game server may keep its own data about you, such as progress or things you ma
 
 ## What is only held while it runs
 
-Who's online, which game and server you're playing on, seats and the queue, the game lobbies, game invitations (up to 5 minutes), and rate-limit counters keyed by your IP address or your Discord account's id. These live in memory and are gone when the server restarts.
+Who's online, which game and server you're playing on, seats and the queue, the game lobbies, game invitations (up to 5 minutes), Discord sign-ins under way (up to 10 minutes, with the details Discord sent), and rate-limit counters keyed by your IP address or your Discord account's id. These live in memory and are gone when the server restarts.
 
 ## Logs
 
@@ -78,17 +82,17 @@ The official servers list themselves in the Beholder, the public server director
 
 ## Your choices
 
-Deleting your account in the mod's settings, or in #my-account in the Infinity Discord server, deletes your gamertag, PIN, account number, the tie to your Discord account, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old account from before Infinity (see above). In the mod it needs your PIN, and in Discord your Discord account, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
+Deleting your account in the mod's settings, or in #my-account in the Infinity Discord server, deletes your gamertag, PIN, device keys, account number, the tie to your Discord account, the rules you agreed to, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old account from before Infinity (see above). In the mod it needs your PIN or that device's key, and in Discord your Discord account, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
 
 You can withdraw a report while it waits for review. You can **withdraw your acceptance of this policy** in the mod; the server may then stop giving you a seat until you accept again. Reports other players filed about you are kept until they expire, so the host can review them.
 
 ## Who else is involved
 
-Infinity, the official game servers and the server list run on a virtual machine at **Vultr** in São Paulo, Brazil. **Cloudflare** only looks after their web addresses (DNS); your connection doesn't go through it. **Discord** carries the `/link` command to the Infinity bot, which runs on the host's own server. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
+Infinity, the official game servers and the server list run on a virtual machine at **Vultr** in São Paulo, Brazil. **Cloudflare** only looks after their web addresses (DNS); your connection doesn't go through it. **Discord** carries the Discord sign-in, and the `/link` command to the Infinity bot, which runs on the host's own server. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
 
 ## Bug reports
 
-A bug or crash report made in the mod is a file on your computer (your PIN is left out). It's only shared if you attach it to a GitHub issue yourself, and issues are public.
+A bug or crash report made in the mod is a file on your computer (your PIN and device key are left out). It's only shared if you attach it to a GitHub issue yourself, and issues are public.
 
 ## Changes and questions
 
