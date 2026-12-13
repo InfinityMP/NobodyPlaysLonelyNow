@@ -48,8 +48,9 @@ static void off(const InfUi *ui, int on) {
 
 static int needs_gamertag(const InfAccountView *v) { return !v->signed_in || v->pin_new || v->consent_needed; }
 // a gamertag the server won't seat until Discord is linked (one signed in with Discord is linked)
+// (where Discord sign-in is the way in, Discord is always required: a gamertag made with a PIN is linked before play)
 static int discord_step(const InfAccountView *v) {
-    return v->signed_in && !v->discord_linked && v->discord_required && !g.via_discord && !v->pin_is_key;
+    return v->signed_in && !v->discord_linked && (v->discord_required || v->discord_idp) && !g.via_discord && !v->pin_is_key;
 }
 // the Identity Provider has Discord sign-in (and the mod offers it): the only way in then, no PIN anywhere
 static int discord_offered(const InfAccountView *v, const InfAccountActions *a) { return v->discord_idp && a->discord_sign_in; }
@@ -466,24 +467,14 @@ static void home(const InfUi *ui, const InfAccountView *v, const InfAccountActio
         centered(ui, 0);
     }
     if (ui->status) ui->status(ui);   // the mod's (its seat), in a list of its own when it has lines
-    // a gamertag with a PIN: its Discord while it isn't linked (through the browser where Discord is the way in, else
-    // the server's own way), and the PIN (a device signed in with Discord has a key)
-    const int browser = discord_offered(v, a) && a->discord_link;
-    const int can_link = browser || (v->can_link_discord && a->link_discord);
-    if (!v->pin_is_key && !v->discord_linked && !g.via_discord) {
-        if (v->signin_has_gamertag[0]) {   // refused: that Discord account has one; sign in as it
-            centered(ui, 1);
-            switch_to(ui, v, a);
-            centered(ui, 0);
-        }
-        if (ui->row(ui->ctx, "inf.row.discord", INF_TR("inf.discord", "Discord"),
-                    can_link ? INF_TR("inf.link_discord", "Link Discord") : INF_TR("inf.not_linked", "Not linked")) && !v->busy) {
-            if (browser) a->discord_link(a->ctx);
-            else {
-                if (can_link) a->link_discord(a->ctx);
-                a->check(a->ctx);
-            }
-        }
+    // a gamertag with a PIN: its Discord while it isn't linked (the server's own way: where Discord sign-in is the way
+    // in, an unlinked gamertag never gets here, discord_step), and the PIN (a device signed in with Discord has a key)
+    const int can_link = v->can_link_discord && a->link_discord;
+    if (!v->pin_is_key && !v->discord_linked && !g.via_discord &&
+        ui->row(ui->ctx, "inf.row.discord", INF_TR("inf.discord", "Discord"),
+                can_link ? INF_TR("inf.link_discord", "Link Discord") : INF_TR("inf.not_linked", "Not linked"))) {
+        if (can_link) a->link_discord(a->ctx);
+        a->check(a->ctx);
     }
     const int pin = !v->pin_is_key && !v->discord_idp;   // (where Discord is the way in, the PIN is a hidden key)
     if (pin && ui->row(ui->ctx, "inf.row.pin", INF_TR("inf.pin", "PIN"), v->pin_shown && v->pin[0] ? v->pin : "******"))

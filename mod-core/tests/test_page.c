@@ -806,15 +806,18 @@ int main(int argc, char **argv) {
     save("link-discord-has");
     press(&v, "inf.sign_in_as");
     DID("discord_sign_in");
-    // the home's Discord row, for a gamertag with a PIN that isn't linked: the same Link Discord
+    // where Discord sign-in is the way in, Discord is always required: the server needn't say so, no home before it
     v.discord_required = 0, v.error[0] = 0, v.signin_has_gamertag[0] = 0;
     build(&v, 0);
-    SHOWS("row inf.row.discord|Discord=Link Discord");
-    press(&v, "inf.row.discord");
-    DID("discord_link");
-    snprintf(v.signin_has_gamertag, sizeof v.signin_has_gamertag, "Anarqz");
+    SHOWS("button 4 inf.link_discord|Link Discord\nbutton 3 inf.sign_out|");
+    LACKS("inf.row.");
+    LACKS("inf.play");
+    // linked (or a device signed in with Discord): the home, with no Discord or PIN row
+    v.discord_linked = 1;
     build(&v, 0);
-    SHOWS("button 1 inf.sign_in_as|Sign in as Anarqz\nrow inf.row.discord|");
+    SHOWS("row inf.row.privacy|");
+    LACKS("inf.row.discord");
+    LACKS("inf.row.pin");
 
     // ---- signed in: the account home. Who and where, play, the mod's lines, a few rows
     inf_page_reset();

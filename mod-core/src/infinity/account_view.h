@@ -77,7 +77,8 @@ typedef struct InfAccountView {
     int pin_is_key;              // signed in with Discord (a key, or a gamertag made with it): no PIN shown, Discord linked
 
     // The Identity Provider has Sign in with Discord: then it is the only way in (no PIN asked for or shown: it stays
-    // the device's hidden key). Without it (a network of its own may run without Discord), the gamertag and its PIN.
+    // the device's hidden key), and Discord is always required: a gamertag made with a PIN is linked before it plays.
+    // Without it (a network of its own may run without Discord), the gamertag and its PIN.
     int discord_idp;
     int discord_asking;          // the server's Identity Provider hasn't said yet whether it has it
     int signin_state;            // INF_SIGNIN_*
