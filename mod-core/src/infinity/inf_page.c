@@ -7,8 +7,8 @@
 const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2)));
 #define INF_TR(key, en) npln_tr(key, en)
 
-enum { PART_MAIN, PART_ADVANCED };
-enum { ASK_NONE, ASK_SIGN_OUT, ASK_DELETE };
+enum { PART_MAIN, PART_ADVANCED, PART_PRIVACY };
+enum { ASK_NONE, ASK_SIGN_OUT, ASK_DELETE, ASK_WITHDRAW };
 
 // the building thread's
 static struct {
@@ -51,10 +51,12 @@ static int state_tone(const InfAccountView *v) {
     return INF_TONE_OK;
 }
 // the banner; without the mod's: a heading, and the avatar as an image
-static void hero(const InfUi *ui, const InfAccountView *v, int kind, const char *title, const char *subtitle) {
+static void hero(const InfUi *ui, const InfAccountView *v, int kind, const char *title, const char *subtitle,
+                 const char *detail) {
     const uint32_t tex = ui->avatar && v->avatar_url[0] ? ui->avatar(ui->ctx, v->avatar_url) : 0;
     if (ui->hero) {
-        const InfHero h = {.kind = kind, .avatar = tex, .title = title, .subtitle = subtitle, .tone = state_tone(v)};
+        const InfHero h = {.kind = kind, .avatar = tex, .title = title, .subtitle = subtitle, .detail = detail,
+                           .tone = state_tone(v)};
         ui->hero(ui->ctx, &h);
         return;
     }
@@ -62,7 +64,17 @@ static void hero(const InfUi *ui, const InfAccountView *v, int kind, const char 
     if (tex && ui->image) ui->image(ui->ctx, tex, 96, 96);
     ui->heading(ui->ctx, title);
     if (subtitle) ui->text(ui->ctx, kind == INF_HERO_WELCOME ? INF_TONE_DIM : INF_TONE_OK, subtitle);
+    if (detail) ui->text(ui->ctx, INF_TONE_DIM, detail);
     centered(ui, 0);
+}
+// a switch; without the runtime's, a row whose value says which (yes, no)
+static int toggle(const InfUi *ui, const char *id, const char *label, const char *caption, int *on, const char *yes,
+                  const char *no) {
+    if (ui->toggle) return ui->toggle(ui->ctx, id, label, caption, on);
+    const int flipped = ui->row(ui->ctx, id, label, *on ? yes : no);
+    if (caption) ui->text(ui->ctx, INF_TONE_DIM, caption);
+    if (flipped) *on = !*on;
+    return flipped;
 }
 static int primary(const InfUi *ui, const InfAccountView *v, const char *id, const char *label, int ready) {
     if (!ready || v->busy) off(ui, 1);
@@ -85,21 +97,39 @@ static void alerts(const InfUi *ui, const InfAccountView *v) {
         g.have_pin = 1;   // "taken: if it's yours, sign in with its PIN" - pressed, it goes there
 }
 
-// ---- the servers, where the player picks one (step 1 without a server, Advanced)
+// ---- the servers, where the player picks one (step 1 without a server, Advanced). Each: its name, its region (or "Playing here", with a green dot), its players and round trip. Pressed, it is used;
+// its action hides it.
 static void server_list(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     ui->list_begin(ui->ctx, "inf.servers", v->list_busy ? INF_TR("inf.looking", "Looking for servers...") : v->list_note);
     for (int i = 0; i < v->nrows; i++) {
         const InfServerRow *r = &v->rows[i];
         char id[40];
         snprintf(id, sizeof id, "inf.srv.%s", r->id);
-        int got = ui->list_item(ui->ctx, id, r->name, r->in_use ? INF_TR("inf.in_use", "Playing here") : NULL, r->detail,
-                                r->in_use ? INF_TONE_OK : INF_TONE_DIM, r->in_use ? NULL : INF_TR("inf.use", "Use"));
-        if (got && !r->in_use) a->use_server(a->ctx, r->id);
+        const char *sub = r->in_use ? INF_TR("inf.in_use", "Playing here") : r->region[0] ? r->region : NULL;
+        const int got = ui->list_item(ui->ctx, id, r->name, sub, r->detail, r->in_use ? INF_TONE_OK : INF_TONE_DIM,
+                                      r->in_use || !a->hide_server ? NULL : INF_TR("inf.hide", "Hide"));
+        if (got == 1 && !r->in_use) a->use_server(a->ctx, r->id);
+        if (got == 2 && !r->in_use && a->hide_server) a->hide_server(a->ctx, r->id);
     }
     ui->list_end(ui->ctx);
     if (v->list_note[0] && v->nrows) ui->text(ui->ctx, INF_TONE_DIM, v->list_note);
     if (!v->list_busy && ui->button(ui->ctx, "inf.refresh", INF_TR("inf.refresh", "Refresh"), INF_BUTTON_NORMAL))
         a->refresh_servers(a->ctx);
+    int closest = v->closest;
+    if (a->set_closest && toggle(ui, "inf.closest", INF_TR("inf.closest", "Closest first"), NULL, &closest,
+                                 INF_TR("inf.on", "On"), INF_TR("inf.off", "Off")))
+        a->set_closest(a->ctx, closest);
+    if (v->nhidden && a->show_server) {
+        ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.hidden", "Hidden servers"));
+        ui->list_begin(ui->ctx, "inf.hidden", "");
+        for (int i = 0; i < v->nhidden; i++) {
+            char id[40];
+            snprintf(id, sizeof id, "inf.hid.%d", i);
+            if (ui->list_item(ui->ctx, id, v->hidden[i].name, NULL, NULL, INF_TONE_DIM, INF_TR("inf.show_again", "Show again")))
+                a->show_server(a->ctx, v->hidden[i].id);
+        }
+        ui->list_end(ui->ctx);
+    }
 }
 
 // ---- step 1: a gamertag (and its PIN, and the privacy policy)
@@ -116,9 +146,8 @@ static void step_gamertag(const InfUi *ui, const InfAccountView *v, const InfAcc
     if (v->consent_needed) {
         ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.privacy_why", "Accept the privacy policy to play online."));
         if (primary(ui, v, "inf.accept", INF_TR("inf.accept", "Accept"), 1)) a->accept_privacy(a->ctx);
-        if (v->can_read_privacy && a->open_privacy &&
-            ui->button(ui->ctx, "inf.read_policy", INF_TR("inf.read_policy", "Read it"), INF_BUTTON_QUIET))
-            a->open_privacy(a->ctx);
+        if (ui->button(ui->ctx, "inf.read_policy", INF_TR("inf.read_policy", "Read it"), INF_BUTTON_QUIET))
+            g.part = PART_PRIVACY;
         return;
     }
     if (!v->has_server) {
@@ -173,9 +202,9 @@ static void step_ready(const InfUi *ui, const InfAccountView *v) {
 
 static void welcome(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     const char *hello = INF_TR("inf.welcome", "Welcome to Infinity!");
-    if (needs_gamertag(v)) hero(ui, v, INF_HERO_WELCOME, hello, NULL);
-    else if (discord_step(v)) hero(ui, v, INF_HERO_WELCOME, hello, v->name);
-    else hero(ui, v, INF_HERO_READY, v->name, INF_TR("inf.good_to_go", "You're good to go!"));
+    if (needs_gamertag(v)) hero(ui, v, INF_HERO_WELCOME, hello, NULL, NULL);
+    else if (discord_step(v)) hero(ui, v, INF_HERO_WELCOME, hello, v->name, NULL);
+    else hero(ui, v, INF_HERO_READY, v->name, INF_TR("inf.good_to_go", "You're good to go!"), NULL);
     centered(ui, 1);
     if (v->locked) off(ui, 1);
     if (needs_gamertag(v)) {
@@ -188,18 +217,12 @@ static void welcome(const InfUi *ui, const InfAccountView *v, const InfAccountAc
     centered(ui, 0);
 }
 
-// the server in use's players and round trip ("42/200 · 38 ms"); NULL when unknown
-static const char *server_detail(const InfAccountView *v) {
-    for (int i = 0; i < v->nrows; i++)
-        if (v->rows[i].in_use) return v->rows[i].detail[0] ? v->rows[i].detail : NULL;
-    return NULL;
-}
-
 // ---- signed in: who and where in the banner, the status with its dots, the rest under "Manage"
 static void signed_in(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     char line[160];
     snprintf(line, sizeof line, INF_TR("inf.on_server", "Online on %s"), v->server_name);
-    hero(ui, v, INF_HERO_ACCOUNT, v->name, line);
+    const char *numbers = v->server_detail[0] ? v->server_detail : NULL;
+    hero(ui, v, INF_HERO_ACCOUNT, v->name, line, numbers);
     if (ui->play) {
         centered(ui, 1);
         play(ui);
@@ -207,8 +230,9 @@ static void signed_in(const InfUi *ui, const InfAccountView *v, const InfAccount
     }
 
     ui->list_begin(ui->ctx, "inf.status", "");
-    if (ui->list_item(ui->ctx, "inf.st.server", INF_TR("inf.server", "Server"), v->server_name, server_detail(v), INF_TONE_OK,
-                      NULL) && !v->locked)
+    // (the banner shows the server's numbers: the item only where there is no banner)
+    if (ui->list_item(ui->ctx, "inf.st.server", INF_TR("inf.server", "Server"), v->server_name, ui->hero ? NULL : numbers,
+                      INF_TONE_OK, NULL) && !v->locked)
         g.part = PART_ADVANCED;
     const int can_link = v->can_link_discord && a->link_discord;
     if (ui->list_item(ui->ctx, "inf.st.discord", INF_TR("inf.discord", "Discord"),
@@ -219,6 +243,10 @@ static void signed_in(const InfUi *ui, const InfAccountView *v, const InfAccount
         if (can_link) a->link_discord(a->ctx);
         a->check(a->ctx);
     }
+    if (ui->list_item(ui->ctx, "inf.st.privacy", INF_TR("inf.privacy", "Privacy"),
+                      v->consent_given ? INF_TR("inf.accepted", "Accepted") : INF_TR("inf.not_accepted", "Not accepted"), NULL,
+                      v->consent_given ? INF_TONE_OK : INF_TONE_WARN, NULL))
+        g.part = PART_PRIVACY;
     if (ui->status) ui->status(ui);
     ui->list_end(ui->ctx);
 
@@ -265,6 +293,74 @@ static void advanced(const InfUi *ui, const InfAccountView *v, const InfAccountA
     if (v->locked) off(ui, 0);
 }
 
+// ---- Privacy: the consent (what the game keeps, the switch), then the policy itself
+static void privacy(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
+    if (ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) {
+        g.part = PART_MAIN;
+        return;
+    }
+    char line[400];
+    const char *host = v->policy_host[0] ? v->policy_host : v->server_name;
+    ui->section(ui->ctx, INF_TR("inf.consent", "Your consent"));
+    ui->list_begin(ui->ctx, "inf.pv", "");
+    ui->list_item(ui->ctx, "inf.pv.status", v->consent_given ? INF_TR("inf.accepted", "Accepted") : INF_TR("inf.not_accepted", "Not accepted"),
+                  v->has_server ? host : NULL, NULL, v->consent_given ? INF_TONE_OK : INF_TONE_WARN, NULL);
+    ui->list_end(ui->ctx);
+    if (ui->privacy_notes) ui->privacy_notes(ui);
+    if (!v->signed_in) ui->text(ui->ctx, INF_TONE_WARN, INF_TR("inf.consent_no_profile", "Pick a gamertag first: the server keeps your consent with it."));
+    if (v->busy) ui->busy(ui->ctx, INF_TR("inf.asking", "Asking the server..."));
+    // (in a game that went online it can still be given - a new policy, or a seat refused for it, waits for it - but
+    // not withdrawn)
+    const int inert = v->busy || !v->signed_in || (v->locked && v->consent_given);
+    int on = v->consent_given;
+    if (inert) off(ui, 1);
+    if (toggle(ui, "inf.consent", INF_TR("inf.consent_switch", "I'm 18 or older and I accept the privacy policy"),
+               on ? INF_TR("inf.consent_on", "Kept by the server with your gamertag. Turn it off to withdraw: friends, voice and seats then stop until you accept again.")
+                  : INF_TR("inf.consent_off", "The server has no consent from you for its current privacy policy. Friends, voice and seats wait for it."),
+               &on, INF_TR("inf.accepted", "Accepted"), INF_TR("inf.not_accepted", "Not accepted")) &&
+        !inert) {
+        if (on) a->accept_privacy(a->ctx);
+        else g.asking = ASK_WITHDRAW;
+    }
+    if (inert) off(ui, 0);
+
+    ui->section(ui->ctx, INF_TR("inf.policy", "Privacy policy"));
+    if (!v->has_server) {
+        ui->text(ui->ctx, INF_TONE_WARN, INF_TR("inf.policy_no_server", "Choose a server first: the policy is the server's."));
+        return;
+    }
+    if (v->policy_state == INF_POLICY_NONE && a->want_policy) a->want_policy(a->ctx, 0);
+    switch (v->policy_state) {
+    case INF_POLICY_NOT_PUBLISHED:
+        snprintf(line, sizeof line, INF_TR("inf.policy_none", "%s publishes no privacy policy of its own."), host);
+        ui->text(ui->ctx, INF_TONE_DIM, line);
+        return;
+    case INF_POLICY_UNREACHABLE:
+        snprintf(line, sizeof line, INF_TR("inf.policy_unreachable", "The policy of %s can't be read right now."), host);
+        ui->text(ui->ctx, INF_TONE_ERROR, line);
+        if (a->want_policy && ui->button(ui->ctx, "inf.policy_retry", INF_TR("inf.try_again", "Try again"), INF_BUTTON_NORMAL))
+            a->want_policy(a->ctx, 1);
+        return;
+    case INF_POLICY_READY: break;
+    default:
+        ui->busy(ui->ctx, INF_TR("inf.policy_loading", "Reading the privacy policy..."));
+        return;
+    }
+    snprintf(line, sizeof line, INF_TR("inf.policy_of", "The policy of %s"), host);
+    ui->text(ui->ctx, INF_TONE_DIM, line);
+    const int browser = v->can_read_privacy && a->open_privacy;
+    if (ui->document && v->policy_text) {
+        ui->document(ui->ctx, "inf.policy", v->policy_text, v->policy_len, v->policy_rev);
+        if (!v->policy_truncated) return;
+        ui->text(ui->ctx, INF_TONE_WARN, INF_TR("inf.policy_cut", "The policy is longer than this page can show."));
+    } else {
+        ui->text(ui->ctx, INF_TONE_DIM, INF_TR("inf.policy_browser", "Read it in your browser:"));
+        ui->text(ui->ctx, INF_TONE_NORMAL, v->policy_url);
+    }
+    if (browser && ui->button(ui->ctx, "inf.policy_open", INF_TR("inf.open_browser", "Open in the browser"), INF_BUTTON_NORMAL))
+        a->open_privacy(a->ctx);
+}
+
 static void questions(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     if (g.asking == ASK_NONE) return;
     if (!v->signed_in || v->locked) {
@@ -278,6 +374,11 @@ static void questions(const InfUi *ui, const InfAccountView *v, const InfAccount
                          INF_TR("inf.sign_out_text", "Your gamertag stays on the server. Sign in again with its PIN."),
                          INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_NORMAL);
         if (answer > 0) a->sign_out(a->ctx);
+    } else if (g.asking == ASK_WITHDRAW) {
+        answer = ui->ask(ui->ctx, "inf.ask.withdraw", INF_TR("inf.withdraw_q", "Withdraw your consent?"),
+                         INF_TR("inf.withdraw_text", "Friends, voice chat and seats stop until you accept the privacy policy again. Your gamertag stays."),
+                         INF_TR("inf.withdraw", "Withdraw"), INF_BUTTON_DANGER);
+        if (answer > 0) a->withdraw_privacy(a->ctx);
     } else {
         snprintf(title, sizeof title, INF_TR("inf.delete_q", "Delete %s?"), v->name);
         answer = ui->ask(ui->ctx, "inf.ask.delete", title,
@@ -303,6 +404,7 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
 
     alerts(ui, v);
     if (g.part == PART_ADVANCED) advanced(ui, v, a);
+    else if (g.part == PART_PRIVACY) privacy(ui, v, a);
     else if (needs_gamertag(v) || discord_step(v) || g.welcome) welcome(ui, v, a);
     else signed_in(ui, v, a);
     questions(ui, v, a);

@@ -4,10 +4,12 @@
 #include "../online/account.h"
 #include "../online/core.h"
 #include "../online/friends.h"
+#include "../online/policy.h"
 #include "../online/servers.h"
 #include "../plat.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 const char *npln_tr(const char *key, const char *en) __attribute__((format_arg(2)));
@@ -27,6 +29,11 @@ static uint32_t g_errors_from;   // acct.seq when the page opened: older results
 static uint32_t g_discord_seq;
 static char g_pending_address[256];   // typed: used once servers_check says it is a server of the product
 static ServersView g_sv;
+static char *g_policy;          // POLICY_MAX + 1 bytes, once a policy was read
+static size_t g_policy_len;
+static uint32_t g_policy_rev;   // policy_view's rev of the text held (+1; 0 none)
+static char g_policy_version[SEATAPI_PRIVACY_VERSION_MAX + 1];   // what the shown policy is, for the consent
+static char g_policy_url[300];  // where a browser reads it
 
 static void discord_required(void) { STORE(&g_discord_told, 1); }
 
@@ -55,6 +62,7 @@ static void opened(void) {
 void inf_page(const InfUi *ui) {
     if (!ui) return;
     if (ui->opened) opened();
+    servers_poll();   // the server's numbers stay fresh while the page is on screen
     InfAccountView v;
     inf_view(&v);
     inf_page_build(ui, &v, inf_actions());
@@ -101,6 +109,51 @@ static void typed_error(int state, char *out, size_t cap) {
     else if (state == SERVERS_TYPED_TOO_OLD) snprintf(out, cap, "%s", INF_TR("inf.e.too_old", "That server is too old for this version."));
 }
 
+// "4/50  23 ms": seated of seats and the round trip, what is known of them
+static void numbers(char *out, size_t cap, int seated, int seats, int ms) {
+    if (seats > 0 && ms >= 0) snprintf(out, cap, "%d/%d  %d ms", seated, seats, ms);
+    else if (seats > 0) snprintf(out, cap, "%d/%d", seated, seats);
+    else if (ms >= 0) snprintf(out, cap, "%d ms", ms);
+    else out[0] = 0;
+}
+
+static void privacy_view(const OnlineSnapshot *s, InfAccountView *v) {
+    v->consent_given = s->consent && !(s->acct.privacy_known && s->acct.privacy_enforced && !s->acct.privacy_accepted);
+    char at[300];
+    seatapi_untag(s->accounts, at, sizeof at);
+    g_policy_url[0] = 0;
+    if (at[0]) {
+        account_server_host(at, v->policy_host, sizeof v->policy_host);
+        snprintf(g_policy_url, sizeof g_policy_url, "%s/privacy", at);
+    }
+    PolicyView pv;
+    policy_view(&pv);
+    if (!s->accounts[0] || strcmp(pv.server, s->accounts) != 0) {   // another's, or none asked: want_policy asks
+        g_policy_version[0] = 0;
+        return;
+    }
+    switch (pv.state) {
+    case POLICY_LOADING: v->policy_state = INF_POLICY_LOADING; break;
+    case POLICY_NOT_PUBLISHED: v->policy_state = INF_POLICY_NOT_PUBLISHED; break;
+    case POLICY_UNREACHABLE: v->policy_state = INF_POLICY_UNREACHABLE; break;
+    case POLICY_READY: v->policy_state = INF_POLICY_READY; break;
+    default: v->policy_state = INF_POLICY_NONE; break;
+    }
+    if (v->policy_state != INF_POLICY_READY) return;
+    if (g_policy_rev != pv.rev + 1) {
+        if (!g_policy) g_policy = malloc(POLICY_MAX + 1);
+        if (!g_policy) {
+            v->policy_state = INF_POLICY_UNREACHABLE;
+            return;
+        }
+        g_policy_len = policy_text(g_policy, POLICY_MAX + 1);
+        g_policy_rev = pv.rev + 1;
+    }
+    snprintf(g_policy_version, sizeof g_policy_version, "%s", pv.version);
+    v->policy_text = g_policy, v->policy_len = (unsigned)g_policy_len, v->policy_rev = g_policy_rev;
+    v->policy_truncated = pv.truncated;
+}
+
 void inf_view(InfAccountView *v) {
     OnlineSnapshot s;
     online_core_snapshot(&s);
@@ -118,6 +171,11 @@ void inf_view(InfAccountView *v) {
     for (int i = 0; i < g_sv.nrows && !v->server_name[0]; i++)
         if (g_sv.rows[i].in_use) snprintf(v->server_name, sizeof v->server_name, "%s", g_sv.rows[i].name);
     if (!v->server_name[0] && s.server[0]) account_server_host(s.server, v->server_name, sizeof v->server_name);
+    for (int i = 0; i < g_sv.nrows && !v->server_detail[0]; i++)
+        if (g_sv.rows[i].in_use)
+            numbers(v->server_detail, sizeof v->server_detail, g_sv.rows[i].seated, g_sv.rows[i].capacity, g_sv.rows[i].latency_ms);
+    if (!v->server_detail[0] && g_sv.current_state == SERVERS_TYPED_OK)   // not listed: what its own status said
+        numbers(v->server_detail, sizeof v->server_detail, g_sv.current_seated, g_sv.current_seats, g_sv.current_latency_ms);
 
     v->signed_in = s.has_pin && s.name[0];
     snprintf(v->name, sizeof v->name, "%s", s.name);
@@ -134,13 +192,24 @@ void inf_view(InfAccountView *v) {
     // linked: the friends service gives the player's own avatar, which only a linked gamertag has
     if (v->signed_in && friends_me(v->avatar_url, sizeof v->avatar_url)) v->discord_linked = v->avatar_url[0] != 0;
     if (v->discord_linked) v->discord_required = 0;
+    privacy_view(&s, v);
     plat_lock(&g_lock);
     v->can_link_discord = g_open_url && g_discord_url[0];
-    v->can_read_privacy = g_open_url && g_privacy_url[0];
+    if (g_privacy_url[0]) snprintf(g_policy_url, sizeof g_policy_url, "%s", g_privacy_url);   // the mod's own page wins
+    snprintf(v->policy_url, sizeof v->policy_url, "%s", g_policy_url);
+    v->can_read_privacy = g_open_url && v->policy_url[0];
     plat_unlock(&g_lock);
 
     // Advanced
     snprintf(v->directory, sizeof v->directory, "%s", g_sv.beholder);
+    v->closest = g_sv.closest;
+    HiddenEntry hidden[INF_HIDDEN_ROWS];
+    const int nh = servers_hidden_list(hidden, INF_HIDDEN_ROWS);
+    for (int i = nh - 1; i >= 0; i--) {   // the newest first
+        InfHiddenRow *o = &v->hidden[v->nhidden++];
+        snprintf(o->id, sizeof o->id, "%s", hidden[i].id);
+        snprintf(o->name, sizeof o->name, "%s", hidden[i].name[0] ? hidden[i].name : hidden[i].address);
+    }
     v->list_busy = g_sv.busy || g_sv.state == SERVERS_LOADING;
     if (g_sv.state == SERVERS_FAILED) snprintf(v->list_note, sizeof v->list_note, "%s", INF_TR("inf.list_failed", "The server list can't be read right now."));
     else if (g_sv.state == SERVERS_CACHED) snprintf(v->list_note, sizeof v->list_note, "%s", INF_TR("inf.list_cached", "The directory doesn't answer: this is the last list."));
@@ -149,8 +218,8 @@ void inf_view(InfAccountView *v) {
         InfServerRow *o = &v->rows[v->nrows++];
         snprintf(o->id, sizeof o->id, "%s", r->id);
         snprintf(o->name, sizeof o->name, "%s", r->name[0] ? r->name : r->host);
-        if (r->capacity > 0 && r->latency_ms >= 0) snprintf(o->detail, sizeof o->detail, "%d/%d  %d ms", r->seated, r->capacity, r->latency_ms);
-        else if (r->capacity > 0) snprintf(o->detail, sizeof o->detail, "%d/%d", r->seated, r->capacity);
+        snprintf(o->region, sizeof o->region, "%s", r->region);
+        numbers(o->detail, sizeof o->detail, r->seated, r->capacity, r->latency_ms);
         o->in_use = r->in_use;
     }
 
@@ -186,9 +255,20 @@ static void a_accept(void *ctx) {
     OnlineSnapshot s;
     (void)ctx;
     online_core_snapshot(&s);
-    account_set_consent(1, s.acct.privacy_known && s.acct.privacy_version[0] ? s.acct.privacy_version : NULL);
+    // the version shown on the page, else the one the server said is in force
+    const char *version = g_policy_version[0]                                   ? g_policy_version
+                          : s.acct.privacy_known && s.acct.privacy_version[0] ? s.acct.privacy_version
+                                                                              : NULL;
+    account_set_consent(1, version);
 }
-static void a_open_privacy(void *ctx) { (void)ctx, open_link(g_privacy_url); }
+static void a_withdraw(void *ctx) { (void)ctx, account_set_consent(0, NULL); }
+static void a_want_policy(void *ctx, int again) {
+    OnlineSnapshot s;
+    (void)ctx;
+    online_core_snapshot(&s);
+    if (s.accounts[0]) policy_want(s.accounts, again);
+}
+static void a_open_privacy(void *ctx) { (void)ctx, open_link(g_policy_url); }
 static void a_link_discord(void *ctx) { (void)ctx, open_link(g_discord_url); }
 static void a_check(void *ctx) { (void)ctx, account_check(), friends_wake(); }
 static void a_sign_out(void *ctx) { (void)ctx, account_sign_out(); }
@@ -203,6 +283,9 @@ static void a_show_pin(void *ctx, int on) { (void)ctx, account_show_pin(on); }
 static void a_disconnect(void *ctx) { (void)ctx, servers_disconnect(); }
 static void a_refresh(void *ctx) { (void)ctx, servers_refresh(); }
 static void a_use_server(void *ctx, const char *id) { (void)ctx, servers_use(id); }
+static void a_hide_server(void *ctx, const char *id) { (void)ctx, servers_hide(id); }
+static void a_show_server(void *ctx, const char *id) { (void)ctx, servers_show(id); }
+static void a_set_closest(void *ctx, int on) { (void)ctx, servers_set_closest(on); }
 static void a_use_address(void *ctx, const char *address) {
     (void)ctx;
     snprintf(g_pending_address, sizeof g_pending_address, "%s", address);
@@ -216,10 +299,11 @@ static void a_set_directory(void *ctx, const char *address) {
 const InfAccountActions *inf_actions(void) {
     static const InfAccountActions actions = {
         .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept,
-        .open_privacy = a_open_privacy, .link_discord = a_link_discord, .check = a_check, .sign_out = a_sign_out,
-        .delete_profile = a_delete, .show_pin = a_show_pin, .disconnect = a_disconnect,
-        .refresh_servers = a_refresh, .use_server = a_use_server, .use_address = a_use_address,
-        .set_directory = a_set_directory,
+        .withdraw_privacy = a_withdraw, .want_policy = a_want_policy, .open_privacy = a_open_privacy,
+        .link_discord = a_link_discord, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete,
+        .show_pin = a_show_pin, .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use_server,
+        .hide_server = a_hide_server, .show_server = a_show_server, .set_closest = a_set_closest,
+        .use_address = a_use_address, .set_directory = a_set_directory,
     };
     return &actions;
 }

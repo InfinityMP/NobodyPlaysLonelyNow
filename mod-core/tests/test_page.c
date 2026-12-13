@@ -155,18 +155,36 @@ static void u_status(const InfUi *ui) {
 }
 static void u_hero(void *c, const InfHero *h) {
     (void)c;
-    logf_("hero %d %s %u|%s|%s", h->kind, kTone[h->tone], h->avatar, h->title, h->subtitle ? h->subtitle : "");
+    logf_("hero %d %s %u|%s|%s%s%s", h->kind, kTone[h->tone], h->avatar, h->title, h->subtitle ? h->subtitle : "",
+          h->detail ? "|" : "", h->detail ? h->detail : "");
     html("<div class='hero k%d'><div class=glow></div>", h->kind);
     if (h->kind == INF_HERO_WELCOME) html("<div class=logo>&#x221E;</div>");
-    else html("<div class='ring %s'><div class=avatar style='width:120px;height:120px;margin:0'></div></div>", kTone[h->tone]);
-    html("<div class=htext><div class=htitle>%s</div><div class=hsub>%s</div></div></div>", esc(h->title), esc(h->subtitle));
+    else html("<div class='ring %s'><div class=avatar style='width:64px;height:64px;margin:0'></div></div>", kTone[h->tone]);
+    html("<div class=htext><div class=htitle>%s</div><div class=hsub>%s</div></div><div class='hdet %s'>%s</div></div>",
+         esc(h->title), esc(h->subtitle), kTone[h->tone], esc(h->detail));
 }
+static int u_toggle(void *c, const char *id, const char *label, const char *caption, int *on) {
+    (void)c;
+    logf_("toggle%s %s|%s=%d", B.disabled ? " off" : "", id, label, *on);
+    html("<div class='row%s'><span>%s%s%s%s</span><i class='sw%s'></i></div>", dis(), esc(label),
+         caption ? "<br><small class=dim>" : "", caption ? esc(caption) : "", caption ? "</small>" : "", *on ? " on" : "");
+    if (!pressed(id)) return 0;
+    *on = !*on;
+    return 1;
+}
+static void u_document(void *c, const char *id, const char *text, unsigned len, uint32_t rev) {
+    (void)c;
+    logf_("document %s|%u|%u", id, len, rev);
+    html("<pre class=doc>%s</pre>", esc(text));
+}
+static void u_notes(const InfUi *ui) { ui->text(ui->ctx, INF_TONE_NORMAL, "Online play is for adults: you must be 18 or older."); }
 
 static InfUi g_ui = {
     .heading = u_heading, .section = u_section, .text = u_text, .busy = u_busy, .spacer = u_spacer, .disabled = u_disabled,
     .card = u_card, .field = u_field, .button = u_button, .row = u_row, .ask = u_ask, .list_begin = u_list_begin,
     .list_item = u_list_item, .list_end = u_list_end, .steps = u_steps, .image = u_image, .centered = u_centered,
-    .avatar = u_avatar, .copy = u_copy, .play = u_play, .play_label = "Go race!", .hero = u_hero,
+    .avatar = u_avatar, .copy = u_copy, .play = u_play, .play_label = "Go race!", .hero = u_hero, .toggle = u_toggle,
+    .document = u_document, .privacy_notes = u_notes,
 };
 
 // ---- actions that record
@@ -191,13 +209,20 @@ static void a_show_pin(void *c, int on) { (void)c, act("show_pin %d", on); }
 static void a_disconnect(void *c) { (void)c, act("disconnect"); }
 static void a_refresh(void *c) { (void)c, act("refresh"); }
 static void a_use(void *c, const char *id) { (void)c, act("use %s", id); }
+static void a_hide(void *c, const char *id) { (void)c, act("hide %s", id); }
+static void a_show(void *c, const char *id) { (void)c, act("show %s", id); }
+static void a_closest(void *c, int on) { (void)c, act("closest %d", on); }
+static void a_withdraw(void *c) { (void)c, act("withdraw"); }
+static int g_wanted = -1;
+static void a_want(void *c, int again) { (void)c, g_wanted = again; }
 static void a_address(void *c, const char *a) { (void)c, act("address %s", a); }
 static void a_dir(void *c, const char *a) { (void)c, act("directory %s", a); }
 static const InfAccountActions kActions = {
     .create = a_create, .sign_in = a_sign_in, .pin_seen = a_pin_seen, .accept_privacy = a_accept, .open_privacy = a_privacy,
     .link_discord = a_link, .check = a_check, .sign_out = a_sign_out, .delete_profile = a_delete, .show_pin = a_show_pin,
     .disconnect = a_disconnect, .refresh_servers = a_refresh, .use_server = a_use, .use_address = a_address,
-    .set_directory = a_dir,
+    .set_directory = a_dir, .hide_server = a_hide, .show_server = a_show, .set_closest = a_closest,
+    .withdraw_privacy = a_withdraw, .want_policy = a_want,
 };
 
 // ---- a build, and what it shows
@@ -233,14 +258,19 @@ static void save(const char *state) {
           "h1{font-size:34px;margin:12px 0}h2{font-size:18px;text-transform:uppercase;letter-spacing:.08em;color:#8a90a0;"
           "border-bottom:1px solid #2a2e3a;padding-bottom:6px;margin:28px 0 8px}"
           "p{margin:8px 0}.dim{color:#8a90a0}.ok{color:#5fd38d}.info{color:#6cb6ff}.warn{color:#f0b450}.error{color:#ff7a7a}"
-          ".hero{position:relative;overflow:hidden;display:flex;align-items:center;gap:32px;padding:36px 44px;"
+          ".hero{position:relative;overflow:hidden;display:flex;align-items:center;gap:24px;padding:20px 36px;"
           "margin:0 -48px 24px;background:linear-gradient(120deg,#0b1a3a,#3b1c6e 55%,#0e6b8a);border-radius:16px 16px 0 0}"
-          ".page>.hero:first-child{margin-top:-32px}.hero.k0{flex-direction:column;text-align:center;gap:8px}.glow{position:absolute;inset:-40%;background:"
+          ".page>.hero:first-child{margin-top:-32px}.hero.k0{gap:18px}.glow{position:absolute;inset:-40%;background:"
           "radial-gradient(circle at 70% 30%,#2bd4ee55,transparent 40%),radial-gradient(circle at 20% 80%,#e04bd655,transparent 45%)}"
-          ".logo{position:relative;font-size:96px;line-height:1;background:linear-gradient(90deg,#2bd4ee,#e04bd6);"
+          ".logo{position:relative;font-size:60px;line-height:1;background:linear-gradient(90deg,#2bd4ee,#e04bd6);"
           "-webkit-background-clip:text;color:transparent}.ring{position:relative;padding:5px;border-radius:50%;background:#5fd38d}"
           ".ring.warn{background:#f0b450}.ring.error{background:#ff7a7a}.ring.dim{background:#555}"
-          ".htext{position:relative}.htitle{font-size:44px;font-weight:700}.hsub{font-size:22px;color:#cfe9ff;opacity:.85}"
+          ".htext{position:relative}.htitle{font-size:30px;font-weight:700}.hsub{font-size:18px;color:#cfe9ff;opacity:.85}"
+          ".hdet{position:relative;margin-left:auto;font-size:20px}.hdet.ok{color:#5fd38d}.hdet.warn{color:#f0b450}"
+          ".sw{flex:none;width:52px;height:28px;border-radius:14px;background:#3a3f4c;position:relative}.sw::after{content:\"\";"
+          "position:absolute;left:3px;top:3px;width:22px;height:22px;border-radius:50%;background:#cfd3dc}.sw.on{background:#2bd4ee}"
+          ".sw.on::after{left:27px}.doc{white-space:pre-wrap;background:#11141b;border-radius:10px;padding:16px;font:15px/1.5 "
+          "Consolas,monospace;color:#b9bfcc;max-height:220px;overflow:hidden}"
           ".dot{width:12px;height:12px;border-radius:50%;flex:none}.dot.ok{background:#5fd38d}.dot.warn{background:#f0b450}"
           ".dot.error{background:#ff7a7a}.dot.dim{background:#555}.dot.info{background:#6cb6ff}.dot.normal{background:#888}"
           ".b3{background:none;color:#8fd8ff;min-width:0;padding:6px}"
@@ -268,6 +298,10 @@ static InfAccountView signed_out(void) {
     memset(&v, 0, sizeof v);
     v.ready = 1, v.has_server = 1, v.can_link_discord = 1, v.can_read_privacy = 1;
     snprintf(v.server_name, sizeof v.server_name, "INFINITY OFFICIAL");
+    snprintf(v.server_detail, sizeof v.server_detail, "42/200  38 ms");
+    snprintf(v.policy_host, sizeof v.policy_host, "accounts.infinity.example");
+    snprintf(v.policy_url, sizeof v.policy_url, "https://accounts.infinity.example/privacy");
+    v.closest = 1;
     v.nrows = 2;
     snprintf(v.rows[0].id, sizeof v.rows[0].id, "s0");
     snprintf(v.rows[0].name, sizeof v.rows[0].name, "INFINITY OFFICIAL");
@@ -276,11 +310,15 @@ static InfAccountView signed_out(void) {
     snprintf(v.rows[1].id, sizeof v.rows[1].id, "s1");
     snprintf(v.rows[1].name, sizeof v.rows[1].name, "Friends of Infinity");
     snprintf(v.rows[1].detail, sizeof v.rows[1].detail, "3/24  95 ms");
+    snprintf(v.rows[1].region, sizeof v.rows[1].region, "Europe");
+    v.nhidden = 1;
+    snprintf(v.hidden[0].id, sizeof v.hidden[0].id, "key-of-old");
+    snprintf(v.hidden[0].name, sizeof v.hidden[0].name, "Old Server");
     return v;
 }
 static InfAccountView signed_in_as(const char *name) {
     InfAccountView v = signed_out();
-    v.signed_in = 1;
+    v.signed_in = 1, v.consent_given = 1;
     snprintf(v.name, sizeof v.name, "%s", name);
     return v;
 }
@@ -349,11 +387,23 @@ int main(int argc, char **argv) {
     // Advanced, before any gamertag: the list, an address, the directory; Back
     press(&v, "inf.advanced");
     build(&v, 0);
-    SHOWS("item inf.srv.s1|Friends of Infinity||3/24  95 ms|Use");
+    // each server: name, region or "Playing here", players and round trip; pressed it is used, its action hides it
+    SHOWS("item inf.srv.s0|INFINITY OFFICIAL|Playing here|42/200  38 ms|\n");
+    SHOWS("item inf.srv.s1|Friends of Infinity|Europe|3/24  95 ms|Hide");
+    SHOWS("toggle inf.closest|Closest first=1");
+    SHOWS("item inf.hid.0|Old Server|||Show again");
     LACKS("inf.delete");   // nothing to delete without a gamertag
-    B.press_ret = 2;
     press(&v, "inf.srv.s1");
     DID("use s1");
+    press(&v, "inf.srv.s0");
+    DID("");   // the one in use already
+    B.press_ret = 2;
+    press(&v, "inf.srv.s1");
+    DID("hide s1");
+    press(&v, "inf.closest");
+    DID("closest 0");
+    press(&v, "inf.hid.0");
+    DID("show key-of-old");
     type(&v, "inf.address", "play.example.net:8443");
     press(&v, "inf.connect");
     DID("address play.example.net:8443");
@@ -384,15 +434,69 @@ int main(int argc, char **argv) {
     press(&v, "inf.got_it");
     DID("pin_seen");
 
-    // the privacy policy
+    // the privacy policy: accepted in the step, or read on the page's Privacy part first
     v = signed_in_as("anarqz");
-    v.consent_needed = 1;
+    v.consent_needed = 1, v.consent_given = 0;
     build(&v, 0);
     SHOWS("text normal|Accept the privacy policy to play online.");
-    press(&v, "inf.read_policy");
-    DID("privacy");
     press(&v, "inf.accept");
     DID("accept");
+    press(&v, "inf.read_policy");
+    build(&v, 0);
+    SHOWS("section|Your consent");
+    SHOWS("item inf.pv.status|Not accepted|accounts.infinity.example||");
+    SHOWS("text normal|Online play is for adults");   // the mod's notes
+    SHOWS("toggle inf.consent|I'm 18 or older and I accept the privacy policy=0");
+    SHOWS("section|Privacy policy");
+    assert(g_wanted == 0);   // asked for the policy
+    SHOWS("busy|Reading the privacy policy...");
+    // read: the document, whose policy it is
+    static const char kPolicy[] = "# Privacy\n\nWe keep your gamertag, a hash of your PIN and your friends.\n";
+    v.policy_state = INF_POLICY_READY, v.policy_text = kPolicy, v.policy_len = sizeof kPolicy - 1, v.policy_rev = 7;
+    v.can_read_privacy = 1;
+    build(&v, 0);
+    SHOWS("text dim|The policy of accounts.infinity.example");
+    SHOWS("document inf.policy|");
+    LACKS("inf.policy_open");   // all of it is here
+    save("privacy");
+    press(&v, "inf.consent");
+    DID("accept");
+    // cut: the browser has the rest
+    v.policy_truncated = 1;
+    press(&v, "inf.policy_open");
+    DID("privacy");
+    v.policy_truncated = 0;
+    // a runtime without documents: the browser
+    g_ui.document = NULL;
+    build(&v, 0);
+    SHOWS("text normal|https://accounts.infinity.example/privacy");
+    SHOWS("button 0 inf.policy_open|");
+    g_ui.document = u_document;
+    // unreachable: Try again asks again; none published: said so
+    v.policy_state = INF_POLICY_UNREACHABLE;
+    press(&v, "inf.policy_retry");
+    assert(g_wanted == 1);
+    v.policy_state = INF_POLICY_NOT_PUBLISHED;
+    build(&v, 0);
+    SHOWS("text dim|accounts.infinity.example publishes no privacy policy of its own.");
+    // given: withdrawing asks first
+    v.consent_needed = 0, v.consent_given = 1;
+    build(&v, 0);
+    SHOWS("item inf.pv.status|Accepted|");
+    press(&v, "inf.consent");
+    DID("");
+    SHOWS("ask inf.ask.withdraw|Withdraw your consent?");
+    B.answer = 1;
+    build(&v, 0);
+    DID("withdraw");
+    // while busy, and without a gamertag, the switch waits
+    v.busy = 1;
+    build(&v, 0);
+    SHOWS("toggle off inf.consent|");
+    v.busy = 0;
+    press(&v, "inf.back");
+    build(&v, 0);
+    LACKS("inf.consent");
 
     // ---- step 2: Discord, after the welcome; skippable when the server doesn't ask for it
     v = signed_in_as("anarqz");
@@ -449,9 +553,10 @@ int main(int argc, char **argv) {
     snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
     g_ui.status = u_status;
     build(&v, 1);
-    SHOWS("hero 2 ok 42|anarqz|Online on INFINITY OFFICIAL");
-    SHOWS("item inf.st.server|Server|INFINITY OFFICIAL|42/200  38 ms|\n");
+    SHOWS("hero 2 ok 42|anarqz|Online on INFINITY OFFICIAL|42/200  38 ms");
+    SHOWS("item inf.st.server|Server|INFINITY OFFICIAL||\n");   // the numbers are in the banner
     SHOWS("item inf.st.discord|Discord|Linked||\n");
+    SHOWS("item inf.st.privacy|Privacy|Accepted||\n");
     SHOWS("item mod.seat|Seat|In a room with 6 players||");
     SHOWS("row inf.row.manage|Manage=");
     LACKS("inf.row.pin");   // the rest waits under Manage
@@ -474,6 +579,10 @@ int main(int argc, char **argv) {
     DID("show_pin 0");
     press(&v, "inf.row.check");
     DID("check");
+    press(&v, "inf.st.privacy");   // the Privacy part, and back
+    build(&v, 0);
+    SHOWS("toggle inf.consent|");
+    press(&v, "inf.back");
     // not linked: a warning dot, and the item links, or its action does
     v.discord_linked = 0, v.avatar_url[0] = 0;
     build(&v, 0);
@@ -551,7 +660,18 @@ int main(int argc, char **argv) {
     v.discord_linked = 1;
     snprintf(v.avatar_url, sizeof v.avatar_url, "https://cdn.discordapp.com/avatars/1/a.png");
     build(&v, 1);
-    SHOWS("image 42\nheading|anarqz\ntext ok|Online on INFINITY OFFICIAL");
+    SHOWS("image 42\nheading|anarqz\ntext ok|Online on INFINITY OFFICIAL\ntext dim|42/200  38 ms");
+    SHOWS("item inf.st.server|Server|INFINITY OFFICIAL|42/200  38 ms|");   // no banner: the item has them
+    // and without a switch: a row that says it
+    g_ui.toggle = NULL;
+    press(&v, "inf.st.privacy");
+    build(&v, 0);
+    SHOWS("row inf.consent|I'm 18 or older and I accept the privacy policy=Accepted");
+    press(&v, "inf.consent");
+    SHOWS("ask inf.ask.withdraw|");
+    B.answer = -1;
+    build(&v, 0);
+    DID("");
     v = signed_out();
     build(&v, 1);
     SHOWS("heading|Welcome to Infinity!");

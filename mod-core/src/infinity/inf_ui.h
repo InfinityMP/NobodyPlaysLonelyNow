@@ -27,14 +27,17 @@ enum {
     INF_HERO_READY,     // the welcome's last step: the player, ready ("You're good to go!")
     INF_HERO_ACCOUNT,   // the signed-in page: the player and where they play
 };
-// The banner at the top of the page: drawn by the mod in its own style (a gradient, the network's logo, a glow), with
-// the avatar round and ringed in the tone's colour, and the title big. Its texts are real text.
+// The banner at the top of the page, compact (one row: avatar, then title over subtitle, the detail at the right):
+// drawn by the mod in its own style (the network's art, its logo, a glow), with the avatar round and ringed in the
+// tone's colour. Its texts are real text.
 typedef struct InfHero {
     int kind;               // INF_HERO_*
     uint32_t avatar;        // the player's avatar texture, round; 0: none (yet). It turns non-zero when Discord was
                             // just linked: the mod may pop it in.
     const char *title;      // "Welcome to Infinity!", or the gamertag
     const char *subtitle;   // "Online on Infinity Official", "You're good to go!", the gamertag; NULL: none
+    const char *detail;     // at the right, in the tone's colour: the server's players and round trip ("4/50  23 ms");
+                            // NULL: none
     int tone;               // the account's state, for the ring: OK online, WARN waits for the player, ERROR the last
                             // action failed, DIM no account yet
 } InfHero;
@@ -78,6 +81,12 @@ typedef struct InfUi {
     void (*hero)(void *ctx, const InfHero *hero);
     // How far the player is: step of total (1-based) with a short text; NULL: the text alone.
     void (*steps)(void *ctx, int step, int total, const char *text);
+    // A switch: *on is flipped when the player flips it, 1 then. caption: a line under it (NULL none). NULL: a row
+    // whose value says on or off.
+    int (*toggle)(void *ctx, const char *id, const char *label, const char *caption, int *on);
+    // A long text in the runtime's document area (Markdown, the privacy policy): text is len bytes, the same while rev
+    // is; the mod hands it to its runtime when rev changes. NULL: the page offers the browser instead.
+    void (*document)(void *ctx, const char *id, const char *text, unsigned len, uint32_t rev);
     // An image: a texture of the mod's (a Discord avatar), width x height units.
     void (*image)(void *ctx, uint32_t texture, float width, float height);
     // Centred: what follows is in a narrower centred column (on 1) until off (0).
@@ -92,6 +101,9 @@ typedef struct InfUi {
     // for its dot). Called with the InfUi itself.
     void (*alerts)(const struct InfUi *ui);
     void (*status)(const struct InfUi *ui);
+    // What the game keeps and why, over the consent (text calls: "Online play is for adults", "Voice is never
+    // recorded"): the mod's, in its words.
+    void (*privacy_notes)(const struct InfUi *ui);
 } InfUi;
 
 #ifdef __cplusplus

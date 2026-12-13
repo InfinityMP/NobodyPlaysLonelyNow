@@ -7,9 +7,13 @@
 //      doesn't ask for it;
 //   3. "You're good to go!" and the mod's play button.
 // Signed in it is the player in the banner (avatar, gamertag, server) with play, then the status as a list with a dot
-// each: server, Discord, the mod's own lines (its seat). The rarer things wait in a closed "Manage" group: the PIN,
-// check, Advanced (the server list, an address, the directory, deleting the gamertag), sign out. Alerts (the last
-// error, the mod's own, "you're playing online") sit on top.
+// each: server, Discord, privacy, the mod's own lines (its seat). The rarer things wait in a closed "Manage" group: the
+// PIN, check, Advanced, sign out. Alerts (the last error, the mod's own, "you're playing online") sit on top.
+//
+// Two parts of their own, each with Back: Privacy (the consent: what the game keeps, the mod's notes, the switch and
+// its withdrawal; then the server's policy, in the runtime's document area or in a browser) and Advanced (the server
+// list: name, region, players and round trip, the one in use, Hide, "Closest first", the hidden ones to show again;
+// a server by its address, the directory, deleting the gamertag). A mod needs no server or privacy page of its own.
 //
 // What it remembers between builds (the step's fields, the open part) is its own, kept for the one building thread.
 #ifndef INF_INF_PAGE_H

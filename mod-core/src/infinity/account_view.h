@@ -16,14 +16,28 @@
 extern "C" {
 #endif
 
-enum { INF_NAME_MAX = 16, INF_PIN_LEN = 6, INF_SERVER_ROWS = 8 };
+enum { INF_NAME_MAX = 16, INF_PIN_LEN = 6, INF_SERVER_ROWS = 8, INF_HIDDEN_ROWS = 8 };
+// the server's privacy policy, as far as it was read
+enum {
+    INF_POLICY_NONE,             // not asked (want_policy asks)
+    INF_POLICY_LOADING,
+    INF_POLICY_READY,            // policy_text holds it
+    INF_POLICY_NOT_PUBLISHED,    // the server has none of its own
+    INF_POLICY_UNREACHABLE,      // want_policy(ctx, 1) asks again
+};
 
 typedef struct InfServerRow {
-    char id[16];                 // what use_server takes
+    char id[16];                 // what use_server and hide_server take
     char name[97];
+    char region[49];             // "" when the list says none
     char detail[64];             // a short line: players and round trip ("3/12 · 40 ms"); "" when unknown
     int in_use;
 } InfServerRow;
+
+typedef struct InfHiddenRow {
+    char id[129];                // what show_server takes
+    char name[97];
+} InfHiddenRow;
 
 typedef struct InfAccountView {
     uint32_t rev;                // changes whenever anything below does
@@ -35,6 +49,7 @@ typedef struct InfAccountView {
 
     int has_server;              // a server is chosen
     char server_name[97];        // its name, or its host
+    char server_detail[64];      // its players and round trip, as a row's detail; "" when unknown
 
     int signed_in;               // a gamertag and its PIN are kept
     char name[INF_NAME_MAX + 1]; // the gamertag ("" when none)
@@ -46,14 +61,27 @@ typedef struct InfAccountView {
     int discord_linked;          // the network says the gamertag is linked to a Discord account
     char avatar_url[160];        // its Discord avatar (Discord's CDN only); "" when none or not known yet
     int can_link_discord;        // link_discord opens the way to link (else only "I linked it" is offered)
-    int can_read_privacy;        // open_privacy shows the policy (else it is not offered)
+    int can_read_privacy;        // open_privacy opens the policy in a browser (else that is not offered)
+
+    // Privacy: the policy is the one of whoever keeps the accounts (the server, or the Identity Provider it names)
+    int consent_given;           // the player's consent stands for the policy in force
+    int policy_state;            // INF_POLICY_*
+    char policy_host[200];       // whose policy it is ("accounts.example.net")
+    char policy_url[300];        // where a browser reads it
+    const char *policy_text;     // Markdown, policy_len bytes, while READY; valid until the next view on this thread
+    unsigned policy_len;
+    uint32_t policy_rev;         // changes with the text
+    int policy_truncated;        // cut: the browser has the rest
 
     // Advanced
     char directory[256];         // the server directory in use ("" the default)
     int list_busy;               // the list is being read or measured
     char list_note[120];         // why the list is missing or old; "" when fine
+    int closest;                 // the list is nearest first (else the directory's order)
     int nrows;
     InfServerRow rows[INF_SERVER_ROWS];
+    int nhidden;                 // servers the player hid
+    InfHiddenRow hidden[INF_HIDDEN_ROWS];
 } InfAccountView;
 
 typedef struct InfAccountActions {
@@ -61,8 +89,10 @@ typedef struct InfAccountActions {
     void (*create)(void *ctx, const char *name);                     // a new gamertag (its PIN is made by the server)
     void (*sign_in)(void *ctx, const char *name, const char *pin);   // a gamertag the player has the PIN of
     void (*pin_seen)(void *ctx);                                     // the new PIN was written down
-    void (*accept_privacy)(void *ctx);
-    void (*open_privacy)(void *ctx);                                 // NULL: not offered
+    void (*accept_privacy)(void *ctx);                               // to the policy shown (or the one in force)
+    void (*withdraw_privacy)(void *ctx);                             // friends, voice and seats stop until accepted
+    void (*want_policy)(void *ctx, int again);                       // read the policy (again: after a failure)
+    void (*open_privacy)(void *ctx);                                 // in a browser; NULL: not offered
     void (*link_discord)(void *ctx);                                 // NULL: not offered
     void (*check)(void *ctx);                                        // ask the network again (after linking)
     void (*sign_out)(void *ctx);                                     // on this device: the gamertag stays on the server
@@ -71,6 +101,9 @@ typedef struct InfAccountActions {
     void (*disconnect)(void *ctx);                                   // no server chosen any more
     void (*refresh_servers)(void *ctx);
     void (*use_server)(void *ctx, const char *row_id);
+    void (*hide_server)(void *ctx, const char *row_id);              // off the list (not the one in use)
+    void (*show_server)(void *ctx, const char *hidden_id);           // back on it
+    void (*set_closest)(void *ctx, int on);
     void (*use_address)(void *ctx, const char *address);             // a server typed by its address
     void (*set_directory)(void *ctx, const char *address);           // "" back to the default
 } InfAccountActions;
