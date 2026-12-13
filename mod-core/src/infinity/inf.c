@@ -188,10 +188,10 @@ static void privacy_view(const OnlineSnapshot *s, InfAccountView *v) {
     v->policy_truncated = pv.truncated;
 }
 
-// ---- no server chosen and nobody signed in: an official one is taken without asking (choosing one, a community
-// server too, is Advanced's). The product's own server first, asked directly (the directory may be down); else, or
-// when it doesn't answer, the first official one the directory lists, once it is read (else the last list kept).
-// Tried again with refresh_servers, and at every opening.
+// ---- no server chosen and nobody signed in: one is taken without asking (choosing one by hand is Advanced's). The
+// product's own server first, asked directly (the directory may be down); else, or when it doesn't answer, the first
+// official one the directory lists, else a community one (servers_auto), once the list is read (else the last list
+// kept). Tried again with refresh_servers, and at every opening.
 
 static void pick_server(InfAccountView *v) {
     if (v->has_server) g_pick = PICK_NONE, g_list_asked = 0;
@@ -209,10 +209,9 @@ static void pick_server(InfAccountView *v) {
     if (g_pick == PICK_LIST && !g_list_asked && g_sv.state != SERVERS_READY) {
         g_list_asked = servers_refresh();   // (its answer from the next build on)
     } else if (g_pick == PICK_LIST && g_sv.state != SERVERS_LOADING && !(g_sv.busy && g_sv.state != SERVERS_READY)) {
-        // read (or not, and the last list stands): the first official one in the directory's own order; never a
-        // community server (those are chosen under Advanced)
+        // read (or not, and the last list stands): an official one first, else a community one
         char id[16];
-        g_pick = servers_first_official(id) && servers_use(id) == SERVERS_OK ? PICK_TAKEN : PICK_FAILED;
+        g_pick = servers_auto(id) && servers_use(id) == SERVERS_OK ? PICK_TAKEN : PICK_FAILED;
     }
     v->server_picking = g_pick != PICK_FAILED;
     v->server_none = g_pick == PICK_FAILED;

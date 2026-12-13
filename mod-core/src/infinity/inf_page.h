@@ -6,8 +6,8 @@
 //   2. Choose a gamertag (a new account only: its Discord @handle to start with);
 //   3. Our rules: the privacy policy, read in the runtime's sidebar, and its switch; switched on, it goes on by itself;
 //   4. Thank you, and Take me to the game.
-// No server chosen yet: the engine connects to an official one meanwhile, never a community server. Advanced, one quiet
-// press away: a gamertag and its PIN, a new gamertag (the server makes its PIN, shown once), the servers.
+// No server chosen yet: the engine connects to one meanwhile, an official one first, else a community one. Advanced, one
+// quiet press away: a gamertag and its PIN, a new gamertag (the server makes its PIN, shown once), the servers.
 // Opened again signed in it is the account home: the player in the banner (avatar, gamertag, server), play, the mod's
 // own lines (its seat), then a few rows: Discord and the PIN for a gamertag with a PIN, Privacy, Advanced (the servers),
 // Sign out.

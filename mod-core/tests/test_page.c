@@ -369,7 +369,7 @@ int main(int argc, char **argv) {
     v.discord_sign_in = 1;
     build(&v, 1);
     SHOWS("hero 0 dim 0|Welcome to Infinity!|\n");
-    SHOWS("button 4 inf.discord_sign_in|Join via Discord");
+    SHOWS("button 4 inf.discord_sign_in|Join with Discord");
     SHOWS("button 3 inf.advanced|Advanced");
     LACKS("steps");
     LACKS("item ");

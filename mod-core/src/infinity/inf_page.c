@@ -187,7 +187,7 @@ static void screen_start(const InfUi *ui, const InfAccountView *v, const InfAcco
     centered(ui, 1);
     if (!no_server(ui, v, a)) {
         if (v->busy) off(ui, 1);
-        if (ui->button(ui->ctx, "inf.discord_sign_in", INF_TR("inf.join_discord", "Join via Discord"), INF_BUTTON_DISCORD) && !v->busy) {
+        if (ui->button(ui->ctx, "inf.discord_sign_in", INF_TR("inf.join_discord", "Join with Discord"), INF_BUTTON_DISCORD) && !v->busy) {
             g.chose = 0, g.rules = 0;
             a->discord_sign_in(a->ctx);
         }

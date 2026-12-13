@@ -49,8 +49,8 @@ typedef struct ServerEntry {
     // The Identity Provider whose accounts its players use (`identity`), as a base URL; "" when the listing names
     // none: the server keeps its own (or a beholder that does not carry it).
     char identity[256];
-    // An official server of the network (the listing's `official: true`, or the product's own server): the one a
-    // player is connected to without choosing.
+    // An official server of the network (the listing's `official: true`, or the product's own server): the first a
+    // player is connected to without choosing (servers_auto).
     int official;
 } ServerEntry;
 
@@ -165,9 +165,10 @@ enum { SERVERS_OK, SERVERS_NO_SUCH, SERVERS_IN_USE, SERVERS_LOCKED, SERVERS_BAD_
 // Takes the server of a row into the settings (`server`, and its Identity Provider as ONLINE_IDENTITY_KEY), then asks
 // the core to read the account again. A row with id "" is not a row: use servers_use_address.
 int servers_use(const char *row_id);
-// The row id of the first official server the directory lists (its own order, not the nearest), leaving out the ones
-// that did not answer as a server of the product. Never a community server. 1 found; 0 none.
-int servers_first_official(char out[16]);
+// The server a player is connected to without choosing: the first official one the directory lists (its own order),
+// else the first community one as the list shows them (nearest first when closest is on; not a hidden one). Never one
+// that did not answer as a server of the product. Its row id, 1; 0 none.
+int servers_auto(char out[16]);
 // A typed address that servers_check found to be a server of the product.
 int servers_use_address(const char *address);
 // Clears `server` (offline again); name and PINs stay.

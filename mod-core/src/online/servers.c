@@ -1389,16 +1389,16 @@ int servers_use(const char *row_id) {
     return at < 0 ? SERVERS_NO_SUCH : select_base(base, identity);
 }
 
-int servers_first_official(char out[16]) {
-    int found = 0;
+int servers_auto(char out[16]) {
+    int at = -1;
     plat_lock_shared(&g_lock);
-    for (int i = 0; i < S.nlist && !found; i++) {
-        if (!S.list[i].official || S.list[i].online == 0) continue;
-        servers_row_id(servers_entry_id(&S.list[i]), out);
-        found = 1;
-    }
+    for (int i = 0; i < S.nlist && at < 0; i++)
+        if (S.list[i].official && S.list[i].online != 0) at = i;
+    for (int k = 0; k < S.norder && at < 0; k++)   // (the order leaves the hidden ones out)
+        if (S.list[S.order[k]].online != 0) at = S.order[k];
+    if (at >= 0) servers_row_id(servers_entry_id(&S.list[at]), out);
     plat_unlock_shared(&g_lock);
-    return found;
+    return at >= 0;
 }
 
 int servers_use_address(const char *address) {
