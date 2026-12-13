@@ -53,6 +53,7 @@
  "inf.e.too_old": "Bu sunucu bu sürüm için çok eski.",
  "inf.e.wait": "Çok fazla deneme. %d sn bekle.",
  "inf.finish_browser": "Girişi tarayıcında tamamla.",
+ "inf.finish_linking": "Bağlamayı tarayıcında tamamla.",
  "inf.gamertag": "Oyuncu etiketi",
  "inf.getting_code": "Kod alınıyor...",
  "inf.got_it": "Anladım",

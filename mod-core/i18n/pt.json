@@ -53,6 +53,7 @@
  "inf.e.too_old": "Esse servidor é demasiado antigo para esta versão.",
  "inf.e.wait": "Demasiadas tentativas. Espera %d s.",
  "inf.finish_browser": "Termina o início de sessão no teu navegador.",
+ "inf.finish_linking": "Termina a associação no teu navegador.",
  "inf.gamertag": "Gamertag",
  "inf.getting_code": "A obter um código...",
  "inf.got_it": "Percebi",

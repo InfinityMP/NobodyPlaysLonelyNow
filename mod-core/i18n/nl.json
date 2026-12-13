@@ -53,6 +53,7 @@
  "inf.e.too_old": "Die server is te oud voor deze versie.",
  "inf.e.wait": "Te veel pogingen. Wacht %d s.",
  "inf.finish_browser": "Rond het inloggen af in je browser.",
+ "inf.finish_linking": "Rond het koppelen af in je browser.",
  "inf.gamertag": "Gamertag",
  "inf.getting_code": "Code ophalen...",
  "inf.got_it": "Begrepen",

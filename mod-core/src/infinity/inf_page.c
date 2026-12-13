@@ -288,7 +288,9 @@ static void cancel(const InfUi *ui, const InfAccountActions *a) {
 }
 
 static void screen_browser(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
-    hero(ui, v, INF_HERO_WELCOME, hello(), NULL, NULL);
+    const int linking = v->signin_linking && v->signed_in;   // Link Discord: the gamertag it ties, not a welcome
+    if (linking) hero(ui, v, INF_HERO_ACCOUNT, v->name, NULL, NULL);
+    else hero(ui, v, INF_HERO_WELCOME, hello(), NULL, NULL);
     centered(ui, 1);
     if (v->signin_state == INF_SIGNIN_STARTING) {
         ui->busy(ui->ctx, INF_TR("inf.getting_code", "Getting a code..."));
@@ -298,6 +300,7 @@ static void screen_browser(const InfUi *ui, const InfAccountView *v, const InfAc
         return;
     } else {
         if (v->signin_state == INF_SIGNIN_CONFIRMING) ui->busy(ui->ctx, INF_TR("inf.confirm_browser", "Confirm in your browser..."));
+        else if (linking) ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.finish_linking", "Finish linking in your browser."));
         else ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.finish_browser", "Finish signing in in your browser."));
         ui->heading(ui->ctx, v->signin_code);
         if (v->signin_state == INF_SIGNIN_WAITING && a->discord_reopen &&

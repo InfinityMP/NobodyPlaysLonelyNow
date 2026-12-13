@@ -53,6 +53,7 @@
  "inf.e.too_old": "그 서버는 이 버전에 비해 너무 오래되었습니다.",
  "inf.e.wait": "시도가 너무 많습니다. %d초 기다리세요.",
  "inf.finish_browser": "브라우저에서 로그인을 마치세요.",
+ "inf.finish_linking": "브라우저에서 연결을 마무리하세요.",
  "inf.gamertag": "게이머태그",
  "inf.getting_code": "코드를 받는 중...",
  "inf.got_it": "확인",

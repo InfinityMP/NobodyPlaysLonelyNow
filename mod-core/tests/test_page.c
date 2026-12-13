@@ -787,7 +787,9 @@ int main(int argc, char **argv) {
     snprintf(v.signin_code, sizeof v.signin_code, "K7Q2-M9XD");
     snprintf(v.signin_url, sizeof v.signin_url, "https://id.example.net/link?code=K7Q2M9XD");
     build(&v, 0);
-    SHOWS("heading|K7Q2-M9XD");
+    SHOWS("|anarqz|\ntext normal|Finish linking");   // the gamertag it links, not a welcome
+    SHOWS("text normal|Finish linking in your browser.\nheading|K7Q2-M9XD");
+    LACKS("Welcome to Infinity");
     SHOWS("qr ");
     LACKS("inf.link_discord|");
     press(&v, "inf.cancel");

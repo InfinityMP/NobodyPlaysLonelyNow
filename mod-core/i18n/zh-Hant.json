@@ -53,6 +53,7 @@
  "inf.e.too_old": "該伺服器對此版本來說太舊了。",
  "inf.e.wait": "嘗試次數過多。請等待 %d 秒。",
  "inf.finish_browser": "請在瀏覽器中完成登入。",
+ "inf.finish_linking": "請在瀏覽器中完成連結。",
  "inf.gamertag": "玩家代號",
  "inf.getting_code": "正在取得代碼...",
  "inf.got_it": "知道了",

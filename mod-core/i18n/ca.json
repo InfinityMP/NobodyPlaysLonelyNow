@@ -53,6 +53,7 @@
  "inf.e.too_old": "Aquest servidor és massa antic per a aquesta versió.",
  "inf.e.wait": "Massa intents. Espera %d s.",
  "inf.finish_browser": "Acaba d'iniciar la sessió al navegador.",
+ "inf.finish_linking": "Acaba la vinculació al navegador.",
  "inf.gamertag": "Gamertag",
  "inf.getting_code": "S'està obtenint un codi...",
  "inf.got_it": "Entesos",

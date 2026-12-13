@@ -53,6 +53,7 @@
  "inf.e.too_old": "そのサーバーはこのバージョンには古すぎます。",
  "inf.e.wait": "試行回数が多すぎます。%d秒待ってください。",
  "inf.finish_browser": "ブラウザーでサインインを完了してください。",
+ "inf.finish_linking": "ブラウザで連携を完了してください。",
  "inf.gamertag": "ゲーマータグ",
  "inf.getting_code": "コードを取得中...",
  "inf.got_it": "OK",

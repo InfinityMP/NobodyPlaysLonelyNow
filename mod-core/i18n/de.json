@@ -53,6 +53,7 @@
  "inf.e.too_old": "Dieser Server ist zu alt für diese Version.",
  "inf.e.wait": "Zu viele Versuche. Warte %d s.",
  "inf.finish_browser": "Schließ die Anmeldung im Browser ab.",
+ "inf.finish_linking": "Schließe die Verknüpfung im Browser ab.",
  "inf.gamertag": "Gamertag",
  "inf.getting_code": "Code wird geholt...",
  "inf.got_it": "Verstanden",

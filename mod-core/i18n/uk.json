@@ -53,6 +53,7 @@
  "inf.e.too_old": "Цей сервер застарий для цієї версії.",
  "inf.e.wait": "Забагато спроб. Зачекайте %d с.",
  "inf.finish_browser": "Завершіть вхід у браузері.",
+ "inf.finish_linking": "Завершіть прив'язку в браузері.",
  "inf.gamertag": "Gamertag",
  "inf.getting_code": "Отримуємо код...",
  "inf.got_it": "Зрозуміло",
