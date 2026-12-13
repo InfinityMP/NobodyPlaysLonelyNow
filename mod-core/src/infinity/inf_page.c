@@ -309,12 +309,8 @@ static void screen_ready(const InfUi *ui, const InfAccountView *v) {
 // ---- Advanced (signed out): a gamertag and its PIN, a new gamertag (the server makes its PIN), the servers
 static void screen_advanced(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     const int discord = discord_offered(v, a);
-    // Back to the start, when it was opened from there (not where there is no Discord sign-in: it is the start)
-    if (g.other_ways && ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) {
-        g.other_ways = 0;
-        return;
-    }
     hero(ui, v, INF_HERO_WELCOME, hello(), NULL, NULL);
+
     centered(ui, 1);
     if (!v->has_server) {
         no_server(ui, v, a);
@@ -339,6 +335,8 @@ static void screen_advanced(const InfUi *ui, const InfAccountView *v, const InfA
         }
     }
     if (!v->locked && ui->button(ui->ctx, "inf.servers", INF_TR("inf.servers", "Servers"), INF_BUTTON_QUIET)) g.part = PART_SERVERS;
+    // last, back to the start, when it was opened from there (not where there is no Discord sign-in: it is the start)
+    if (g.other_ways && ui->button(ui->ctx, "inf.back", INF_TR("inf.back", "Back"), INF_BUTTON_NORMAL)) g.other_ways = 0;
     centered(ui, 0);
 }
 
