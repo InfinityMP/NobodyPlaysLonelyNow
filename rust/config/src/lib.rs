@@ -349,6 +349,18 @@ pub struct Seats {
     /// route. Absent: the route is disabled.
     #[serde(default)]
     pub lobby_tokens_file: Option<PathBuf>,
+    /// The oldest mod (`X.Y.Z` or `X.Y.Z-rc.N`) that gets a seat; older ones, and mods that do not say their version,
+    /// are refused with `UPDATE_REQUIRED`. Offline play is never touched. Absent: none.
+    #[serde(default)]
+    pub min_mod_version: Option<String>,
+    /// A GitHub "latest release" API URL (`https://api.github.com/repos/<owner>/<repo>/releases/latest`): its tag
+    /// (`v<version>`), read every 10 minutes, is the oldest mod that gets a seat, so that only the newest release plays
+    /// online. With [`Seats::min_mod_version`] too, the higher of the two. Absent: not followed.
+    #[serde(default)]
+    pub latest_mod_url: Option<String>,
+    /// Development builds of the mod (version "dev") get a seat whatever the minimum: for test hosts only.
+    #[serde(default)]
+    pub allow_dev_mods: bool,
 }
 
 fn d_max_queue() -> usize { 500 }

@@ -4,6 +4,7 @@
 
 pub mod announce;
 pub mod http;
+pub mod modver;
 pub mod recheck;
 pub mod remote;
 pub mod roster;

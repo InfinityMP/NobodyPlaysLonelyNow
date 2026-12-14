@@ -20,6 +20,7 @@ use serde_json::json;
 pub use identity::http::{client_ip, system_clock, Clock};
 
 use crate::limits::{self, Limiter};
+use crate::modver::ModGate;
 use crate::presence::Presence;
 use crate::privacy::Policy;
 use crate::registry::{Registry, RegistryError};
@@ -56,6 +57,8 @@ pub struct AppState {
     lobby_tokens: Arc<Vec<String>>,
     /// The Identity Provider whose accounts this server's players use; `None`: its own (local identity).
     remote: Option<Arc<Remote>>,
+    /// The oldest mod that gets a seat ([`crate::modver`]).
+    mods: Arc<ModGate>,
 }
 
 impl AppState {
@@ -68,7 +71,17 @@ impl AppState {
     ) -> Self {
         let roster = Arc::new(Mutex::new(roster));
         let accounts = Accounts::new(registry, admin_token, clock, Arc::new(RosterSeats(roster.clone())));
-        Self { roster, accounts, lobby_tokens: Arc::new(lobby_tokens), remote: None }
+        Self { roster, accounts, lobby_tokens: Arc::new(lobby_tokens), remote: None, mods: Arc::new(ModGate::default()) }
+    }
+
+    /// Seats only for mods this gate lets online (default: every mod).
+    pub fn with_mod_gate(mut self, mods: Arc<ModGate>) -> Self {
+        self.mods = mods;
+        self
+    }
+
+    pub fn mod_gate(&self) -> &Arc<ModGate> {
+        &self.mods
     }
 
     /// Trust this Identity Provider for the players' accounts. The registry then keeps only this server's bans.
@@ -166,6 +179,10 @@ async fn status(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<Socket
         return too_many(w);
     }
     let mut v = serde_json::to_value(s.roster.lock().unwrap().status(now)).unwrap();
+    // Mods check it before they ask for a seat, and tell the player to update (decision D6).
+    if let Some(min) = s.mods.min() {
+        v["minModVersion"] = json!(min.as_str());
+    }
     match &s.remote {
         None => {
             let privacy = s.privacy();
@@ -200,6 +217,9 @@ struct JoinBody {
     /// From the player's Identity Provider, addressed to this server (remote identity).
     #[serde(default)]
     identity_token: Option<String>,
+    /// The mod's own version (mods before the version check send none).
+    #[serde(default)]
+    mod_version: Option<String>,
 }
 
 /// Friends are read again with a session's fresh token at most this often.
@@ -215,6 +235,16 @@ async fn create(
     let ip = client_ip(peer, &h);
     if let Err(w) = s.limiter().lock().unwrap().take(&format!("join:{ip}"), limits::JOIN_PER_IP, now) {
         return too_many(w);
+    }
+    if let Err(min) = s.mods.check(b.mod_version.as_deref()) {
+        let name = product::get().name;
+        let have = b.mod_version.as_deref().filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)))
+            .unwrap_or("an older version");
+        return error(
+            StatusCode::FORBIDDEN,
+            "UPDATE_REQUIRED",
+            &format!("Update {name} to play online: this server needs {} or newer, you have {have}. Offline play still works.", min.as_str()),
+        );
     }
     match s.remote.clone() {
         Some(remote) => create_remote(&s, &remote, &ip, b, now).await,

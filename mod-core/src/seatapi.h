@@ -35,6 +35,10 @@ typedef struct {
 
 // Every call's timeout from now on (default 10 s); the game's exit uses a short one for its goodbyes.
 void seatapi_set_timeout_ms(int ms);
+// The mod's own version ("2.0.9"), sent as modVersion when it asks for a seat: a server with a minimum
+// ([seats] min_mod_version / latest_mod_url) refuses an older mod, and one that says none, with UPDATE_REQUIRED.
+// Only [0-9A-Za-z.+-], at most 31 characters; anything else (or NULL) sends none. Call it before the first seat.
+void seatapi_set_mod_version(const char *version);
 
 // A player's name by the server's rules: 3-16 of [A-Za-z0-9_-]. 1 when valid.
 int seatapi_name_ok(const char *name);

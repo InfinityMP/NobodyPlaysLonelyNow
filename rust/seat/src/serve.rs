@@ -74,7 +74,25 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
     };
     let policy = crate::privacy::Policy::load(&cfg.privacy)?;
     let announce = crate::announce::Settings::from_config(cfg)?;
-    let mut state = AppState::new(roster, registry, lobby_tokens.clone(), admin_token, system_clock()).with_privacy(policy);
+    let mods = Arc::new(
+        crate::modver::ModGate::new(s.min_mod_version.as_deref())?
+            .with_server(crate::modver::server_floor())
+            .allow_dev(s.allow_dev_mods),
+    );
+    if s.allow_dev_mods {
+        println!("mods: development builds (\"dev\") get a seat whatever the minimum ([seats] allow_dev_mods)");
+    }
+    let latest_mod_url = s.latest_mod_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    if let Some(min) = mods.min() {
+        println!("mods: {} or newer get a seat", min.as_str());
+    }
+    if let Some(url) = latest_mod_url {
+        println!("mods: only the newest release gets a seat ({url})");
+        crate::modver::spawn_latest(mods.clone(), url.to_string());
+    }
+    let mut state = AppState::new(roster, registry, lobby_tokens.clone(), admin_token, system_clock())
+        .with_privacy(policy)
+        .with_mod_gate(mods);
     let id = &cfg.identity;
     if id.is_remote() {
         let remote = Arc::new(Remote::new(&id.url, &id.internal_url, cfg.announce.endpoint.trim().trim_end_matches('/')));
