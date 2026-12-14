@@ -83,4 +83,5 @@ Identity Provider and Beholder, and testing two instances on one PC against a lo
 - Not affiliated with, endorsed by or connected to Nintendo or any game's publisher or developer. The names of games
   and services are used only to say what this software works with.
 
-License: GPL-3.0-or-later (see `LICENSE`); `NOTICE.md` says where the code comes from.
+License: GPL-3.0-or-later (see `LICENSE`). The mod core (`mod-core/`) is also under MIT, at your choice
+(`mod-core/LICENSE-MIT`), so a game's own program can carry it. `NOTICE.md` says where the code comes from.
