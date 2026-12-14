@@ -48,7 +48,8 @@ voice_port = 8907              # UDP voice chat relay (0 = off)
 # video_budget = 8388608       # video bytes/s before senders are told to lower their frame rate
 nat_port = 10025               # UDP Pia NAT responder (0 = off)
 # relay_ports = "49152:49407"  # TURN relay sockets (firewall range); default ephemeral
-require_ticket = false         # true: sign-in needs a seat ticket
+require_ticket = true          # sign-in needs a seat ticket; set false only for local development —
+                                # a lobby with false accepts any identity a client claims (no credential checked)
 # roster_url = "http://127.0.0.1:7000"                  # seat server, for seat liveness
 # roster_token_file = "../scratch/keys/lobby-token.txt"  # one line of its lobby_tokens_file
 gamesync_host = "gamesync.npln.nintendo.net"  # advertised; the patch redirects it, the cert covers it
