@@ -7,10 +7,11 @@
 //! - into a new GATHERING lobby when every lobby of the mode is full or past its join window.
 //!
 //! Where the game fills its lobbies ([`GameRules::fills_lobbies`]), a new lobby opens only when every other one is
-//! full. An assigned lobby takes players in the first seconds of its match ([`JOIN_AT_START_SECS`]: a late join, the
-//! game tells the newcomer a match is on and seats it in the next one), and between two matches, where the game or the
-//! server sets a window, only that long after the verdict ([`Policy::rejoin_window_secs`]). Later in a match it takes
-//! nobody: a newcomer then broke the race of players already racing (live, 2026-12-13). A search that comes in a match,
+//! full. An assigned lobby takes players in the first seconds of its match ([`Policy::join_at_start_secs`]: a late
+//! join, the game tells the newcomer a match is on and seats it in the next one), and between two matches, where the
+//! game or the server sets a window, only that long after the verdict ([`Policy::rejoin_window_secs`]). Later in a
+//! match it takes nobody: a newcomer then broke the race of players already racing (live, 2026-12-13; the server can
+//! widen the first window to the whole match). A search that comes in a match,
 //! or past the window (the vote, the loading of the next match), waits with its seat kept, and is seated at the next
 //! opening: the match's end, or the next match's start. Nobody waits for a stuck match ([`STUCK_MATCH_SECS`]). A lobby
 //! takes players also after its first player left, and a lobby still gathering folds into one that has room again.
@@ -38,9 +39,9 @@ pub type StreamKey = (ConnId, StreamId);
 /// seen live (a knockout tour) takes about ten minutes.
 pub const STUCK_MATCH_SECS: f64 = 900.0;
 
-/// How long after its start a match takes newcomers. Those seated then (they waited through the vote or the loading)
-/// left the race in progress alone; one who came later in a race was followed by a racer's disconnection within a
-/// minute in 17% of the cases, and often left itself (live, 2026-12-13).
+/// How long after its start a match takes newcomers, by default ([`Policy::join_at_start_secs`]). Those seated then
+/// (they waited through the vote or the loading) left the race in progress alone; one who came later in a race was
+/// followed by a racer's disconnection within a minute in 17% of the cases, and often left itself (live, 2026-12-13).
 pub const JOIN_AT_START_SECS: f64 = 5.0;
 
 /// The session's mutable settings a game writes itself; its `cp` = participation closed.
@@ -68,6 +69,10 @@ pub struct Policy {
     /// 15 s, well inside the ~127 s from a verdict to the next race and the 30 s vote timer. A search that comes after
     /// the window waits, in the same lobby, until the next match starts (a late join then).
     pub rejoin_window_secs: Option<f64>,
+    /// Seconds after a match's start during which it takes newcomers, where the game fills its lobbies (rooms of such a
+    /// game too). 0 = none during a match; a large number = the whole match, up to [`STUCK_MATCH_SECS`]. Later in the
+    /// match a search waits for its end.
+    pub join_at_start_secs: f64,
     /// `__gs/f` `maxu`; `None` = the lobby capacity.
     pub maxu: Option<u32>,
     /// Seconds a seat may go without any KeepUserSession stream before it counts as left
@@ -90,6 +95,7 @@ impl Default for Policy {
             join_window_secs: 0.0,
             rejoin: true,
             rejoin_window_secs: None,
+            join_at_start_secs: JOIN_AT_START_SECS,
             maxu: None,
             leave_grace_secs: 5.0,
             connect_timeout_secs: 120.0,
@@ -306,9 +312,11 @@ impl Lobby {
         window <= 0.0 || self.event_ended_at.map_or(true, |t| now - t < window)
     }
 
-    /// In a match that takes newcomers: a game that fills its lobbies, in the first [`JOIN_AT_START_SECS`] of the match.
-    pub fn in_open_match(&self, now: f64) -> bool {
-        self.state == State::InEvent && self.late_joins && self.event_since.map_or(true, |t| now - t < JOIN_AT_START_SECS)
+    /// In a match that takes newcomers: a game that fills its lobbies, in the first [`Policy::join_at_start_secs`] of
+    /// the match, never once it is stuck ([`STUCK_MATCH_SECS`]).
+    pub fn in_open_match(&self, policy: &Policy, now: f64) -> bool {
+        let window = policy.join_at_start_secs.min(STUCK_MATCH_SECS);
+        self.state == State::InEvent && self.late_joins && self.event_since.map_or(true, |t| now - t < window)
     }
 
     /// Seconds since the last final verdict and since the last match started, for the log ("-" = none yet).
@@ -358,7 +366,7 @@ impl Lobby {
         let now_open = match self.state {
             State::Open => true,
             State::Intermission => self.in_rejoin_window(policy, now),
-            State::InEvent => self.in_open_match(now),
+            State::InEvent => self.in_open_match(policy, now),
             State::Gathering => false,
         };
         let allowed = if self.room.is_some() { true } else { policy.friend_join_public };
@@ -417,7 +425,7 @@ impl Lobby {
             State::Gathering => true,
             State::Open => self.fills || self.assigned_at.is_some_and(|t| now - t < policy.join_window_secs),
             State::Intermission => (self.fills || policy.rejoin) && self.in_rejoin_window(policy, now),
-            State::InEvent => self.fills && self.in_open_match(now),
+            State::InEvent => self.fills && self.in_open_match(policy, now),
         }
     }
 
@@ -428,7 +436,7 @@ impl Lobby {
         self.fills
             && !self.closed
             && match self.state {
-                State::InEvent => !self.in_open_match(now) && self.event_since.map_or(true, |t| now - t < STUCK_MATCH_SECS),
+                State::InEvent => !self.in_open_match(policy, now) && self.event_since.map_or(true, |t| now - t < STUCK_MATCH_SECS),
                 State::Intermission => {
                     !self.in_rejoin_window(policy, now) && self.event_ended_at.map_or(true, |t| now - t < STUCK_MATCH_SECS)
                 }
@@ -1188,6 +1196,30 @@ mod tests {
         assert!(l.accepts_join(&Policy::default(), 1, 102.0));
         assert!(!l.accepts_join(&Policy::default(), 1, 110.0), "not later in the match");
         assert!(!l.joinable(&Policy::default(), 1, 102.0), "never matchmade");
+    }
+
+    /// The server sets how long a match takes newcomers: the whole match (mid-race joins) or none of it; a stuck match
+    /// takes nobody either way.
+    #[test]
+    fn the_server_sets_how_long_a_match_takes_newcomers() {
+        // the whole match: a search 60 s into the race is seated at once
+        let (mut m, lobby) = filled();
+        m.policy.join_at_start_secs = 1e9;
+        in_match(&mut m, lobby, 100.0);
+        let (_, a) = join(&mut m, "bia", "fill", 2, 160.0);
+        assert!(a.expect("seated at once").late);
+        let (caio, a) = join(&mut m, "caio", "fill", 3, 100.0 + STUCK_MATCH_SECS);
+        assert!(a.is_none() && m.tickets[&caio].waiting.is_none(), "not into a stuck match");
+        assert_ne!(m.tickets[&caio].lobby, Some(lobby));
+        // none of it: a search at the match's very start waits for its end
+        let (mut m, lobby) = filled();
+        m.policy.join_at_start_secs = 0.0;
+        in_match(&mut m, lobby, 100.0);
+        let (bia, a) = join(&mut m, "bia", "fill", 2, 100.0);
+        assert!(a.is_none() && m.tickets[&bia].waiting.is_some_and(|w| w.lobby == lobby), "waits, seat kept");
+        let mut l = Lobby::new("fill", None, 3, &Fills, 0.0);
+        (l.state, l.event_since, l.fills, l.room) = (State::InEvent, Some(100.0), false, Some(Room::default()));
+        assert!(!l.accepts_join(&m.policy, 1, 100.0), "a room neither");
     }
 
     /// Past the window after a verdict (the vote, the loading), a search waits with its seat kept, and is seated when
