@@ -764,7 +764,7 @@ impl State {
             AUTH_ISSUE => self.issue_token(key, body, now),
             AUTH_REFRESH => self.refresh_token(key, body, now),
             DELEGATION => self.delegation(key, body, now),
-            GS_ISSUE_TOKEN | GS_REFRESH_TOKEN => Ok(self.gamesync_token(key, body, now)),
+            GS_ISSUE_TOKEN | GS_REFRESH_TOKEN => self.gamesync_token(key, body, now),
             USER_EXTERNAL_IDS => Ok(self.user_external_ids(key, body, now)),
             GS_GET_DOCUMENT => Ok(self.get_document(key, body, now)),
             GS_LIST_DOCUMENTS => Ok(self.list_documents(key, body, now)),
@@ -1039,22 +1039,23 @@ impl State {
             .map_err(|e| Out::status(code::UNAUTHENTICATED, format!("seat ticket: {e}")))
     }
 
-    fn gamesync_token(&mut self, key: StreamKey, body: &[u8], now: f64) -> Vec<u8> {
+    fn gamesync_token(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
         let caller = self.caller(key);
-        let subject = crate::wire::str_field(body, 1).ok().flatten().or_else(|| caller.clone()).unwrap_or_default();
-        let user = caller.or_else(|| {
+        // A Gamesync token is a credential: it is only issued to a signed-in session. A client that
+        // names a user id in the body without one is refused (audit CRIT-2: an anonymous mint played
+        // as any identity, no account, no seat, no Discord).
+        let Some(user) = caller.or_else(|| {
             let id = crate::wire::str_field(body, 2).ok().flatten()?;
             users::is_user_id(&id).then(|| format!("tenants/current/users/{id}"))
-        });
-        let access = match &user {
-            Some(u) => self.tokens.mint(u, Audience::Gamesync, now as u64),
-            None => format!("{}-gamesync-anonymous-{}", product::get().id, now as u64),
+        }) else {
+            warn!(?key, "Gamesync/IssueToken without a signed-in session refused");
+            return Err(Out::status(code::UNAUTHENTICATED, "sign in first"));
         };
-        if let Some(u) = &user {
-            let uid = users::tail(u).to_owned();
-            self.bind_gamesync(key.0, &uid);
-        }
-        msgs::gamesync_token_response(&subject, &access, self.tokens.ttl())
+        let subject = crate::wire::str_field(body, 1).ok().flatten().unwrap_or_default();
+        let uid = users::tail(&user).to_owned();
+        let access = self.tokens.mint(&user, Audience::Gamesync, now as u64);
+        self.bind_gamesync(key.0, &uid);
+        Ok(msgs::gamesync_token_response(&subject, &access, self.tokens.ttl()))
     }
 
     /// UserService `QueryUserExternalIds` (asked by a game's host after NAT traversal to a peer):
@@ -1293,12 +1294,9 @@ impl State {
                 return;
             }
         };
-        // The stream's user: its own `docs/__us/<uid>` listen, else the bearer.
-        for l in &frame.listens {
-            if let Some(uid) = l.target.strip_prefix(US_PREFIX).filter(|u| !u.is_empty() && !u.contains('/')) {
-                self.session_user.insert(key, uid.to_owned());
-            }
-        }
+        // The stream's user: the connection's signed-in user only. A client-declared
+        // `docs/__us/<uid>` listen no longer claims an identity by itself (audit CRIT-1:
+        // the listen target is attacker text; the bearer and the bound connection are not).
         if !self.session_user.contains_key(&key) {
             if let Some(u) = self.caller(key) {
                 self.session_user.insert(key, users::tail(&u).to_owned());
@@ -2113,20 +2111,31 @@ impl State {
         let lobby = self.mm.lobby_of(uid).map_or_else(|| "-".to_owned(), |l| l.to_string());
         let ussid = self.users.number(uid);
         let shown: String = claimed.chars().take(64).collect();
+        // The writer is whoever claimed this uid (audit CRIT-1/CRIT-6): ban THAT connection and its
+        // address. The registered player is the victim, never the writer — no name ban for them, and
+        // their seat, streams and tickets stay untouched.
         warn!(lobby = %lobby, user = %uid, ussid, registered = %registered, claimed = ?shown,
-              peer = %peer.map_or_else(|| "-".to_owned(), |p| p.to_string()), "name spoofing: profile and address banned");
+              peer = %peer.map_or_else(|| "-".to_owned(), |p| p.to_string()),
+              "name spoofing: the claiming connection and its address are banned");
         let ban = BanReport {
-            name: registered.to_owned(),
+            name: String::new(),   // no name: an attacker must not choose who a name ban lands on
             // Loopback is this machine (a local test, a proxy): never an address to ban.
             ip: peer.filter(|ip| !ip.is_loopback() && !ip.is_unspecified()).map(|ip| ip.to_string()),
             reason: "name spoofing".into(),
-            detail: format!("claimed {shown:?} in lobby {lobby} (ussid {ussid})"),
+            detail: format!("claimed {shown:?} for {registered:?} in lobby {lobby} (ussid {ussid})"),
             at: now as u64,
         };
         self.note_ban(&ban);
         self.ban_outbox.push(ban);
         self.ban_signal.notify_one();
-        self.expel(uid, now, sends);
+        // End every stream of the writing connection; leave every other user alone.
+        self.banned_conns.insert(key.0);
+        let mut keys: Vec<StreamKey> = self.streams.keys().filter(|k| k.0 == key.0).copied().collect();
+        keys.sort_unstable();
+        for k in keys {
+            self.stream_ended(k, "banned", now);
+            sends.push((k, Out::status(code::PERMISSION_DENIED, ban_message())));
+        }
     }
 
     /// Drop a banned player now: its seats leave the normal way (every other member gets its
