@@ -92,6 +92,19 @@ struct Claims {
     aud: Audience,
     iat: u64,
     exp: u64,
+    /// The seat ticket's profile name of a ticket sign-in: a token without one was never proven by a ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// What a valid token of ours says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    /// User resource.
+    pub sub: String,
+    pub aud: Audience,
+    /// The seat ticket's profile name (ticket sign-ins only).
+    pub name: Option<String>,
 }
 
 /// Mints and checks the lobby's access tokens.
@@ -117,17 +130,30 @@ impl Tokens {
     }
 
     pub fn mint(&self, user: &str, aud: Audience, now: u64) -> String {
+        self.mint_named(user, None, aud, now)
+    }
+
+    /// A token that also carries the seat ticket's profile name, so a refresh (even after a restart) knows the
+    /// player was proven by a ticket and under which name.
+    pub fn mint_named(&self, user: &str, name: Option<&str>, aud: Audience, now: u64) -> String {
         let header = B64.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
-        let claims = Claims { sub: user.into(), iss: issuer().into(), aud, iat: now, exp: now + self.ttl };
+        let claims =
+            Claims { sub: user.into(), iss: issuer().into(), aud, iat: now, exp: now + self.ttl, name: name.map(str::to_owned) };
         let payload = B64.encode(serde_json::to_vec(&claims).expect("claims serialize"));
         let input = format!("{header}.{payload}");
         let sig = self.mac(&input);
         format!("{input}.{sig}")
     }
 
-    /// The user resource of a valid, unexpired token of ours (any audience).
+    /// The user resource of a valid, unexpired token of ours (any audience). Only for a bearer that names who
+    /// calls: never as proof for a new token ([`Tokens::verify`] with its audience).
     /// Expiry is checked with a grace of [`TOKEN_TTL_SECS`]: the game refreshes late after a long race.
     pub fn subject(&self, token: &str, now: u64) -> Option<String> {
+        self.verify(token, now).map(|v| v.sub)
+    }
+
+    /// A valid, unexpired token of ours, with its audience and name.
+    pub fn verify(&self, token: &str, now: u64) -> Option<Verified> {
         let (input, sig) = token.rsplit_once('.')?;
         let expected = self.mac(input);
         if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
@@ -136,7 +162,7 @@ impl Tokens {
         let payload = input.split_once('.')?.1;
         let claims: Claims = serde_json::from_slice(&B64.decode(payload).ok()?).ok()?;
         (claims.iss == issuer() && claims.exp + TOKEN_TTL_SECS > now && claims.sub.contains("/users/"))
-            .then_some(claims.sub)
+            .then_some(Verified { sub: claims.sub, aud: claims.aud, name: claims.name })
     }
 }
 

@@ -339,6 +339,14 @@ impl Accounts {
         Ok(())
     }
 
+    /// An address ban without a profile (a client that never signed in as anyone claimed to be someone).
+    pub fn apply_ip_ban(&self, ip: &str, reason: &str, detail: &str) -> Result<(), RegistryError> {
+        if self.registry.ban_ip(ip, "", reason, detail, self.now() / 1000)? {
+            eprintln!("seat: banned address ({reason}; {detail})");
+        }
+        Ok(())
+    }
+
     /// The bans in force, as a lobby enforces them, with a revision that moves with every change.
     pub fn ban_view(&self) -> Result<(String, Vec<String>, Vec<serde_json::Value>), RegistryError> {
         let list = self.registry.bans(self.now() / 1000)?;

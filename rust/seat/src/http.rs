@@ -454,11 +454,16 @@ async fn lobby_bans(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Lobby
         return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_BAN_BATCH} bans"));
     }
     for ban in &b.bans {
-        // Not a name a profile can have: nothing to ban (and never a reason to refuse the batch).
+        let reason = if ban.reason.trim().is_empty() { "name spoofing" } else { ban.reason.trim() };
+        // Not a name a profile can have: only its address, if any, is banned (never a reason to refuse the batch).
         if !crate::names::is_valid(&ban.name) {
+            if let Some(ip) = ban.ip.as_deref().filter(|_| ban.name.trim().is_empty()) {
+                if let Err(e) = s.accounts.apply_ip_ban(ip, reason, &ban.detail) {
+                    return registry_error(e);
+                }
+            }
             continue;
         }
-        let reason = if ban.reason.trim().is_empty() { "name spoofing" } else { ban.reason.trim() };
         if let Err(e) = s.accounts.apply_ban(&ban.name, ban.ip.as_deref(), reason, &ban.detail) {
             return registry_error(e);
         }

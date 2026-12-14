@@ -15,7 +15,7 @@ use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
 use crate::rules::{GameRules, GroupWrite, NoRules};
 use crate::limits::{self, caps, Limiter, Rule};
-use crate::users::{self, Audience, Directory, Tokens};
+use crate::users::{self, Audience, Directory, Tokens, Verified, TOKEN_TTL_SECS};
 use crate::value::{Document, Fields, Value};
 use crate::{ban_message, code, BanReport, Call, ConnId, CoreConfig, Out, RosterEntry, StreamId, IP_BAN_SECS};
 
@@ -133,6 +133,8 @@ struct Stream {
     out: UnboundedSender<Out>,
     /// User resource from the bearer token, if it was one of ours.
     user: Option<String>,
+    /// The bearer's audience: only an NPLN token proves its user for a new token.
+    aud: Option<Audience>,
     messages: Vec<Vec<u8>>,
     peer: std::net::IpAddr,
 }
@@ -224,7 +226,13 @@ struct State {
     ban_signal: Arc<tokio::sync::Notify>,
     /// Wakes the roster sync: a sign-in's first friend-users answer waits for the roster.
     roster_signal: Arc<tokio::sync::Notify>,
+    /// Where each user proved itself (a seat ticket, or an NPLN token of ours) and when last: a Gamesync
+    /// connection that names a user without a bearer is that user only from one of these addresses.
+    proven: HashMap<String, HashMap<std::net::IpAddr, f64>>,
 }
+
+/// How long an address a user proved itself from still vouches for a bearer-less Gamesync connection.
+const PROVEN_SECS: f64 = 2.0 * TOKEN_TTL_SECS as f64;
 
 struct Inner {
     state: Mutex<State>,
@@ -306,6 +314,7 @@ impl Core {
             ban_outbox: Vec::new(),
             ban_signal: Arc::new(tokio::sync::Notify::new()),
             roster_signal: Arc::new(tokio::sync::Notify::new()),
+            proven: HashMap::new(),
             cfg,
         };
         Self { inner: Arc::new(Inner { state: Mutex::new(state), clock }) }
@@ -320,10 +329,14 @@ impl Core {
     /// Request headers arrived.
     pub fn open(&self, call: &Call<'_>, out: UnboundedSender<Out>) {
         self.run(|s, now| {
-            let user = call.bearer.and_then(|t| s.tokens.subject(t, now as u64));
+            // A token without a ticket's name (never proven by a seat ticket) names nobody where tickets are required.
+            let verified = call.bearer.and_then(|t| s.tokens.verify(t, now as u64)).filter(|v| s.accepted(v));
+            let user = verified.as_ref().map(|v| v.sub.clone());
+            let aud = verified.as_ref().map(|v| v.aud);
             debug!(conn = call.conn, stream = call.stream, path = call.path, peer = %call.peer, user = ?user, "open");
             // A banned profile's tokens stay valid for hours: refused here, on every call.
-            if s.banned_conns.contains(&call.conn) || user.as_deref().is_some_and(|u| s.is_banned(users::tail(u))) {
+            let ip_banned = s.banned_ips.get(&call.peer.ip().to_canonical()).is_some_and(|until| now < *until);
+            if ip_banned || s.banned_conns.contains(&call.conn) || user.as_deref().is_some_and(|u| s.is_banned(users::tail(u))) {
                 debug!(peer = %call.peer, path = call.path, "refused (banned)");
                 let _ = out.send(Out::status(code::PERMISSION_DENIED, ban_message()));
                 return;
@@ -352,8 +365,19 @@ impl Core {
             }
             s.streams.insert(
                 (call.conn, call.stream),
-                Stream { path: call.path.to_owned(), kind, out, user, messages: Vec::new(), peer: call.peer.ip() },
+                Stream { path: call.path.to_owned(), kind, out, user, aud, messages: Vec::new(), peer: call.peer.ip() },
             );
+            // An NPLN token of ours proves its user from this address (a running game after a restart), and gives
+            // back the ticket's name it carries.
+            if let Some(v) = verified.filter(|v| v.aud == Audience::Npln) {
+                let uid = users::tail(&v.sub).to_owned();
+                if let Some(name) = &v.name {
+                    if s.users.name(&uid).is_none() {
+                        s.users.set_name(&uid, name);
+                    }
+                }
+                s.prove(&uid, call.peer.ip(), now);
+            }
             // The first friend-users answer is the only one the game uses: hold it until the seat
             // roster has named the caller's mutual friends.
             let key = (call.conn, call.stream);
@@ -678,6 +702,35 @@ impl State {
             .or_else(|| self.session_user.iter().find(|(k, _)| k.0 == key.0).map(|(_, uid)| format!("tenants/current/users/{uid}")))
     }
 
+    /// Does a valid token of ours name a player here? Where seat tickets are required, only a token minted for a
+    /// ticket sign-in (it carries the ticket's name) does; any other was never proven by a ticket.
+    fn accepted(&self, v: &Verified) -> bool {
+        !self.cfg.require_ticket || v.name.as_deref().is_some_and(|n| !n.trim().is_empty())
+    }
+
+    /// `uid` proved itself from `ip` now.
+    fn prove(&mut self, uid: &str, ip: std::net::IpAddr, now: f64) {
+        let ips = self.proven.entry(uid.to_owned()).or_default();
+        ips.insert(ip.to_canonical(), now);
+        if ips.len() > 8 {
+            if let Some(oldest) = ips.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(ip, _)| *ip) {
+                ips.remove(&oldest);
+            }
+        }
+    }
+
+    /// Has `uid` (or the user it is the short form of) proved itself from `ip` lately?
+    fn proven_from(&self, uid: &str, ip: std::net::IpAddr, now: f64) -> bool {
+        let ip = ip.to_canonical();
+        self.proven.iter().any(|(u, ips)| users::same_user(u, uid) && ips.get(&ip).is_some_and(|at| now - at < PROVEN_SECS))
+    }
+
+    /// The users that proved themselves from `ip` lately.
+    fn proven_at(&self, ip: std::net::IpAddr, now: f64) -> Vec<String> {
+        let ip = ip.to_canonical();
+        self.proven.iter().filter(|(_, ips)| ips.get(&ip).is_some_and(|at| now - at < PROVEN_SECS)).map(|(u, _)| u.clone()).collect()
+    }
+
     fn scope_of(&self, uid: &str) -> Scope {
         self.mm.lobby_of(uid).map_or_else(|| Scope::Solo(uid.to_owned()), Scope::Lobby)
     }
@@ -758,13 +811,23 @@ impl State {
             sends.push((key, exhausted(path.rsplit('/').next().unwrap_or(path))));
             return;
         }
+        // Where tickets are required, nothing but signing in (and the answers the game ignores) is answered for a
+        // connection without a signed-in player: no state read or changed for nobody (2026-12-14).
+        let open_to_all = matches!(path, AUTH_SIGN_IN | AUTH_ISSUE | AUTH_REFRESH | GS_ISSUE_TOKEN | GS_REFRESH_TOKEN | LATENCY_SERVERS)
+            || STUBS.contains(&path)
+            || EMPTY_OK.contains(&path);
+        if self.cfg.require_ticket && !open_to_all && self.caller(key).is_none() {
+            warn!(peer = ?self.streams.get(&key).map(|s| s.peer), path, "call without a signed-in player: refused");
+            sends.push((key, Out::status(code::UNAUTHENTICATED, "sign in first")));
+            return;
+        }
         let mut after = Sends::new(); // what follows the answer
         let reply = match path {
             AUTH_SIGN_IN => self.sign_in(key, body, now),
             AUTH_ISSUE => self.issue_token(key, body, now),
             AUTH_REFRESH => self.refresh_token(key, body, now),
             DELEGATION => self.delegation(key, body, now),
-            GS_ISSUE_TOKEN | GS_REFRESH_TOKEN => Ok(self.gamesync_token(key, body, now)),
+            GS_ISSUE_TOKEN | GS_REFRESH_TOKEN => self.gamesync_token(key, body, now, sends),
             USER_EXTERNAL_IDS => Ok(self.user_external_ids(key, body, now)),
             GS_GET_DOCUMENT => Ok(self.get_document(key, body, now)),
             GS_LIST_DOCUMENTS => Ok(self.list_documents(key, body, now)),
@@ -780,10 +843,10 @@ impl State {
             ICE_SERVER_SET => Ok(msgs::ice_server_set(&self.cfg.public_host, self.cfg.turn_port, now as u64)),
             ROOM_CREATE => self.room_create(key, body, now),
             ROOM_CANCEL => {
-                self.room_cancel(body, now, sends);
+                self.room_cancel(key, body, now, sends);
                 Ok(Vec::new())
             }
-            ALIAS_CREATE => self.alias_create(body, now),
+            ALIAS_CREATE => self.alias_create(key, body, now),
             ALIAS_GET => self.alias_get(key, body, now),
             SESSION_GET => self.session_get(body, now),
             SESSION_BATCH_GET => Ok(self.session_batch_get(key, body, now)),
@@ -836,8 +899,15 @@ impl State {
     /// ids, so a recipient matches a user whose id starts with it; "current" is
     /// the sender. Not delivered on the sender's own connection; nothing is kept for a recipient without an open inbox.
     fn relay_message(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Vec<u8> {
-        let sender = self.streams.get(&key).and_then(|s| s.user.clone()).unwrap_or_default();
+        let sender = self.caller(key).unwrap_or_default();
         let sender_id = msgs::user_resource_uid(&sender).unwrap_or("").to_owned();
+        if sender_id.is_empty() {
+            warn!(peer = ?self.streams.get(&key).map(|s| s.peer), "message without a signed-in sender: dropped");
+            return Vec::new();
+        }
+        // Who may get it: the sender's own other sessions, players it sits with, and its mutual friends.
+        let sits_with = |s: &Self, other: &str| s.mm.lobbies.values().any(|l| l.seat(&sender_id).is_some() && l.seat(other).is_some());
+        let may_reach = |s: &Self, other: &str| users::same_user(other, &sender_id) || sits_with(s, other) || s.are_friends(&sender_id, other);
         let message = crate::wire::bytes_field(body, 3).ok().flatten().unwrap_or(&[]).to_vec();
         let request_id = crate::wire::str_field(body, 4).ok().flatten().unwrap_or_default();
         let received = msgs::received_message(&message, &sender, &request_id, now as u64);
@@ -849,16 +919,22 @@ impl State {
                 "current" => sender_id.as_str(),
                 id => id,
             };
-            if want.is_empty() {
+            // A whole id or a game's short form of one: never a few characters that start many players' ids.
+            if !(want.len() >= users::SHORT_ID_MIN && users::is_user_id(want)) {
+                warn!(from = %sender_id, recipient = %want.chars().take(40).collect::<String>(), "message to no one player's id: dropped");
                 continue;
             }
+            let mut to: Vec<StreamKey> = Vec::new();
             for (k, s) in &self.streams {
                 let id = s.user.as_deref().and_then(msgs::user_resource_uid).unwrap_or("");
                 // never back to the sending client (its "signin" message looks for its other sessions)
-                if s.kind == Kind::Inbox && k.0 != key.0 && !id.is_empty() && id.starts_with(want) {
-                    sends.push((*k, Out::Message(received.clone())));
-                    delivered += 1;
+                if s.kind == Kind::Inbox && k.0 != key.0 && !id.is_empty() && id.starts_with(want) && may_reach(self, id) {
+                    to.push(*k);
                 }
+            }
+            for k in to {
+                sends.push((k, Out::Message(received.clone())));
+                delivered += 1;
             }
         }
         info!(from = %sender_id, kind = %kind, delivered, "message relayed");
@@ -885,6 +961,10 @@ impl State {
     fn authenticate(&mut self, key: StreamKey, tenant: &str, token: &str, expected: Option<&str>, now: f64) -> Result<(String, String, String), Out> {
         let (uid, name, sid) = if token.starts_with(&format!("{}.", ticket::prefix())) {
             let (name, sid) = self.ticket_name(token, now)?;
+            if !visible_name(&name) {
+                warn!(name_len = name.len(), peer = ?self.streams.get(&key).map(|s| s.peer), "sign-in refused: a ticket without a visible name");
+                return Err(Out::status(code::UNAUTHENTICATED, "a profile name is needed"));
+            }
             // The game's rules may sign its players in under the short form of the seat-ticket id (a game that
             // keeps fewer characters of a user id): the same player as the seat-ticket id everywhere here.
             let uid = self.rules.user_id(tenant, &users::ticket_user_id(&name));
@@ -900,6 +980,13 @@ impl State {
         };
         if let Some(expected) = expected.filter(|e| *e != uid) {
             warn!(user = %uid, %expected, "token refused: the ticket is another player's");
+            // One player's ticket offered as another player's: a client claiming to be someone else.
+            if let Some(name) = name.as_deref().filter(|_| !users::same_user(expected, &uid)) {
+                let mut sends = Sends::new();
+                self.ban_impersonator(key, Some(name), &uid, expected, "Auth IssueToken", now, &mut sends);
+                self.deferred_sends.extend(sends);
+                return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
+            }
             return Err(Out::status(code::PERMISSION_DENIED, "the account token is another user's"));
         }
         if let Some(sid) = sid {
@@ -910,10 +997,13 @@ impl State {
         if let Some(name) = &name {
             self.users.set_name(&uid, name);
         }
-        let access = self.tokens.mint(&user, Audience::Npln, now as u64);
-        let refresh = self.tokens.mint(&user, Audience::Npln, now as u64);
+        let access = self.tokens.mint_named(&user, name.as_deref(), Audience::Npln, now as u64);
+        let refresh = self.tokens.mint_named(&user, name.as_deref(), Audience::Npln, now as u64);
         let new_online = !self.conn_user.values().any(|u| *u == user);
         self.conn_user.insert(key.0, user.clone());
+        if let Some(ip) = self.streams.get(&key).map(|s| s.peer) {
+            self.prove(&uid, ip, now);
+        }
         info!(user = %uid, name = ?name, number, "signed in");
         if new_online {
             self.pending_social = true;
@@ -1011,19 +1101,47 @@ impl State {
     /// the request (the refresh token we issued) or by the call's bearer. No proof: UNAUTHENTICATED, and
     /// the game signs in again with its seat ticket.
     fn refresh_token(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
-        let from_body = msgs::texts(body).into_iter().find_map(|t| self.tokens.subject(&t, now as u64));
-        let proof = if from_body.is_some() { "refresh token" } else { "bearer" };
-        let Some(user) = from_body.or_else(|| self.caller(key)) else {
-            warn!(bytes = body.len(), body = %body.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>(), "token refresh without a valid token");
+        // Proof: an NPLN token of ours (never a Gamesync one: a Gamesync connection proves nothing about its
+        // user — 2026-12-14, forged Gamesync tokens refreshed into NPLN tokens for made-up users), in the body or as
+        // the call's bearer, or this connection's own ticket sign-in. Where tickets are required, the token must
+        // carry its ticket's name.
+        let npln = |v: &Verified| v.aud == Audience::Npln;
+        let from_body = msgs::texts(body).into_iter().filter_map(|t| self.tokens.verify(&t, now as u64)).find(|v| npln(v) && self.accepted(v));
+        let from_bearer = self
+            .streams
+            .get(&key)
+            .filter(|s| s.aud == Some(Audience::Npln))
+            .and_then(|s| s.user.clone())
+            .map(|sub| {
+                let name = self.users.name(&sub).map(str::to_owned);
+                Verified { sub, aud: Audience::Npln, name }
+            });
+        let from_sign_in = self.conn_user.get(&key.0).cloned().map(|sub| {
+            let name = self.users.name(&sub).map(str::to_owned);
+            Verified { sub, aud: Audience::Npln, name }
+        });
+        let proof = if from_body.is_some() { "refresh token" } else if from_bearer.is_some() { "bearer" } else { "sign-in" };
+        let Some(v) = from_body.or(from_bearer).or(from_sign_in).filter(|v| self.accepted(v)) else {
+            warn!(peer = ?self.streams.get(&key).map(|s| s.peer), bytes = body.len(), "token refresh without a valid token: refused");
             return Err(Out::status(code::UNAUTHENTICATED, "sign in again"));
         };
-        if self.is_banned(users::tail(&user)) || (self.users.name(&user).is_some() && self.ip_banned(key, now)) {
+        let user = v.sub;
+        let uid = users::tail(&user).to_owned();
+        if self.is_banned(&uid) || self.ip_banned(key, now) {
             return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
         }
-        let access = self.tokens.mint(&user, Audience::Npln, now as u64);
-        let refresh = self.tokens.mint(&user, Audience::Npln, now as u64);
+        if let Some(name) = &v.name {
+            if self.users.name(&uid).is_none() {
+                self.users.set_name(&uid, name);
+            }
+        }
+        let access = self.tokens.mint_named(&user, v.name.as_deref(), Audience::Npln, now as u64);
+        let refresh = self.tokens.mint_named(&user, v.name.as_deref(), Audience::Npln, now as u64);
         self.conn_user.insert(key.0, user.clone());
-        info!(user = %users::tail(&user), proof, "token refreshed");
+        if let Some(ip) = self.streams.get(&key).map(|s| s.peer) {
+            self.prove(&uid, ip, now);
+        }
+        info!(user = %uid, proof, "token refreshed");
         Ok(msgs::refresh_token_response(&user, &access, &refresh, self.tokens.ttl()))
     }
 
@@ -1039,22 +1157,52 @@ impl State {
             .map_err(|e| Out::status(code::UNAUTHENTICATED, format!("seat ticket: {e}")))
     }
 
-    fn gamesync_token(&mut self, key: StreamKey, body: &[u8], now: f64) -> Vec<u8> {
+    /// Gamesync `IssueToken` / `RefreshToken`. The game opens its Gamesync connection without a bearer and names
+    /// its user in the request (field 2): taken only from an address that user proved itself from (its ticket
+    /// sign-in or NPLN token). A caller that names another user than its own is a client claiming to be
+    /// someone else: banned. Anyone else gets an anonymous token that names nobody.
+    fn gamesync_token(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Result<Vec<u8>, Out> {
         let caller = self.caller(key);
-        let subject = crate::wire::str_field(body, 1).ok().flatten().or_else(|| caller.clone()).unwrap_or_default();
-        let user = caller.or_else(|| {
-            let id = crate::wire::str_field(body, 2).ok().flatten()?;
-            users::is_user_id(&id).then(|| format!("tenants/current/users/{id}"))
-        });
+        let named = crate::wire::str_field(body, 2).ok().flatten().filter(|id| users::is_user_id(id));
+        let peer = self.streams.get(&key).map(|s| s.peer);
+        let user = match (&caller, &named) {
+            (Some(c), Some(id)) if !users::same_user(users::tail(c), id) => {
+                let me = users::tail(c).to_owned();
+                let name = self.users.name(&me).map(str::to_owned);
+                self.ban_impersonator(key, name.as_deref(), &me, id, "Gamesync IssueToken", now, sends);
+                return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
+            }
+            (Some(c), _) => Some(c.clone()),
+            (None, Some(id)) => {
+                let ip = peer.unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+                if self.proven_from(id, ip, now) {
+                    Some(format!("tenants/current/users/{id}"))
+                } else {
+                    // Players signed in from this address, claiming someone else's id: banned.
+                    let here: Vec<String> = self.proven_at(ip, now).into_iter().filter(|u| !users::same_user(u, id)).collect();
+                    if let [me] = &here[..] {
+                        let me = me.clone();
+                        let name = self.users.name(&me).map(str::to_owned);
+                        self.ban_impersonator(key, name.as_deref(), &me, id, "Gamesync IssueToken", now, sends);
+                        return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
+                    }
+                    warn!(peer = ?peer, claimed = %id, signed_in_here = here.len(), "gamesync token refused: the user never proved itself from this address");
+                    return Err(Out::status(code::UNAUTHENTICATED, "sign in first"));
+                }
+            }
+            (None, None) => None,
+        };
+        let subject = crate::wire::str_field(body, 1).ok().flatten().or_else(|| user.clone()).unwrap_or_default();
+        let name = user.as_deref().and_then(|u| self.users.name(u)).map(str::to_owned);
         let access = match &user {
-            Some(u) => self.tokens.mint(u, Audience::Gamesync, now as u64),
+            Some(u) => self.tokens.mint_named(u, name.as_deref(), Audience::Gamesync, now as u64),
             None => format!("{}-gamesync-anonymous-{}", product::get().id, now as u64),
         };
         if let Some(u) = &user {
             let uid = users::tail(u).to_owned();
             self.bind_gamesync(key.0, &uid);
         }
-        msgs::gamesync_token_response(&subject, &access, self.tokens.ttl())
+        Ok(msgs::gamesync_token_response(&subject, &access, self.tokens.ttl()))
     }
 
     /// UserService `QueryUserExternalIds` (asked by a game's host after NAT traversal to a peer):
@@ -1154,6 +1302,10 @@ impl State {
         let writer = self.caller(key).map(|u| users::tail(&u).to_owned());
         let writer_number = writer.as_deref().map_or(1, |w| self.users.number(w));
         let writer_name = writer.as_deref().and_then(|w| self.users.name(w)).map(str::to_owned);
+        if self.cfg.require_ticket && writer_name.is_none() {
+            warn!(user = ?writer, "WriteDocuments from a player without a ticket name: refused");
+            return Err(Out::status(code::UNAUTHENTICATED, "sign in first"));
+        }
         // The name a game writes for itself ([`GameRules::name_field`]) is its seat ticket's (the profile the player
         // signed in with; both local players of a split-screen game write that one name into the seat's one
         // document). Any other is a modified client claiming a name that is not its account's: banned, now and for
@@ -1293,16 +1445,29 @@ impl State {
                 return;
             }
         };
-        // The stream's user: its own `docs/__us/<uid>` listen, else the bearer.
-        for l in &frame.listens {
-            if let Some(uid) = l.target.strip_prefix(US_PREFIX).filter(|u| !u.is_empty() && !u.contains('/')) {
-                self.session_user.insert(key, uid.to_owned());
-            }
-        }
+        // The stream's user is its bearer's (or its connection's sign-in), never what it listens to: its own
+        // `docs/__us/<uid>` listen must name that user (or its short form). A listen on another user's id is a
+        // client claiming to be someone else: banned. Without a signed-in user the stream gets nothing.
         if !self.session_user.contains_key(&key) {
-            if let Some(u) = self.caller(key) {
-                self.session_user.insert(key, users::tail(&u).to_owned());
-            }
+            let me = self.conn_user.get(&key.0).cloned().or_else(|| self.streams.get(&key).and_then(|s| s.user.clone()));
+            let Some(me) = me.map(|u| users::tail(&u).to_owned()) else {
+                warn!(?key, peer = ?self.streams.get(&key).map(|s| s.peer), "KeepUserSession without a signed-in user: refused");
+                sends.push((key, Out::status(code::UNAUTHENTICATED, "sign in first")));
+                return;
+            };
+            self.session_user.insert(key, me);
+        }
+        let me = self.session_user.get(&key).cloned().unwrap_or_default();
+        let claimed = frame
+            .listens
+            .iter()
+            .filter_map(|l| l.target.strip_prefix(US_PREFIX).filter(|u| !u.contains('/') && users::is_user_id(u)))
+            .find(|u| !users::same_user(u, &me))
+            .map(str::to_owned);
+        if let Some(other) = claimed {
+            let name = self.users.name(&me).map(str::to_owned);
+            self.ban_impersonator(key, name.as_deref(), &me, &other, "KeepUserSession", now, sends);
+            return;
         }
         let Some(uid) = self.session_user.get(&key).cloned() else {
             warn!(?key, "KeepUserSession from an unknown user");
@@ -1821,9 +1986,16 @@ impl State {
         sends.push((key, Out::ok()));
     }
 
-    fn room_cancel(&mut self, body: &[u8], now: f64, sends: &mut Sends) {
-        let ticket = msgs::resource_id(body, 1).and_then(|id| uuid::Uuid::parse_str(&id).ok());
+    /// Only a member of the room cancels it, by its own creation ticket: never a lobby that only got a Room ID (its
+    /// ticket is nil) and never from outside (2026-12-14: two unauthenticated calls emptied a public lobby).
+    fn room_cancel(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) {
+        let ticket = msgs::resource_id(body, 1).and_then(|id| uuid::Uuid::parse_str(&id).ok()).filter(|t| !t.is_nil());
+        let Some(me) = self.caller(key).map(|u| users::tail(&u).to_owned()) else { return };
         let Some(lobby) = ticket.and_then(|t| self.mm.room_by_ticket(t)) else { return };
+        if lobby.seat(&me).is_none() {
+            warn!(user = %me, lobby = %lobby.id, "room cancel by a non-member: refused");
+            return;
+        }
         let (id, seats): (LobbyId, Vec<String>) = (lobby.id, lobby.seats.iter().map(|s| s.uid().to_owned()).collect());
         for uid in seats {
             self.leave(id, &uid, "room cancelled", now, sends);
@@ -1831,12 +2003,18 @@ impl State {
     }
 
     /// The Room ID: six digits, unique among live rooms, stable per room.
-    fn alias_create(&mut self, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
+    fn alias_create(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
         let session = crate::wire::bytes_field(body, 2).ok().flatten().unwrap_or_default();
         let lobby_id = msgs::resource_id(session, 2).and_then(|id| uuid::Uuid::parse_str(&id).ok())
             .ok_or_else(|| Out::status(code::INVALID_ARGUMENT, "no game session"))?;
+        let me = self.caller(key).map(|u| users::tail(&u).to_owned()).ok_or_else(|| Out::status(code::UNAUTHENTICATED, "sign in first"))?;
         let taken: Vec<String> = self.mm.lobbies.values().filter_map(|l| l.room.as_ref()?.alias.clone()).collect();
         let lobby = self.mm.lobbies.get_mut(&lobby_id).ok_or_else(|| Out::status(code::NOT_FOUND, "no such game session"))?;
+        // Only a member asks for its own session's Room ID.
+        if lobby.seat(&me).is_none() {
+            warn!(user = %me, lobby = %lobby_id, "room id asked by a non-member: refused");
+            return Err(Out::status(code::PERMISSION_DENIED, "not a member of this game session"));
+        }
         let tenant = lobby.seats.first().map_or("tenants/current".to_owned(), |s| users::tenant(&s.user).to_owned());
         let room = lobby.room.get_or_insert_with(Room::default);
         let alias = room.alias.get_or_insert_with(|| loop {
@@ -2093,7 +2271,9 @@ impl State {
 
     /// Enforce a ban from now: the profile for good, its address until 14 days after the ban.
     fn note_ban(&mut self, b: &BanReport) {
-        self.banned.insert(users::ticket_user_id(&b.name));
+        if !b.name.trim().is_empty() {
+            self.banned.insert(users::ticket_user_id(&b.name));
+        }
         if let Some(ip) = b.ip.as_deref().and_then(|ip| ip.parse::<std::net::IpAddr>().ok()) {
             let until = b.at as f64 + IP_BAN_SECS;
             let e = self.banned_ips.entry(ip.to_canonical()).or_insert(until);
@@ -2127,6 +2307,32 @@ impl State {
         self.ban_outbox.push(ban);
         self.ban_signal.notify_one();
         self.expel(uid, now, sends);
+    }
+
+    /// A client signed in as `me` (its ticket's `name`, if it has one) claimed to be `claimed` in `how`: the
+    /// profile and the address are banned, the seat server told, the player dropped. Without a profile name only
+    /// the address is banned.
+    #[allow(clippy::too_many_arguments)]
+    fn ban_impersonator(&mut self, key: StreamKey, name: Option<&str>, me: &str, claimed: &str, how: &str, now: f64, sends: &mut Sends) {
+        let peer = self.streams.get(&key).map(|s| s.peer.to_canonical());
+        let shown: String = claimed.chars().take(40).collect();
+        warn!(user = %me, name = ?name, claimed = %shown, how, peer = %peer.map_or_else(|| "-".to_owned(), |p| p.to_string()),
+              "impersonation: profile and address banned");
+        let ban = BanReport {
+            name: name.unwrap_or_default().to_owned(),
+            ip: peer.filter(|ip| !ip.is_loopback() && !ip.is_unspecified()).map(|ip| ip.to_string()),
+            reason: "impersonation".into(),
+            detail: format!("signed in as {me}, claimed {shown} ({how})"),
+            at: now as u64,
+        };
+        self.note_ban(&ban);
+        if !ban.name.is_empty() || ban.ip.is_some() {
+            self.ban_outbox.push(ban);
+            self.ban_signal.notify_one();
+        }
+        self.banned_conns.insert(key.0);
+        self.expel(me, now, sends);
+        sends.push((key, Out::status(code::PERMISSION_DENIED, ban_message())));
     }
 
     /// Drop a banned player now: its seats leave the normal way (every other member gets its
@@ -2390,6 +2596,15 @@ fn fixed_document(lobby: &Lobby, cfg: &CoreConfig, policy: &Policy, now: u64) ->
 
 fn ticket_name(tenant: &str, id: &str) -> Vec<u8> {
     crate::wire::Msg::new().bytes(1, format!("{tenant}/matchmakingTickets/{id}")).into_bytes()
+}
+
+/// A name other players can see: some letter, digit or symbol, never only spaces, controls or invisible marks.
+fn visible_name(name: &str) -> bool {
+    name.chars().any(|c| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' | '\u{180E}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0000}'..='\u{E007F}')
+    })
 }
 
 /// Name claim of a seat ticket without checking its signature (development lobbies only).
