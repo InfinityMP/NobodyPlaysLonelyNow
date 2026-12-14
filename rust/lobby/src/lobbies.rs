@@ -44,6 +44,10 @@ pub const STUCK_MATCH_SECS: f64 = 900.0;
 /// followed by a racer's disconnection within a minute in 17% of the cases, and often left itself (live, 2026-12-13).
 pub const JOIN_AT_START_SECS: f64 = 5.0;
 
+/// Seconds between two waiting searches seated into one lobby, by default ([`Policy::late_join_spacing_secs`]): none.
+/// A server sets it (20 s: one per verdict or match start).
+pub const LATE_JOIN_SPACING_SECS: f64 = 0.0;
+
 /// The session's mutable settings a game writes itself; its `cp` = participation closed.
 pub const GS_META: &str = "docs/__gs/m";
 
@@ -73,6 +77,12 @@ pub struct Policy {
     /// game too). 0 = none during a match; a large number = the whole match, up to [`STUCK_MATCH_SECS`]. Later in the
     /// match a search waits for its end.
     pub join_at_start_secs: f64,
+    /// Seconds between two waiting searches seated into one lobby (0 = no limit): the others keep waiting, their seats
+    /// kept; a search that just arrived is not held back. Several
+    /// newcomers seated in the same instant after a verdict were followed, about a minute later, by the members who
+    /// were already there all dropping at once (communication error 0xf6378925; 5 of 7 such verdicts with 3 or more,
+    /// 1 of 18 with one, live 2026-12-14).
+    pub late_join_spacing_secs: f64,
     /// `__gs/f` `maxu`; `None` = the lobby capacity.
     pub maxu: Option<u32>,
     /// Seconds a seat may go without any KeepUserSession stream before it counts as left
@@ -96,6 +106,7 @@ impl Default for Policy {
             rejoin: true,
             rejoin_window_secs: None,
             join_at_start_secs: JOIN_AT_START_SECS,
+            late_join_spacing_secs: LATE_JOIN_SPACING_SECS,
             maxu: None,
             leave_grace_secs: 5.0,
             connect_timeout_secs: 120.0,
@@ -251,6 +262,8 @@ pub struct Lobby {
     pub event_started_at: Option<f64>,
     /// When the last match's verdict went final: the start of the time between events ([`Policy::rejoin_window_secs`]).
     pub event_ended_at: Option<f64>,
+    /// When the last late join was seated here ([`Policy::late_join_spacing_secs`]).
+    pub last_late_join: Option<f64>,
     /// `__gs/f` `rs`.
     pub secret: [u8; 32],
     pub docs: Store,
@@ -346,6 +359,7 @@ impl Lobby {
             event_since: None,
             event_started_at: None,
             event_ended_at: None,
+            last_late_join: None,
             secret: rand::random(),
             docs: Store::default(),
             rules: rules.session(&id.to_string(), mode, game),
@@ -734,6 +748,19 @@ impl Matchmaker {
                 return None;
             }
         };
+        // One waiting search seated at a time per lobby: one released from the line within the spacing of the last late
+        // join waits on, its seats kept. A search that just arrived is not held back.
+        let spacing = self.policy.late_join_spacing_secs;
+        if let Some(l) = self.lobbies.get(&lobby_id) {
+            if before.is_some() && l.state != State::Gathering && spacing > 0.0 && l.last_late_join.is_some_and(|t| now - t < spacing) {
+                if before.map(|w| w.lobby) != Some(lobby_id) {
+                    tracing::info!(user = %together[0].uid(), lobby = %lobby_id, state = l.state.as_str(),
+                                   "search waits (one late join at a time)");
+                }
+                self.wait(first, lobby_id, together.iter().map(|t| t.players).sum());
+                return None;
+            }
+        }
         self.tickets.get_mut(&first).expect("exists").waiting = None;
         let lobby = self.lobbies.get_mut(&lobby_id).expect("placed");
         if lobby.mode != together[0].mode {
@@ -750,6 +777,7 @@ impl Matchmaker {
         for t in &together {
             lobby.seat_mut(t.uid()).expect("seated").assigned_at = Some(now);
         }
+        lobby.last_late_join = Some(now);
         Some(Assignment { lobby: lobby_id, recipients: together.iter().map(|t| t.id).collect(), late: true })
     }
 
@@ -1250,6 +1278,29 @@ mod tests {
             a.recipients
         }).collect();
         assert_eq!(seated, vec![bia, caio]);
+        assert!(m.waiting().is_empty());
+        assert_eq!(m.lobbies[&lobby].players(), 3);
+    }
+
+    /// With `late_join_spacing_secs`, the waiting are seated one at a time, their seats kept meanwhile.
+    #[test]
+    fn with_spacing_the_waiting_are_seated_one_at_a_time() {
+        let (mut m, lobby) = filled();
+        m.policy.late_join_spacing_secs = 20.0;
+        {
+            let l = m.lobbies.get_mut(&lobby).unwrap();
+            (l.state, l.event_ended_at) = (State::Intermission, Some(100.0));
+        }
+        let (bia, _) = join(&mut m, "bia", "fill", 2, 120.0);
+        let (caio, _) = join(&mut m, "caio", "fill", 3, 121.0);
+        in_match(&mut m, lobby, 140.0);
+        let seated: Vec<TicketId> = m.waiting().into_iter().filter_map(|id| m.seat(id, |_| 9, 140.5, None)).flat_map(|a| a.recipients).collect();
+        assert_eq!(seated, vec![bia]);
+        assert_eq!(m.waiting(), vec![caio]);
+        assert!(m.seat(caio, |_| 9, 159.0, None).is_none(), "still spaced");
+        m.policy.join_at_start_secs = 1e9; // the match still takes newcomers when the spacing ends
+        let a = m.seat(caio, |_| 9, 160.5, None).expect("seated after the spacing");
+        assert!(a.late && a.recipients == vec![caio]);
         assert!(m.waiting().is_empty());
         assert_eq!(m.lobbies[&lobby].players(), 3);
     }

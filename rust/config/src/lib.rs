@@ -515,6 +515,9 @@ pub struct LobbyPolicy {
     /// Seconds after a match's start a lobby of a game that fills its lobbies takes new players (unset = 5; 0 = none
     /// during a match; a large number, e.g. 900 = the whole match: mid-race joins).
     pub join_at_start_secs: Option<f64>,
+    /// Seconds between two waiting searches seated into one lobby (unset or 0 = no limit; 20 = one per verdict or
+    /// match start). Several at once made the members already there drop about a minute later.
+    pub late_join_spacing_secs: Option<f64>,
     /// Seconds after assignment an open lobby still takes players (0 = never).
     pub join_window_secs: Option<f64>,
 }

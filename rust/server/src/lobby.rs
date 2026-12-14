@@ -112,6 +112,9 @@ fn policy(p: &config::LobbyPolicy, rules: &dyn lobby::GameRules) -> lobby::Polic
     if let Some(v) = p.join_at_start_secs {
         out.join_at_start_secs = v.max(0.0);
     }
+    if let Some(v) = p.late_join_spacing_secs {
+        out.late_join_spacing_secs = v.max(0.0);
+    }
     if let Some(v) = p.join_window_secs {
         out.join_window_secs = v;
     }
