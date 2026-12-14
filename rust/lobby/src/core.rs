@@ -1178,15 +1178,10 @@ impl State {
                 if self.proven_from(id, ip, now) {
                     Some(format!("tenants/current/users/{id}"))
                 } else {
-                    // Players signed in from this address, claiming someone else's id: banned.
-                    let here: Vec<String> = self.proven_at(ip, now).into_iter().filter(|u| !users::same_user(u, id)).collect();
-                    if let [me] = &here[..] {
-                        let me = me.clone();
-                        let name = self.users.name(&me).map(str::to_owned);
-                        self.ban_impersonator(key, name.as_deref(), &me, id, "Gamesync IssueToken", now, sends);
-                        return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
-                    }
-                    warn!(peer = ?peer, claimed = %id, signed_in_here = here.len(), "gamesync token refused: the user never proved itself from this address");
+                    // Refused, never banned: a bearer-less call says nothing of who sends it, and an address is shared
+                    // (a house, a carrier NAT whose address moves between connections) by players who did nothing.
+                    let here = self.proven_at(ip, now).len();
+                    warn!(peer = ?peer, claimed = %id, signed_in_here = here, "gamesync token refused: the user never proved itself from this address");
                     return Err(Out::status(code::UNAUTHENTICATED, "sign in first"));
                 }
             }
