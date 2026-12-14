@@ -48,7 +48,9 @@ pub struct Groups {
 
 impl Groups {
     /// A new delegation token for `follower` (to follow `leader`, when the request named one).
-    /// Naming a leader binds the follower to it at once.
+    /// Naming a leader does NOT bind the follower to it: the bond forms only when the leader
+    /// consents by sending the follower's token in its own strings ([`Self::from_strings`]).
+    /// A follower must not be able to attach itself to any leader's group uninvited.
     pub fn issue(&mut self, follower: &str, leader: Option<&str>, now: f64) -> String {
         if self.delegations.len() >= MAX_DELEGATIONS {
             if let Some(oldest) = self.delegations.iter().min_by(|a, b| a.1.at.total_cmp(&b.1.at)).map(|(k, _)| k.clone()) {
@@ -57,9 +59,6 @@ impl Groups {
         }
         let token = format!("{}{}", token_prefix(), Uuid::new_v4());
         let leader = leader.filter(|l| *l != follower).map(str::to_owned);
-        if let Some(l) = &leader {
-            self.bind(follower, l, "delegation", now);
-        }
         self.delegations.insert(token.clone(), Delegation { follower: follower.to_owned(), leader, at: now });
         token
     }
