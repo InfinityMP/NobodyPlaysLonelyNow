@@ -92,6 +92,9 @@ pub mod caps {
     pub const BATCH_NAMES: usize = 64;
     /// Open streams per connection (subscriptions pile up if a client never closes them).
     pub const STREAMS_PER_CONNECTION: usize = 256;
+    /// Solo lobbies kept at once (one per unseated user). The map is bounded so that no
+    /// amount of connection churn can grow it without limit.
+    pub const MAX_SOLO_LOBBIES: usize = 1024;
 }
 
 #[derive(Clone, Copy, Debug)]

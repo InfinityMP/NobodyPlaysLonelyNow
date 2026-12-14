@@ -727,13 +727,20 @@ impl State {
         }
     }
 
-    /// The solo space of an unseated user, created on first use.
-    fn ensure_solo(&mut self, uid: &str, now: f64) {
-        if !self.solos.contains_key(uid) {
-            let user = format!("tenants/current/users/{uid}");
-            let ussid = self.users.number(uid);
-            self.solos.insert(uid.to_owned(), Lobby::solo(&user, ussid, now));
+    /// The solo space of an unseated user, created on first use. False when the solo space
+    /// is full: the map is bounded, so connection churn cannot grow it without limit.
+    fn ensure_solo(&mut self, uid: &str, now: f64) -> bool {
+        if self.solos.contains_key(uid) {
+            return true;
         }
+        if self.solos.len() >= caps::MAX_SOLO_LOBBIES {
+            warn!(user = %uid, solos = self.solos.len(), "solo lobby refused: the solo space is full");
+            return false;
+        }
+        let user = format!("tenants/current/users/{uid}");
+        let ussid = self.users.number(uid);
+        self.solos.insert(uid.to_owned(), Lobby::solo(&user, ussid, now));
+        true
     }
 
     /// Rate-limit subject: the caller's user id, else its IP.
@@ -1106,7 +1113,9 @@ impl State {
         let bound = self.gs_conns.get(&key.0).copied().filter(|l| self.mm.lobbies.get(l).is_some_and(|l| l.seat(&uid).is_some()));
         let scope = bound.map_or_else(|| self.scope_of(&uid), Scope::Lobby);
         if let Scope::Solo(uid) = &scope {
-            self.ensure_solo(uid, now);
+            if !self.ensure_solo(uid, now) {
+                return None;
+            }
         }
         Some(scope)
     }
