@@ -470,13 +470,20 @@ pub struct Lobby {
     /// restart while the seat server is unreachable loses none. None = kept in memory only.
     #[serde(default)]
     pub ban_queue_file: Option<PathBuf>,
-    /// Ban a game that claims another name than its seat ticket's. Off: the lobby only logs
-    /// "name spoofing (would ban)", so the rule can be watched on real races first.
-    #[serde(default)]
+    /// Ban a game that claims another name than its seat ticket's. On: the lobby bans the
+    /// claiming connection (never the registered player - that behavior is the lobby-side
+    /// fix this default expects). Off: the lobby only logs "name spoofing (would ban)".
+    #[serde(default = "ban_enforce_default")]
     pub ban_enforce: bool,
     /// Matchmaking policy overrides; unset = the lobby's tested defaults.
     #[serde(default)]
     pub policy: LobbyPolicy,
+}
+
+/// `[lobby] ban_enforce` when the key is absent: on. The auto-ban now lands on the claiming
+/// connection and its address, so the default no longer needs the "watch the logs first" stance.
+pub(crate) fn ban_enforce_default() -> bool {
+    true
 }
 
 #[derive(Debug, Default, Deserialize)]
