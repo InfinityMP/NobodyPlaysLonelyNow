@@ -852,13 +852,27 @@ impl State {
             if want.is_empty() {
                 continue;
             }
+            // A game may send a short id; delivery is to the one user it is the start of.
+            // A prefix that names several signed-in users is ambiguous: the message is not
+            // delivered (a short enough prefix was how messages were intercepted).
+            let mut matches: Vec<StreamKey> = Vec::new();
+            let mut matched_user = "";
             for (k, s) in &self.streams {
                 let id = s.user.as_deref().and_then(msgs::user_resource_uid).unwrap_or("");
                 // never back to the sending client (its "signin" message looks for its other sessions)
                 if s.kind == Kind::Inbox && k.0 != key.0 && !id.is_empty() && id.starts_with(want) {
-                    sends.push((*k, Out::Message(received.clone())));
-                    delivered += 1;
+                    if !matches.is_empty() && matched_user != id {
+                        matches.clear();
+                        warn!(kind = %kind, want = %want, "message not delivered: the recipient prefix is ambiguous");
+                        break;
+                    }
+                    matched_user = id;
+                    matches.push(*k);
                 }
+            }
+            for k in matches {
+                sends.push((k, Out::Message(received.clone())));
+                delivered += 1;
             }
         }
         info!(from = %sender_id, kind = %kind, delivered, "message relayed");
