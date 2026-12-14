@@ -1271,8 +1271,18 @@ impl State {
         if let Some(seat) = lobby.seat_mut(&writer) {
             for d in &req.deferments {
                 if seat.deferments.len() < caps::DEFERMENTS_PER_SEAT || seat.deferments.contains_key(&d.name) {
-                    // what runs when the seat leaves: the same rule as a write now (its own documents, never __us)
-                    let writes: Vec<Write> = d.writes.iter().filter(|w| may_write(&*rules, w.name(), &writer, writer_number)).cloned().collect();
+                    // what runs when the seat leaves: the same rule as a write now (its own documents, never __us),
+                    // and the same per-write size cap (deferments must not become a way around DOC_BYTES)
+                    let writes: Vec<Write> = d
+                        .writes
+                        .iter()
+                        .filter(|w| may_write(&*rules, w.name(), &writer, writer_number))
+                        .filter(|w| match w {
+                            Write::Update { fields, .. } => fields.encode().0.len() <= caps::DOC_BYTES,
+                            _ => true,
+                        })
+                        .cloned()
+                        .collect();
                     seat.deferments.insert(d.name.clone(), writes);
                 }
             }
@@ -2027,6 +2037,14 @@ impl State {
                     }
                 }
                 Write::Update { name, fields, mask, exists } => {
+                    // The same caps as a write now: deferments run at leave, but never around
+                    // DOC_BYTES / DOCS_PER_LOBBY.
+                    let too_big = fields.encode().0.len() > caps::DOC_BYTES;
+                    let lobby_full = lobby.docs.get(&name).is_none() && lobby.docs.len() >= caps::DOCS_PER_LOBBY;
+                    if too_big || lobby_full {
+                        warn!(lobby = %lobby.id, user = %uid, %name, too_big, lobby_full, "deferred document refused at leave (size cap)");
+                        continue;
+                    }
                     if let Some((doc, kind)) = lobby.docs.update(&name, fields, mask.as_deref(), exists, None, t) {
                         publish(lobby, &doc, kind, sends);
                     }
