@@ -161,6 +161,29 @@ pub fn build(t: u16, tid: &[u8; 12], attrs: &[(u16, &[u8])], key: Option<&[u8]>)
     out
 }
 
+/// The request's MESSAGE-INTEGRITY: the HMAC this codebase's `build` writes (and the game
+/// mirrors): the header's length field includes the 24-byte MI attribute, and the MAC covers
+/// the header and every attribute before MI. False when absent, the wrong length, or the
+/// HMAC does not match.
+pub fn mi_ok(msg: &Msg<'_>, key: &[u8]) -> bool {
+    let Some(mi_at) = msg.attrs.iter().position(|(a, _)| *a == A_MI) else { return false };
+    let mi = msg.attrs[mi_at].1;
+    if mi.len() != 20 {
+        return false;
+    }
+    let mut before = 0usize;
+    let mut body = Vec::new();
+    for (a, v) in &msg.attrs[..mi_at] {
+        before += 4 + v.len() + (4 - v.len() % 4) % 4;
+        attr(&mut body, *a, v);
+    }
+    let t = (msg.method & 0xF) | ((msg.method & 0x70) << 1) | ((msg.method & 0xF80) << 2) | msg.class;
+    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key).expect("hmac key");
+    mac.update(&header(t, before + 24, &msg.tid));
+    mac.update(&body);
+    mac.verify_slice(mi).is_ok()
+}
+
 pub fn long_term_key(username: &str, realm: &[u8], password: &str) -> Vec<u8> {
     let mut h = Md5::new();
     h.update(username.as_bytes());
@@ -419,6 +442,16 @@ impl Relay {
         }
         let username = msg.get(A_USERNAME).map(|u| String::from_utf8_lossy(u).into_owned()).unwrap_or_else(|| self.opts.username.clone());
         let key = long_term_key(&username, msg.get(A_REALM).unwrap_or(realm()), &self.opts.password);
+        // The attribute's presence was never enough: its HMAC must verify, or the request is
+        // anyone's (a probed open relay granted ALLOCATE to garbage credentials).
+        if !mi_ok(&msg, &key) {
+            line(format!("TURN {client}: request refused (MESSAGE-INTEGRITY did not verify)"));
+            let err = error_code(4, 1, "Unauthorized");
+            return vec![(
+                Dest::Client,
+                build(msg_type(msg.method, ERROR), &tid, &[(A_ERROR, &err), (A_REALM, realm()), (A_NONCE, &self.nonce)], None),
+            )];
+        }
         let ok = |method: u16, attrs: &[(u16, &[u8])]| vec![(Dest::Client, build(msg_type(method, SUCCESS), &tid, attrs, Some(&key)))];
         match msg.method {
             ALLOCATE => match self.allocate(client, client4).await {
@@ -594,6 +627,28 @@ async fn from_peers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_integrity_verifies_and_rejects_garbage() {
+        let key = long_term_key("mkwmp", realm(), "mkwmp");
+        // A well-formed request, signed like the game signs one.
+        let tid = [7u8; 12];
+        let mut signed = build(msg_type(ALLOCATE, REQUEST), &tid, &[(A_USERNAME, b"mkwmp")], Some(&key));
+        let ms = parse(&signed).expect("parses");
+        assert!(mi_ok(&ms, &key), "a correctly signed request must verify");
+        // Garbage credentials (the wrong key) must not.
+        let wrong = long_term_key("mkwmp", realm(), "garbage");
+        assert!(!mi_ok(&ms, &wrong), "the wrong key must not verify");
+        // A tampered attribute must not verify either.
+        let at = signed.len() - 8;   // the fingerprint is the last attribute: corrupt the body before it
+        signed[20] ^= 0xff;
+        let _ = at;
+        let ms2 = parse(&signed).expect("still parses");
+        assert!(!mi_ok(&ms2, &key), "tampering must not verify");
+        // No MESSAGE-INTEGRITY at all: never verify.
+        let plain = build(msg_type(ALLOCATE, REQUEST), &tid, &[(A_USERNAME, b"mkwmp")], None);
+        assert!(!mi_ok(&parse(&plain).expect("parses"), &key));
+    }
 
     #[test]
     fn types_round_trip() {
