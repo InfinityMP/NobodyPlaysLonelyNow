@@ -783,7 +783,7 @@ impl State {
                 self.room_cancel(body, now, sends);
                 Ok(Vec::new())
             }
-            ALIAS_CREATE => self.alias_create(body, now),
+            ALIAS_CREATE => self.alias_create(key, body, now),
             ALIAS_GET => self.alias_get(key, body, now),
             SESSION_GET => self.session_get(body, now),
             SESSION_BATCH_GET => Ok(self.session_batch_get(key, body, now)),
@@ -1831,12 +1831,20 @@ impl State {
     }
 
     /// The Room ID: six digits, unique among live rooms, stable per room.
-    fn alias_create(&mut self, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
+    fn alias_create(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
+        // The caller must be a seat in the room: anyone could put a public Room ID on any
+        // private room (a lobby UUID is not a secret).
+        let user = self.caller(key).ok_or_else(|| Out::status(code::UNAUTHENTICATED, "sign in again"))?;
+        let me = users::tail(&user).to_owned();
         let session = crate::wire::bytes_field(body, 2).ok().flatten().unwrap_or_default();
         let lobby_id = msgs::resource_id(session, 2).and_then(|id| uuid::Uuid::parse_str(&id).ok())
             .ok_or_else(|| Out::status(code::INVALID_ARGUMENT, "no game session"))?;
         let taken: Vec<String> = self.mm.lobbies.values().filter_map(|l| l.room.as_ref()?.alias.clone()).collect();
         let lobby = self.mm.lobbies.get_mut(&lobby_id).ok_or_else(|| Out::status(code::NOT_FOUND, "no such game session"))?;
+        if !lobby.seat(&me).is_some() {
+            warn!(lobby = %lobby_id, user = %me, "Room ID creation refused (not a seat of the room)");
+            return Err(Out::status(code::PERMISSION_DENIED, "not your room"));
+        }
         let tenant = lobby.seats.first().map_or("tenants/current".to_owned(), |s| users::tenant(&s.user).to_owned());
         let room = lobby.room.get_or_insert_with(Room::default);
         let alias = room.alias.get_or_insert_with(|| loop {
