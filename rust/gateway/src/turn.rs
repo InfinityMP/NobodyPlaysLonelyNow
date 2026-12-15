@@ -248,7 +248,12 @@ struct Allocation {
     channels: Arc<Mutex<Channels>>,
     expires: Instant,
     task: JoinHandle<()>,
+    /// Told when this allocation ends ([`Relay::on_allocation`]).
+    notify: Option<Notify>,
 }
+
+/// Told when an allocation begins (true) or ends (false), with its client.
+pub type Notify = Arc<dyn Fn(SocketAddr, bool) + Send + Sync>;
 
 #[derive(Default)]
 struct Channels {
@@ -259,6 +264,9 @@ struct Channels {
 impl Drop for Allocation {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(n) = &self.notify {
+            n(self.client, false);
+        }
         // Whether a relay carried anything (released, expired or evicted alike): the one way to
         // tell a NAT that never got through from a relay that worked.
         let t = &self.traffic;
@@ -282,6 +290,7 @@ pub struct Relay {
     opts: Options,
     nonce: Vec<u8>,
     allocations: Mutex<HashMap<SocketAddr, Allocation>>,
+    notify: Mutex<Option<Notify>>,
 }
 
 impl Relay {
@@ -303,7 +312,13 @@ impl Relay {
             opts,
             nonce: n.iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes(),
             allocations: Mutex::new(HashMap::new()),
+            notify: Mutex::new(None),
         }))
+    }
+
+    /// Be told of every allocation's start and end (which players relay).
+    pub fn on_allocation(&self, f: Notify) {
+        *self.notify.lock().unwrap() = Some(f);
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -522,13 +537,18 @@ impl Relay {
         let bytes = Arc::new(Mutex::new(Bucket::new(limits::TURN_BYTES_PER_SEC, 2.0 * limits::TURN_BYTES_PER_SEC)));
         let traffic = Arc::new(Traffic::default());
         let task = tokio::spawn(from_peers(relay.clone(), channels.clone(), bytes.clone(), traffic.clone(), self.sock.clone(), client4));
-        let alloc = Allocation { client, relay, traffic, bytes, relay_addr, channels, expires: Instant::now() + KEEP, task };
+        let notify = self.notify.lock().unwrap().clone();
+        let mut alloc = Allocation { client, relay, traffic, bytes, relay_addr, channels, expires: Instant::now() + KEEP, task, notify: None };
         let mut a = self.allocations.lock().unwrap();
-        // Two Allocates raced: keep the first.
+        // Two Allocates raced: keep the first (the one dropped here tells nobody: it never began).
         if let Some(existing) = a.get(&client) {
             return Ok(existing.relay_addr);
         }
+        alloc.notify = notify.clone();
         a.insert(client, alloc);
+        if let Some(n) = &notify {
+            n(client, true);
+        }
         line(format!("TURN allocation for {client} relayed at {relay_addr} ({} live)", a.len()));
         Ok(relay_addr)
     }

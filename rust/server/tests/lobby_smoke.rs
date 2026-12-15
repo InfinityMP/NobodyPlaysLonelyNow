@@ -71,16 +71,19 @@ fn start_with(with_seat: bool) -> (Lobby, rcgen::CertifiedKey) {
     let (npln, gamesync, turn, nat, seat_port) = (free_port(), free_port(), free_udp(), free_udp(), free_port());
     let voice = free_udp();
     std::fs::write(dir.join("lobby-tokens.txt"), "lt-smoke\n").unwrap();
+    std::fs::write(dir.join("stats-token.txt"), "st-smoke\n").unwrap();
     // A fixed test key pair (`server keygen t1`).
     std::fs::write(dir.join("seat.key"), "G7pdXMxFuREdTbldNlub-3RQ2ihATuJMBrfdG9Tx7AY\n").unwrap();
     let seat_cfg = if with_seat {
         format!(
             r#"lobby_tokens_file = "lobby-tokens.txt"
+stats_token_file = "stats-token.txt"
 [ticket]
 kid = "t1"
 private_key_file = "seat.key"
 public_keys = ["t1:ffHoVXEaR0CTOos3YCcffxs6uVsmPT7Vp2y3zcI025w"]
 [registry]
+file = "registry.db"
 "#
         )
     } else {
@@ -119,16 +122,24 @@ key = "key.pem"
     );
     std::fs::write(dir.join("server.toml"), toml).unwrap();
     let cfg = dir.join("server.toml");
-    let seat = with_seat.then(|| {
-        let c = Command::new(env!("CARGO_BIN_EXE_server")).args(["server", cfg.to_str().unwrap()]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", seat_port)).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+    let seat = with_seat.then(|| spawn_seat(&cfg, seat_port));
+    let log = Arc::new(std::sync::Mutex::new(String::new()));
+    let child = spawn_lobby(&cfg, gamesync, &log);
+    (Lobby { child, seat, log, seat_port, dir, npln, gamesync, turn, nat, voice }, cert)
+}
+
+fn spawn_seat(cfg: &std::path::Path, seat_port: u16) -> Child {
+    let c = Command::new(env!("CARGO_BIN_EXE_server")).args(["server", cfg.to_str().unwrap()]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", seat_port)).is_ok() {
+            break;
         }
-        c
-    });
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c
+}
+
+fn spawn_lobby(cfg: &std::path::Path, gamesync: u16, log: &Arc<std::sync::Mutex<String>>) -> Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
         .args(["lobby", cfg.to_str().unwrap()])
         .stdout(Stdio::null())
@@ -136,7 +147,6 @@ key = "key.pem"
         .spawn()
         .unwrap();
     // Keep the lobby's log for assertions (and echo it with SMOKE_LOG=1).
-    let log = Arc::new(std::sync::Mutex::new(String::new()));
     let (stderr, sink) = (child.stderr.take().unwrap(), log.clone());
     std::thread::spawn(move || {
         use std::io::BufRead;
@@ -154,7 +164,21 @@ key = "key.pem"
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    (Lobby { child, seat, log, seat_port, dir, npln, gamesync, turn, nat, voice }, cert)
+    child
+}
+
+impl Lobby {
+    /// Both processes again, as a deploy does it: same files and ports, nothing left in memory.
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let seat = self.seat.as_mut().expect("a seat server");
+        let _ = seat.kill();
+        let _ = seat.wait();
+        let cfg = self.dir.join("server.toml");
+        self.seat = Some(spawn_seat(&cfg, self.seat_port));
+        self.child = spawn_lobby(&cfg, self.gamesync, &self.log);
+    }
 }
 
 async fn h2c(port: u16) -> SendRequest<Bytes> {
@@ -364,6 +388,212 @@ async fn roster_sync_ends_a_dropped_seat() {
     assert_eq!(kicked.len(), 1, "{log}");
     assert!(kicked[0].contains("Ana"), "{}", kicked[0]);
     assert!(!log.contains("roster call"), "roster errors: {log}");
+}
+
+/// The list of live lobbies end to end: the lobby reports it with its roster, the seat server names the players.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_page_reads_the_live_lobbies() {
+    let (lobby, cert) = start_with(true);
+    let p = lobby.seat_port;
+    let mut players = vec![];
+    // Cid has a seat and plays nothing yet.
+    let pin = seat_call(p, "POST", "/seat/v1/profiles", None, r#"{"name":"Cid"}"#)["pin"].as_str().unwrap().to_string();
+    seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"Cid","pin":"{pin}"}}"#));
+    for name in ["Ana", "Bia"] {
+        let pin = seat_call(p, "POST", "/seat/v1/profiles", None, &format!(r#"{{"name":"{name}"}}"#))["pin"].as_str().unwrap().to_string();
+        let v = seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"{name}","pin":"{pin}"}}"#));
+        players.push(sign_in(&lobby, &cert, v["ticket"]["token"].as_str().unwrap()).await);
+    }
+    let mut tracks = vec![];
+    for player in &mut players {
+        tracks.push(search(player, "versus").await);
+    }
+    for t in &mut tracks {
+        t.next(Duration::from_secs(5)).await.expect("assigned");
+    }
+    let mut v = serde_json::Value::Null;
+    for _ in 0..50 {
+        v = seat_call(p, "GET", "/seat/v1/lobbies", Some("st-smoke"), "");
+        if v["lobbies"][0]["players"].as_array().is_some_and(|l| l.len() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let l = &v["lobbies"][0];
+    assert_eq!((l["kind"].as_str(), l["state"].as_str()), (Some("match"), Some("waiting")), "{v}");
+    let mut names: Vec<&str> = l["players"].as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Ana", "Bia"]);
+    assert_eq!(v["players"], serde_json::json!({"online": 3, "inLobbies": 2, "searching": 0}));
+    assert_eq!(v["idle"], serde_json::json!([{"name": "Cid", "players": 1, "searching": false}]));
+    assert_eq!(seat_call(p, "GET", "/seat/v1/lobbies", None, "")["error"]["code"], "FORBIDDEN");
+}
+
+/// A deploy under running games: their launchers take new seats, the games keep their tokens and never show a ticket
+/// again. The list names them all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_names_players_whose_games_outlived_a_restart() {
+    let (mut lobby, cert) = start_with(true);
+    let p = lobby.seat_port;
+    let seat = |name: &str, pin: &str| seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"{name}","pin":"{pin}"}}"#));
+    let mut players = vec![];
+    for name in ["Ana", "Bia"] {
+        let pin = seat_call(p, "POST", "/seat/v1/profiles", None, &format!(r#"{{"name":"{name}"}}"#))["pin"].as_str().unwrap().to_string();
+        let v = seat(name, &pin);
+        let player = sign_in(&lobby, &cert, v["ticket"]["token"].as_str().unwrap()).await;
+        players.push((name, pin, player));
+    }
+    lobby.restart();
+    let mut tracks = vec![];
+    for (name, pin, player) in &mut players {
+        assert!(seat(name, pin)["sessionId"].is_string(), "seated again");
+        player.npln = tls(lobby.npln, &cert).await;
+        tracks.push(search(player, "versus").await);
+    }
+    for t in &mut tracks {
+        t.next(Duration::from_secs(5)).await.expect("assigned");
+    }
+    let mut v = serde_json::Value::Null;
+    for _ in 0..50 {
+        v = seat_call(p, "GET", "/seat/v1/lobbies", Some("st-smoke"), "");
+        if v["lobbies"][0]["players"].as_array().is_some_and(|l| l.len() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut names: Vec<&str> = v["lobbies"][0]["players"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Ana", "Bia"], "{v}");
+    assert_eq!(v["players"], serde_json::json!({"online": 2, "inLobbies": 2, "searching": 0}));
+}
+
+/// The same deploy, seen from the seats: a launcher that is not back yet is no reason to drop its game, and once it is
+/// back the seat knows the game's room again and takes the game out of it when it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_that_outlived_a_restart_gets_its_seat_back() {
+    let (mut lobby, cert) = start_with(true);
+    let p = lobby.seat_port;
+    let seat = |name: &str, pin: &str| seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"{name}","pin":"{pin}"}}"#));
+    let in_lobbies = || seat_call(p, "GET", "/seat/v1/status", None, "")["lobbies"].clone();
+    let mut players = vec![];
+    for name in ["Ana", "Bia"] {
+        let pin = seat_call(p, "POST", "/seat/v1/profiles", None, &format!(r#"{{"name":"{name}"}}"#))["pin"].as_str().unwrap().to_string();
+        let v = seat(name, &pin);
+        let player = sign_in(&lobby, &cert, v["ticket"]["token"].as_str().unwrap()).await;
+        players.push((name, pin, player));
+    }
+    lobby.restart();
+    let mut tracks = vec![];
+    for (_, _, player) in &mut players {
+        player.npln = tls(lobby.npln, &cert).await;
+        tracks.push(search(player, "versus").await);
+    }
+    for t in &mut tracks {
+        t.next(Duration::from_secs(5)).await.expect("assigned");
+    }
+    // Several rosters without a seat for either: they play on.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(!lobby.log.lock().unwrap().contains("seat no longer alive"));
+    assert_eq!(in_lobbies(), serde_json::json!({"versus": 1}));
+
+    let back: Vec<(String, String)> = players
+        .iter()
+        .map(|(name, pin, _)| {
+            let v = seat(name, pin);
+            (v["sessionId"].as_str().unwrap().to_string(), v["sessionKey"].as_str().unwrap().to_string())
+        })
+        .collect();
+    let mut room = serde_json::Value::Null;
+    for _ in 0..50 {
+        room = seat_call(p, "GET", &format!("/seat/v1/sessions/{}", back[0].0), Some(&back[0].1), "")["room"].clone();
+        if !room.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(room["ussids"].as_array().map(Vec::len), Some(2), "Ana's launcher knows the room: {room}");
+
+    seat_call(p, "DELETE", &format!("/seat/v1/sessions/{}", back[0].0), Some(&back[0].1), "");
+    for _ in 0..50 {
+        if lobby.log.lock().unwrap().contains("seat no longer alive") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let log = lobby.log.lock().unwrap().clone();
+    let ended: Vec<&str> = log.lines().filter(|l| l.contains("seat no longer alive")).collect();
+    assert!(ended.len() == 1 && ended[0].contains("Ana"), "{log}");
+    assert!(!log.contains("roster call"), "roster errors: {log}");
+}
+
+/// A launcher that lost its seat and holds another when the lobby hears of it: the player stays in the lobby, however
+/// often that happens. One who holds none leaves it at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_player_with_another_seat_keeps_their_place_in_the_lobby() {
+    let (mut lobby, cert) = start_with(true);
+    // Rosters far enough apart to act between two of them.
+    let cfg = lobby.dir.join("server.toml");
+    std::fs::write(&cfg, std::fs::read_to_string(&cfg).unwrap().replace("roster_secs = 1", "roster_secs = 3")).unwrap();
+    lobby.restart();
+    let p = lobby.seat_port;
+    let seat = |name: &str, pin: &str| {
+        let v = seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"{name}","pin":"{pin}"}}"#));
+        (v["sessionId"].as_str().expect("seated").to_string(), v["sessionKey"].as_str().unwrap().to_string(), v["ticket"]["token"].as_str().unwrap().to_string())
+    };
+    let leave = |s: &(String, String, String)| seat_call(p, "DELETE", &format!("/seat/v1/sessions/{}", s.0), Some(&s.1), "");
+    let list = || seat_call(p, "GET", "/seat/v1/lobbies", Some("st-smoke"), "");
+    let in_lobby = |v: &serde_json::Value| v["lobbies"][0]["players"].as_array().map_or(0, Vec::len);
+    // Waits for the lobby's next report; the list then.
+    let report = || async move {
+        let before = list()["at"].clone();
+        for _ in 0..100 {
+            let v = list();
+            if v["at"] != before && !v["at"].is_null() {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no report from the lobby");
+    };
+    let ended = |lobby: &Lobby| lobby.log.lock().unwrap().lines().filter(|l| l.contains("seat no longer alive")).count();
+
+    let mut players = vec![];
+    for name in ["Ana", "Bia"] {
+        let pin = seat_call(p, "POST", "/seat/v1/profiles", None, &format!(r#"{{"name":"{name}"}}"#))["pin"].as_str().unwrap().to_string();
+        let s = seat(name, &pin);
+        let player = sign_in(&lobby, &cert, &s.2).await;
+        players.push((name, pin, s, player));
+    }
+    let mut tracks = vec![];
+    for (_, _, _, player) in &mut players {
+        tracks.push(search(player, "versus").await);
+    }
+    for t in &mut tracks {
+        t.next(Duration::from_secs(5)).await.expect("assigned");
+    }
+    while in_lobby(&report().await) != 2 {}
+
+    // The new seat is there before the lobby asks again.
+    let (name, pin) = (players[0].0, players[0].1.clone());
+    for time in 1..=2 {
+        leave(&players[0].2);
+        players[0].2 = seat(name, &pin);
+        for _ in 0..3 {
+            report().await;
+        }
+        assert_eq!((ended(&lobby), in_lobby(&list())), (0, 2), "another seat, time {time}");
+    }
+    let room = seat_call(p, "GET", &format!("/seat/v1/sessions/{}", players[0].2 .0), Some(&players[0].2 .1), "")["room"].clone();
+    assert_eq!(room["ussids"].as_array().map(Vec::len), Some(2), "the new seat knows its room: {room}");
+
+    // No other seat: out of the lobby with the round that finds out, not one later; and only that player.
+    leave(&players[0].2);
+    report().await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(ended(&lobby), 1, "at once");
+    report().await;
+    let v = list();
+    assert_eq!((ended(&lobby), in_lobby(&v), v["lobbies"][0]["players"][0]["name"].as_str()), (1, 1, Some("Bia")), "{v}");
 }
 
 /// Voice relay end to end: real seat tickets, a real lobby, UDP in and out.

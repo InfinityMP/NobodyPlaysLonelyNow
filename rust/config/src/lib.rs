@@ -352,6 +352,22 @@ pub struct Seats {
     /// route. Absent: the route is disabled.
     #[serde(default)]
     pub lobby_tokens_file: Option<PathBuf>,
+    /// File with the token of `GET /seat/v1/lobbies` (loopback only): the live lobbies with their players' gamertags,
+    /// for a status page on this machine. Absent: only the admin token reads them.
+    #[serde(default)]
+    pub stats_token_file: Option<PathBuf>,
+    /// The oldest mod (`X.Y.Z` or `X.Y.Z-rc.N`) that gets a seat; older ones, and mods that do not say their version,
+    /// are refused with `UPDATE_REQUIRED`. Offline play is never touched. Absent: none.
+    #[serde(default)]
+    pub min_mod_version: Option<String>,
+    /// A GitHub "latest release" API URL (`https://api.github.com/repos/<owner>/<repo>/releases/latest`): its tag
+    /// (`v<version>`), read every 10 minutes, is the oldest mod that gets a seat, so that only the newest release plays
+    /// online. With [`Seats::min_mod_version`] too, the higher of the two. Absent: not followed.
+    #[serde(default)]
+    pub latest_mod_url: Option<String>,
+    /// Development builds of the mod (version "dev") get a seat whatever the minimum: for test hosts only.
+    #[serde(default)]
+    pub allow_dev_mods: bool,
 }
 
 fn d_max_queue() -> usize { 500 }
@@ -506,6 +522,13 @@ pub struct LobbyPolicy {
     /// Seconds after a match's start a lobby of a game that fills its lobbies takes new players (unset = 5; 0 = none
     /// during a match; a large number, e.g. 900 = the whole match: mid-race joins).
     pub join_at_start_secs: Option<f64>,
+    /// Seconds between two waiting searches seated into one lobby (unset or 0 = no limit; 20 = one per verdict or
+    /// match start). Several at once made the members already there drop about a minute later.
+    pub late_join_spacing_secs: Option<f64>,
+    /// Newcomers between events in a lobby that fills (unset = true). False: they wait for the next match's start.
+    pub intermission_joins: Option<bool>,
+    /// A new matchmade lobby's mesh host is its steadiest measured connection (unset = false: its first arrival).
+    pub host_by_connection: Option<bool>,
     /// Seconds after assignment an open lobby still takes players (0 = never).
     pub join_window_secs: Option<f64>,
 }
@@ -589,6 +612,7 @@ impl ServerConfig {
         cfg.tls.key = resolve(base, &cfg.tls.key);
         cfg.ticket.private_key_file = cfg.ticket.private_key_file.map(|p| resolve(base, &p));
         cfg.seats.lobby_tokens_file = cfg.seats.lobby_tokens_file.map(|p| resolve(base, &p));
+        cfg.seats.stats_token_file = cfg.seats.stats_token_file.map(|p| resolve(base, &p));
         cfg.registry.file = cfg.registry.file.map(|p| resolve(base, &p));
         cfg.registry.admin_token_file = cfg.registry.admin_token_file.map(|p| resolve(base, &p));
         cfg.privacy.file = cfg.privacy.file.map(|p| resolve(base, &p));
@@ -673,6 +697,7 @@ mod tests {
         assert_eq!((cfg.lobby.npln_port, cfg.lobby.gamesync_port), (8905, 8906));
         assert_eq!(cfg.lobby.relay_range().unwrap(), None);
         assert_eq!(cfg.lobby.voice_port, 8907);
+        assert!(cfg.lobby.require_ticket, "the example asks for seat tickets, as `server host` writes");
         assert!(cfg.tls.cert.ends_with("capture-cert.pem"));
     }
 

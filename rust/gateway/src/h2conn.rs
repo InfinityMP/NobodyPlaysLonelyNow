@@ -31,6 +31,10 @@ use crate::{Backend, Call, ConnId, Out, StreamId};
 
 /// How long a new connection may take to send its first byte.
 const SNIFF_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the server PINGs a connection to measure its round trip ([`Backend::rtt`]).
+pub const PING_EVERY: Duration = Duration::from_secs(5);
+/// A PING unanswered this long counts as this round trip.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn accept_loop<B: Backend>(
     listener: TcpListener,
@@ -126,6 +130,25 @@ where
             return;
         }
     };
+    // Round trips: an HTTP/2 PING every PING_EVERY, answered by the client's h2 stack (the connection is driven by
+    // the accept loop below). One at a time.
+    let pinger = h2.ping_pong().map(|mut pp| {
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PING_EVERY).await;
+                let sent = tokio::time::Instant::now();
+                match tokio::time::timeout(PING_TIMEOUT, pp.ping(h2::Ping::opaque())).await {
+                    Ok(Ok(_)) => backend.rtt(conn, sent.elapsed()),
+                    Ok(Err(_)) => return, // the connection is gone
+                    Err(_) => {
+                        backend.rtt(conn, PING_TIMEOUT);
+                        return; // h2 allows one PING in flight: no more round trips on this connection
+                    }
+                }
+            }
+        })
+    });
     let mut streams = tokio::task::JoinSet::new();
     let mut last_activity = tokio::time::Instant::now();
     loop {
@@ -158,6 +181,9 @@ where
     }
     // The connection is gone: its streams can't send or receive anymore.
     streams.abort_all();
+    if let Some(p) = pinger {
+        p.abort();
+    }
     line(format!("conn {conn} closed"));
     backend.connection_closed(conn);
 }

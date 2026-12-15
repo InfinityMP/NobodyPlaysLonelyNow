@@ -39,6 +39,7 @@ sends, and add rules one at a time, each with a `testkit` test.
 | Lobbies fill before a new one opens | `fills_lobbies`, `rejoin_window_secs` |
 | The server assigns teams | `teams` |
 | Who may write which document; the name field | `may_write`, `name_field` |
+| What a status page calls a lobby; the course being played (`GET /seat/v1/lobbies`) | `lobby_kind`; `SessionRules::course` |
 | Results, refereeing, stats | `session()` returning `SessionRules` (`on_write`, `on_leave`, `tick`, `in_event`) |
 
 The tenant, mode strings, document names and user-id length are facts about the game. Get them from traces of the

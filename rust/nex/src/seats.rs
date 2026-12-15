@@ -80,6 +80,11 @@ impl Seats {
         self.held().players.values().map(|p| p.seat.clone()).collect()
     }
 
+    /// The seat and the gamertag of a player here.
+    pub fn who(&self, pid: u64) -> Option<(String, String)> {
+        self.held().players.get(&pid).map(|p| (p.seat.clone(), p.name.clone()))
+    }
+
     /// The friends of the player in this seat, all of them.
     pub fn befriend<'a>(&self, seat: &str, friends: impl IntoIterator<Item = &'a str>) {
         let friends = friends.into_iter().map(pid).collect();

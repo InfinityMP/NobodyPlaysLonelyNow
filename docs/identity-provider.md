@@ -61,7 +61,7 @@ never goes to a server that didn't issue it. The only change is the key: **accou
 
 ## Identity tokens
 
-Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed25519, base64url.
+Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed25519, base64url. The `identity-token` crate signs and checks them.
 
 ```json
 {"v":1,"iss":"https://id.example.net","kid":"id1","sub":"<name key>","uid":"<account id>","name":"Peppy",
@@ -321,6 +321,11 @@ and Send Messages there.
      minutes, and when a token names an unknown key (at most every 30 s).
    - `POST /seat/v1/sessions {"identityToken"}`; this server's bans still apply. A server with local identity answers
      400 `IDENTITY_LOCAL`.
+   - Either body may carry `"modVersion"` (the mod's release, `seatapi_set_mod_version`). With a minimum (`[seats]
+     min_mod_version`; `latest_mod_url`, a GitHub "latest release" URL read every 10 minutes: only the newest release
+     plays online; the server's own release, when its program called `seat::modver::deny_mods_older_than_server`), an
+     older mod, or one that sends none, is refused 403 `UPDATE_REQUIRED` (`allow_dev_mods`: "dev" is let in), and `GET
+     /seat/v1/status` names the minimum as `minModVersion` (the mod's D6 check, `online/update.h`).
    - Friends: read with the token at the seat, and again (at most once a minute) when the mod brings a fresh one:
      `PUT /seat/v1/sessions/:id/identity {"identityToken"}` (bearer: the session key; 204; a token for another
      player is 401 `TOKEN_INVALID`). A route rather than a header: the mod's HTTP client sends no custom headers.

@@ -13,20 +13,23 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use identity::http::{bearer, error, no_store, registry_error, too_many, Accounts, Seats};
+use identity::http::{bearer, error, no_store, registry_error, stats_ok, too_many, Accounts, Seats};
 use serde::Deserialize;
 use serde_json::json;
 
 pub use identity::http::{client_ip, system_clock, Clock};
 
 use crate::limits::{self, Limiter};
+use crate::modver::ModGate;
 use crate::presence::Presence;
 use crate::privacy::Policy;
 use crate::registry::{Registry, RegistryError};
 use crate::remote::Remote;
-use crate::roster::{Roster, RosterError};
+use crate::roster::{LobbyList, Roster, RosterError};
 
 pub const MAX_ROSTER_IDS: usize = 256;
+/// A roster call's body: that many ids, each with its room, and the list of lobbies.
+const MAX_ROSTER_BODY: usize = 256 * 1024;
 
 /// The prefix the seat API and its accounts are served under.
 pub const PREFIX: &str = "/seat/v1";
@@ -56,6 +59,8 @@ pub struct AppState {
     lobby_tokens: Arc<Vec<String>>,
     /// The Identity Provider whose accounts this server's players use; `None`: its own (local identity).
     remote: Option<Arc<Remote>>,
+    /// The oldest mod that gets a seat ([`crate::modver`]).
+    mods: Arc<ModGate>,
 }
 
 impl AppState {
@@ -68,12 +73,28 @@ impl AppState {
     ) -> Self {
         let roster = Arc::new(Mutex::new(roster));
         let accounts = Accounts::new(registry, admin_token, clock, Arc::new(RosterSeats(roster.clone())));
-        Self { roster, accounts, lobby_tokens: Arc::new(lobby_tokens), remote: None }
+        Self { roster, accounts, lobby_tokens: Arc::new(lobby_tokens), remote: None, mods: Arc::new(ModGate::default()) }
+    }
+
+    /// Seats only for mods this gate lets online (default: every mod).
+    pub fn with_mod_gate(mut self, mods: Arc<ModGate>) -> Self {
+        self.mods = mods;
+        self
+    }
+
+    pub fn mod_gate(&self) -> &Arc<ModGate> {
+        &self.mods
     }
 
     /// Trust this Identity Provider for the players' accounts. The registry then keeps only this server's bans.
     pub fn with_remote(mut self, remote: Arc<Remote>) -> Self {
         self.remote = Some(remote);
+        self
+    }
+
+    /// The token a status page on this machine reads `GET /seat/v1/lobbies` with. Without one only the admin's does.
+    pub fn with_stats_token(mut self, token: Option<String>) -> Self {
+        self.accounts = self.accounts.with_stats_token(token);
         self
     }
 
@@ -126,7 +147,8 @@ pub fn router(state: AppState) -> Router {
         .route(&p("/sessions/:id"), get(poll).delete(leave))
         .route(&p("/sessions/:id/identity"), axum::routing::put(session_identity))
         .route(&p("/sessions/:id/presence"), axum::routing::put(session_presence))
-        .route(&p("/lobby/roster"), post(lobby_roster))
+        .route(&p("/lobbies"), get(lobbies))
+        .route(&p("/lobby/roster"), post(lobby_roster).layer(DefaultBodyLimit::max(MAX_ROSTER_BODY)))
         .route(&p("/lobby/bans"), post(lobby_bans))
         .with_state(state.clone());
     let accounts = match &state.remote {
@@ -167,6 +189,10 @@ async fn status(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<Socket
         return too_many(w);
     }
     let mut v = serde_json::to_value(s.roster.lock().unwrap().status(now)).unwrap();
+    // Mods check it before they ask for a seat, and tell the player to update (decision D6).
+    if let Some(min) = s.mods.min() {
+        v["minModVersion"] = json!(min.as_str());
+    }
     match &s.remote {
         None => {
             let privacy = s.privacy();
@@ -201,6 +227,9 @@ struct JoinBody {
     /// From the player's Identity Provider, addressed to this server (remote identity).
     #[serde(default)]
     identity_token: Option<String>,
+    /// The mod's own version (mods before the version check send none).
+    #[serde(default)]
+    mod_version: Option<String>,
 }
 
 /// Friends are read again with a session's fresh token at most this often.
@@ -216,6 +245,16 @@ async fn create(
     let ip = client_ip(peer, &h);
     if let Err(w) = s.limiter().lock().unwrap().take(&format!("join:{ip}"), limits::JOIN_PER_IP, now) {
         return too_many(w);
+    }
+    if let Err(min) = s.mods.check(b.mod_version.as_deref()) {
+        let name = product::get().name;
+        let have = b.mod_version.as_deref().filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)))
+            .unwrap_or("an older version");
+        return error(
+            StatusCode::FORBIDDEN,
+            "UPDATE_REQUIRED",
+            &format!("Update {name} to play online: this server needs {} or newer, you have {have}. Offline play still works.", min.as_str()),
+        );
     }
     match s.remote.clone() {
         Some(remote) => create_remote(&s, &remote, &ip, b, now).await,
@@ -300,6 +339,16 @@ async fn create_local(s: &AppState, ip: &str, b: JoinBody, now: u64) -> Response
         }
         Err(e) => e.into_response(),
     }
+}
+
+/// `GET /seat/v1/lobbies`: every live lobby with its players' gamertags, for a status page on this machine (it caches
+/// and draws them). Loopback and the stats token ([`AppState::with_stats_token`]) or the admin's, never the public API.
+async fn lobbies(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    if !stats_ok(&s.accounts, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "stats token only");
+    }
+    let view = s.roster.lock().unwrap().lobbies(s.now());
+    no_store(view)
 }
 
 async fn poll(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> Response {
@@ -413,6 +462,10 @@ async fn leave(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) 
 #[serde(rename_all = "camelCase")]
 struct RosterBody {
     session_ids: Vec<String>,
+    /// Gamertags of players whose session the lobby does not know: the answer has the session of each one seated here,
+    /// and says nothing of the others. Optional (older lobbies send none).
+    #[serde(default)]
+    names: Vec<String>,
     /// Live lobbies per mode, e.g. {"race": 3}. Optional.
     #[serde(default)]
     lobbies: Option<std::collections::BTreeMap<String, usize>>,
@@ -420,6 +473,9 @@ struct RosterBody {
     /// (lobbies before 1.3.1 leave it out and rooms stay unknown).
     #[serde(default)]
     rooms: Option<std::collections::HashMap<String, crate::roster::RoomView>>,
+    /// The live lobbies one by one, for `GET /seat/v1/lobbies`. Optional (older lobbies send none).
+    #[serde(default)]
+    lobby_list: Option<LobbyList>,
 }
 
 /// Accepted friends per roster entry (the friends cap).
@@ -474,11 +530,16 @@ async fn lobby_bans(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Lobby
         return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_BAN_BATCH} bans"));
     }
     for ban in &b.bans {
-        // Not a name a profile can have: nothing to ban (and never a reason to refuse the batch).
+        let reason = if ban.reason.trim().is_empty() { "name spoofing" } else { ban.reason.trim() };
+        // Not a name a profile can have: only its address, if any, is banned (never a reason to refuse the batch).
         if !crate::names::is_valid(&ban.name) {
+            if let Some(ip) = ban.ip.as_deref().filter(|_| ban.name.trim().is_empty()) {
+                if let Err(e) = s.accounts.apply_ip_ban(ip, reason, &ban.detail) {
+                    return registry_error(e);
+                }
+            }
             continue;
         }
-        let reason = if ban.reason.trim().is_empty() { "name spoofing" } else { ban.reason.trim() };
         if let Err(e) = s.accounts.apply_ban(&ban.name, ban.ip.as_deref(), reason, &ban.detail) {
             return registry_error(e);
         }
@@ -503,19 +564,29 @@ async fn lobby_roster(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Ros
     if let Err(r) = lobby_auth(&s, &h, "roster") {
         return r;
     }
-    if b.session_ids.len() > MAX_ROSTER_IDS {
-        return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_ROSTER_IDS} ids"));
+    if b.session_ids.len() + b.names.len() > MAX_ROSTER_IDS {
+        return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_ROSTER_IDS} ids and names"));
     }
     let now = s.now();
+    let mut ids = b.session_ids;
     let (mut sessions, boot) = {
         let mut r = s.roster.lock().unwrap();
         if let Some(l) = &b.lobbies {
             r.report_lobbies(l, now);
         }
         if let Some(rooms) = &b.rooms {
-            r.report_rooms(&b.session_ids, rooms, now);
+            r.report_rooms(&ids, rooms, now);
         }
-        (r.roster(&b.session_ids, now), r.boot_id().to_string())
+        if let Some(list) = b.lobby_list {
+            r.report_list(list, now);
+        }
+        r.sweep(now);
+        for name in &b.names {
+            if let Some((sid, _)) = r.seated(name).filter(|(sid, _)| !ids.contains(sid)) {
+                ids.push(sid);
+            }
+        }
+        (r.roster(&ids, now), r.boot_id().to_string())
     };
     // Accepted friends from the registry (one query, no roster lock held),
     // all of them, seated or not: the game maps the lobby's friend users onto
@@ -523,7 +594,7 @@ async fn lobby_roster(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Ros
     // there when they come online later.
     // Under remote identity, from the friends the Identity Provider gave each seat.
     let pairs = match &s.remote {
-        Some(_) => s.roster.lock().unwrap().friend_pairs(&b.session_ids),
+        Some(_) => s.roster.lock().unwrap().friend_pairs(&ids),
         None => {
             let keys: Vec<String> = sessions.iter().filter_map(|e| e.name.as_deref().map(crate::names::key)).collect();
             match s.registry().friends_among(&keys) {

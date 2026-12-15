@@ -256,6 +256,24 @@ async fn lobby_roster_reports_liveness_and_mutual_friends() {
     assert_eq!(r["sessions"][0]["alive"], false);
 }
 
+/// The lobby asks by gamertag about a player whose session it does not know: the session it has here now, if any.
+#[tokio::test]
+async fn lobby_roster_finds_a_seat_by_its_gamertag() {
+    let h = Harness::new(5);
+    let (_, a) = h.join("Ana", &[]).await;
+    let (_, b) = h.join("Bia", &[]).await;
+    let ((a_sid, _), (b_sid, _)) = (sid_key(&a), sid_key(&b));
+    let ask = |body: Value| h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body));
+    let (st, r) = ask(json!({"sessionIds": [a_sid], "names": ["bia", "Ana", "Nobody"]})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r["sessions"], json!([
+        {"sessionId": a_sid, "name": "Ana", "alive": true, "friends": []},
+        {"sessionId": b_sid, "name": "Bia", "alive": true, "friends": []}]), "once each; no word about who has no seat");
+    let many: Vec<String> = (0..256).map(|i| format!("p{i}")).collect();
+    assert_eq!(ask(json!({"sessionIds": [], "names": many})).await.0, StatusCode::OK);
+    assert_eq!(ask(json!({"sessionIds": [a_sid], "names": many})).await.0, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn friends_states_presence_and_profile_delete() {
     let h = Harness::new(1);
@@ -727,4 +745,107 @@ async fn games_show_friends_where_their_player_is() {
     assert_eq!(h.call("PUT", &path, Some("wrong"), Some(json!({"data": ""}))).await.0, StatusCode::NOT_FOUND);
     h.call("DELETE", &format!("/seat/v1/sessions/{}", seats[0].0), Some(&seats[0].1), None).await;
     assert_eq!(show(1, "").await, nobody, "gone with the seat");
+}
+
+const LOBBIES: &str = "/seat/v1/lobbies";
+
+/// The lobby's report, the page's answer: gamertags and counts, and nothing that names a lobby or a session.
+#[tokio::test]
+async fn the_live_lobbies_for_a_status_page() {
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let rules = Rules { capacity: 5, ..Rules::default() };
+    let h = Harness::with(Roster::new(rules, Issuer::new("k1", SigningKey::from_bytes(&[3; 32]))), "127.0.0.1:5000", clock.clone(), clock.clone());
+    let mut sids = vec![];
+    for name in ["Ana", "Bia", "Cid", "Dora"] {
+        sids.push(sid_key(&h.join(name, &[]).await.1).0);
+    }
+    let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    assert_eq!(v, json!({"at": null, "players": {"online": 4, "inLobbies": 0, "searching": 0}, "lobbies": [], "idle": []}), "the lobby has not reported");
+
+    let (t0, t1) = (1_699_999_900_000u64, 1_699_999_990_000u64);
+    let report = json!({"sessionIds": sids, "lobbyList": {
+        "lobbies": [
+            {"kind": "race", "state": "in_event", "capacity": 12, "members": [[sids[0], 1], [sids[1], 2], ["gone", 1]], "startedAt": t1, "endedAt": t0, "course": 4_000_000_000u32},
+            {"kind": "friend", "state": "intermission", "capacity": 4, "members": [[sids[2], 1]], "startedAt": null, "endedAt": t1, "course": null},
+            {"kind": "no good!", "state": "gathering", "capacity": 12, "members": [["gone", 1]]},
+        ],
+        "searching": {"consoles": 1, "players": 2}}});
+    let (st, _) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(report)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v, json!({
+        "at": 1_700_000_000_000u64,
+        "players": {"online": 6, "inLobbies": 4, "searching": 2},
+        "lobbies": [
+            {"kind": "race", "state": "racing", "capacity": 12, "players": [{"name": "Ana", "players": 1}, {"name": "Bia", "players": 2}],
+             "raceStartedAt": t1, "raceEndedAt": t0, "course": 4_000_000_000u32},
+            {"kind": "friend", "state": "choosing", "capacity": 4, "players": [{"name": "Cid", "players": 1}],
+             "raceStartedAt": null, "raceEndedAt": t1, "course": null},
+        ],
+        "idle": [{"name": "Dora", "players": 1, "searching": false}]}));
+    assert!(!sids.iter().any(|sid| v.to_string().contains(sid.as_str())));
+
+    // Members whose session is not one of ours are who their gamertag says, when that one is seated here.
+    let named = json!({"sessionIds": [], "lobbyList": {"lobbies": [
+        {"kind": "race", "state": "open", "capacity": 12, "members": [["", 2], ["before-the-restart", 1], [sids[2], 1], ["", 1], ["", 1]],
+         "names": ["ana", "Bia", "Cid", "Nobody", null]}]}});
+    // Who is in no lobby: those who search first, found the same way; nobody without a seat here.
+    let seeks = json!({"sessionIds": [], "lobbyList": {
+        "lobbies": [{"kind": "race", "state": "open", "capacity": 12, "members": [[sids[1], 1]], "names": ["Bia"]}],
+        "searching": {"consoles": 3, "players": 4, "members": [["", 2], [sids[2], 1], ["", 1]], "names": ["DORA", "Cid", "Nobody"]}}});
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(seeks)).await;
+    let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    assert_eq!(v["idle"], json!([
+        {"name": "Cid", "players": 1, "searching": true},
+        {"name": "Dora", "players": 2, "searching": true},
+        {"name": "Ana", "players": 1, "searching": false}]));
+    assert!(!sids.iter().any(|sid| v.to_string().contains(sid.as_str())));
+
+    let (st, _) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(named)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    assert_eq!(v["lobbies"][0]["players"], json!([{"name": "Ana", "players": 2}, {"name": "Bia", "players": 1}, {"name": "Cid", "players": 1}]));
+    assert_eq!(v["players"], json!({"online": 5, "inLobbies": 4, "searching": 0}));
+
+    // A report without a list (an older lobby) leaves the last one, which goes stale.
+    h.advance(60_000);
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(json!({"sessionIds": []}))).await;
+    let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    assert_eq!((&v["at"], &v["lobbies"], &v["idle"]), (&Value::Null, &json!([]), &json!([])));
+}
+
+#[tokio::test]
+async fn the_live_lobbies_are_read_only_from_here_with_a_token() {
+    let app = |peer: &str| {
+        let roster = Roster::new(Rules::default(), Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
+        let registry = Registry::open(None, &[], 180).unwrap();
+        let state = AppState::new(roster, registry, vec!["lobby-secret".into()], None, Arc::new(|| 1)).with_stats_token(Some("stats".into()));
+        router(state).layer(MockConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+    };
+    let get = |peer: &'static str, bearer: &'static str, tunnel: bool| async move {
+        let mut req = Request::builder().uri(LOBBIES).header("authorization", format!("Bearer {bearer}"));
+        if tunnel {
+            req = req.header("cf-connecting-ip", "203.0.113.9");
+        }
+        app(peer).oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status()
+    };
+    assert_eq!(get("127.0.0.1:5000", "stats", false).await, StatusCode::OK);
+    for (peer, bearer, tunnel) in [("203.0.113.9:5000", "stats", false), ("127.0.0.1:5000", "stats", true), ("127.0.0.1:5000", "lobby-secret", false), ("127.0.0.1:5000", "", false)] {
+        assert_eq!(get(peer, bearer, tunnel).await, StatusCode::FORBIDDEN, "{peer} {bearer} {tunnel}");
+    }
+}
+
+/// A full house: the roster call of 256 seats, each with its room, is past the other routes' 16 KiB.
+#[tokio::test]
+async fn a_roster_call_of_a_full_house_fits() {
+    let h = Harness::new(5);
+    let sids: Vec<String> = (0..256).map(|i| format!("{i:032x}")).collect();
+    let rooms: serde_json::Map<String, Value> =
+        sids.iter().map(|s| (s.clone(), json!({"lobby": "80379bc5-c904-43af-b02d-cfd4f1452697", "ussid": 1, "ussids": (1..=24).collect::<Vec<u32>>()}))).collect();
+    let members: Vec<Value> = sids.iter().map(|s| json!([s, 1])).collect();
+    let body = json!({"sessionIds": sids, "rooms": rooms, "lobbyList": {"lobbies": [{"kind": "race", "state": "open", "capacity": 12, "members": members}]}});
+    assert!(body.to_string().len() > 16 * 1024);
+    let (st, _) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body)).await;
+    assert_eq!(st, StatusCode::OK);
 }

@@ -44,6 +44,9 @@ const MAX_MESSAGE: usize = 256;
 const CODES: std::ops::Range<u32> = 10_000..100_000;
 /// The `participation_policy` of rooms only the owner's friends may join.
 const FRIENDS_ONLY: u32 = 98;
+/// The `progress_score` a room is opened with. Its owner's game sends another call before each match, again and again
+/// during one, and near its end. That less than this means a match is on is not confirmed yet.
+const NO_MATCH: u8 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
@@ -64,6 +67,23 @@ struct Room {
     password: String,
     /// What names it to those who are told, once a player in it has asked for one.
     code: Option<String>,
+    /// Somebody opened it for those they bring, rather than a search that found no other.
+    made: bool,
+    /// When its match started, while one is played, and when the last one was over (ms since 1970).
+    started: Option<u64>,
+    ended: Option<u64>,
+}
+
+/// A room as a status page may show it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub session: MatchmakeSession,
+    /// Each player, with the players at their console.
+    pub players: Vec<(u64, usize)>,
+    /// It was opened for those its owner brings; a search opens the others.
+    pub made: bool,
+    pub started: Option<u64>,
+    pub ended: Option<u64>,
 }
 
 impl Room {
@@ -174,7 +194,7 @@ impl Rooms {
             .filter(|(_, r)| criteria.iter().any(|c| r.fits(&session, c, places)))
             .min_by_key(|(id, r)| (rating(&r.session).abs_diff(rating(&session)), **id))
             .map(|(id, _)| *id);
-        let id = found.unwrap_or_else(|| self.open(player, session));
+        let id = found.unwrap_or_else(|| self.open(player, session, false));
         Ok(self.enter(id, player, places, &join_message, found.is_none(), out))
     }
 
@@ -204,7 +224,7 @@ impl Rooms {
             self.room(shared_room, player)?;
         }
         self.leave_all(player, out);
-        let id = self.open(player, session);
+        let id = self.open(player, session, true);
         Ok(self.enter(id, player, players.clamp(1, MAX_AT_CONSOLE), &join_message, true, out))
     }
 
@@ -286,7 +306,7 @@ impl Rooms {
         self.rooms.values().rev().find(|r| r.players.contains(&player)).map(|r| &r.session)
     }
 
-    fn open(&mut self, owner: u64, mut session: MatchmakeSession) -> u32 {
+    fn open(&mut self, owner: u64, mut session: MatchmakeSession, made: bool) -> u32 {
         // An id comes back only after all the others.
         loop {
             self.last_id = self.last_id.wrapping_add(1).max(1);
@@ -304,7 +324,9 @@ impl Rooms {
         session.params.retain(|(k, _)| k != "@SR" && k != "@GIR");
         session.params.push(("@SR".into(), Variant::Bool(true)));
         session.params.push(("@GIR".into(), Variant::Int(3)));
-        self.rooms.insert(session.id, Room { session, players: Vec::new(), guests: Vec::new(), password, code: None });
+        let (players, guests) = (Vec::new(), Vec::new());
+        let room = Room { session, players, guests, password, code: None, made, started: None, ended: None };
+        self.rooms.insert(room.session.id, room);
         self.last_id
     }
 
@@ -326,6 +348,39 @@ impl Rooms {
         } else {
             Err(Error::PERMISSION_DENIED)
         }
+    }
+
+    /// The owner's game says how far the match is, at `now` (ms since 1970).
+    pub fn progress(&mut self, id: u32, player: u64, score: u8, now: u64) -> Outcome<()> {
+        if score > NO_MATCH {
+            return Err(Error::INVALID_ARGUMENT);
+        }
+        self.owned(id, player)?.progress_score = score;
+        let room = self.room(id, player)?;
+        match (score < NO_MATCH, room.started) {
+            (true, None) => room.started = Some(now),
+            (false, Some(_)) => (room.started, room.ended) = (None, Some(now)),
+            _ => {}
+        }
+        tracing::info!(room = id, score, "match progress");
+        Ok(())
+    }
+
+    /// Every room, oldest first.
+    pub fn listed(&self) -> Vec<Listed> {
+        let mut rooms: Vec<&Room> = self.rooms.values().collect();
+        rooms.sort_by_key(|r| r.session.started_time.0);
+        let places = |r: &Room, p: u64| 1 + r.guests.iter().filter(|g| **g == p).count();
+        rooms
+            .into_iter()
+            .map(|r| Listed {
+                session: r.session.clone(),
+                players: r.players.iter().map(|p| (*p, places(r, *p))).collect(),
+                made: r.made,
+                started: r.started,
+                ended: r.ended,
+            })
+            .collect()
     }
 
     pub fn host(&mut self, id: u32, player: u64) -> Outcome<u64> {
@@ -607,6 +662,27 @@ mod tests {
         assert_eq!(rooms.matchmake(3, search(), &mut out).unwrap().num_participants, 3);
         rooms.leave(room.id, 1, "", &mut out).unwrap();
         assert_eq!(rooms.owned(room.id, 3).unwrap().num_participants, 1);
+    }
+
+    #[test]
+    fn a_room_is_listed_with_its_match() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let id = rooms.matchmake(1, AutoMatchmake { players: 2, ..search() }, &mut out).unwrap().id;
+        rooms.matchmake(2, search(), &mut out).unwrap();
+        rooms.create(3, search(), &mut out).unwrap();
+        let listed = rooms.listed();
+        assert_eq!((listed[0].players.clone(), listed[0].made), (vec![(1, 2), (2, 1)], false));
+        assert_eq!((listed[1].players.clone(), listed[1].made), (vec![(3, 1)], true));
+
+        let mut say = |player, score, now| {
+            rooms.progress(id, player, score, now).map(|()| (rooms.listed()[0].started, rooms.listed()[0].ended))
+        };
+        assert_eq!(say(1, 100, 10), Ok((None, None)), "as it was opened");
+        assert_eq!(say(1, 0, 20), Ok((Some(20), None)));
+        assert_eq!(say(1, 40, 30), Ok((Some(20), None)));
+        assert_eq!(say(1, 100, 40), Ok((None, Some(40))));
+        assert_eq!(say(2, 0, 50), Err(Error::PERMISSION_DENIED));
+        assert_eq!(say(1, 101, 50), Err(Error::INVALID_ARGUMENT));
     }
 
     #[test]

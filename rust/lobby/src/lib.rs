@@ -16,6 +16,7 @@ pub mod groups;
 pub mod limits;
 pub mod lobbies;
 pub mod msgs;
+pub mod quality;
 pub mod rules;
 pub mod social;
 #[cfg(feature = "testkit")]
@@ -27,7 +28,7 @@ pub mod wire;
 pub use crate::core::{Core, VoiceRoom, STUBS};
 pub use crate::rules::{GameRules, GroupWrite, NoRules, NoSessionRules, SessionRules, TeamMember};
 pub use crate::social::{account_id, ticket_account_id};
-pub use crate::lobbies::{ModeCounts, Policy};
+pub use crate::lobbies::{ListedLobby, ListedMember, Listing, ModeCounts, Policy};
 pub use crate::msgs::ice;
 
 /// One per TCP connection, allocated by the transport.

@@ -339,6 +339,14 @@ impl Accounts {
         Ok(())
     }
 
+    /// An address ban without a profile (a client that never signed in as anyone claimed to be someone).
+    pub fn apply_ip_ban(&self, ip: &str, reason: &str, detail: &str) -> Result<(), RegistryError> {
+        if self.registry.ban_ip(ip, "", reason, detail, self.now() / 1000)? {
+            eprintln!("seat: banned address ({reason}; {detail})");
+        }
+        Ok(())
+    }
+
     /// The bans in force, as a lobby enforces them, with a revision that moves with every change.
     pub fn ban_view(&self) -> Result<(String, Vec<String>, Vec<serde_json::Value>), RegistryError> {
         let list = self.registry.bans(self.now() / 1000)?;
@@ -641,6 +649,12 @@ fn from_here(peer: SocketAddr, h: &HeaderMap) -> bool {
     peer.ip().is_loopback() && !h.contains_key("cf-connecting-ip")
 }
 
+/// A status page's calls: only from this machine, with the stats token ([`Accounts::with_stats_token`]) or the admin's.
+pub fn stats_ok(s: &Accounts, peer: SocketAddr, h: &HeaderMap) -> bool {
+    let reader = from_here(peer, h) && s.stats_token.as_ref().as_ref().is_some_and(|t| bearer(h) == Some(t.as_str()));
+    reader || admin_ok(s, peer, h)
+}
+
 /// Initials `/admin/stats` gives for one game, at most; the count is always whole.
 pub const MAX_INITIALS: usize = 60;
 
@@ -648,8 +662,7 @@ pub const MAX_INITIALS: usize = 60;
 /// (its avatar there): never a name, an account id or a server. A game is told only if the operator named it
 /// (`[games]`), since its id is what a player's launcher sent; the rest are `otherGames`.
 async fn admin_stats(State(s): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
-    let reader = from_here(peer, &h) && s.stats_token.as_ref().as_ref().is_some_and(|t| bearer(&h) == Some(t.as_str()));
-    if !reader && !admin_ok(&s, peer, &h) {
+    if !stats_ok(&s, peer, &h) {
         return error(StatusCode::FORBIDDEN, "FORBIDDEN", "stats token only");
     }
     let (online, playing) = s.presence.lock().unwrap().totals(s.now());

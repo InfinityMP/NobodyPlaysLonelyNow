@@ -101,6 +101,11 @@ impl Server {
         })
     }
 
+    /// What answers the calls. It knows the rooms, also while the server runs.
+    pub fn service(&self) -> Arc<Service> {
+        self.service.clone()
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr> {
         self.listener.local_addr()
     }

@@ -32,6 +32,8 @@ pub struct NexGame {
     pub game_server: u32,
     /// Told of every player who looks for others.
     pub watch: Option<Watch>,
+    /// What a status page calls a room a search opened, in one word (`race`). One opened for friends is `friend`.
+    pub kind: fn(&MatchmakeSession) -> &'static str,
 }
 
 const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
@@ -77,8 +79,10 @@ async fn run_game(product: product::Product, game: Game) {
         Some("seat") | Some("server") | Some("lobby") | Some("nex") => match config::ServerConfig::load(arg.unwrap_or("config/server.toml")) {
             Ok(cfg) if cmd == Some("nex") => {
                 logging();
-                let watch = if let Game::Nex(g) = game { g.watch } else { None };
-                nex::serve(&cfg, watch).await
+                match game {
+                    Game::Nex(game) => nex::serve(&cfg, game).await,
+                    Game::Npln(_) => Err("this game speaks no NEX: server lobby".into()),
+                }
             }
             Ok(cfg) if cmd != Some("lobby") => seat::serve(&cfg).await,
             Ok(cfg) => match game {

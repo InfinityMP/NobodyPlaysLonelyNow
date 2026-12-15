@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gateway::limits::{Bucket, TURN_BYTES_PER_SEC};
 use tokio::sync::mpsc::UnboundedSender;
@@ -10,7 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::kerberos::{self, Key};
 use crate::relay::{self, Route};
 use crate::rmc::{Error, SUCCESS};
-use crate::rooms::{Event, Rooms};
+use crate::rooms::{Event, Listed, Rooms};
 use crate::stream::{Malformed, Reader, Writer};
 use crate::types::{read_data_holder, AutoMatchmake, DateTime, Join, MatchmakeSession, StationUrl};
 
@@ -211,6 +212,11 @@ impl Service {
         }
     }
 
+    /// Every room, oldest first.
+    pub fn rooms(&self) -> Vec<Listed> {
+        self.state().rooms.listed()
+    }
+
     pub fn may_stay(&self, client: &Client) -> bool {
         client.pid.is_none_or(|pid| self.accounts.may_play(pid))
     }
@@ -367,6 +373,10 @@ impl Service {
     }
 }
 
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 fn unanswered(protocol: u16, method: u32, body: &[u8]) -> Answer {
     tracing::warn!(protocol, method, "a call this server does not answer");
     tracing::debug!(protocol, method, body = ?&body[..body.len().min(256)], "its arguments");
@@ -448,10 +458,7 @@ fn call(
         }
         (MATCHMAKE_EXTENSION, 34) => {
             let (room, score) = (r.u32()?, r.u8()?);
-            if score > 100 {
-                return Err(Error::INVALID_ARGUMENT);
-            }
-            state.rooms.owned(room, pid)?.progress_score = score;
+            state.rooms.progress(room, pid, score, unix_ms())?;
         }
         (MATCHMAKE_EXTENSION, 38) => state.rooms.create(pid, AutoMatchmake::read_create(r)?, events)?.write(&mut w),
         (MATCHMAKE_EXTENSION, 39) => state.rooms.join(pid, &Join::read(r)?, friend, events)?.write(&mut w),

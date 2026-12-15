@@ -49,6 +49,9 @@ impl GameRules for Example {
     fn rejoin_window_secs(&self, mode: &str) -> Option<f64> {
         (mode == "fill-ten").then_some(10.0)
     }
+    fn lobby_kind(&self, mode: &str) -> &'static str {
+        if mode == "versus" { "race" } else { "match" }
+    }
     fn dual_sessions(&self, mode: &str) -> bool {
         mode == "party" || self.side_session(mode)
     }
@@ -122,6 +125,9 @@ impl SessionRules for Match {
     fn in_event(&self) -> bool {
         self.playing
     }
+    fn course(&self) -> Option<u32> {
+        Some(7)
+    }
     fn keeps(&self, name: &str) -> bool {
         name.starts_with("docs/Result/")
     }
@@ -130,6 +136,86 @@ impl SessionRules for Match {
 /// A lobby of the example game.
 fn world(policy: Policy) -> World {
     World::with_rules(CoreConfig::default(), policy, Arc::new(Example))
+}
+
+/// The list of live lobbies: what each is, who is in it and its match; who searches is not in it yet.
+#[test]
+fn the_listing_follows_the_lobbies() {
+    use lobby::lobbies::State;
+    let lobby = || World::with_rules(CoreConfig { token_secret: Some(b"kept across restarts".to_vec()), ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let w = lobby();
+    let mut a = sign_in(&w, &seat_ticket("Ana", "s-ana"));
+    let mut b = sign_in(&w, &seat_ticket("Bia", "s-bia"));
+    let c = sign_in(&w, &seat_ticket("Cid", "s-cid"));
+    assert_eq!(w.core.listing(), lobby::Listing::default());
+    search(&w, &mut a, "versus");
+    search(&w, &mut b, "versus");
+    let names = |m: &[lobby::ListedMember]| -> Vec<_> { m.iter().filter_map(|m| m.name.clone()).collect() };
+    let l = w.core.listing();
+    let mut named = [names(&l.searching), l.lobbies.iter().flat_map(|l| names(&l.members)).collect()].concat();
+    named.sort();
+    assert_eq!(named, ["Ana", "Bia"], "searching or gathering: each once, and not Cid in the menus");
+    w.advance(11.0);
+    create_room(&w, &c, "versus");
+    let l = w.core.listing();
+    assert!(l.searching.is_empty());
+    assert_eq!(l.lobbies.iter().map(|l| l.kind).collect::<Vec<_>>(), ["race", "friend"], "oldest first; a room is a friend room");
+    let member = |session: Option<&str>, name: &str| lobby::ListedMember { session: session.map(str::to_owned), name: Some(name.into()), players: 1 };
+    assert_eq!((l.lobbies[0].state, l.lobbies[0].members.clone()), (State::Open, vec![member(Some("s-ana"), "Ana"), member(Some("s-bia"), "Bia")]));
+    assert_eq!((l.lobbies[0].started_at, l.lobbies[0].ended_at, l.lobbies[0].course), (None, None, None));
+
+    join_session(&w, &mut a);
+    join_session(&w, &mut b);
+    let started = w.clock.load(std::sync::atomic::Ordering::SeqCst);
+    write(&w, &a, "docs/Match/start", Fields::new(), None);
+    w.advance(90.0);
+    let racing = w.core.listing().lobbies[0].clone();
+    assert_eq!((racing.state, racing.started_at, racing.ended_at, racing.course), (State::InEvent, Some(started), None, Some(7)));
+    write(&w, &a, "docs/Match/end", Fields::new(), None);
+    w.advance(1.0);
+    let over = w.core.listing().lobbies[0].clone();
+    assert_eq!((over.state, over.started_at, over.ended_at, over.course), (State::Intermission, None, Some(started + 90_000), None));
+
+    // A game that outlived a restart goes on with its token: no seat session here, but its name.
+    let w2 = lobby();
+    a.conn = w2.id();
+    create_room(&w2, &a, "versus");
+    assert_eq!(w2.core.listing().lobbies[0].members, [member(None, "Ana")]);
+}
+
+/// A game that outlived a restart of the lobby goes on with its token. The roster names its seat session, and from then
+/// on it is a seat like any other: friends, room, and out of its lobby when the seat ends.
+#[test]
+fn the_roster_gives_a_game_that_outlived_a_restart_its_seat_session() {
+    let lobby = || World::with_rules(CoreConfig { token_secret: Some(b"kept across restarts".to_vec()), ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let before = lobby();
+    let mut a = sign_in(&before, &seat_ticket("Ana", "s-old"));
+    assert_eq!((before.core.live_sessions(), before.core.unknown_sessions()), (vec!["s-old".to_string()], vec![]));
+    // The seat server does not know that session (it restarted too): asked by name from now on.
+    before.core.forget_sessions(&["s-old".into()]);
+    assert_eq!((before.core.live_sessions(), before.core.unknown_sessions()), (vec![], vec!["Ana".to_string()]));
+
+    let w = lobby();
+    w.core.roster(Vec::new());
+    a.conn = w.id();
+    create_room(&w, &a, "versus");
+    let (_, mut friends) = w.call(a.conn, "/nn.npln.friends.v1.Friends/SubscribeFriendUsers", Some(&a.token),
+        Some(&Msg::new().bytes(1, "tenants/current/users/current").0), true);
+    assert!(messages(&mut friends).is_empty(), "the game reads the first answer only: it waits for the roster");
+    assert_eq!((w.core.live_sessions(), w.core.unknown_sessions()), (vec![], vec!["Ana".to_string()]));
+    // Its launcher is not back yet: no word about it, and it stays.
+    w.core.roster(Vec::new());
+    w.advance(5.0);
+    assert_eq!(w.core.counts()["versus"].players, 1);
+
+    let entry = |alive: bool| lobby::RosterEntry { session_id: "s-new".into(), name: "Ana".into(), alive, friends: vec!["Bia".into()] };
+    w.core.roster(vec![entry(true)]);
+    let got = messages(&mut friends);
+    assert_eq!(wire::repeated_bytes(&got[0], 1).unwrap().len(), 1, "Bia");
+    assert_eq!((w.core.live_sessions(), w.core.unknown_sessions()), (vec!["s-new".to_string()], vec![]));
+    assert_eq!(w.core.rooms().keys().collect::<Vec<_>>(), ["s-new"]);
+    w.core.roster(vec![entry(false)]);
+    assert!(w.core.counts().get("versus").map_or(true, |c| c.players == 0), "the seat ended: out of the room");
 }
 
 #[test]
@@ -232,6 +318,59 @@ fn two_players_match_play_and_leave() {
     w.core.connection_closed(a.gs_conn);
     w.advance(6.0);
     assert!(w.core.counts().is_empty());
+}
+
+/// `host_by_connection`: at a matchmade lobby's first assignment the steadiest measured connection takes the first
+/// join place (`upcsid` 1, the game's mesh host); switched off, the first arrival keeps it.
+#[test]
+fn the_steadiest_connection_hosts_when_the_server_chooses() {
+    for choose in [false, true] {
+        let w = world(Policy { host_by_connection: choose, ..Policy::default() });
+        let mut a = sign_in(&w, "dev");
+        let mut b = sign_in(&w, &lobby::users::second_local_token());
+        search(&w, &mut a, "fill"); // A arrives first
+        search(&w, &mut b, "fill");
+        for (i, ms) in [10u64, 200, 10, 200].into_iter().enumerate() {
+            w.core.rtt(a.conn, std::time::Duration::from_millis(ms)); // A: jitter 95 ms, never hosts
+            w.core.rtt(b.conn, std::time::Duration::from_millis(50 + i as u64)); // B: steady
+        }
+        w.advance(11.0);
+        assignment(&mut a).expect("assigned");
+        assignment(&mut b).expect("assigned");
+        let upcsid = |got: &[Vec<u8>]| changes(got)[0].3.get("upcsid").and_then(Value::as_int).unwrap();
+        let a_us = join_session(&w, &mut a);
+        let b_us = join_session(&w, &mut b);
+        if choose {
+            assert_eq!((upcsid(&b_us), upcsid(&a_us)), (1, 2), "B, the steady one, hosts");
+        } else {
+            assert_eq!((upcsid(&a_us), upcsid(&b_us)), (1, 2), "switched off: the first arrival hosts");
+        }
+    }
+}
+
+/// Relay notices come and go per address without upsetting the choice (the exclusion itself: quality::tests).
+#[test]
+fn relay_notices_come_and_go_without_upsetting_the_choice() {
+    let w = world(Policy { host_by_connection: true, ..Policy::default() });
+    let mut a = sign_in(&w, "dev");
+    let mut b = sign_in(&w, &lobby::users::second_local_token());
+    search(&w, &mut a, "fill");
+    search(&w, &mut b, "fill");
+    for _ in 0..3 {
+        w.core.rtt(a.conn, std::time::Duration::from_millis(10)); // A: the best numbers, but relayed
+        w.core.rtt(b.conn, std::time::Duration::from_millis(80));
+    }
+    // The test harness connects from 127.0.0.1: relaying that address makes both relayed, so nobody is fit and
+    // the order stays; that is the "nobody fit" case. Then the allocation ends and B, steady, takes the lead.
+    w.core.relay("127.0.0.1:5000".parse().unwrap(), true);
+    w.core.relay("127.0.0.1:5000".parse().unwrap(), false);
+    w.advance(11.0);
+    assignment(&mut a).expect("assigned");
+    assignment(&mut b).expect("assigned");
+    let upcsid = |got: &[Vec<u8>]| changes(got)[0].3.get("upcsid").and_then(Value::as_int).unwrap();
+    let a_us = join_session(&w, &mut a);
+    let b_us = join_session(&w, &mut b);
+    assert_eq!((upcsid(&a_us), upcsid(&b_us)), (1, 2), "no relay any more: both fit, A has the lower jitter-then-rtt");
 }
 
 /// The game's mesh host is the lowest `upcsid` it
@@ -852,8 +991,8 @@ fn a_follower_lands_in_its_leaders_lobby_and_follows_it_to_the_next() {
     let w = world(policy);
     let mut ana = sign_in(&w, &dev_ticket("Ana"));
     let mut bia = sign_in(&w, &dev_ticket("Bia"));
-    delegate(&w, &bia, &ana.user); // Bia follows Ana
-    search(&w, &mut ana, "race");
+    let token = delegation_token(&w, &bia, &ana.user); // Bia follows Ana, who agrees: her search carries the token
+    search_carrying(&w, &mut ana, "race", &token);
     let first = lobby_name(&mut ana);
     search(&w, &mut bia, "race");
     assert_eq!(lobby_name(&mut bia), first, "the follower joins the leader's lobby");
@@ -1145,23 +1284,152 @@ fn a_ticket_seats_nobody_who_did_not_agree() {
     refused(&mut a, &mut b, &token, "left the party");
 }
 
+/// Search in `mode` with `strings` in the ticket's game-supplied list (CreateMatchmakingTicket field 3), and track it.
+fn search_carrying(w: &World, p: &mut Player, mode: &str, token: &str) {
+    let player = Msg::new().bytes(1, "tenants/current/users/current").bytes(2, "attrs");
+    let body = Msg::new()
+        .msg(2, &Msg::new().bytes(2, format!("tenants/current/matchmakingConfigs/{mode}")).msg(4, &player))
+        .bytes(3, token)
+        .into_bytes();
+    let reply = w.unary(p.conn, CREATE, Some(&p.token), &body).unwrap();
+    let name = wire::str_field(&reply, 1).unwrap().unwrap();
+    p.ticket = format!("tenants/current/matchmakingTickets/{}", name.rsplit('/').next().unwrap());
+    track(w, p);
+}
+
+/// Ana alone in her "race" lobby, Eva and Fay in the fuller one: where Bia's search lands says whether she follows Ana.
+/// `ana_carries`: the token Ana's search carries.
+fn race_lobbies(w: &World, ana_carries: Option<&str>) -> (Player, String, String) {
+    let [mut a, mut c, mut d, mut e, mut f] = ["ana", "cris", "dan", "eva", "fay"].map(|n| sign_in(w, &dev_ticket(n)));
+    match ana_carries {
+        Some(token) => search_carrying(w, &mut a, "race", token),
+        None => search(w, &mut a, "race"),
+    }
+    for p in [&mut c, &mut d, &mut e, &mut f] {
+        search(w, p, "race");
+    }
+    let (ana_s, eva_s) = (lobby_name(&mut a), lobby_name(&mut e));
+    assert_ne!(ana_s, eva_s);
+    search(w, &mut c, "versus");
+    search(w, &mut d, "versus");
+    (a, ana_s, eva_s)
+}
+
+fn race_policy() -> Policy {
+    let mut policy = Policy { min_start: 1, gather_secs: 0.0, join_window_secs: 600.0, ..Policy::default() };
+    policy.capacity.insert("race".into(), 3);
+    policy
+}
+
+#[test]
+fn naming_a_leader_binds_nobody_without_the_leaders_consent() {
+    // Without a group, Bia's search takes the fuller lobby.
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let ana_user = format!("tenants/current/users/{}", lobby::users::ticket_user_id("ana"));
+    delegation_token(&w, &bia, &ana_user); // Bia names Ana; Ana never presents the token
+    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana_user)), None);
+    let (_ana, ana_s, eva_s) = race_lobbies(&w, None);
+    search(&w, &mut bia, "race");
+    let got = lobby_name(&mut bia);
+    assert_eq!(got, eva_s, "not bound to Ana");
+    assert_ne!(got, ana_s);
+
+    // Ana's search carries Bia's token: Bia joins her.
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let token = delegation_token(&w, &bia, &ana_user);
+    let (_ana, ana_s, _) = race_lobbies(&w, Some(&token));
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), ana_s, "bound by the leader's ticket");
+
+    // A token that names Ana, presented by Cris: refused, Bia follows nobody.
+    let w = world(race_policy());
+    let (mut bia, mut cris) = (sign_in(&w, &dev_ticket("bia")), sign_in(&w, &dev_ticket("cris2")));
+    let token = delegation_token(&w, &bia, &ana_user);
+    search_carrying(&w, &mut cris, "versus", &token);
+    let cris_s = lobby_name(&mut cris);
+    let (_ana, _, eva_s) = race_lobbies(&w, None);
+    search(&w, &mut bia, "race");
+    let got = lobby_name(&mut bia);
+    assert_eq!(got, eva_s);
+    assert_ne!(got, cris_s);
+}
+
 #[test]
 fn a_document_of_the_game_binds_and_unbinds_a_group() {
-    let mut policy = Policy::default();
-    policy.min_start = 1;
-    policy.gather_secs = 0.0;
-    policy.join_window_secs = 600.0;
-    let w = world(policy);
-    let mut ana = sign_in(&w, &dev_ticket("Ana"));
-    let mut bia = sign_in(&w, &dev_ticket("Bia"));
-    // Bia (not yet seated: its own solo space) says it follows Ana.
-    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana.user)), None);
-    search(&w, &mut ana, "race");
-    let first = lobby_name(&mut ana);
-    search(&w, &mut bia, "race");
-    assert_eq!(lobby_name(&mut bia), first);
-    // No leader any more: the group is over (placement is normal again).
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let ana_user = format!("tenants/current/users/{}", lobby::users::ticket_user_id("ana"));
+    let token = delegation_token(&w, &bia, &ana_user);
+    let (_ana, ana_s, eva_s) = race_lobbies(&w, Some(&token)); // Ana agreed: her search carried Bia's token
+    // No leader any more: the group is over (placement is normal again: the fuller lobby).
     write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str("")), None);
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), eva_s);
+    // Bia's document names Ana again: Ana's consent still stands, they are a group again.
+    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana_user)), None);
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), ana_s);
+}
+
+// ---- deferments ------------------------------------------------------------------------------
+
+use lobby::limits::caps;
+
+/// One Update write of a WriteDocumentsRequest.
+fn update(name: &str, fields: &Fields) -> Msg {
+    Msg::new().msg(1, &Msg::new().msg(1, &Msg::new().bytes(1, name).msg(2, &fields.encode())))
+}
+
+/// `p` registers the deferment `name`: `writes` run when its seat ends.
+fn defer(w: &World, p: &Player, name: &str, writes: &[Msg]) {
+    let def = writes.iter().fold(Msg::new().bytes(1, format!("userSessions/current/deferments/{name}")), |m, wr| m.msg(2, wr));
+    let body = Msg::new().msg(2, &Msg::new().msg(1, &Msg::new().msg(1, &def))).into_bytes();
+    w.unary(p.gs_conn, WRITE, Some(&p.token), &body).unwrap();
+}
+
+/// Ana and Bia matched and in their session; Bia's seat ends.
+fn bia_leaves_after(setup: impl FnOnce(&World, &Player, &Player)) -> (World, Player) {
+    let w = world(Policy::default());
+    let [mut a, mut b] = ["ana", "bia"].map(|n| sign_in(&w, &dev_ticket(n)));
+    search(&w, &mut a, "versus");
+    search(&w, &mut b, "versus");
+    w.advance(11.0);
+    join_session(&w, &mut a);
+    join_session(&w, &mut b);
+    setup(&w, &a, &b);
+    let (sid, _) = b.kus.take().unwrap();
+    w.core.half_closed(b.gs_conn, sid);
+    w.advance(6.0);
+    assert_eq!(w.core.counts()["versus"].players, 1, "Bia's seat ended");
+    (w, a)
+}
+
+#[test]
+fn a_deferred_document_over_the_size_cap_is_dropped() {
+    let big = Fields::new().with("blob", Value::Bytes(vec![7; caps::DOC_BYTES]));
+    let small = Fields::new().with("left", Value::Int(1));
+    let (w, a) = bia_leaves_after(|w, _, b| {
+        defer(w, b, "Leave/2", &[update("docs/Big/2", &big), update("docs/Small/2", &small)]);
+    });
+    assert_eq!(get(&w, &a, "docs/Big/2"), None, "too big: dropped when registered");
+    assert_eq!(get(&w, &a, "docs/Small/2"), Some(small), "the rest of the deferment runs");
+}
+
+#[test]
+fn a_deferred_new_document_in_a_full_lobby_is_skipped() {
+    let one = |n: i64| Fields::new().with("n", Value::Int(n));
+    let (w, a) = bia_leaves_after(|w, a, b| {
+        for chunk in (0..=caps::DOCS_PER_LOBBY as i64).collect::<Vec<_>>().chunks(caps::WRITES_PER_REQUEST) {
+            let body = chunk.iter().fold(Msg::new(), |m, i| m.msg(1, &update(&format!("docs/Fill/{i}"), &one(*i))));
+            w.unary(a.gs_conn, WRITE, Some(&a.token), &body.into_bytes()).unwrap();
+        }
+        assert!(get(w, a, &format!("docs/Fill/{}", caps::DOCS_PER_LOBBY)).is_none(), "the lobby is full");
+        defer(w, b, "Leave/2", &[update("docs/Gone/2", &one(1)), update("docs/Fill/0", &one(-1))]);
+    });
+    assert_eq!(get(&w, &a, "docs/Gone/2"), None, "a new document: skipped");
+    assert_eq!(get(&w, &a, "docs/Fill/0"), Some(one(-1)), "an existing one is still updated");
 }
 
 // ---- bans for name spoofing ------------------------------------------------------------------
@@ -1203,6 +1471,25 @@ fn with_bans_off_a_claimed_name_is_only_logged_and_replaced() {
     assert!(c.iter().all(|c| c.1 != ChangeKind::Removed as u64), "nobody leaves: {c:?}");
     assert_eq!(w.core.counts()["versus"].players, 2);
     assert!(sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).is_ok(), "name and address still sign in");
+}
+
+#[test]
+fn with_bans_off_a_deferred_claimed_name_is_replaced_too() {
+    let w = World::with_rules(CoreConfig { ban_enforce: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
+    let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
+    let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
+    let ps = format!("docs/Profile/{ussid_b}");
+    defer(&w, &bia, "Leave/Profile", &[update(&ps, &name_field("Ana"))]);
+    assert!(w.core.pending_bans().is_empty());
+    pushes(&mut ana);
+    let (sid, _) = bia.kus.take().unwrap();
+    w.core.half_closed(bia.gs_conn, sid);
+    w.advance(6.0);
+    let shown: Vec<_> = changes(&pushes(&mut ana)).into_iter().filter(|c| c.2 == ps && c.1 != ChangeKind::Removed as u64).collect();
+    assert_eq!(shown.len(), 1, "the deferment ran at the leave");
+    assert_eq!(shown[0].3.get("name").and_then(Value::as_str), Some("Bia"), "the ticket's name, not the claimed one");
+    assert_eq!(get(&w, &ana, &ps).unwrap().get("name").and_then(Value::as_str), Some("Bia"));
 }
 
 #[test]

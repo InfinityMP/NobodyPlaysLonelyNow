@@ -9,6 +9,9 @@
 //! `aud` is the public seat endpoint of the one server the token is for. A game server takes only tokens addressed to
 //! itself, so no server can replay a player's token at another. A server checks tokens with the Identity Provider's
 //! public keys (`GET /identity/v1/keys`) and never needs to call it while a player takes a seat.
+//!
+//! This crate does no I/O: fetching the keys, and asking again whether seated players still play
+//! (`POST /identity/v1/seats/check`), are the server's (`seat::remote` and `seat::recheck` do both).
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
@@ -183,7 +186,7 @@ impl Verifier {
 
     /// The claims of `token`, signed by a known key of this Identity Provider and addressed to `aud`, however old:
     /// proof that the player gave it to that server once (the Identity Provider asks no more when a server checks
-    /// whether its seated players still play, [`crate::provider`]).
+    /// whether its seated players still play, `identity::provider`).
     pub fn verify_signed(&self, token: &str, aud: Option<&str>) -> Result<Claims, TokenError> {
         if token.len() > MAX_LEN {
             return Err(TokenError::TooLong);
