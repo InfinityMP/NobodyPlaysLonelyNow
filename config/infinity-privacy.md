@@ -1,6 +1,6 @@
 # Infinity privacy policy
 
-This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 13 December 2026.
+This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 15 December 2026.
 
 ## Who can use it
 
@@ -20,7 +20,7 @@ You can also tie your gamertag to your Discord account in the Infinity Discord s
 
 You can also make a gamertag in the Infinity Discord server, in **#my-account**: the bot passes your Discord account's **id** and the gamertag you chose to Infinity, which makes it, ties it to your Discord account and gives you its PIN, shown only to you; the bot doesn't keep the PIN. In #my-account you can also see your gamertag, get a new PIN, or delete your gamertag.
 
-Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. A gamertag that stays untied is deleted (see "How long it's kept"). Infinity also keeps your Discord **avatar**: a short code that points to Discord's own copy of the picture, so your friends' lists can show it. It never gets your email address, and it contacts Discord only during a Discord sign-in.
+Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. A gamertag that stays untied is deleted (see "How long it's kept"). Infinity also keeps your Discord **avatar**: a short code that points to Discord's own copy of the picture, so your friends' lists and the Infinity portal (see "Who sees what") can show it. It never gets your email address, and it contacts Discord only during a Discord sign-in.
 
 ## What Infinity keeps
 
@@ -45,7 +45,7 @@ When you play on a server that uses Infinity, official or not, the mod gives it 
 
 The one exception: versions of a mod from before Infinity send your gamertag and PIN to the official game server, which passes them to Infinity and doesn't keep them.
 
-A game server may keep its own data about you, such as progress or things you made, under your account number. The official servers don't: they keep only their own bans, and the old accounts from before Infinity described under "How long it's kept".
+A game server may keep its own data about you, such as progress or things you made, under your account number. The official servers keep only their own bans, the old accounts from before Infinity described under "How long it's kept", and, for a game with ranked races, each player's **rating** (VR): the number, how many rated races it counts and when it last changed, under the game's user id for your gamertag (an id made from the gamertag itself).
 
 ## What is only held while it runs
 
@@ -67,6 +67,13 @@ Where a game has the camera, it is **off** until you turn it on in the mod's set
 
 Your friends see whether you're playing, online or offline, and which game and server you're playing on. Players in your lobby see your gamertag. In a friend room they can hear you, and your mutual friends there can see your camera if it's on. The game connects the players in a lobby to each other, directly or through the server's relay, so they may also see your IP address, as in any online game. Anyone can look up whether a gamertag is registered. Only the host sees reports.
 
+The **Infinity portal** (https://infinity.anarqz.dev) is a public website: anyone can see it. For the official servers it shows:
+
+- each **lobby** that is open (friend rooms too): what kind it is, whether it's waiting for players, voting for the next course or racing, the course, when the race started, how many seats are taken, and the **gamertag and Discord avatar** of each player in it. Never a lobby's code or anyone's IP address;
+- a game's **leaderboard**: every ranked player's **gamertag, Discord avatar, rating (VR) and number of rated races**.
+
+Its pages are made from copies refreshed every 1 to 10 minutes, not live. A deleted or banned gamertag drops off them at the next copy. A player without a Discord avatar shows Discord's default picture.
+
 ## The server list
 
 The official servers list themselves in the Beholder, the public server directory, with their name, address and how many seats are taken. For these games the directory lists servers only: no gamertags and no IP addresses of players. Like any website, it sees the IP address your mod asks from.
@@ -76,6 +83,7 @@ The official servers list themselves in the Beholder, the public server director
 - An account you haven't signed in to for **365 days** is deleted, with its account number, friends, requests and policy acceptance.
 - A gamertag that isn't tied to a Discord account is deleted after **24 hours**, counted from when it was made or untied, in the same way. After you delete or untie a gamertag in Discord, you can make a new one 30 minutes later.
 - Reports are deleted **90 days** after they're filed, reviewed or not.
+- A rating (VR) on an official server stays in that server's database while the server keeps ratings, also after your account is deleted, but without a gamertag it's shown nowhere. Since its id is made from the gamertag, someone who later registers the same gamertag would get it; ask the host to remove it.
 - A banned gamertag, and its Discord account's id, stay banned until the host lifts it, even if the account is deleted. A banned IP address is deleted after **14 days**.
 - Logs are kept **about 7 days**. So are backup copies of Infinity's database, on the server and on the host's own computer; a copy can last a little longer if that machine is switched off.
 - Accounts made on an official server **before Infinity** (gamertag, PIN hash, friends, requests, reports and policy acceptance) are still in that server's old database and its backups. Infinity doesn't use them. They have no deletion date yet: the host keeps them until the move to Infinity is settled, and this policy will say when they're deleted.
@@ -88,7 +96,7 @@ You can withdraw a report while it waits for review. You can **withdraw your acc
 
 ## Who else is involved
 
-Infinity, the official game servers and the server list run on a virtual machine at **Vultr** in São Paulo, Brazil. **Cloudflare** only looks after their web addresses (DNS); your connection doesn't go through it. **Discord** carries the Discord sign-in, and the `/link` command to the Infinity bot, which runs on the host's own server. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
+Infinity, the official game servers and the server list run on a virtual machine at **Vultr** in São Paulo, Brazil. **Cloudflare** looks after their web addresses (DNS), and visits to the Infinity portal's website go through it; your game connection and sign-ins don't. **Discord** carries the Discord sign-in, and the `/link` command to the Infinity bot, which runs on the host's own server. Updates and bug reports are on **GitHub**. Each of these companies has its own privacy policy.
 
 ## Bug reports
 
