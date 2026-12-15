@@ -39,6 +39,10 @@ pub type StreamKey = (ConnId, StreamId);
 /// seen live (a knockout tour) takes about ten minutes.
 pub const STUCK_MATCH_SECS: f64 = 900.0;
 
+/// Nobody waits for a lobby whose time between events has lasted this long: a live one starts its next match within about
+/// two minutes of the verdict (p90 116 s, longest 181 s, 2026-12-14). One whose members all dropped never does.
+pub const INTERMISSION_WAIT_SECS: f64 = 180.0;
+
 /// How long after its start a match takes newcomers, by default ([`Policy::join_at_start_secs`]). Those seated then
 /// (they waited through the vote or the loading) left the race in progress alone; one who came later in a race was
 /// followed by a racer's disconnection within a minute in 17% of the cases, and often left itself (live, 2026-12-13).
@@ -271,6 +275,8 @@ pub struct Lobby {
     pub event_ended_at: Option<f64>,
     /// When the last late join was seated here ([`Policy::late_join_spacing_secs`]).
     pub last_late_join: Option<f64>,
+    /// Its players at the last verdict: a lobby that has lost half of them since is not waited for.
+    pub players_at_verdict: usize,
     /// `__gs/f` `rs`.
     pub secret: [u8; 32],
     pub docs: Store,
@@ -367,6 +373,7 @@ impl Lobby {
             event_started_at: None,
             event_ended_at: None,
             last_late_join: None,
+            players_at_verdict: 0,
             secret: rand::random(),
             docs: Store::default(),
             rules: rules.session(&id.to_string(), mode, game),
@@ -467,10 +474,18 @@ impl Lobby {
                 State::InEvent => !self.in_open_match(policy, now) && self.event_since.map_or(true, |t| now - t < STUCK_MATCH_SECS),
                 State::Intermission => {
                     (!self.takes_between_events(policy) || !self.in_rejoin_window(policy, now))
-                        && self.event_ended_at.map_or(true, |t| now - t < STUCK_MATCH_SECS)
+                        && self.alive_between_events()
+                        && self.event_ended_at.map_or(true, |t| now - t < INTERMISSION_WAIT_SECS)
                 }
                 State::Gathering | State::Open => false,
             }
+    }
+
+    /// Between events, whether this lobby can still start a match: it kept more than half of the players it had at the
+    /// verdict (2026-12-15: its members all dropped a minute after the verdict, and searches waited for a next match
+    /// that never came).
+    fn alive_between_events(&self) -> bool {
+        self.players_at_verdict == 0 || self.players() * 2 > self.players_at_verdict
     }
 
     /// Its original host left. A lobby that fills goes on taking players: the members choose the host among
@@ -566,6 +581,7 @@ impl Lobby {
         } else if self.state == State::InEvent {
             self.event_since = None;
             self.event_ended_at = Some(now);
+            self.players_at_verdict = self.players();
             tracing::info!(lobby = %self.id, mode = %self.mode, players = self.players(),
                            match_secs = %self.event_started_at.map_or_else(|| "-".to_owned(), |t| format!("{:.1}", now - t)), "verdict final: between events");
             State::Intermission
@@ -1323,6 +1339,25 @@ mod tests {
             a.recipients
         }).collect();
         assert_eq!(seated, vec![bia, caio]);
+    }
+
+    /// Nobody waits for a lobby that lost most of its players since the verdict, or whose time between events runs
+    /// too long: the search goes on elsewhere.
+    #[test]
+    fn nobody_waits_for_a_lobby_that_will_not_race_again() {
+        let p = Policy { intermission_joins: false, ..Policy::default() };
+        let mut m = Matchmaker::with_rules(p.clone(), Arc::new(Fills));
+        let mut l = Lobby::new("fill", None, 24, &Fills, 0.0);
+        l.fills = true;
+        for i in 0..10u32 {
+            let t = m.create(&format!("tenants/t/users/{}", crate::users::ticket_user_id(&format!("u{i}"))), "fill", vec![], 1);
+            l.add_seat(&m.tickets[&t].clone(), i + 1);
+        }
+        (l.state, l.event_ended_at, l.players_at_verdict) = (State::Intermission, Some(100.0), 10);
+        assert!(l.worth_waiting(&p, 130.0), "a live lobby between races");
+        assert!(!l.worth_waiting(&p, 100.0 + INTERMISSION_WAIT_SECS), "too long without a race");
+        l.players_at_verdict = 20;
+        assert!(!l.worth_waiting(&p, 130.0), "it lost half of its players since the verdict");
     }
 
     /// With `late_join_spacing_secs`, the waiting are seated one at a time, their seats kept meanwhile.
