@@ -542,12 +542,28 @@ impl Core {
         self.run(|s, now| s.tick(now))
     }
 
-    /// Seat session ids (ticket `sid`) of the players signed in now, to ask the seat roster about.
+    /// Seat session ids (ticket `sid`) of the players online now, to ask the seat roster about.
     pub fn live_sessions(&self) -> Vec<String> {
         self.run(|s, _| {
-            let online: HashSet<&str> = s.conn_user.values().map(|u| users::tail(u)).collect();
+            let online = s.online();
             s.seat_sessions.iter().filter(|(uid, _)| online.contains(uid.as_str())).map(|(_, sid)| sid.clone()).collect()
         })
+    }
+
+    /// Gamertags of the players online now whose seat session is not known, to ask the seat roster for it: their game
+    /// outlived a restart of the lobby (it goes on with its token and shows no ticket again), or of the seat server
+    /// ([`Core::forget_sessions`]).
+    pub fn unknown_sessions(&self) -> Vec<String> {
+        self.run(|s, _| {
+            let names: std::collections::BTreeSet<&str> =
+                s.online().into_iter().filter(|uid| !s.seat_sessions.contains_key(*uid)).filter_map(|uid| s.users.name(uid)).collect();
+            names.into_iter().map(str::to_owned).collect()
+        })
+    }
+
+    /// The seat server knows nothing of these sessions (it restarted): their players are asked about by gamertag.
+    pub fn forget_sessions(&self, sids: &[String]) {
+        self.run(|s, _| s.seat_sessions.retain(|_, sid| !sids.contains(sid)))
     }
 
     /// For the roster call: each live seat session in a lobby -> (lobby id, its ussid, every
@@ -555,7 +571,7 @@ impl Core {
     /// game's crash records can name their room.
     pub fn rooms(&self) -> HashMap<String, (String, u32, Vec<u32>)> {
         self.run(|s, _| {
-            let online: HashSet<&str> = s.conn_user.values().map(|u| users::tail(u)).collect();
+            let online = s.online();
             let mut out = HashMap::new();
             for (uid, sid) in s.seat_sessions.iter().filter(|(uid, _)| online.contains(uid.as_str())) {
                 let Some(lobby) = s.mm.lobby_of(uid).and_then(|id| s.mm.lobbies.get(&id)) else { continue };
@@ -568,9 +584,9 @@ impl Core {
         })
     }
 
-    /// The seat roster's answer for [`Core::live_sessions`]: friend lists become the mutual
-    /// friends (others' presence and rooms are no longer shown to a player), and a seat that
-    /// is no longer alive leaves its lobby.
+    /// The seat roster's answer for [`Core::live_sessions`] and [`Core::unknown_sessions`]: friend lists become the
+    /// mutual friends (others' presence and rooms are no longer shown to a player), a player without a seat session
+    /// gets the one named here, and a seat that is no longer alive leaves its lobby.
     pub fn roster(&self, entries: Vec<RosterEntry>) {
         self.run(|s, now| {
             let mut sends = Sends::new();
@@ -588,6 +604,13 @@ impl Core {
                     }
                     friends.remove(&uid);
                     continue;
+                }
+                // Under the id it plays with: the seat-ticket id, or its short form.
+                let unknown: Vec<String> =
+                    s.online().into_iter().filter(|u| users::same_user(u, &uid) && !s.seat_sessions.contains_key(*u)).map(str::to_owned).collect();
+                for me in unknown.into_iter().filter(|_| !e.session_id.is_empty()) {
+                    info!(user = %me, name = %e.name, "seat session found by name");
+                    s.seat_sessions.insert(me, e.session_id.clone());
                 }
                 let set: HashSet<String> = e.friends.iter().map(|n| users::ticket_user_id(n)).collect();
                 if friends.get(&uid) != Some(&set) {
@@ -781,6 +804,14 @@ impl State {
                 self.streams.remove(&key);
             }
         }
+    }
+
+    /// The user ids online now: signed in on a connection, or named by the token of an open stream or by a ticket or
+    /// seat held (a game that outlived a restart of the lobby never signs in again).
+    fn online(&self) -> HashSet<&str> {
+        let streams = self.streams.values().filter_map(|s| s.user.as_deref());
+        let held = self.mm.tickets.values().map(|t| t.uid()).chain(self.session_user.values().map(String::as_str));
+        self.conn_user.values().map(String::as_str).chain(streams).map(users::tail).chain(held).collect()
     }
 
     /// The user id (tail) a connection is: signed in on it, else one of its KeepUserSession streams' user.
@@ -1998,11 +2029,11 @@ impl State {
         self.banned.contains(uid) || (users::is_short_id(uid) && self.banned.iter().any(|b| b.starts_with(uid)))
     }
 
-    /// The caller is in the seat roster's hands (signed in with a seat session, roster running) but
-    /// its mutual friends have not arrived yet.
+    /// The caller is in the seat roster's hands (it has a seat session, or a name to ask for one by; roster running)
+    /// but its mutual friends have not arrived yet.
     fn awaits_roster(&self, key: StreamKey) -> bool {
         let Some((me, _)) = self.caller_uid(key) else { return false };
-        self.seat_sessions.contains_key(&me) && self.friends.as_ref().is_some_and(|f| !f.contains_key(&self.full_id(&me)))
+        (self.seat_sessions.contains_key(&me) || self.users.name(&me).is_some()) && self.friends.as_ref().is_some_and(|f| !f.contains_key(&self.full_id(&me)))
     }
 
     /// `SubscribeFriendUsersResponse` for the caller: every friend the lobby can name, signed in or

@@ -412,6 +412,10 @@ async fn leave(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) 
 #[serde(rename_all = "camelCase")]
 struct RosterBody {
     session_ids: Vec<String>,
+    /// Gamertags of players whose session the lobby does not know: the answer has the session of each one seated here,
+    /// and says nothing of the others. Optional (older lobbies send none).
+    #[serde(default)]
+    names: Vec<String>,
     /// Live lobbies per mode, e.g. {"race": 3}. Optional.
     #[serde(default)]
     lobbies: Option<std::collections::BTreeMap<String, usize>>,
@@ -510,22 +514,29 @@ async fn lobby_roster(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Ros
     if let Err(r) = lobby_auth(&s, &h, "roster") {
         return r;
     }
-    if b.session_ids.len() > MAX_ROSTER_IDS {
-        return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_ROSTER_IDS} ids"));
+    if b.session_ids.len() + b.names.len() > MAX_ROSTER_IDS {
+        return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_ROSTER_IDS} ids and names"));
     }
     let now = s.now();
+    let mut ids = b.session_ids;
     let (mut sessions, boot) = {
         let mut r = s.roster.lock().unwrap();
         if let Some(l) = &b.lobbies {
             r.report_lobbies(l, now);
         }
         if let Some(rooms) = &b.rooms {
-            r.report_rooms(&b.session_ids, rooms, now);
+            r.report_rooms(&ids, rooms, now);
         }
         if let Some(list) = b.lobby_list {
             r.report_list(list, now);
         }
-        (r.roster(&b.session_ids, now), r.boot_id().to_string())
+        r.sweep(now);
+        for name in &b.names {
+            if let Some((sid, _)) = r.seated(name).filter(|(sid, _)| !ids.contains(sid)) {
+                ids.push(sid);
+            }
+        }
+        (r.roster(&ids, now), r.boot_id().to_string())
     };
     // Accepted friends from the registry (one query, no roster lock held),
     // all of them, seated or not: the game maps the lobby's friend users onto
@@ -533,7 +544,7 @@ async fn lobby_roster(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Ros
     // there when they come online later.
     // Under remote identity, from the friends the Identity Provider gave each seat.
     let pairs = match &s.remote {
-        Some(_) => s.roster.lock().unwrap().friend_pairs(&b.session_ids),
+        Some(_) => s.roster.lock().unwrap().friend_pairs(&ids),
         None => {
             let keys: Vec<String> = sessions.iter().filter_map(|e| e.name.as_deref().map(crate::names::key)).collect();
             match s.registry().friends_among(&keys) {

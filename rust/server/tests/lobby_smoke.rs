@@ -463,6 +463,65 @@ async fn the_list_names_players_whose_games_outlived_a_restart() {
     assert_eq!(v["players"], serde_json::json!({"online": 2, "inLobbies": 2, "searching": 0}));
 }
 
+/// The same deploy, seen from the seats: a launcher that is not back yet is no reason to drop its game, and once it is
+/// back the seat knows the game's room again and takes the game out of it when it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_that_outlived_a_restart_gets_its_seat_back() {
+    let (mut lobby, cert) = start_with(true);
+    let p = lobby.seat_port;
+    let seat = |name: &str, pin: &str| seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"{name}","pin":"{pin}"}}"#));
+    let in_lobbies = || seat_call(p, "GET", "/seat/v1/status", None, "")["lobbies"].clone();
+    let mut players = vec![];
+    for name in ["Ana", "Bia"] {
+        let pin = seat_call(p, "POST", "/seat/v1/profiles", None, &format!(r#"{{"name":"{name}"}}"#))["pin"].as_str().unwrap().to_string();
+        let v = seat(name, &pin);
+        let player = sign_in(&lobby, &cert, v["ticket"]["token"].as_str().unwrap()).await;
+        players.push((name, pin, player));
+    }
+    lobby.restart();
+    let mut tracks = vec![];
+    for (_, _, player) in &mut players {
+        player.npln = tls(lobby.npln, &cert).await;
+        tracks.push(search(player, "versus").await);
+    }
+    for t in &mut tracks {
+        t.next(Duration::from_secs(5)).await.expect("assigned");
+    }
+    // Several rosters without a seat for either: they play on.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(!lobby.log.lock().unwrap().contains("seat no longer alive"));
+    assert_eq!(in_lobbies(), serde_json::json!({"versus": 1}));
+
+    let back: Vec<(String, String)> = players
+        .iter()
+        .map(|(name, pin, _)| {
+            let v = seat(name, pin);
+            (v["sessionId"].as_str().unwrap().to_string(), v["sessionKey"].as_str().unwrap().to_string())
+        })
+        .collect();
+    let mut room = serde_json::Value::Null;
+    for _ in 0..50 {
+        room = seat_call(p, "GET", &format!("/seat/v1/sessions/{}", back[0].0), Some(&back[0].1), "")["room"].clone();
+        if !room.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(room["ussids"].as_array().map(Vec::len), Some(2), "Ana's launcher knows the room: {room}");
+
+    seat_call(p, "DELETE", &format!("/seat/v1/sessions/{}", back[0].0), Some(&back[0].1), "");
+    for _ in 0..50 {
+        if lobby.log.lock().unwrap().contains("seat no longer alive") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let log = lobby.log.lock().unwrap().clone();
+    let ended: Vec<&str> = log.lines().filter(|l| l.contains("seat no longer alive")).collect();
+    assert!(ended.len() == 1 && ended[0].contains("Ana"), "{log}");
+    assert!(!log.contains("roster call"), "roster errors: {log}");
+}
+
 /// Voice relay end to end: real seat tickets, a real lobby, UDP in and out.
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_relay_gives_matchmade_lobbies_no_voice() {

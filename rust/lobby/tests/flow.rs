@@ -177,6 +177,41 @@ fn the_listing_follows_the_lobbies() {
     assert_eq!(w2.core.listing().lobbies[0].members, [member(None, "Ana")]);
 }
 
+/// A game that outlived a restart of the lobby goes on with its token. The roster names its seat session, and from then
+/// on it is a seat like any other: friends, room, and out of its lobby when the seat ends.
+#[test]
+fn the_roster_gives_a_game_that_outlived_a_restart_its_seat_session() {
+    let lobby = || World::with_rules(CoreConfig { token_secret: Some(b"kept across restarts".to_vec()), ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let before = lobby();
+    let mut a = sign_in(&before, &seat_ticket("Ana", "s-old"));
+    assert_eq!((before.core.live_sessions(), before.core.unknown_sessions()), (vec!["s-old".to_string()], vec![]));
+    // The seat server does not know that session (it restarted too): asked by name from now on.
+    before.core.forget_sessions(&["s-old".into()]);
+    assert_eq!((before.core.live_sessions(), before.core.unknown_sessions()), (vec![], vec!["Ana".to_string()]));
+
+    let w = lobby();
+    w.core.roster(Vec::new());
+    a.conn = w.id();
+    create_room(&w, &a, "versus");
+    let (_, mut friends) = w.call(a.conn, "/nn.npln.friends.v1.Friends/SubscribeFriendUsers", Some(&a.token),
+        Some(&Msg::new().bytes(1, "tenants/current/users/current").0), true);
+    assert!(messages(&mut friends).is_empty(), "the game reads the first answer only: it waits for the roster");
+    assert_eq!((w.core.live_sessions(), w.core.unknown_sessions()), (vec![], vec!["Ana".to_string()]));
+    // Its launcher is not back yet: no word about it, and it stays.
+    w.core.roster(Vec::new());
+    w.advance(5.0);
+    assert_eq!(w.core.counts()["versus"].players, 1);
+
+    let entry = |alive: bool| lobby::RosterEntry { session_id: "s-new".into(), name: "Ana".into(), alive, friends: vec!["Bia".into()] };
+    w.core.roster(vec![entry(true)]);
+    let got = messages(&mut friends);
+    assert_eq!(wire::repeated_bytes(&got[0], 1).unwrap().len(), 1, "Bia");
+    assert_eq!((w.core.live_sessions(), w.core.unknown_sessions()), (vec!["s-new".to_string()], vec![]));
+    assert_eq!(w.core.rooms().keys().collect::<Vec<_>>(), ["s-new"]);
+    w.core.roster(vec![entry(false)]);
+    assert!(w.core.counts().get("versus").map_or(true, |c| c.players == 0), "the seat ended: out of the room");
+}
+
 #[test]
 fn two_players_match_play_and_leave() {
     let w = world(Policy::default());

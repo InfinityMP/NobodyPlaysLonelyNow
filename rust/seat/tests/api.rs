@@ -256,6 +256,24 @@ async fn lobby_roster_reports_liveness_and_mutual_friends() {
     assert_eq!(r["sessions"][0]["alive"], false);
 }
 
+/// The lobby asks by gamertag about a player whose session it does not know: the session it has here now, if any.
+#[tokio::test]
+async fn lobby_roster_finds_a_seat_by_its_gamertag() {
+    let h = Harness::new(5);
+    let (_, a) = h.join("Ana", &[]).await;
+    let (_, b) = h.join("Bia", &[]).await;
+    let ((a_sid, _), (b_sid, _)) = (sid_key(&a), sid_key(&b));
+    let ask = |body: Value| h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body));
+    let (st, r) = ask(json!({"sessionIds": [a_sid], "names": ["bia", "Ana", "Nobody"]})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r["sessions"], json!([
+        {"sessionId": a_sid, "name": "Ana", "alive": true, "friends": []},
+        {"sessionId": b_sid, "name": "Bia", "alive": true, "friends": []}]), "once each; no word about who has no seat");
+    let many: Vec<String> = (0..256).map(|i| format!("p{i}")).collect();
+    assert_eq!(ask(json!({"sessionIds": [], "names": many})).await.0, StatusCode::OK);
+    assert_eq!(ask(json!({"sessionIds": [a_sid], "names": many})).await.0, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn friends_states_presence_and_profile_delete() {
     let h = Harness::new(1);

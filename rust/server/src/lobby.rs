@@ -229,8 +229,9 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
 }
 
 /// Every `roster_secs`: the seat server learns the live lobby counts, and the Core
-/// learns which signed-in seats are still alive and who their mutual friends
-/// are (friend lists and presence show only those).
+/// learns which online seats are still alive and who their mutual friends
+/// are (friend lists and presence show only those). A player whose seat session
+/// is not known (its game outlived a restart) is asked about by gamertag.
 async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().expect("http client");
     let mut seen = Seen::default();
@@ -240,21 +241,25 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
         let lobbies: std::collections::BTreeMap<String, usize> =
             core.counts().into_iter().map(|(mode, c)| (mode, c.lobbies)).collect();
         let sids = core.live_sessions();
+        let names = core.unknown_sessions();
         let rooms = core.rooms();
         let mut entries = vec![];
         let mut ok = true;
-        // The seat server takes at most 256 ids per call; counts ride on the first.
-        let chunks: Vec<&[String]> = if sids.is_empty() { vec![&[]] } else { sids.chunks(256).collect() };
+        // The seat server takes at most 256 ids and names per call; counts ride on the first.
+        let asked: Vec<(bool, &String)> = sids.iter().map(|s| (true, s)).chain(names.iter().map(|n| (false, n))).collect();
+        let chunks: Vec<&[(bool, &String)]> = if asked.is_empty() { vec![&[]] } else { asked.chunks(256).collect() };
         for (i, chunk) in chunks.into_iter().enumerate() {
+            let part = |ids: bool| -> Vec<&String> { chunk.iter().filter(|(id, _)| *id == ids).map(|(_, v)| *v).collect() };
+            let chunk = part(true);
             // Each seat's room, for the seats of this chunk only.
             let chunk_rooms: serde_json::Map<String, serde_json::Value> = chunk
                 .iter()
                 .filter_map(|sid| {
-                    let (lobby, ussid, ussids) = rooms.get(sid)?;
-                    Some((sid.clone(), serde_json::json!({"lobby": lobby, "ussid": ussid, "ussids": ussids})))
+                    let (lobby, ussid, ussids) = rooms.get(*sid)?;
+                    Some((sid.to_string(), serde_json::json!({"lobby": lobby, "ussid": ussid, "ussids": ussids})))
                 })
                 .collect();
-            let mut body = serde_json::json!({ "sessionIds": chunk, "rooms": chunk_rooms });
+            let mut body = serde_json::json!({ "sessionIds": chunk, "names": part(false), "rooms": chunk_rooms });
             if i == 0 {
                 body["lobbies"] = serde_json::json!(lobbies);
                 body["lobbyList"] = list_json(&core.listing());
@@ -284,13 +289,19 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
             }
         }
         failing = !ok;
-        if ok {
-            seen.alive_in.retain(|sid, _| sids.contains(sid));
-        }
         // Never act on a partial or failed answer: a missing seat would be
         // kicked mid-race.
-        if ok && !sids.is_empty() {
+        if ok && !(sids.is_empty() && names.is_empty()) {
             core.roster(entries);
+        }
+        let unknown = std::mem::take(&mut seen.unknown);
+        if ok {
+            core.forget_sessions(&unknown);
+            let live = core.live_sessions();
+            seen.alive_in.retain(|sid, _| live.contains(sid));
+            if !unknown.is_empty() {
+                continue; // their players by name, at once
+            }
         }
         // The next round: on time, or at once for a sign-in waiting on it (its friends hold the game's sign-in).
         tokio::select! {
@@ -419,6 +430,8 @@ async fn ban_sync(core: lobby::Core, url: String, token: String, every: u64, que
 #[derive(Default)]
 struct Seen {
     alive_in: std::collections::HashMap<String, (String, String)>, // sid -> (bootId, name)
+    /// Sessions the last answers knew nothing of and never had: ask for their players by name.
+    unknown: Vec<String>,
 }
 
 impl Seen {
@@ -438,8 +451,11 @@ impl Seen {
                         name = n.clone();
                         self.alive_in.remove(sid);
                     }
-                    // Unknown to this boot but never confirmed by it: leave it be.
-                    _ => continue,
+                    // Unknown to this boot but never confirmed by it: leave the player be.
+                    _ => {
+                        self.unknown.push(sid.to_string());
+                        continue;
+                    }
                 }
             }
             out.push(lobby::RosterEntry {
@@ -489,14 +505,17 @@ mod tests {
             {"sessionId": "x", "alive": false, "friends": []}]});
         let e = s.entries(&alive);
         assert_eq!(e.len(), 1, "never-seen dead seat is skipped");
+        assert_eq!(std::mem::take(&mut s.unknown), ["x"], "its player is asked about by name");
         assert_eq!((e[0].name.as_str(), e[0].friends.clone()), ("Ana", vec!["Bia".to_string()]));
         // Seat server restarted: "a" is unknown to b2; no kick.
         let restarted = json!({"bootId": "b2", "sessions": [{"sessionId": "a", "alive": false, "friends": []}]});
         assert!(s.entries(&restarted).is_empty());
+        assert_eq!(std::mem::take(&mut s.unknown), ["a"]);
         // Same boot drops it: reported dead once.
         let dropped = json!({"bootId": "b1", "sessions": [{"sessionId": "a", "alive": false, "friends": []}]});
         let e = s.entries(&dropped);
         assert!(e.len() == 1 && !e[0].alive && e[0].name == "Ana");
+        assert!(s.unknown.is_empty());
         assert!(s.entries(&dropped).is_empty());
     }
 
