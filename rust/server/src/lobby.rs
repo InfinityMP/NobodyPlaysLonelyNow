@@ -257,6 +257,7 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
             let mut body = serde_json::json!({ "sessionIds": chunk, "rooms": chunk_rooms });
             if i == 0 {
                 body["lobbies"] = serde_json::json!(lobbies);
+                body["lobbyList"] = list_json(&core.listing());
             }
             let res = http.post(format!("{url}/seat/v1/lobby/roster")).bearer_auth(&token).json(&body).send().await;
             let reply = match res {
@@ -297,6 +298,19 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
             _ = tokio::time::sleep(Duration::from_secs(every)) => {}
         }
     }
+}
+
+/// The live lobbies as the seat server takes them (`seat::roster::LobbyList`).
+fn list_json(l: &lobby::Listing) -> serde_json::Value {
+    let lobbies: Vec<_> = l
+        .lobbies
+        .iter()
+        .map(|l| {
+            serde_json::json!({"kind": l.kind, "state": l.state.as_str(), "capacity": l.capacity, "members": l.members,
+                               "startedAt": l.started_at, "endedAt": l.ended_at, "course": l.course})
+        })
+        .collect();
+    serde_json::json!({"lobbies": lobbies, "searching": {"consoles": l.searching.0, "players": l.searching.1}})
 }
 
 /// Bans one call reports (the seat server's MAX_BAN_BATCH).

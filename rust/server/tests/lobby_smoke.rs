@@ -71,11 +71,13 @@ fn start_with(with_seat: bool) -> (Lobby, rcgen::CertifiedKey) {
     let (npln, gamesync, turn, nat, seat_port) = (free_port(), free_port(), free_udp(), free_udp(), free_port());
     let voice = free_udp();
     std::fs::write(dir.join("lobby-tokens.txt"), "lt-smoke\n").unwrap();
+    std::fs::write(dir.join("stats-token.txt"), "st-smoke\n").unwrap();
     // A fixed test key pair (`server keygen t1`).
     std::fs::write(dir.join("seat.key"), "G7pdXMxFuREdTbldNlub-3RQ2ihATuJMBrfdG9Tx7AY\n").unwrap();
     let seat_cfg = if with_seat {
         format!(
             r#"lobby_tokens_file = "lobby-tokens.txt"
+stats_token_file = "stats-token.txt"
 [ticket]
 kid = "t1"
 private_key_file = "seat.key"
@@ -364,6 +366,41 @@ async fn roster_sync_ends_a_dropped_seat() {
     assert_eq!(kicked.len(), 1, "{log}");
     assert!(kicked[0].contains("Ana"), "{}", kicked[0]);
     assert!(!log.contains("roster call"), "roster errors: {log}");
+}
+
+/// The list of live lobbies end to end: the lobby reports it with its roster, the seat server names the players.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_page_reads_the_live_lobbies() {
+    let (lobby, cert) = start_with(true);
+    let p = lobby.seat_port;
+    let mut players = vec![];
+    for name in ["Ana", "Bia"] {
+        let pin = seat_call(p, "POST", "/seat/v1/profiles", None, &format!(r#"{{"name":"{name}"}}"#))["pin"].as_str().unwrap().to_string();
+        let v = seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"{name}","pin":"{pin}"}}"#));
+        players.push(sign_in(&lobby, &cert, v["ticket"]["token"].as_str().unwrap()).await);
+    }
+    let mut tracks = vec![];
+    for player in &mut players {
+        tracks.push(search(player, "versus").await);
+    }
+    for t in &mut tracks {
+        t.next(Duration::from_secs(5)).await.expect("assigned");
+    }
+    let mut v = serde_json::Value::Null;
+    for _ in 0..50 {
+        v = seat_call(p, "GET", "/seat/v1/lobbies", Some("st-smoke"), "");
+        if v["lobbies"][0]["players"].as_array().is_some_and(|l| l.len() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let l = &v["lobbies"][0];
+    assert_eq!((l["kind"].as_str(), l["state"].as_str()), (Some("match"), Some("waiting")), "{v}");
+    let mut names: Vec<&str> = l["players"].as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Ana", "Bia"]);
+    assert_eq!(v["players"], serde_json::json!({"online": 2, "inLobbies": 2, "searching": 0}));
+    assert_eq!(seat_call(p, "GET", "/seat/v1/lobbies", None, "")["error"]["code"], "FORBIDDEN");
 }
 
 /// Voice relay end to end: real seat tickets, a real lobby, UDP in and out.

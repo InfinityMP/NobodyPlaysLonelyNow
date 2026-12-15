@@ -1051,6 +1051,32 @@ impl Matchmaker {
     }
 }
 
+/// The live lobbies as the seat server lists them ([`crate::Core::listing`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// Oldest first.
+    pub lobbies: Vec<ListedLobby>,
+    /// Consoles that search and are in no lobby yet, and the players on them.
+    pub searching: (usize, usize),
+}
+
+/// One lobby of a [`Listing`]. It carries no id: the list is for a page that must not name one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedLobby {
+    /// `friend` for a room, else [`GameRules::lobby_kind`].
+    pub kind: &'static str,
+    pub state: State,
+    pub capacity: usize,
+    /// Each member's seat session id and its local players, in join order.
+    pub members: Vec<(String, usize)>,
+    /// When the match being played started (ms since 1970); none between matches.
+    pub started_at: Option<u64>,
+    /// When the last match's verdict went final.
+    pub ended_at: Option<u64>,
+    /// The course of the match being played ([`SessionRules::course`]).
+    pub course: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModeCounts {
     pub lobbies: usize,

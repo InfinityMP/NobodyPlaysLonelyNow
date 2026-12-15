@@ -49,6 +49,9 @@ impl GameRules for Example {
     fn rejoin_window_secs(&self, mode: &str) -> Option<f64> {
         (mode == "fill-ten").then_some(10.0)
     }
+    fn lobby_kind(&self, mode: &str) -> &'static str {
+        if mode == "versus" { "race" } else { "match" }
+    }
     fn dual_sessions(&self, mode: &str) -> bool {
         mode == "party" || self.side_session(mode)
     }
@@ -122,6 +125,9 @@ impl SessionRules for Match {
     fn in_event(&self) -> bool {
         self.playing
     }
+    fn course(&self) -> Option<u32> {
+        Some(7)
+    }
     fn keeps(&self, name: &str) -> bool {
         name.starts_with("docs/Result/")
     }
@@ -130,6 +136,37 @@ impl SessionRules for Match {
 /// A lobby of the example game.
 fn world(policy: Policy) -> World {
     World::with_rules(CoreConfig::default(), policy, Arc::new(Example))
+}
+
+/// The list of live lobbies: what each is, who is in it and its match; who searches is not in it yet.
+#[test]
+fn the_listing_follows_the_lobbies() {
+    use lobby::lobbies::State;
+    let w = world(Policy::default());
+    let mut a = sign_in(&w, &seat_ticket("Ana", "s-ana"));
+    let mut b = sign_in(&w, &seat_ticket("Bia", "s-bia"));
+    let c = sign_in(&w, &seat_ticket("Cid", "s-cid"));
+    assert_eq!(w.core.listing(), lobby::Listing::default());
+    search(&w, &mut a, "versus");
+    search(&w, &mut b, "versus");
+    w.advance(11.0);
+    create_room(&w, &c, "versus");
+    let l = w.core.listing();
+    assert_eq!(l.lobbies.iter().map(|l| l.kind).collect::<Vec<_>>(), ["race", "friend"], "oldest first; a room is a friend room");
+    assert_eq!((l.lobbies[0].state, l.lobbies[0].members.clone()), (State::Open, vec![("s-ana".to_string(), 1), ("s-bia".to_string(), 1)]));
+    assert_eq!((l.lobbies[0].started_at, l.lobbies[0].ended_at, l.lobbies[0].course), (None, None, None));
+
+    join_session(&w, &mut a);
+    join_session(&w, &mut b);
+    let started = w.clock.load(std::sync::atomic::Ordering::SeqCst);
+    write(&w, &a, "docs/Match/start", Fields::new(), None);
+    w.advance(90.0);
+    let racing = w.core.listing().lobbies[0].clone();
+    assert_eq!((racing.state, racing.started_at, racing.ended_at, racing.course), (State::InEvent, Some(started), None, Some(7)));
+    write(&w, &a, "docs/Match/end", Fields::new(), None);
+    w.advance(1.0);
+    let over = w.core.listing().lobbies[0].clone();
+    assert_eq!((over.state, over.started_at, over.ended_at, over.course), (State::Intermission, None, Some(started + 90_000), None));
 }
 
 #[test]

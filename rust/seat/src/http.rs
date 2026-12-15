@@ -13,7 +13,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use identity::http::{bearer, error, no_store, registry_error, too_many, Accounts, Seats};
+use identity::http::{bearer, error, no_store, registry_error, stats_ok, too_many, Accounts, Seats};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -25,9 +25,11 @@ use crate::presence::Presence;
 use crate::privacy::Policy;
 use crate::registry::{Registry, RegistryError};
 use crate::remote::Remote;
-use crate::roster::{Roster, RosterError};
+use crate::roster::{LobbyList, Roster, RosterError};
 
 pub const MAX_ROSTER_IDS: usize = 256;
+/// A roster call's body: that many ids, each with its room, and the list of lobbies.
+const MAX_ROSTER_BODY: usize = 256 * 1024;
 
 /// The prefix the seat API and its accounts are served under.
 pub const PREFIX: &str = "/seat/v1";
@@ -90,6 +92,12 @@ impl AppState {
         self
     }
 
+    /// The token a status page on this machine reads `GET /seat/v1/lobbies` with. Without one only the admin's does.
+    pub fn with_stats_token(mut self, token: Option<String>) -> Self {
+        self.accounts = self.accounts.with_stats_token(token);
+        self
+    }
+
     pub fn remote(&self) -> Option<&Arc<Remote>> {
         self.remote.as_ref()
     }
@@ -138,7 +146,8 @@ pub fn router(state: AppState) -> Router {
         .route(&p("/sessions"), post(create))
         .route(&p("/sessions/:id"), get(poll).delete(leave))
         .route(&p("/sessions/:id/identity"), axum::routing::put(session_identity))
-        .route(&p("/lobby/roster"), post(lobby_roster))
+        .route(&p("/lobbies"), get(lobbies))
+        .route(&p("/lobby/roster"), post(lobby_roster).layer(DefaultBodyLimit::max(MAX_ROSTER_BODY)))
         .route(&p("/lobby/bans"), post(lobby_bans))
         .with_state(state.clone());
     let accounts = match &state.remote {
@@ -331,6 +340,16 @@ async fn create_local(s: &AppState, ip: &str, b: JoinBody, now: u64) -> Response
     }
 }
 
+/// `GET /seat/v1/lobbies`: every live lobby with its players' gamertags, for a status page on this machine (it caches
+/// and draws them). Loopback and the stats token ([`AppState::with_stats_token`]) or the admin's, never the public API.
+async fn lobbies(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    if !stats_ok(&s.accounts, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "stats token only");
+    }
+    let view = s.roster.lock().unwrap().lobbies(s.now());
+    no_store(view)
+}
+
 async fn poll(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> Response {
     let now = s.now();
     if let Err(w) = s.limiter().lock().unwrap().take(&format!("poll:{id}"), limits::POLL_PER_SESSION, now) {
@@ -400,6 +419,9 @@ struct RosterBody {
     /// (lobbies before 1.3.1 leave it out and rooms stay unknown).
     #[serde(default)]
     rooms: Option<std::collections::HashMap<String, crate::roster::RoomView>>,
+    /// The live lobbies one by one, for `GET /seat/v1/lobbies`. Optional (older lobbies send none).
+    #[serde(default)]
+    lobby_list: Option<LobbyList>,
 }
 
 /// Accepted friends per roster entry (the friends cap).
@@ -499,6 +521,9 @@ async fn lobby_roster(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Ros
         }
         if let Some(rooms) = &b.rooms {
             r.report_rooms(&b.session_ids, rooms, now);
+        }
+        if let Some(list) = b.lobby_list {
+            r.report_list(list, now);
         }
         (r.roster(&b.session_ids, now), r.boot_id().to_string())
     };

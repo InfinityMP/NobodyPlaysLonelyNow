@@ -72,6 +72,10 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
         ),
         None => None,
     };
+    let stats_token = match &s.stats_token_file {
+        Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()))?.trim().to_string()),
+        None => None,
+    };
     let policy = crate::privacy::Policy::load(&cfg.privacy)?;
     let announce = crate::announce::Settings::from_config(cfg)?;
     let mods = Arc::new(
@@ -92,6 +96,7 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
     }
     let mut state = AppState::new(roster, registry, lobby_tokens.clone(), admin_token, system_clock())
         .with_privacy(policy)
+        .with_stats_token(stats_token)
         .with_mod_gate(mods);
     let id = &cfg.identity;
     if id.is_remote() {

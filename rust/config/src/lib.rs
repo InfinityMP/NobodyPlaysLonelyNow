@@ -349,6 +349,10 @@ pub struct Seats {
     /// route. Absent: the route is disabled.
     #[serde(default)]
     pub lobby_tokens_file: Option<PathBuf>,
+    /// File with the token of `GET /seat/v1/lobbies` (loopback only): the live lobbies with their players' gamertags,
+    /// for a status page on this machine. Absent: only the admin token reads them.
+    #[serde(default)]
+    pub stats_token_file: Option<PathBuf>,
     /// The oldest mod (`X.Y.Z` or `X.Y.Z-rc.N`) that gets a seat; older ones, and mods that do not say their version,
     /// are refused with `UPDATE_REQUIRED`. Offline play is never touched. Absent: none.
     #[serde(default)]
@@ -568,6 +572,7 @@ impl ServerConfig {
         cfg.tls.key = resolve(base, &cfg.tls.key);
         cfg.ticket.private_key_file = cfg.ticket.private_key_file.map(|p| resolve(base, &p));
         cfg.seats.lobby_tokens_file = cfg.seats.lobby_tokens_file.map(|p| resolve(base, &p));
+        cfg.seats.stats_token_file = cfg.seats.stats_token_file.map(|p| resolve(base, &p));
         cfg.registry.file = cfg.registry.file.map(|p| resolve(base, &p));
         cfg.registry.admin_token_file = cfg.registry.admin_token_file.map(|p| resolve(base, &p));
         cfg.privacy.file = cfg.privacy.file.map(|p| resolve(base, &p));
