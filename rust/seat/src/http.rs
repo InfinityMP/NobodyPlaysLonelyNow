@@ -137,6 +137,24 @@ impl AppState {
     }
 }
 
+async fn log_requests(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let started = std::time::Instant::now();
+    let res = next.run(req).await;
+    if path != "/ping" {
+        let ms = started.elapsed().as_millis();
+        println!("[seat] {ip} {method} {path} -> {} ({ms} ms)", res.status().as_u16());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    res
+}
+
 pub fn router(state: AppState) -> Router {
     let p = |path: &str| format!("{PREFIX}{path}");
     let seats = Router::new()
@@ -162,7 +180,10 @@ pub fn router(state: AppState) -> Router {
                 .merge(identity::http::admin_router(state.accounts.clone(), PREFIX))
         }
     };
-    accounts.merge(seats).layer(DefaultBodyLimit::max(16 * 1024))
+    accounts
+        .merge(seats)
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(axum::middleware::from_fn(log_requests))
 }
 
 impl IntoResponse for RosterError {

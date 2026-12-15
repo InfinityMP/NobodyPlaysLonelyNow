@@ -119,6 +119,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         cfg.privacy.file.as_ref().map_or("built-in".to_string(), |f| f.display().to_string()),
         if p.enforce { "enforced" } else { "not enforced" }
     );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     axum::serve(listener, router(provider).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

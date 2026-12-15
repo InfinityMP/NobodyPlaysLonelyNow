@@ -39,4 +39,9 @@ typedef struct {
 } PlatHttpRequest;
 PlatHttpResult plat_http_ex(const PlatHttpRequest *q, char *out, size_t cap);
 
+// Optional debug hook called after every plat_http / plat_http_ex request (any thread).
+typedef void (*PlatHttpLogFn)(const char *method, const char *url, int status, size_t bytes, unsigned ms,
+                              const char *err);
+void plat_http_set_logger(PlatHttpLogFn fn);
+
 #endif

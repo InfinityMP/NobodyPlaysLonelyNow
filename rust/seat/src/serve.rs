@@ -172,6 +172,7 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
     if let Some(a) = announce {
         crate::announce::spawn(a, state.clone());
     }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

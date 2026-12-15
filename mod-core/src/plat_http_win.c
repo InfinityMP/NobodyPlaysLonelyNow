@@ -11,6 +11,16 @@
 #include <wchar.h>
 
 static _Thread_local char g_error[160];
+static PlatHttpLogFn g_http_log;
+
+void plat_http_set_logger(PlatHttpLogFn fn) { __atomic_store_n(&g_http_log, fn, __ATOMIC_RELEASE); }
+
+static void log_http(const char *method, const char *url, PlatHttpResult r, ULONGLONG t0) {
+    PlatHttpLogFn log_fn = __atomic_load_n(&g_http_log, __ATOMIC_ACQUIRE);
+    if (!log_fn) return;
+    unsigned ms = (unsigned)(GetTickCount64() - t0);
+    log_fn(method ? method : "?", url ? url : "?", r.status, r.length, ms, r.status ? NULL : g_error);
+}
 
 const char *plat_http_error(void) { return g_error; }
 
@@ -31,12 +41,14 @@ static int retry_after_of(HINTERNET q) {
 
 PlatHttpResult plat_http(const char *method, const char *url, const char *bearer, const char *json, char *out,
                          size_t cap, int timeout_ms) {
+    ULONGLONG t0 = GetTickCount64();
     PlatHttpResult r = {0};
     if (cap) out[0] = 0;
     g_error[0] = 0;
     wchar_t wurl[1024], wmethod[16], host[256], path[1024];
     if (!MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 1024) || !MultiByteToWideChar(CP_UTF8, 0, method, -1, wmethod, 16)) {
         fail("bad URL");
+        log_http(method, url, r, t0);
         return r;
     }
     URL_COMPONENTS u;
@@ -51,6 +63,7 @@ PlatHttpResult plat_http(const char *method, const char *url, const char *bearer
     u.dwExtraInfoLength = 512;
     if (!WinHttpCrackUrl(wurl, 0, 0, &u)) {
         fail("bad URL");
+        log_http(method, url, r, t0);
         return r;
     }
     wcsncat(path, extra, 1023 - wcslen(path));   // the query string
@@ -58,6 +71,7 @@ PlatHttpResult plat_http(const char *method, const char *url, const char *bearer
     if (!s) s = WinHttpOpen(L"" NPLN_PRODUCT_ID, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) {
         fail("WinHttpOpen");
+        log_http(method, url, r, t0);
         return r;
     }
     WinHttpSetTimeouts(s, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
@@ -107,6 +121,7 @@ PlatHttpResult plat_http(const char *method, const char *url, const char *bearer
     }
     if (c) WinHttpCloseHandle(c);
     WinHttpCloseHandle(s);
+    log_http(method, url, r, t0);
     return r;
 }
 
@@ -114,6 +129,9 @@ PlatHttpResult plat_http(const char *method, const char *url, const char *bearer
 #include <stdlib.h>
 
 PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
+    ULONGLONG t0 = GetTickCount64();
+    const char *method = rq ? rq->method : NULL;
+    const char *url = rq ? rq->url : NULL;
     PlatHttpResult r = {0};
     if (cap) out[0] = 0;
     g_error[0] = 0;
@@ -124,6 +142,7 @@ PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
         !MultiByteToWideChar(CP_UTF8, 0, rq->method, -1, wmethod, 16)) {
         fail("bad URL");
         free(headers), free(wide);
+        log_http(method, url, r, t0);
         return r;
     }
     URL_COMPONENTS u;
@@ -135,6 +154,7 @@ PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
     if (!WinHttpCrackUrl(wurl, 0, 0, &u) || wcslen(path) + wcslen(extra) >= 2048) {
         fail("bad URL");
         free(headers), free(wide);
+        log_http(method, url, r, t0);
         return r;
     }
     wcscat(path, extra);   // the query string
@@ -143,6 +163,7 @@ PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
     if (!s) {
         fail("WinHttpOpen");
         free(headers), free(wide);
+        log_http(method, url, r, t0);
         return r;
     }
     WinHttpSetTimeouts(s, rq->timeout_ms, rq->timeout_ms, rq->timeout_ms, rq->timeout_ms);
@@ -203,5 +224,6 @@ PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
     SecureZeroMemory(headers, HEADERS * sizeof(wchar_t));   // the bearer was in both
     SecureZeroMemory(wide, 4200 * sizeof(wchar_t));
     free(headers), free(wide);
+    log_http(method, url, r, t0);
     return r;
 }

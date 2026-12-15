@@ -363,6 +363,11 @@ static void screen_rules(const InfUi *ui, const InfAccountView *v, const InfAcco
             if (fresh) g.consent_sent = 0, a->discord_finish(a->ctx, g.name);
             else g.consent_sent = 1, a->accept_privacy(a->ctx);
         }
+        if (!fresh && !v->locked) {
+            if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.advanced = 1;
+            if (ui->button(ui->ctx, "inf.sign_out", INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_QUIET))
+                g.asking = ASK_SIGN_OUT;
+        }
     }
     if (fresh) cancel(ui, a);
     centered(ui, 0);
@@ -578,6 +583,20 @@ static void policy_part(const InfUi *ui, const InfAccountView *v, const InfAccou
     if (back(ui)) return;
     ui->section(ui->ctx, INF_TR("inf.policy", "Privacy policy"));
     policy_body(ui, v, a);
+    if ((v->consent_needed || g.rules) && !v->busy &&
+        primary(ui, v, "inf.accept_policy", INF_TR("inf.consent_switch", "I'm 18 or older and I accept the privacy policy"), 1)) {
+        g.consent = 1;
+        g.sidebar = 0;
+        g.part = PART_MAIN;
+        if (g.rules) g.consent_sent = 0, a->discord_finish(a->ctx, g.name);
+        else g.consent_sent = 1, a->accept_privacy(a->ctx);
+    }
+    if (!v->locked) {
+        if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET))
+            g.advanced = 1, g.part = PART_MAIN;
+        if (v->signed_in && ui->button(ui->ctx, "inf.sign_out", INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_QUIET))
+            g.asking = ASK_SIGN_OUT;
+    }
 }
 
 static void questions(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
@@ -596,13 +615,13 @@ static void questions(const InfUi *ui, const InfAccountView *v, const InfAccount
                  INF_TR("inf.sign_out_unlinked", "%s isn't linked to Discord, so once you sign out you can't sign in to it again. Link Discord first to keep it."),
                  v->name);
         answer = ui->ask(ui->ctx, "inf.ask.sign_out", q, text, INF_TR("inf.sign_out_anyway", "Sign out anyway"), INF_BUTTON_DANGER);
-        if (answer > 0) a->sign_out(a->ctx);
+        if (answer > 0) a->sign_out(a->ctx), g.part = PART_MAIN;
     } else if (g.asking == ASK_SIGN_OUT) {
         answer = ui->ask(ui->ctx, "inf.ask.sign_out", INF_TR("inf.sign_out_q", "Sign out on this PC?"),
                          v->discord_idp ? INF_TR("inf.sign_out_discord", "Your gamertag stays on the server. Sign in again with Discord.")
                                             : INF_TR("inf.sign_out_text", "Your gamertag stays on the server. Sign in again with its PIN."),
                          INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_NORMAL);
-        if (answer > 0) a->sign_out(a->ctx);
+        if (answer > 0) a->sign_out(a->ctx), g.part = PART_MAIN;
     } else if (g.asking == ASK_WITHDRAW) {
         answer = ui->ask(ui->ctx, "inf.ask.withdraw", INF_TR("inf.withdraw_q", "Withdraw your consent?"),
                          INF_TR("inf.withdraw_text", "Friends, voice chat and seats stop until you accept the privacy policy again. Your gamertag stays."),
@@ -631,7 +650,10 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
         g.welcome = needs_gamertag(v);
     }
     if (needs_gamertag(v)) g.welcome = 1;
-    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.via_discord = 0, g.chose = 0, g.rules = 0, g.checking = 0;
+    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) {
+        g.via_discord = 0, g.chose = 0, g.rules = 0, g.checking = 0;
+        if (!g.advanced) g.part = PART_MAIN;
+    }
     if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.consent = g.consent_sent = 0;
     g.adv_was = g.adv_now, g.adv_now = 0;
 
