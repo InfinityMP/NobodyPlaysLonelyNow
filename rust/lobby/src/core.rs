@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
 use crate::docs::{ChangeKind, Store, Write, WriteRequest};
-use crate::lobbies::{Assignment, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, State as LobbyState, StreamKey, Watcher};
+use crate::lobbies::{Assignment, ListedLobby, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, State as LobbyState, StreamKey, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
 use crate::rules::{GameRules, GroupWrite, NoRules};
@@ -615,6 +615,32 @@ impl Core {
     /// Lobby counts per matchmaking config (for the seat roster and status).
     pub fn counts(&self) -> BTreeMap<String, ModeCounts> {
         self.run(|s, _| s.mm.counts())
+    }
+
+    /// Every live lobby, and how many search outside them, for the seat server's list. Members without a seat session
+    /// (a development sign-in) are left out.
+    pub fn listing(&self) -> Listing {
+        self.run(|s, _| {
+            let ms = |t: f64| (t * 1000.0) as u64;
+            let mut live: Vec<&Lobby> = s.mm.lobbies.values().collect();
+            live.sort_by(|a, b| a.created.total_cmp(&b.created).then(a.id.cmp(&b.id)));
+            let lobbies = live
+                .iter()
+                .map(|l| ListedLobby {
+                    kind: if l.room.is_some() { "friend" } else { s.rules.lobby_kind(&l.mode) },
+                    state: l.state,
+                    capacity: l.capacity,
+                    members: l.seats.iter().filter_map(|x| Some((s.seat_sessions.get(x.uid())?.clone(), x.players))).collect(),
+                    started_at: l.event_started_at.filter(|_| l.state == LobbyState::InEvent).map(ms),
+                    ended_at: l.event_ended_at.map(ms),
+                    course: if l.state == LobbyState::InEvent { l.rules.course() } else { None },
+                })
+                .collect();
+            let seated: HashSet<&str> = live.iter().flat_map(|l| l.seats.iter().map(|x| x.uid())).collect();
+            let searching: HashMap<&str, usize> =
+                s.mm.tickets.values().filter(|t| t.lobby.is_none() && !seated.contains(t.uid())).map(|t| (t.uid(), t.players)).collect();
+            Listing { lobbies, searching: (searching.len(), searching.values().sum()) }
+        })
     }
 
     /// Voice relay: the user id a voice subscribe's seat

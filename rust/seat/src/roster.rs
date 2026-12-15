@@ -109,6 +109,89 @@ struct Session {
     identity: Option<String>,
 }
 
+/// The live lobbies, as the lobby sends them with its roster call.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LobbyList {
+    /// Oldest first.
+    pub lobbies: Vec<LobbyReport>,
+    pub searching: Searching,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LobbyReport {
+    pub kind: String,
+    /// `gathering`, `open`, `in_event` or `intermission`.
+    pub state: String,
+    pub capacity: usize,
+    /// Seat session id and local players of each member.
+    pub members: Vec<(String, usize)>,
+    /// When the match being played started, and when the last one was over (ms since 1970).
+    pub started_at: Option<u64>,
+    pub ended_at: Option<u64>,
+    /// The course of the match being played.
+    pub course: Option<u32>,
+}
+
+/// Who searches and is in no lobby yet.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct Searching {
+    pub consoles: usize,
+    pub players: usize,
+}
+
+/// `GET /seat/v1/lobbies`: the live lobbies for a status page. No lobby id, room code or address is in it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LobbiesView {
+    /// When the lobby last reported (ms since 1970); null when it has not, or stopped: nothing is known then.
+    pub at: Option<u64>,
+    pub players: PlayersView,
+    /// Oldest first, at most [`MAX_LISTED`].
+    pub lobbies: Vec<LobbyView>,
+}
+
+/// Players, not consoles: two on a split screen are two.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayersView {
+    /// Everyone with a seat.
+    pub online: usize,
+    pub in_lobbies: usize,
+    pub searching: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LobbyView {
+    pub kind: String,
+    /// `waiting` (no match yet), `racing`, or `choosing` (the last match is over, the next not begun).
+    pub state: &'static str,
+    pub capacity: usize,
+    pub players: Vec<LobbyPlayer>,
+    /// While `racing`.
+    pub race_started_at: Option<u64>,
+    /// When the last match was over; null before the first.
+    pub race_ended_at: Option<u64>,
+    /// While `racing`: the game's number of the course, when its rules know it.
+    pub course: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LobbyPlayer {
+    pub name: String,
+    /// Local players on that console.
+    pub players: usize,
+}
+
+/// Lobbies the list shows, and members one may have.
+pub const MAX_LISTED: usize = 100;
+const MAX_LISTED_MEMBERS: usize = 64;
+/// Local players one console can have, whatever a report says.
+const MAX_LOCAL_PLAYERS: usize = 8;
+
 /// A seat's room as the lobby knows it (sent with the roster call). Shown to that seat's own
 /// launcher only (`room` in [`View`]), for its crash records: which lobby, its ussid, everyone's.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -214,6 +297,11 @@ const LOBBIES_STALE_MS: u64 = 60_000;
 const MAX_LOBBY_MODES: usize = 16;
 const MAX_MODE_LEN: usize = 32;
 
+/// A mode or a kind that can be shown as it came.
+fn is_word(m: &str) -> bool {
+    !m.is_empty() && m.len() <= MAX_MODE_LEN && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub struct Roster {
     boot_id: String,
     rules: Rules,
@@ -225,6 +313,8 @@ pub struct Roster {
     changes: u64,
     lobbies: BTreeMap<String, usize>,
     lobbies_at: u64,
+    /// The live lobbies one by one, and when they were reported.
+    list: Option<(LobbyList, u64)>,
     /// The latest `now` seen (rooms go stale against it).
     now: u64,
     /// Players whose session ended because the Identity Provider said they no longer play, by name key: the lobby
@@ -271,6 +361,7 @@ impl Roster {
             changes: 0,
             lobbies: BTreeMap::new(),
             lobbies_at: 0,
+            list: None,
             now: 0,
             ended: HashMap::new(),
             ended_rev: 0,
@@ -649,11 +740,68 @@ impl Roster {
         }
     }
 
+    /// The lobby's live lobbies one by one (sent with its roster).
+    pub fn report_list(&mut self, list: LobbyList, now: u64) {
+        self.list = Some((list, now));
+    }
+
+    /// The live lobbies with their players' names. A member with no seat here (it just left, or this server restarted)
+    /// is left out, and so is a lobby with no one else.
+    pub fn lobbies(&mut self, now: u64) -> LobbiesView {
+        self.sweep(now);
+        let Some((list, at)) = self.list.as_ref().filter(|(_, at)| now.saturating_sub(*at) < LOBBIES_STALE_MS) else {
+            return LobbiesView { at: None, players: PlayersView { online: self.seated, ..Default::default() }, lobbies: vec![] };
+        };
+        // Once each: a game may hold a player in two sessions.
+        let mut inside: HashMap<&str, usize> = HashMap::new();
+        let mut lobbies = vec![];
+        for l in &list.lobbies {
+            let members: Vec<(&Session, usize)> = l
+                .members
+                .iter()
+                .take(MAX_LISTED_MEMBERS)
+                .filter_map(|(sid, n)| {
+                    let s = self.sessions.get(sid).filter(|s| s.seat.is_some())?;
+                    let n = (*n).clamp(1, MAX_LOCAL_PLAYERS);
+                    let most = inside.entry(sid).or_insert(n);
+                    *most = n.max(*most);
+                    Some((s, n))
+                })
+                .collect();
+            if members.is_empty() || lobbies.len() == MAX_LISTED {
+                continue;
+            }
+            let state = match l.state.as_str() {
+                "in_event" => "racing",
+                "intermission" => "choosing",
+                _ => "waiting",
+            };
+            lobbies.push(LobbyView {
+                kind: if is_word(&l.kind) { l.kind.clone() } else { "match".to_string() },
+                state,
+                capacity: l.capacity,
+                players: members.iter().map(|(s, n)| LobbyPlayer { name: s.name.clone(), players: *n }).collect(),
+                race_started_at: l.started_at.filter(|_| state == "racing"),
+                race_ended_at: l.ended_at,
+                course: l.course.filter(|_| state == "racing"),
+            });
+        }
+        let in_lobbies: usize = inside.values().sum();
+        let split = |players: usize, consoles: usize| players.saturating_sub(consoles);
+        let searching = list.searching;
+        let players = PlayersView {
+            online: self.seated + split(in_lobbies, inside.len()) + split(searching.players, searching.consoles),
+            in_lobbies,
+            searching: searching.players,
+        };
+        LobbiesView { at: Some(*at), players, lobbies }
+    }
+
     /// The lobby's count of live lobbies per mode (sent with its roster).
     pub fn report_lobbies(&mut self, lobbies: &BTreeMap<String, usize>, now: u64) {
         self.lobbies = lobbies
             .iter()
-            .filter(|(m, _)| !m.is_empty() && m.len() <= MAX_MODE_LEN && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            .filter(|(m, _)| is_word(m))
             .take(MAX_LOBBY_MODES)
             .map(|(m, n)| (m.clone(), *n))
             .collect();

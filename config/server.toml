@@ -20,6 +20,7 @@ queue_poll_secs = 5            # the mod's poll while queued
 queue_timeout_secs = 30        # a queued player silent this long drops out
 lobby_endpoint = "127.0.0.1:8905"   # NPLN host:port handed to seated players
 # lobby_tokens_file = "../scratch/keys/lobby-tokens.txt"  # enables POST /seat/v1/lobby/roster
+# stats_token_file = "../scratch/keys/seat-stats-token.txt"  # lets a status page on this machine read GET /seat/v1/lobbies
 
 [registry]
 # Registered profiles: a name + its 6-digit PIN. The only state kept across

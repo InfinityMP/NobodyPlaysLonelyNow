@@ -55,6 +55,13 @@ pub trait GameRules: Send + Sync + 'static {
         "default"
     }
 
+    /// What a matchmade lobby of `mode` is called in the list of live lobbies ([`crate::Core::listing`]), for a status
+    /// page: one lower-case word of ours, never the game's own mode name (`race`, `battle`). A room is always `friend`.
+    fn lobby_kind(&self, mode: &str) -> &'static str {
+        let _ = mode;
+        "match"
+    }
+
     /// Whether a player of `mode` holds two sessions at once: a main one and a side one ([`Self::side_session`]).
     /// Then a new session replaces only the player's session of its own kind; otherwise it replaces whatever the
     /// player was in.
@@ -223,6 +230,12 @@ pub trait SessionRules: Send + std::fmt::Debug {
     /// A match is being played: the session takes no player until it is over.
     fn in_event(&self) -> bool {
         false
+    }
+
+    /// The game's own number of the course (map, stage) of the match being played, for the list of live lobbies
+    /// ([`crate::Core::listing`]). Asked only while [`Self::in_event`]; `None`: unknown.
+    fn course(&self) -> Option<u32> {
+        None
     }
 
     /// Whether the document `name` stays when the member that last wrote it leaves.
