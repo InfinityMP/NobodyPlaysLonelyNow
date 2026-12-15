@@ -848,10 +848,10 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
- "base64 0.22.1",
  "config",
  "ed25519-dalek",
  "http-body-util",
+ "identity-token",
  "product",
  "rand 0.8.8",
  "reqwest",
@@ -861,6 +861,16 @@ dependencies = [
  "sha2",
  "tokio",
  "tower 0.5.3",
+]
+
+[[package]]
+name = "identity-token"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

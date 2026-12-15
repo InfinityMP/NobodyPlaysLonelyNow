@@ -23,6 +23,7 @@ Nothing here names a game or a product.
 | `config` | the server's config files (`config/server.toml`, `config/beholder.toml` are examples) |
 | `contracts` | the protocol's messages, generated from `contracts/` |
 | `ticket` | seat tickets (Ed25519) |
+| `identity-token` | identity tokens (Ed25519), signed and checked; no I/O, so a game server of another kind can depend on it alone |
 | `identity` | the player's identity: gamertags and PINs, consent, friends, reports, bans, the launcher's sign-ins and their rate limits; identity tokens; the Identity Provider (`server identity`, `config/identity.toml`, `docs/identity-provider.md`) |
 | `seat` | the seat server: seats and the queue, seat tickets, and the accounts of `identity` over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`) |
 | `lobby` | the game-facing lobby as a transport-free state machine (`Core`), and `GameRules`, what a game adds to it |

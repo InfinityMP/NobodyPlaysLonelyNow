@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["product", "config", "contracts", "ticket", "beholder", "identity", "seat", "lobby", "gateway", "server"]
+members = ["product", "config", "contracts", "ticket", "beholder", "identity-token", "identity", "seat", "lobby", "gateway", "server"]
 
 [workspace.package]
 version = "0.1.1"
@@ -16,3 +16,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 contracts = { path = "contracts" }
 config = { path = "config" }
 product = { path = "product" }
+identity-token = { path = "identity-token" }

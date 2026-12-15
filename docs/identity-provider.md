@@ -61,7 +61,7 @@ never goes to a server that didn't issue it. The only change is the key: **accou
 
 ## Identity tokens
 
-Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed25519, base64url.
+Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed25519, base64url. The `identity-token` crate signs and checks them.
 
 ```json
 {"v":1,"iss":"https://id.example.net","kid":"id1","sub":"<name key>","uid":"<account id>","name":"Peppy",
