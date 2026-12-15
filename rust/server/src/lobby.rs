@@ -4,7 +4,7 @@
 
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
@@ -281,7 +281,7 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
                 }
             };
             match reply {
-                Some(v) => entries.extend(seen.entries(&v)),
+                Some(v) => entries.extend(seen.entries(&v, Instant::now())),
                 None => {
                     ok = false;
                     break;
@@ -291,8 +291,11 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
         failing = !ok;
         // Never act on a partial or failed answer: a missing seat would be
         // kicked mid-race.
-        if ok && !(sids.is_empty() && names.is_empty()) {
-            core.roster(entries);
+        if ok {
+            entries.extend(seen.ended(Instant::now(), Duration::from_secs(every)));
+            if !(sids.is_empty() && names.is_empty() && entries.is_empty()) {
+                core.roster(entries);
+            }
         }
         let unknown = std::mem::take(&mut seen.unknown);
         if ok {
@@ -429,42 +432,42 @@ async fn ban_sync(core: lobby::Core, url: String, token: String, every: u64, que
 /// Which seats each seat-server boot has confirmed alive. A seat is reported
 /// dead to the Core only when the same boot that saw it alive says it's gone
 /// (left or timed out); a seat server restart forgets every seat, and that
-/// must not end running games.
+/// must not end running games. Nor must a launcher that loses its seat for a
+/// moment: the player has until the next round to hold another one.
 #[derive(Default)]
 struct Seen {
     alive_in: std::collections::HashMap<String, (String, String)>, // sid -> (bootId, name)
-    /// Sessions the last answers knew nothing of and never had: ask for their players by name.
+    /// Sessions the last answers knew nothing of, or said are gone: ask for their players by name.
     unknown: Vec<String>,
+    /// Players whose confirmed seat is gone, by name key: (bootId, name, session, since when).
+    ending: std::collections::HashMap<String, (String, String, String, Instant)>,
 }
 
 impl Seen {
-    fn entries(&mut self, v: &serde_json::Value) -> Vec<lobby::RosterEntry> {
+    /// The live seats of one answer. A confirmed one that is gone waits in `ending`.
+    fn entries(&mut self, v: &serde_json::Value, now: Instant) -> Vec<lobby::RosterEntry> {
         let boot = v["bootId"].as_str().unwrap_or("").to_string();
+        // Another boot knows nothing of the seats that ended before it.
+        self.ending.retain(|_, (b, ..)| *b == boot);
         let mut out = vec![];
         for s in v["sessions"].as_array().into_iter().flatten() {
             let Some(sid) = s["sessionId"].as_str() else { continue };
-            let alive = s["alive"].as_bool().unwrap_or(false);
-            let mut name = s["name"].as_str().unwrap_or("").to_string();
-            if alive {
-                self.alive_in.insert(sid.to_string(), (boot.clone(), name.clone()));
-            } else {
-                match self.alive_in.get(sid) {
-                    // A dropped seat has no name in the roster: use the last one seen.
-                    Some((b, n)) if *b == boot => {
-                        name = n.clone();
-                        self.alive_in.remove(sid);
-                    }
-                    // Unknown to this boot but never confirmed by it: leave the player be.
-                    _ => {
-                        self.unknown.push(sid.to_string());
-                        continue;
-                    }
+            let name = s["name"].as_str().unwrap_or("").to_string();
+            if !s["alive"].as_bool().unwrap_or(false) {
+                // Unknown to this boot and never confirmed by it: leave the player be. A dropped seat has no name in
+                // the roster: use the last one seen.
+                if let Some((b, n)) = self.alive_in.remove(sid).filter(|(b, _)| *b == boot) {
+                    self.ending.entry(n.to_lowercase()).or_insert((b, n, sid.to_string(), now));
                 }
+                self.unknown.push(sid.to_string());
+                continue;
             }
+            self.ending.remove(&name.to_lowercase());
+            self.alive_in.insert(sid.to_string(), (boot.clone(), name.clone()));
             out.push(lobby::RosterEntry {
                 session_id: sid.to_string(),
                 name,
-                alive,
+                alive: true,
                 friends: s["friends"]
                     .as_array()
                     .into_iter()
@@ -475,11 +478,21 @@ impl Seen {
         }
         out
     }
+
+    /// The players whose seat ended `grace` ago or longer and who hold no other since.
+    fn ended(&mut self, now: Instant, grace: Duration) -> Vec<lobby::RosterEntry> {
+        let over: Vec<String> =
+            self.ending.iter().filter(|(_, (.., at))| now.duration_since(*at) >= grace).map(|(k, _)| k.clone()).collect();
+        over.iter()
+            .filter_map(|k| self.ending.remove(k))
+            .map(|(_, name, session_id, _)| lobby::RosterEntry { session_id, name, alive: false, friends: vec![] })
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Seen;
+    use super::{Duration, Instant, Seen};
     use serde_json::json;
 
     #[test]
@@ -502,24 +515,48 @@ mod tests {
 
     #[test]
     fn dead_only_when_the_same_boot_saw_it_alive() {
+        let (t0, grace) = (Instant::now(), Duration::from_secs(15));
         let mut s = Seen::default();
         let alive = json!({"bootId": "b1", "sessions": [
             {"sessionId": "a", "name": "Ana", "alive": true, "friends": [{"sessionId": "b", "name": "Bia"}]},
             {"sessionId": "x", "alive": false, "friends": []}]});
-        let e = s.entries(&alive);
+        let e = s.entries(&alive, t0);
         assert_eq!(e.len(), 1, "never-seen dead seat is skipped");
         assert_eq!(std::mem::take(&mut s.unknown), ["x"], "its player is asked about by name");
         assert_eq!((e[0].name.as_str(), e[0].friends.clone()), ("Ana", vec!["Bia".to_string()]));
-        // Seat server restarted: "a" is unknown to b2; no kick.
+        // Seat server restarted: "a" is unknown to b2; no kick, ever.
         let restarted = json!({"bootId": "b2", "sessions": [{"sessionId": "a", "alive": false, "friends": []}]});
-        assert!(s.entries(&restarted).is_empty());
+        assert!(s.entries(&restarted, t0).is_empty());
         assert_eq!(std::mem::take(&mut s.unknown), ["a"]);
-        // Same boot drops it: reported dead once.
-        let dropped = json!({"bootId": "b1", "sessions": [{"sessionId": "a", "alive": false, "friends": []}]});
-        let e = s.entries(&dropped);
+        assert!(s.ended(t0 + grace, grace).is_empty());
+    }
+
+    #[test]
+    fn a_seat_that_ended_is_dead_only_when_no_other_comes_in_time() {
+        let (t0, grace) = (Instant::now(), Duration::from_secs(15));
+        let alive = |sid: &str, name: &str| json!({"bootId": "b1", "sessions": [{"sessionId": sid, "name": name, "alive": true, "friends": []}]});
+        let gone = json!({"bootId": "b1", "sessions": [{"sessionId": "a", "alive": false, "friends": []}]});
+        let dropped = || {
+            let mut s = Seen::default();
+            s.entries(&alive("a", "Ana"), t0);
+            assert!(s.entries(&gone, t0).is_empty());
+            assert_eq!(std::mem::take(&mut s.unknown), ["a"], "asked about by name");
+            assert!(s.ended(t0 + grace / 2, grace).is_empty(), "not yet");
+            s
+        };
+        // None: reported dead, once.
+        let mut s = dropped();
+        let e = s.ended(t0 + grace, grace);
         assert!(e.len() == 1 && !e[0].alive && e[0].name == "Ana");
-        assert!(s.unknown.is_empty());
-        assert!(s.entries(&dropped).is_empty());
+        assert!(s.ended(t0 + grace * 2, grace).is_empty());
+        // Another seat under the same gamertag.
+        let mut s = dropped();
+        assert_eq!(s.entries(&alive("a2", "ANA"), t0 + grace)[0].session_id, "a2");
+        assert!(s.ended(t0 + grace, grace).is_empty());
+        // The seat server restarted meanwhile: its launcher may still come back.
+        let mut s = dropped();
+        s.entries(&json!({"bootId": "b2", "sessions": []}), t0 + grace);
+        assert!(s.ended(t0 + grace, grace).is_empty());
     }
 
     const SIGN_IN: &str = "/nn.npln.auth.v1.Auth/IssuePrearrangedUserToken";
