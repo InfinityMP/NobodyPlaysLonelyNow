@@ -229,6 +229,14 @@ struct State {
     /// Where each user proved itself (a seat ticket, or an NPLN token of ours) and when last: a Gamesync
     /// connection that names a user without a bearer is that user only from one of these addresses.
     proven: HashMap<String, HashMap<std::net::IpAddr, f64>>,
+    /// Each user's connection quality (user id tail -> numbers): round trips, message gaps ([`crate::quality`]).
+    quality: HashMap<String, crate::quality::Quality>,
+    /// Each connection's client address (relays are told by address).
+    conn_ip: HashMap<ConnId, std::net::IpAddr>,
+    /// Live TURN allocations per client address.
+    relays: HashMap<std::net::IpAddr, u32>,
+    /// Verdicts already logged with the members' host quality, per lobby.
+    verdicts_seen: HashMap<LobbyId, f64>,
 }
 
 /// How long an address a user proved itself from still vouches for a bearer-less Gamesync connection.
@@ -307,6 +315,10 @@ impl Core {
             friends: None,
             limiter: Limiter::default(),
             swept: 0.0,
+            quality: HashMap::new(),
+            conn_ip: HashMap::new(),
+            relays: HashMap::new(),
+            verdicts_seen: HashMap::new(),
             presence_rate: HashMap::new(),
             banned: HashSet::new(),
             banned_ips: HashMap::new(),
@@ -341,6 +353,7 @@ impl Core {
                 let _ = out.send(Out::status(code::PERMISSION_DENIED, ban_message()));
                 return;
             }
+            s.conn_ip.insert(call.conn, call.peer.ip().to_canonical());
             let kind = kind_of(call.path);
             let open_here =s.streams.keys().filter(|k| k.0 == call.conn).count();
             let subject = user.as_deref().map_or_else(|| format!("ip:{}", call.peer.ip()), |u| users::tail(u).to_owned());
@@ -394,6 +407,9 @@ impl Core {
         self.run(|s, now| {
             let key = (conn, stream);
             let Some(kind) = s.streams.get(&key).map(|st| st.kind) else { return };
+            if let Some(uid) = s.conn_uid(conn) {
+                s.quality.entry(uid).or_default().message(now);
+            }
             let mut sends = Sends::new();
             let stream_rule = match kind {
                 Kind::KeepUserSession => Some(Rule::SessionFrame),
@@ -495,7 +511,29 @@ impl Core {
             }
             s.banned_conns.remove(&conn);
             s.gs_conns.remove(&conn);
+            s.conn_ip.remove(&conn);
             s.flush(Sends::new());
+        })
+    }
+
+    /// A round trip measured on a connection (the gateway's PING): the connection's user's quality.
+    pub fn rtt(&self, conn: ConnId, rtt: Duration) {
+        self.run(|s, now| {
+            if let Some(uid) = s.conn_uid(conn) {
+                s.quality.entry(uid).or_default().rtt(rtt.as_secs_f64() * 1000.0, now);
+            }
+        })
+    }
+
+    /// A TURN allocation for client began (`live`) or ended: the players at that address relay.
+    pub fn relay(&self, client: std::net::SocketAddr, live: bool) {
+        self.run(|s, _| {
+            let ip = client.ip().to_canonical();
+            let n = s.relays.entry(ip).or_insert(0);
+            *n = if live { n.saturating_add(1) } else { n.saturating_sub(1) };
+            if *n == 0 {
+                s.relays.remove(&ip);
+            }
         })
     }
 
@@ -708,6 +746,73 @@ impl State {
                 self.streams.remove(&key);
             }
         }
+    }
+
+    /// The user id (tail) a connection is: signed in on it, else one of its KeepUserSession streams' user.
+    fn conn_uid(&self, conn: ConnId) -> Option<String> {
+        self.conn_user
+            .get(&conn)
+            .map(|u| users::tail(u).to_owned())
+            .or_else(|| self.session_user.iter().find(|(k, _)| k.0 == conn).map(|(_, u)| u.clone()))
+            .or_else(|| self.streams.iter().find(|(k, _)| k.0 == conn).and_then(|(_, st)| st.user.as_deref()).map(|u| users::tail(u).to_owned()))
+    }
+
+    /// Whether a user relays through TURN: one of its connections' addresses has a live allocation.
+    fn relayed(&self, uid: &str) -> bool {
+        self.conn_ip.iter().any(|(c, ip)| self.relays.contains_key(ip) && self.conn_uid(*c).as_deref() == Some(uid))
+    }
+
+    /// One "host quality" line per member of a lobby, at `event`.
+    fn log_host_quality(&self, lobby_id: LobbyId, event: &str, now: f64) {
+        let Some(lobby) = self.mm.lobbies.get(&lobby_id) else { return };
+        let host = lobby.mesh_host().map(|h| h.join_seq);
+        for seat in &lobby.seats {
+            let uid = users::tail(seat.uid());
+            let q = self.quality.get(uid).and_then(|q| q.summary(now));
+            info!(lobby = %lobby_id, mode = %lobby.mode, event, user = %&uid[..uid.len().min(8)], join_seq = seat.join_seq,
+                  mesh_host = host == Some(seat.join_seq), relay = self.relayed(uid), numbers = %crate::quality::shown(q.as_ref()),
+                  "host quality");
+        }
+    }
+
+    /// `[lobby.policy] host_by_connection`: at a matchmade lobby's first assignment (nothing written in it yet), the
+    /// join places in the order of [`crate::quality::host_order`], so the game's mesh host (the lowest `upcsid` =
+    /// `join_seq`) is the steadiest connection. Late joins and rooms keep their order.
+    fn choose_host(&mut self, lobby_id: LobbyId, now: f64) {
+        if !self.mm.policy.host_by_connection {
+            return;
+        }
+        let members: Vec<(String, Option<crate::quality::Summary>, bool)> = {
+            let Some(lobby) = self.mm.lobbies.get(&lobby_id) else { return };
+            if lobby.room.is_some() || !lobby.fills || !lobby.docs.is_empty() {
+                return;
+            }
+            let mut seats: Vec<&crate::lobbies::Seat> = lobby.seats.iter().collect();
+            seats.sort_by_key(|s| s.join_seq);
+            seats
+                .iter()
+                .map(|s| {
+                    let uid = users::tail(s.uid()).to_owned();
+                    let q = self.quality.get(&uid).and_then(|q| q.summary(now));
+                    let relayed = self.relayed(&uid);
+                    (s.uid().to_owned(), q, relayed)
+                })
+                .collect()
+        };
+        let order = crate::quality::host_order(&members);
+        if order.iter().zip(&members).all(|(a, (b, _, _))| a == b) {
+            return;
+        }
+        let lobby = self.mm.lobbies.get_mut(&lobby_id).expect("exists");
+        let mut seqs: Vec<u64> = lobby.seats.iter().map(|s| s.join_seq).collect();
+        seqs.sort_unstable();
+        for (uid, seq) in order.iter().zip(seqs) {
+            if let Some(seat) = lobby.seats.iter_mut().find(|s| s.uid() == uid) {
+                seat.join_seq = seq;
+            }
+        }
+        let first = order.first().map(|u| users::tail(u).chars().take(8).collect::<String>()).unwrap_or_default();
+        info!(lobby = %lobby_id, mode = %lobby.mode, host = %first, "mesh host chosen by connection");
     }
 
     /// The caller's user resource: signed in on this connection, else the bearer token.
@@ -1749,6 +1854,9 @@ impl State {
     /// Send match assignments; for a late joiner, also announce it to the lobby.
     fn assign(&mut self, a: Assignment, now: f64, sends: &mut Sends) {
         self.settle_teams(a.lobby, now);
+        if !a.late {
+            self.choose_host(a.lobby, now);
+        }
         let Some(lobby) = self.mm.lobbies.get(&a.lobby) else { return };
         let members: Vec<(String, Vec<u8>)> = lobby
             .seats
@@ -1794,6 +1902,7 @@ impl State {
         if let Some(l) = self.mm.lobbies.get(&a.lobby) {
             room_order(l, if a.late { "late join" } else { "assignment" });
         }
+        self.log_host_quality(a.lobby, if a.late { "late join" } else { "assignment" }, now);
         if a.late {
             let lobby = self.mm.lobbies.get_mut(&a.lobby).expect("exists");
             for tid in &a.recipients {
@@ -2238,6 +2347,13 @@ impl State {
         let (ussid, streams) = (seat.ussid, seat.streams.clone());
         // For the log: whether the game's mesh host goes (the lowest join_seq), and how its session ended.
         let (join_seq, mesh_host) = (seat.join_seq, lobby.mesh_host().is_some_and(|h| h.join_seq == seat.join_seq));
+        if mesh_host {
+            let q = self.quality.get(users::tail(uid)).and_then(|q| q.summary(now));
+            info!(lobby = %lobby_id, user = %users::tail(uid).chars().take(8).collect::<String>(), join_seq, numbers = %crate::quality::shown(q.as_ref()),
+                  "host quality: the mesh host leaves");
+        }
+        let Some(lobby) = self.mm.lobbies.get_mut(&lobby_id) else { return };
+        let Some(seat) = lobby.seat(uid) else { return };
         let how = if !seat.streams.is_empty() { "streams open" } else { seat.stream_end.unwrap_or("no stream") };
         let streamless = seat.streamless_since.map_or_else(|| "-".to_owned(), |t| format!("{:.1}", now - t));
         let state = lobby.state;
@@ -2432,6 +2548,17 @@ impl State {
 
     fn tick(&mut self, now: f64) {
         self.banned_ips.retain(|_, until| now < *until);
+        // Each new verdict: the members' host quality, once.
+        let verdicts: Vec<(LobbyId, f64)> = self.mm.lobbies.values().filter_map(|l| l.event_ended_at.map(|t| (l.id, t))).filter(|(id, t)| self.verdicts_seen.get(id) != Some(t)).collect();
+        for (id, t) in verdicts {
+            self.verdicts_seen.insert(id, t);
+            self.log_host_quality(id, "verdict", now);
+        }
+        self.verdicts_seen.retain(|id, _| self.mm.lobbies.contains_key(id));
+        if self.quality.len() > 4096 {
+            let online: HashSet<String> = self.conn_user.values().map(|u| users::tail(u).to_owned()).chain(self.session_user.values().cloned()).collect();
+            self.quality.retain(|u, _| online.contains(u));
+        }
         self.groups.sweep(now);
         let mut sends = Sends::new();
         let gathering: Vec<LobbyId> = self.mm.lobbies.values().filter(|l| l.state == LobbyState::Gathering).map(|l| l.id).collect();

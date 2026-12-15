@@ -16,6 +16,7 @@ pub mod groups;
 pub mod limits;
 pub mod lobbies;
 pub mod msgs;
+pub mod quality;
 pub mod rules;
 pub mod social;
 #[cfg(feature = "testkit")]

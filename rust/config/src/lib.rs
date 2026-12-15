@@ -520,6 +520,8 @@ pub struct LobbyPolicy {
     pub late_join_spacing_secs: Option<f64>,
     /// Newcomers between events in a lobby that fills (unset = true). False: they wait for the next match's start.
     pub intermission_joins: Option<bool>,
+    /// A new matchmade lobby's mesh host is its steadiest measured connection (unset = false: its first arrival).
+    pub host_by_connection: Option<bool>,
     /// Seconds after assignment an open lobby still takes players (0 = never).
     pub join_window_secs: Option<f64>,
 }

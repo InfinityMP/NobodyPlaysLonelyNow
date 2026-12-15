@@ -63,6 +63,15 @@ pub trait Backend: Send + Sync + 'static {
     /// The client reset the stream, or its connection broke mid-call.
     fn reset(&self, conn: ConnId, stream: StreamId);
     fn connection_closed(&self, conn: ConnId);
+    /// A round trip on the connection: an HTTP/2 PING answered after `rtt` (or none within the timeout: `rtt` is
+    /// that timeout). Every [`h2conn::PING_EVERY`].
+    fn rtt(&self, conn: ConnId, rtt: std::time::Duration) {
+        let _ = (conn, rtt);
+    }
+    /// A TURN allocation for `client` began (`live`) or ended.
+    fn relay(&self, client: SocketAddr, live: bool) {
+        let _ = (client, live);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +131,8 @@ pub async fn serve<B: Backend>(cfg: GatewayConfig, backend: Arc<B>) -> std::io::
             },
         )
         .await?;
+        let b = backend.clone();
+        relay.on_allocation(Arc::new(move |client, live| b.relay(client, live)));
         tasks.spawn(relay.run());
     }
     if cfg.nat_port != 0 {

@@ -52,6 +52,12 @@ impl gateway::Backend for Adapter {
     fn connection_closed(&self, conn: u64) {
         self.0.connection_closed(conn)
     }
+    fn rtt(&self, conn: u64, rtt: Duration) {
+        self.0.rtt(conn, rtt)
+    }
+    fn relay(&self, client: std::net::SocketAddr, live: bool) {
+        self.0.relay(client, live)
+    }
 }
 
 /// The voice relay's view of the Core: ticket check, rooms, account ids.
@@ -117,6 +123,9 @@ fn policy(p: &config::LobbyPolicy, rules: &dyn lobby::GameRules) -> lobby::Polic
     }
     if let Some(v) = p.intermission_joins {
         out.intermission_joins = v;
+    }
+    if let Some(v) = p.host_by_connection {
+        out.host_by_connection = v;
     }
     if let Some(v) = p.join_window_secs {
         out.join_window_secs = v;

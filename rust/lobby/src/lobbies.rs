@@ -93,6 +93,9 @@ pub struct Policy {
     /// newcomer seated at the verdict was followed by every older member dropping about a minute later (live
     /// 2026-12-15, 0xf6378925). Rooms are not affected.
     pub intermission_joins: bool,
+    /// A new matchmade lobby's mesh host is its steadiest connection, not its first arrival (default false): the join
+    /// places are ordered by [`crate::quality::host_order`] at its first assignment.
+    pub host_by_connection: bool,
     /// `__gs/f` `maxu`; `None` = the lobby capacity.
     pub maxu: Option<u32>,
     /// Seconds a seat may go without any KeepUserSession stream before it counts as left
@@ -118,6 +121,7 @@ impl Default for Policy {
             join_at_start_secs: JOIN_AT_START_SECS,
             late_join_spacing_secs: LATE_JOIN_SPACING_SECS,
             intermission_joins: true,
+            host_by_connection: false,
             maxu: None,
             leave_grace_secs: 5.0,
             connect_timeout_secs: 120.0,
