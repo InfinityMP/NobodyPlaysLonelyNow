@@ -411,7 +411,9 @@ impl Core {
                     return;
                 }
                 if !allowed {
-                    warn!(?key, ?rule, "stream over its rate limit: ended");
+                    let user = s.subject(key);
+                    let lobby = s.mm.lobby_of(&user).map_or_else(|| "-".to_owned(), |l| l.to_string());
+                    warn!(?key, ?rule, %user, %lobby, "stream over its rate limit: ended");
                     sends.push((key, exhausted("stream messages")));
                     s.stream_ended(key, "rate limit", now);
                     s.flush(sends);
