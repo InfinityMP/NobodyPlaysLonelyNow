@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
-use crate::docs::{ChangeKind, Write, WriteRequest};
+use crate::docs::{ChangeKind, Store, Write, WriteRequest};
 use crate::lobbies::{Assignment, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, State as LobbyState, StreamKey, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
@@ -1408,8 +1408,7 @@ impl State {
                         let shown: Vec<String> = fields.0.iter().map(|(k, v)| format!("{k}={:.96}", format!("{v:?}"))).collect();
                         info!(lobby = %lobby.id, mode = %lobby.mode, user = %writer, %name, fields = %shown.join(" "), "document (traced)");
                     }
-                    let too_big = fields.encode().0.len() > caps::DOC_BYTES;
-                    let lobby_full = lobby.docs.get(name).is_none() && lobby.docs.len() >= caps::DOCS_PER_LOBBY;
+                    let (too_big, lobby_full) = size_cap(&lobby.docs, name, &fields);
                     if too_big || lobby_full {
                         warn!(lobby = %lobby.id, user = %writer, %name, too_big, lobby_full, "document refused (size cap)");
                         continue;
@@ -1435,12 +1434,33 @@ impl State {
                 Write::Transform { .. } | Write::Other => {}
             }
         }
-        if let Some(seat) = lobby.seat_mut(&writer) {
-            for d in &req.deferments {
-                if seat.deferments.len() < caps::DEFERMENTS_PER_SEAT || seat.deferments.contains_key(&d.name) {
-                    // what runs when the seat leaves: the same rule as a write now (its own documents, never __us)
-                    let writes: Vec<Write> = d.writes.iter().filter(|w| may_write(&*rules, w.name(), &writer, writer_number)).cloned().collect();
-                    seat.deferments.insert(d.name.clone(), writes);
+        if lobby.seat(&writer).is_some() && !req.deferments.is_empty() {
+            // What runs when the seat leaves: the same rules as a write now (its own documents, never __us, and no
+            // document over DOC_BYTES). DOCS_PER_LOBBY is the lobby's when they run (`leave`).
+            let deferments: Vec<(&str, Vec<Write>)> = req
+                .deferments
+                .iter()
+                .map(|d| {
+                    let writes = d
+                        .writes
+                        .iter()
+                        .filter(|w| may_write(&*rules, w.name(), &writer, writer_number))
+                        .filter(|w| match w {
+                            Write::Update { name, fields, .. } if size_cap(&lobby.docs, name, fields).0 => {
+                                warn!(lobby = %lobby.id, user = %writer, %name, deferment = %d.name, "deferred document refused (size cap)");
+                                false
+                            }
+                            _ => true,
+                        })
+                        .cloned()
+                        .collect();
+                    (d.name.as_str(), writes)
+                })
+                .collect();
+            let seat = lobby.seat_mut(&writer).expect("seated");
+            for (name, writes) in deferments {
+                if seat.deferments.len() < caps::DEFERMENTS_PER_SEAT || seat.deferments.contains_key(name) {
+                    seat.deferments.insert(name.to_owned(), writes);
                 }
             }
         }
@@ -2220,6 +2240,12 @@ impl State {
                     }
                 }
                 Write::Update { name, fields, mask, exists } => {
+                    // the size caps of a direct write, against the lobby as it is now
+                    let (too_big, lobby_full) = size_cap(&lobby.docs, &name, &fields);
+                    if too_big || lobby_full {
+                        warn!(lobby = %lobby_id, user = %uid, %name, too_big, lobby_full, "deferred document skipped (size cap)");
+                        continue;
+                    }
                     if let Some((doc, kind)) = lobby.docs.update(&name, fields, mask.as_deref(), exists, None, t) {
                         publish(lobby, &doc, kind, sends);
                     }
@@ -2550,6 +2576,16 @@ fn answer(lobby: &mut Lobby, cfg: &CoreConfig, policy: &Policy, rules: &dyn Game
     }
 }
 
+/// The size caps on storing the document `name` with `fields` in a lobby's `docs`: `(too_big, lobby_full)`. `too_big`:
+/// its encoded fields are over [`caps::DOC_BYTES`]; `lobby_full`: it is a new document and the lobby holds
+/// [`caps::DOCS_PER_LOBBY`] already. Direct writes and deferments (when registered, and again when they run) answer to
+/// the same caps.
+fn size_cap(docs: &Store, name: &str, fields: &Fields) -> (bool, bool) {
+    let too_big = fields.encode().0.len() > caps::DOC_BYTES;
+    let lobby_full = docs.get(name).is_none() && docs.len() >= caps::DOCS_PER_LOBBY;
+    (too_big, lobby_full)
+}
+
 /// May a member's game write (or delete) this document? `__us/*` is the server's: each member's identity, written
 /// only from its session. The rest is the game's to say ([`GameRules::may_write`]).
 fn may_write(rules: &dyn GameRules, name: &str, writer: &str, writer_ussid: u32) -> bool {
@@ -2708,5 +2744,24 @@ mod name_tests {
         assert_eq!(claimed(&Write::Delete { name: "docs/Profile/7".into() }), None);
         assert_eq!(claimed_name(&NoRules, &w("docs/Profile/7", name("Bia")), "uid", 7), None, "a game without such a document");
         assert!(!may_write(&NoRules, "docs/__us/7", "uid", 7) && may_write(&NoRules, "docs/Profile/8", "uid", 7));
+    }
+}
+
+#[cfg(test)]
+mod size_cap_tests {
+    use super::*;
+
+    #[test]
+    fn size_cap_is_the_document_and_the_lobby_caps() {
+        let mut docs = Store::default();
+        let small = Fields::new().with("n", Value::Int(1));
+        let big = Fields::new().with("blob", Value::Bytes(vec![0; caps::DOC_BYTES]));
+        assert_eq!(size_cap(&docs, "docs/A/1", &small), (false, false));
+        assert_eq!(size_cap(&docs, "docs/A/1", &big), (true, false));
+        for i in 0..caps::DOCS_PER_LOBBY {
+            docs.put(Document::new(format!("docs/Fill/{i}"), small.clone(), 0));
+        }
+        assert_eq!(size_cap(&docs, "docs/A/1", &small), (false, true), "a new document in a full lobby");
+        assert_eq!(size_cap(&docs, "docs/Fill/0", &small), (false, false), "an existing one may still change");
     }
 }

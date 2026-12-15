@@ -1164,6 +1164,65 @@ fn a_document_of_the_game_binds_and_unbinds_a_group() {
     write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str("")), None);
 }
 
+// ---- deferments ------------------------------------------------------------------------------
+
+use lobby::limits::caps;
+
+/// One Update write of a WriteDocumentsRequest.
+fn update(name: &str, fields: &Fields) -> Msg {
+    Msg::new().msg(1, &Msg::new().msg(1, &Msg::new().bytes(1, name).msg(2, &fields.encode())))
+}
+
+/// `p` registers the deferment `name`: `writes` run when its seat ends.
+fn defer(w: &World, p: &Player, name: &str, writes: &[Msg]) {
+    let def = writes.iter().fold(Msg::new().bytes(1, format!("userSessions/current/deferments/{name}")), |m, wr| m.msg(2, wr));
+    let body = Msg::new().msg(2, &Msg::new().msg(1, &Msg::new().msg(1, &def))).into_bytes();
+    w.unary(p.gs_conn, WRITE, Some(&p.token), &body).unwrap();
+}
+
+/// Ana and Bia matched and in their session; Bia's seat ends.
+fn bia_leaves_after(setup: impl FnOnce(&World, &Player, &Player)) -> (World, Player) {
+    let w = world(Policy::default());
+    let [mut a, mut b] = ["ana", "bia"].map(|n| sign_in(&w, &dev_ticket(n)));
+    search(&w, &mut a, "versus");
+    search(&w, &mut b, "versus");
+    w.advance(11.0);
+    join_session(&w, &mut a);
+    join_session(&w, &mut b);
+    setup(&w, &a, &b);
+    let (sid, _) = b.kus.take().unwrap();
+    w.core.half_closed(b.gs_conn, sid);
+    w.advance(6.0);
+    assert_eq!(w.core.counts()["versus"].players, 1, "Bia's seat ended");
+    (w, a)
+}
+
+#[test]
+fn a_deferred_document_over_the_size_cap_is_dropped() {
+    let big = Fields::new().with("blob", Value::Bytes(vec![7; caps::DOC_BYTES]));
+    let small = Fields::new().with("left", Value::Int(1));
+    let (w, a) = bia_leaves_after(|w, _, b| {
+        defer(w, b, "Leave/2", &[update("docs/Big/2", &big), update("docs/Small/2", &small)]);
+    });
+    assert_eq!(get(&w, &a, "docs/Big/2"), None, "too big: dropped when registered");
+    assert_eq!(get(&w, &a, "docs/Small/2"), Some(small), "the rest of the deferment runs");
+}
+
+#[test]
+fn a_deferred_new_document_in_a_full_lobby_is_skipped() {
+    let one = |n: i64| Fields::new().with("n", Value::Int(n));
+    let (w, a) = bia_leaves_after(|w, a, b| {
+        for chunk in (0..=caps::DOCS_PER_LOBBY as i64).collect::<Vec<_>>().chunks(caps::WRITES_PER_REQUEST) {
+            let body = chunk.iter().fold(Msg::new(), |m, i| m.msg(1, &update(&format!("docs/Fill/{i}"), &one(*i))));
+            w.unary(a.gs_conn, WRITE, Some(&a.token), &body.into_bytes()).unwrap();
+        }
+        assert!(get(w, a, &format!("docs/Fill/{}", caps::DOCS_PER_LOBBY)).is_none(), "the lobby is full");
+        defer(w, b, "Leave/2", &[update("docs/Gone/2", &one(1)), update("docs/Fill/0", &one(-1))]);
+    });
+    assert_eq!(get(&w, &a, "docs/Gone/2"), None, "a new document: skipped");
+    assert_eq!(get(&w, &a, "docs/Fill/0"), Some(one(-1)), "an existing one is still updated");
+}
+
 // ---- bans for name spoofing ------------------------------------------------------------------
 
 const BANNED: u32 = lobby::code::PERMISSION_DENIED;
