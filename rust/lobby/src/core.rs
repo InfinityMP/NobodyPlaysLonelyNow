@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
-use crate::docs::{ChangeKind, Write, WriteRequest};
+use crate::docs::{ChangeKind, Store, Write, WriteRequest};
 use crate::lobbies::{Assignment, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, State as LobbyState, StreamKey, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
@@ -1033,7 +1033,8 @@ impl State {
 
     /// GameSessionService `IssueUserDelegationToken`: a follower's token to follow its leader. The
     /// request names two user resources (fields 2 and 3: which is which isn't traced); the one that
-    /// isn't the caller is taken as the leader.
+    /// isn't the caller is taken as the leader. Nothing is bound here: the leader binds the follower by presenting
+    /// the token ([`Self::group_strings`]), and only the leader named may.
     fn delegation(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
         let user = self.caller(key).ok_or_else(|| Out::status(code::UNAUTHENTICATED, "sign in again"))?;
         let me = users::tail(&user).to_owned();
@@ -1052,7 +1053,8 @@ impl State {
     }
 
     /// A game-supplied string list (ticket, join, room creation): logged (the group flow is still
-    /// being learned), and our delegation tokens in it bind their followers to the caller.
+    /// being learned), and our delegation tokens in it bind their followers to the caller (the leader's consent),
+    /// unless a token's request named another leader.
     fn group_strings(&mut self, uid: &str, body: &[u8], field: u32, what: &'static str, now: f64) {
         let strings: Vec<String> = crate::wire::repeated_bytes(body, field)
             .unwrap_or_default()
@@ -1075,9 +1077,15 @@ impl State {
             let Write::Update { name, fields, .. } = w else { continue };
             match self.rules.group_write(name, fields) {
                 Some(GroupWrite::Follow(leader)) => {
+                    // The follower's own document: binds only to a leader that presented the follower's token.
                     let leader = users::tail(&leader).to_owned();
-                    if !leader.is_empty() && self.groups.bind(writer, &leader, "document", now) {
-                        info!(follower = %writer, %leader, via = "document", "group bound");
+                    if leader.is_empty() {
+                        continue;
+                    }
+                    match self.groups.follow(writer, &leader, now) {
+                        Some(true) => info!(follower = %writer, %leader, via = "document", "group bound"),
+                        Some(false) => {}
+                        None => warn!(follower = %writer, %leader, "group document names a leader that never presented the follower's token: not bound"),
                     }
                 }
                 Some(GroupWrite::Leave) => {
@@ -1395,11 +1403,7 @@ impl State {
             match write {
                 Write::Update { name, fields, mask, exists } => {
                     let mut fields = fields.clone();
-                    if let (Some(display), Some(field)) = (&writer_name, rules.name_field(name, &writer, writer_number)) {
-                        if fields.contains(field) {
-                            fields.set(field, Value::str(display)); // others see the registered name
-                        }
-                    }
+                    show_registered_name(&*rules, name, &mut fields, &writer, writer_number, writer_name.as_deref());
                     if let Some(n) = transformed.get(name) {
                         fields.set("upcsid", Value::Int(*n));
                     }
@@ -1408,8 +1412,7 @@ impl State {
                         let shown: Vec<String> = fields.0.iter().map(|(k, v)| format!("{k}={:.96}", format!("{v:?}"))).collect();
                         info!(lobby = %lobby.id, mode = %lobby.mode, user = %writer, %name, fields = %shown.join(" "), "document (traced)");
                     }
-                    let too_big = fields.encode().0.len() > caps::DOC_BYTES;
-                    let lobby_full = lobby.docs.get(name).is_none() && lobby.docs.len() >= caps::DOCS_PER_LOBBY;
+                    let (too_big, lobby_full) = size_cap(&lobby.docs, name, &fields);
                     if too_big || lobby_full {
                         warn!(lobby = %lobby.id, user = %writer, %name, too_big, lobby_full, "document refused (size cap)");
                         continue;
@@ -1435,12 +1438,41 @@ impl State {
                 Write::Transform { .. } | Write::Other => {}
             }
         }
-        if let Some(seat) = lobby.seat_mut(&writer) {
-            for d in &req.deferments {
-                if seat.deferments.len() < caps::DEFERMENTS_PER_SEAT || seat.deferments.contains_key(&d.name) {
-                    // what runs when the seat leaves: the same rule as a write now (its own documents, never __us)
-                    let writes: Vec<Write> = d.writes.iter().filter(|w| may_write(&*rules, w.name(), &writer, writer_number)).cloned().collect();
-                    seat.deferments.insert(d.name.clone(), writes);
+        if lobby.seat(&writer).is_some() && !req.deferments.is_empty() {
+            // What runs when the seat leaves: the same rules as a write now (its own documents, never __us, the ticket's
+            // name in its name field, and no document over DOC_BYTES). DOCS_PER_LOBBY is the lobby's when they run
+            // (`leave`). No `upcsid`: the transforms of a request are its direct writes', and the leaver's number means
+            // nothing once it is gone.
+            let deferments: Vec<(&str, Vec<Write>)> = req
+                .deferments
+                .iter()
+                .map(|d| {
+                    let writes = d
+                        .writes
+                        .iter()
+                        .filter(|w| may_write(&*rules, w.name(), &writer, writer_number))
+                        .cloned()
+                        .map(|mut w| {
+                            if let Write::Update { name, fields, .. } = &mut w {
+                                show_registered_name(&*rules, name, fields, &writer, writer_number, writer_name.as_deref());
+                            }
+                            w
+                        })
+                        .filter(|w| match w {
+                            Write::Update { name, fields, .. } if size_cap(&lobby.docs, name, fields).0 => {
+                                warn!(lobby = %lobby.id, user = %writer, %name, deferment = %d.name, "deferred document refused (size cap)");
+                                false
+                            }
+                            _ => true,
+                        })
+                        .collect();
+                    (d.name.as_str(), writes)
+                })
+                .collect();
+            let seat = lobby.seat_mut(&writer).expect("seated");
+            for (name, writes) in deferments {
+                if seat.deferments.len() < caps::DEFERMENTS_PER_SEAT || seat.deferments.contains_key(name) {
+                    seat.deferments.insert(name.to_owned(), writes);
                 }
             }
         }
@@ -2220,6 +2252,12 @@ impl State {
                     }
                 }
                 Write::Update { name, fields, mask, exists } => {
+                    // the size caps of a direct write, against the lobby as it is now
+                    let (too_big, lobby_full) = size_cap(&lobby.docs, &name, &fields);
+                    if too_big || lobby_full {
+                        warn!(lobby = %lobby_id, user = %uid, %name, too_big, lobby_full, "deferred document skipped (size cap)");
+                        continue;
+                    }
                     if let Some((doc, kind)) = lobby.docs.update(&name, fields, mask.as_deref(), exists, None, t) {
                         publish(lobby, &doc, kind, sends);
                     }
@@ -2550,6 +2588,27 @@ fn answer(lobby: &mut Lobby, cfg: &CoreConfig, policy: &Policy, rules: &dyn Game
     }
 }
 
+/// The size caps on storing the document `name` with `fields` in a lobby's `docs`: `(too_big, lobby_full)`. `too_big`:
+/// its encoded fields are over [`caps::DOC_BYTES`]; `lobby_full`: it is a new document and the lobby holds
+/// [`caps::DOCS_PER_LOBBY`] already. Direct writes and deferments (when registered, and again when they run) answer to
+/// the same caps.
+fn size_cap(docs: &Store, name: &str, fields: &Fields) -> (bool, bool) {
+    let too_big = fields.encode().0.len() > caps::DOC_BYTES;
+    let lobby_full = docs.get(name).is_none() && docs.len() >= caps::DOCS_PER_LOBBY;
+    (too_big, lobby_full)
+}
+
+/// What others see in the writer's own name field ([`GameRules::name_field`]) of the document `name`: the name of its
+/// seat ticket (`registered`), whatever the game wrote there. Direct writes and deferments alike; nothing without a
+/// ticket name, or where the write sets no such field.
+fn show_registered_name(rules: &dyn GameRules, name: &str, fields: &mut Fields, writer: &str, writer_ussid: u32, registered: Option<&str>) {
+    if let (Some(display), Some(field)) = (registered, rules.name_field(name, writer, writer_ussid)) {
+        if fields.contains(field) {
+            fields.set(field, Value::str(display));
+        }
+    }
+}
+
 /// May a member's game write (or delete) this document? `__us/*` is the server's: each member's identity, written
 /// only from its session. The rest is the game's to say ([`GameRules::may_write`]).
 fn may_write(rules: &dyn GameRules, name: &str, writer: &str, writer_ussid: u32) -> bool {
@@ -2708,5 +2767,24 @@ mod name_tests {
         assert_eq!(claimed(&Write::Delete { name: "docs/Profile/7".into() }), None);
         assert_eq!(claimed_name(&NoRules, &w("docs/Profile/7", name("Bia")), "uid", 7), None, "a game without such a document");
         assert!(!may_write(&NoRules, "docs/__us/7", "uid", 7) && may_write(&NoRules, "docs/Profile/8", "uid", 7));
+    }
+}
+
+#[cfg(test)]
+mod size_cap_tests {
+    use super::*;
+
+    #[test]
+    fn size_cap_is_the_document_and_the_lobby_caps() {
+        let mut docs = Store::default();
+        let small = Fields::new().with("n", Value::Int(1));
+        let big = Fields::new().with("blob", Value::Bytes(vec![0; caps::DOC_BYTES]));
+        assert_eq!(size_cap(&docs, "docs/A/1", &small), (false, false));
+        assert_eq!(size_cap(&docs, "docs/A/1", &big), (true, false));
+        for i in 0..caps::DOCS_PER_LOBBY {
+            docs.put(Document::new(format!("docs/Fill/{i}"), small.clone(), 0));
+        }
+        assert_eq!(size_cap(&docs, "docs/A/1", &small), (false, true), "a new document in a full lobby");
+        assert_eq!(size_cap(&docs, "docs/Fill/0", &small), (false, false), "an existing one may still change");
     }
 }

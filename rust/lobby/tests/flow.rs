@@ -852,8 +852,8 @@ fn a_follower_lands_in_its_leaders_lobby_and_follows_it_to_the_next() {
     let w = world(policy);
     let mut ana = sign_in(&w, &dev_ticket("Ana"));
     let mut bia = sign_in(&w, &dev_ticket("Bia"));
-    delegate(&w, &bia, &ana.user); // Bia follows Ana
-    search(&w, &mut ana, "race");
+    let token = delegation_token(&w, &bia, &ana.user); // Bia follows Ana, who agrees: her search carries the token
+    search_carrying(&w, &mut ana, "race", &token);
     let first = lobby_name(&mut ana);
     search(&w, &mut bia, "race");
     assert_eq!(lobby_name(&mut bia), first, "the follower joins the leader's lobby");
@@ -1145,23 +1145,152 @@ fn a_ticket_seats_nobody_who_did_not_agree() {
     refused(&mut a, &mut b, &token, "left the party");
 }
 
+/// Search in `mode` with `strings` in the ticket's game-supplied list (CreateMatchmakingTicket field 3), and track it.
+fn search_carrying(w: &World, p: &mut Player, mode: &str, token: &str) {
+    let player = Msg::new().bytes(1, "tenants/current/users/current").bytes(2, "attrs");
+    let body = Msg::new()
+        .msg(2, &Msg::new().bytes(2, format!("tenants/current/matchmakingConfigs/{mode}")).msg(4, &player))
+        .bytes(3, token)
+        .into_bytes();
+    let reply = w.unary(p.conn, CREATE, Some(&p.token), &body).unwrap();
+    let name = wire::str_field(&reply, 1).unwrap().unwrap();
+    p.ticket = format!("tenants/current/matchmakingTickets/{}", name.rsplit('/').next().unwrap());
+    track(w, p);
+}
+
+/// Ana alone in her "race" lobby, Eva and Fay in the fuller one: where Bia's search lands says whether she follows Ana.
+/// `ana_carries`: the token Ana's search carries.
+fn race_lobbies(w: &World, ana_carries: Option<&str>) -> (Player, String, String) {
+    let [mut a, mut c, mut d, mut e, mut f] = ["ana", "cris", "dan", "eva", "fay"].map(|n| sign_in(w, &dev_ticket(n)));
+    match ana_carries {
+        Some(token) => search_carrying(w, &mut a, "race", token),
+        None => search(w, &mut a, "race"),
+    }
+    for p in [&mut c, &mut d, &mut e, &mut f] {
+        search(w, p, "race");
+    }
+    let (ana_s, eva_s) = (lobby_name(&mut a), lobby_name(&mut e));
+    assert_ne!(ana_s, eva_s);
+    search(w, &mut c, "versus");
+    search(w, &mut d, "versus");
+    (a, ana_s, eva_s)
+}
+
+fn race_policy() -> Policy {
+    let mut policy = Policy { min_start: 1, gather_secs: 0.0, join_window_secs: 600.0, ..Policy::default() };
+    policy.capacity.insert("race".into(), 3);
+    policy
+}
+
+#[test]
+fn naming_a_leader_binds_nobody_without_the_leaders_consent() {
+    // Without a group, Bia's search takes the fuller lobby.
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let ana_user = format!("tenants/current/users/{}", lobby::users::ticket_user_id("ana"));
+    delegation_token(&w, &bia, &ana_user); // Bia names Ana; Ana never presents the token
+    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana_user)), None);
+    let (_ana, ana_s, eva_s) = race_lobbies(&w, None);
+    search(&w, &mut bia, "race");
+    let got = lobby_name(&mut bia);
+    assert_eq!(got, eva_s, "not bound to Ana");
+    assert_ne!(got, ana_s);
+
+    // Ana's search carries Bia's token: Bia joins her.
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let token = delegation_token(&w, &bia, &ana_user);
+    let (_ana, ana_s, _) = race_lobbies(&w, Some(&token));
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), ana_s, "bound by the leader's ticket");
+
+    // A token that names Ana, presented by Cris: refused, Bia follows nobody.
+    let w = world(race_policy());
+    let (mut bia, mut cris) = (sign_in(&w, &dev_ticket("bia")), sign_in(&w, &dev_ticket("cris2")));
+    let token = delegation_token(&w, &bia, &ana_user);
+    search_carrying(&w, &mut cris, "versus", &token);
+    let cris_s = lobby_name(&mut cris);
+    let (_ana, _, eva_s) = race_lobbies(&w, None);
+    search(&w, &mut bia, "race");
+    let got = lobby_name(&mut bia);
+    assert_eq!(got, eva_s);
+    assert_ne!(got, cris_s);
+}
+
 #[test]
 fn a_document_of_the_game_binds_and_unbinds_a_group() {
-    let mut policy = Policy::default();
-    policy.min_start = 1;
-    policy.gather_secs = 0.0;
-    policy.join_window_secs = 600.0;
-    let w = world(policy);
-    let mut ana = sign_in(&w, &dev_ticket("Ana"));
-    let mut bia = sign_in(&w, &dev_ticket("Bia"));
-    // Bia (not yet seated: its own solo space) says it follows Ana.
-    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana.user)), None);
-    search(&w, &mut ana, "race");
-    let first = lobby_name(&mut ana);
-    search(&w, &mut bia, "race");
-    assert_eq!(lobby_name(&mut bia), first);
-    // No leader any more: the group is over (placement is normal again).
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let ana_user = format!("tenants/current/users/{}", lobby::users::ticket_user_id("ana"));
+    let token = delegation_token(&w, &bia, &ana_user);
+    let (_ana, ana_s, eva_s) = race_lobbies(&w, Some(&token)); // Ana agreed: her search carried Bia's token
+    // No leader any more: the group is over (placement is normal again: the fuller lobby).
     write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str("")), None);
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), eva_s);
+    // Bia's document names Ana again: Ana's consent still stands, they are a group again.
+    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana_user)), None);
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), ana_s);
+}
+
+// ---- deferments ------------------------------------------------------------------------------
+
+use lobby::limits::caps;
+
+/// One Update write of a WriteDocumentsRequest.
+fn update(name: &str, fields: &Fields) -> Msg {
+    Msg::new().msg(1, &Msg::new().msg(1, &Msg::new().bytes(1, name).msg(2, &fields.encode())))
+}
+
+/// `p` registers the deferment `name`: `writes` run when its seat ends.
+fn defer(w: &World, p: &Player, name: &str, writes: &[Msg]) {
+    let def = writes.iter().fold(Msg::new().bytes(1, format!("userSessions/current/deferments/{name}")), |m, wr| m.msg(2, wr));
+    let body = Msg::new().msg(2, &Msg::new().msg(1, &Msg::new().msg(1, &def))).into_bytes();
+    w.unary(p.gs_conn, WRITE, Some(&p.token), &body).unwrap();
+}
+
+/// Ana and Bia matched and in their session; Bia's seat ends.
+fn bia_leaves_after(setup: impl FnOnce(&World, &Player, &Player)) -> (World, Player) {
+    let w = world(Policy::default());
+    let [mut a, mut b] = ["ana", "bia"].map(|n| sign_in(&w, &dev_ticket(n)));
+    search(&w, &mut a, "versus");
+    search(&w, &mut b, "versus");
+    w.advance(11.0);
+    join_session(&w, &mut a);
+    join_session(&w, &mut b);
+    setup(&w, &a, &b);
+    let (sid, _) = b.kus.take().unwrap();
+    w.core.half_closed(b.gs_conn, sid);
+    w.advance(6.0);
+    assert_eq!(w.core.counts()["versus"].players, 1, "Bia's seat ended");
+    (w, a)
+}
+
+#[test]
+fn a_deferred_document_over_the_size_cap_is_dropped() {
+    let big = Fields::new().with("blob", Value::Bytes(vec![7; caps::DOC_BYTES]));
+    let small = Fields::new().with("left", Value::Int(1));
+    let (w, a) = bia_leaves_after(|w, _, b| {
+        defer(w, b, "Leave/2", &[update("docs/Big/2", &big), update("docs/Small/2", &small)]);
+    });
+    assert_eq!(get(&w, &a, "docs/Big/2"), None, "too big: dropped when registered");
+    assert_eq!(get(&w, &a, "docs/Small/2"), Some(small), "the rest of the deferment runs");
+}
+
+#[test]
+fn a_deferred_new_document_in_a_full_lobby_is_skipped() {
+    let one = |n: i64| Fields::new().with("n", Value::Int(n));
+    let (w, a) = bia_leaves_after(|w, a, b| {
+        for chunk in (0..=caps::DOCS_PER_LOBBY as i64).collect::<Vec<_>>().chunks(caps::WRITES_PER_REQUEST) {
+            let body = chunk.iter().fold(Msg::new(), |m, i| m.msg(1, &update(&format!("docs/Fill/{i}"), &one(*i))));
+            w.unary(a.gs_conn, WRITE, Some(&a.token), &body.into_bytes()).unwrap();
+        }
+        assert!(get(w, a, &format!("docs/Fill/{}", caps::DOCS_PER_LOBBY)).is_none(), "the lobby is full");
+        defer(w, b, "Leave/2", &[update("docs/Gone/2", &one(1)), update("docs/Fill/0", &one(-1))]);
+    });
+    assert_eq!(get(&w, &a, "docs/Gone/2"), None, "a new document: skipped");
+    assert_eq!(get(&w, &a, "docs/Fill/0"), Some(one(-1)), "an existing one is still updated");
 }
 
 // ---- bans for name spoofing ------------------------------------------------------------------
@@ -1203,6 +1332,25 @@ fn with_bans_off_a_claimed_name_is_only_logged_and_replaced() {
     assert!(c.iter().all(|c| c.1 != ChangeKind::Removed as u64), "nobody leaves: {c:?}");
     assert_eq!(w.core.counts()["versus"].players, 2);
     assert!(sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).is_ok(), "name and address still sign in");
+}
+
+#[test]
+fn with_bans_off_a_deferred_claimed_name_is_replaced_too() {
+    let w = World::with_rules(CoreConfig { ban_enforce: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
+    let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
+    let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
+    let ps = format!("docs/Profile/{ussid_b}");
+    defer(&w, &bia, "Leave/Profile", &[update(&ps, &name_field("Ana"))]);
+    assert!(w.core.pending_bans().is_empty());
+    pushes(&mut ana);
+    let (sid, _) = bia.kus.take().unwrap();
+    w.core.half_closed(bia.gs_conn, sid);
+    w.advance(6.0);
+    let shown: Vec<_> = changes(&pushes(&mut ana)).into_iter().filter(|c| c.2 == ps && c.1 != ChangeKind::Removed as u64).collect();
+    assert_eq!(shown.len(), 1, "the deferment ran at the leave");
+    assert_eq!(shown[0].3.get("name").and_then(Value::as_str), Some("Bia"), "the ticket's name, not the claimed one");
+    assert_eq!(get(&w, &ana, &ps).unwrap().get("name").and_then(Value::as_str), Some("Bia"));
 }
 
 #[test]

@@ -639,6 +639,7 @@ mod tests {
         assert_eq!((cfg.lobby.npln_port, cfg.lobby.gamesync_port), (8905, 8906));
         assert_eq!(cfg.lobby.relay_range().unwrap(), None);
         assert_eq!(cfg.lobby.voice_port, 8907);
+        assert!(cfg.lobby.require_ticket, "the example asks for seat tickets, as `server host` writes");
         assert!(cfg.tls.cert.ends_with("capture-cert.pem"));
     }
 
