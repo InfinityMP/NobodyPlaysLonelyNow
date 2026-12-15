@@ -421,7 +421,14 @@ impl Core {
                 }
             }
             match kind {
-                Kind::KeepUserSession => s.session_frame(key, body, now, &mut sends),
+                Kind::KeepUserSession => {
+                    if tracing::enabled!(target: "session_out", tracing::Level::DEBUG) {
+                        let user = s.caller(key).map(|u| short_user(&u)).unwrap_or_else(|| "-".into());
+                        tracing::debug!(target: "session_out", conn = key.0, stream = key.1, %user, bytes = body.len(),
+                                        paths = %paths_in(body), "session in");
+                    }
+                    s.session_frame(key, body, now, &mut sends)
+                }
                 Kind::PresenceKeepAlive => s.keepalive(key, body, now, &mut sends),
                 // Unary and server-streaming requests carry one message; extras are ignored.
                 _ => {
@@ -685,6 +692,16 @@ impl State {
         for (key, out) in sends {
             let end = matches!(out, Out::End { .. });
             if let Some(st) = self.streams.get(&key) {
+                // Diagnostics, off unless RUST_LOG names it (e.g. info,session_out=debug): what a KeepUserSession
+                // stream is sent, to see which listen an intermission's players wait on.
+                if st.kind == Kind::KeepUserSession && tracing::enabled!(target: "session_out", tracing::Level::DEBUG) {
+                    let user = self.caller(key).map(|u| short_user(&u)).unwrap_or_else(|| "-".into());
+                    match &out {
+                        Out::Message(b) => tracing::debug!(target: "session_out", conn = key.0, stream = key.1, %user,
+                                                           bytes = b.len(), paths = %paths_in(b), "session out"),
+                        _ => tracing::debug!(target: "session_out", conn = key.0, stream = key.1, %user, "session out: end"),
+                    }
+                }
                 let _ = st.out.send(out);
             }
             if end {
@@ -694,6 +711,7 @@ impl State {
     }
 
     /// The caller's user resource: signed in on this connection, else the bearer token.
+    /// (See also [`short_user`] and [`paths_in`], for the `session_out` diagnostics.)
     fn caller(&self, key: StreamKey) -> Option<String> {
         self.conn_user
             .get(&key.0)
@@ -2613,6 +2631,36 @@ fn unverified_ticket_name(token: &str) -> Option<(String, Option<String>)> {
     let name = v.get("name")?.as_str().filter(|n| !n.is_empty())?.to_owned();
     let sid = v.get("sid").and_then(|s| s.as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
     Some((name, sid))
+}
+
+/// The first 8 characters of a user resource's id (logs).
+fn short_user(user: &str) -> String {
+    user.rsplit('/').next().unwrap_or(user).chars().take(8).collect()
+}
+
+/// The document paths (printable runs with a '/') an encoded message holds, user ids shortened: the `session_out`
+/// diagnostics.
+fn paths_in(bytes: &[u8]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for run in bytes.split(|b| !(0x21..0x7f).contains(b)) {
+        if run.len() >= 4 && run.contains(&b'/') && out.len() < 16 {
+            let s = String::from_utf8_lossy(run);
+            let s: Vec<String> = s.split('/').map(|p| if p.len() == 36 && p.matches('-').count() == 4 { p[..8].to_owned() } else { p.to_owned() }).collect();
+            out.push(s.join("/"));
+        }
+    }
+    out.join(",")
+}
+
+#[cfg(test)]
+#[test]
+fn paths_in_finds_document_paths() {
+    let mut b = vec![0x0a, 0x20];
+    b.extend_from_slice(b"docs/__us/0572e0f4-1111-2222-3333-444455556666");
+    b.extend_from_slice(&[0x12, 0x03, 0x01, 0x02]);
+    b.extend_from_slice(b"docs/__gs/m");
+    assert_eq!(paths_in(&b), "docs/__us/0572e0f4,docs/__gs/m");
+    assert_eq!(short_user("tenants/current/users/0572e0f4-1111"), "0572e0f4");
 }
 
 #[cfg(test)]
