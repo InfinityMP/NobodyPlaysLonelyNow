@@ -1056,8 +1056,8 @@ impl Matchmaker {
 pub struct Listing {
     /// Oldest first.
     pub lobbies: Vec<ListedLobby>,
-    /// Consoles that search and are in no lobby yet, and the players on them.
-    pub searching: (usize, usize),
+    /// Who searches and is in no lobby yet, one per console. A development sign-in has neither session nor name.
+    pub searching: Vec<ListedMember>,
 }
 
 /// One member of a [`ListedLobby`].

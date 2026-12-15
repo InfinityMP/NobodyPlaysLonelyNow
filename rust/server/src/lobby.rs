@@ -313,17 +313,20 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
 
 /// The live lobbies as the seat server takes them (`seat::roster::LobbyList`).
 fn list_json(l: &lobby::Listing) -> serde_json::Value {
+    let sessions = |m: &[lobby::ListedMember]| -> Vec<_> { m.iter().map(|m| (m.session.clone().unwrap_or_default(), m.players)).collect() };
+    let names = |m: &[lobby::ListedMember]| -> Vec<_> { m.iter().map(|m| m.name.clone()).collect() };
     let lobbies: Vec<_> = l
         .lobbies
         .iter()
         .map(|l| {
-            let members: Vec<_> = l.members.iter().map(|m| (m.session.as_deref().unwrap_or(""), m.players)).collect();
-            let names: Vec<_> = l.members.iter().map(|m| m.name.as_deref()).collect();
-            serde_json::json!({"kind": l.kind, "state": l.state.as_str(), "capacity": l.capacity, "members": members, "names": names,
+            serde_json::json!({"kind": l.kind, "state": l.state.as_str(), "capacity": l.capacity,
+                               "members": sessions(&l.members), "names": names(&l.members),
                                "startedAt": l.started_at, "endedAt": l.ended_at, "course": l.course})
         })
         .collect();
-    serde_json::json!({"lobbies": lobbies, "searching": {"consoles": l.searching.0, "players": l.searching.1}})
+    let players: usize = l.searching.iter().map(|m| m.players).sum();
+    serde_json::json!({"lobbies": lobbies, "searching": {"consoles": l.searching.len(), "players": players,
+                                                         "members": sessions(&l.searching), "names": names(&l.searching)}})
 }
 
 /// Bans one call reports (the seat server's MAX_BAN_BATCH).

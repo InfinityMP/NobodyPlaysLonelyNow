@@ -138,11 +138,14 @@ pub struct LobbyReport {
 }
 
 /// Who searches and is in no lobby yet.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Searching {
     pub consoles: usize,
     pub players: usize,
+    /// Who they are, as in [`LobbyReport`] (lobbies before this field send only the counts).
+    pub members: Vec<(String, usize)>,
+    pub names: Vec<Option<String>>,
 }
 
 /// `GET /seat/v1/lobbies`: the live lobbies for a status page. No lobby id, room code or address is in it.
@@ -154,6 +157,9 @@ pub struct LobbiesView {
     pub players: PlayersView,
     /// Oldest first, at most [`MAX_LISTED`].
     pub lobbies: Vec<LobbyView>,
+    /// Who has a seat and is in no lobby: in the menus, or searching. Those who search first, then by gamertag; at
+    /// most [`MAX_IDLE`]. Empty while `at` is null: who is in a lobby is not known then.
+    pub idle: Vec<IdlePlayer>,
 }
 
 /// Players, not consoles: two on a split screen are two.
@@ -189,6 +195,16 @@ pub struct LobbyPlayer {
     pub players: usize,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct IdlePlayer {
+    pub name: String,
+    /// Local players on that console; known only while it searches, else 1.
+    pub players: usize,
+    pub searching: bool,
+}
+
+/// Players outside the lobbies the list shows.
+pub const MAX_IDLE: usize = 256;
 /// Lobbies the list shows, and members one may have.
 pub const MAX_LISTED: usize = 100;
 const MAX_LISTED_MEMBERS: usize = 64;
@@ -753,7 +769,13 @@ impl Roster {
     pub fn lobbies(&mut self, now: u64) -> LobbiesView {
         self.sweep(now);
         let Some((list, at)) = self.list.as_ref().filter(|(_, at)| now.saturating_sub(*at) < LOBBIES_STALE_MS) else {
-            return LobbiesView { at: None, players: PlayersView { online: self.seated, ..Default::default() }, lobbies: vec![] };
+            return LobbiesView { at: None, players: PlayersView { online: self.seated, ..Default::default() }, lobbies: vec![], idle: vec![] };
+        };
+        // A member's seat: its session's, else its gamertag's.
+        let seat_of = |sid: &String, name: Option<&Option<String>>| {
+            let named = || name?.as_deref().and_then(|n| self.by_name.get(&names::key(n)));
+            let sid = if self.sessions.contains_key(sid) { sid } else { named()? };
+            self.sessions.get_key_value(sid).filter(|(_, s)| s.seat.is_some())
         };
         // Once each: a game may hold a player in two sessions.
         let mut inside: HashMap<&str, usize> = HashMap::new();
@@ -765,9 +787,7 @@ impl Roster {
                 .enumerate()
                 .take(MAX_LISTED_MEMBERS)
                 .filter_map(|(i, (sid, n))| {
-                    let named = || l.names.get(i)?.as_deref().and_then(|n| self.by_name.get(&names::key(n)));
-                    let sid = if self.sessions.contains_key(sid) { sid } else { named()? };
-                    let s = self.sessions.get(sid).filter(|s| s.seat.is_some())?;
+                    let (sid, s) = seat_of(sid, l.names.get(i))?;
                     let n = (*n).clamp(1, MAX_LOCAL_PLAYERS);
                     let most = inside.entry(sid).or_insert(n);
                     *most = n.max(*most);
@@ -794,13 +814,30 @@ impl Roster {
         }
         let in_lobbies: usize = inside.values().sum();
         let split = |players: usize, consoles: usize| players.saturating_sub(consoles);
-        let searching = list.searching;
+        let searching = &list.searching;
+        let seeking: HashMap<&str, usize> = searching
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (sid, n))| Some((seat_of(sid, searching.names.get(i))?.0.as_str(), (*n).clamp(1, MAX_LOCAL_PLAYERS))))
+            .collect();
+        let mut idle: Vec<IdlePlayer> = self
+            .sessions
+            .iter()
+            .filter(|(sid, s)| s.seat.is_some() && !inside.contains_key(sid.as_str()))
+            .map(|(sid, s)| {
+                let n = seeking.get(sid.as_str());
+                IdlePlayer { name: s.name.clone(), players: n.copied().unwrap_or(1), searching: n.is_some() }
+            })
+            .collect();
+        idle.sort_by_cached_key(|p| (!p.searching, names::key(&p.name)));
+        idle.truncate(MAX_IDLE);
         let players = PlayersView {
             online: self.seated + split(in_lobbies, inside.len()) + split(searching.players, searching.consoles),
             in_lobbies,
             searching: searching.players,
         };
-        LobbiesView { at: Some(*at), players, lobbies }
+        LobbiesView { at: Some(*at), players, lobbies, idle }
     }
 
     /// The lobby's count of live lobbies per mode (sent with its roster).

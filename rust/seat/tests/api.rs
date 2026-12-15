@@ -727,7 +727,7 @@ async fn the_live_lobbies_for_a_status_page() {
         sids.push(sid_key(&h.join(name, &[]).await.1).0);
     }
     let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
-    assert_eq!(v, json!({"at": null, "players": {"online": 4, "inLobbies": 0, "searching": 0}, "lobbies": []}), "the lobby has not reported");
+    assert_eq!(v, json!({"at": null, "players": {"online": 4, "inLobbies": 0, "searching": 0}, "lobbies": [], "idle": []}), "the lobby has not reported");
 
     let (t0, t1) = (1_699_999_900_000u64, 1_699_999_990_000u64);
     let report = json!({"sessionIds": sids, "lobbyList": {
@@ -749,13 +749,26 @@ async fn the_live_lobbies_for_a_status_page() {
              "raceStartedAt": t1, "raceEndedAt": t0, "course": 4_000_000_000u32},
             {"kind": "friend", "state": "choosing", "capacity": 4, "players": [{"name": "Cid", "players": 1}],
              "raceStartedAt": null, "raceEndedAt": t1, "course": null},
-        ]}));
+        ],
+        "idle": [{"name": "Dora", "players": 1, "searching": false}]}));
     assert!(!sids.iter().any(|sid| v.to_string().contains(sid.as_str())));
 
     // Members whose session is not one of ours are who their gamertag says, when that one is seated here.
     let named = json!({"sessionIds": [], "lobbyList": {"lobbies": [
         {"kind": "race", "state": "open", "capacity": 12, "members": [["", 2], ["before-the-restart", 1], [sids[2], 1], ["", 1], ["", 1]],
          "names": ["ana", "Bia", "Cid", "Nobody", null]}]}});
+    // Who is in no lobby: those who search first, found the same way; nobody without a seat here.
+    let seeks = json!({"sessionIds": [], "lobbyList": {
+        "lobbies": [{"kind": "race", "state": "open", "capacity": 12, "members": [[sids[1], 1]], "names": ["Bia"]}],
+        "searching": {"consoles": 3, "players": 4, "members": [["", 2], [sids[2], 1], ["", 1]], "names": ["DORA", "Cid", "Nobody"]}}});
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(seeks)).await;
+    let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    assert_eq!(v["idle"], json!([
+        {"name": "Cid", "players": 1, "searching": true},
+        {"name": "Dora", "players": 2, "searching": true},
+        {"name": "Ana", "players": 1, "searching": false}]));
+    assert!(!sids.iter().any(|sid| v.to_string().contains(sid.as_str())));
+
     let (st, _) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(named)).await;
     assert_eq!(st, StatusCode::OK);
     let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
@@ -766,7 +779,7 @@ async fn the_live_lobbies_for_a_status_page() {
     h.advance(60_000);
     h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(json!({"sessionIds": []}))).await;
     let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
-    assert_eq!((&v["at"], &v["lobbies"]), (&Value::Null, &json!([])));
+    assert_eq!((&v["at"], &v["lobbies"], &v["idle"]), (&Value::Null, &json!([]), &json!([])));
 }
 
 #[tokio::test]

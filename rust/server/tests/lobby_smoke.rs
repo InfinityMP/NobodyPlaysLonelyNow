@@ -396,6 +396,9 @@ async fn a_status_page_reads_the_live_lobbies() {
     let (lobby, cert) = start_with(true);
     let p = lobby.seat_port;
     let mut players = vec![];
+    // Cid has a seat and plays nothing yet.
+    let pin = seat_call(p, "POST", "/seat/v1/profiles", None, r#"{"name":"Cid"}"#)["pin"].as_str().unwrap().to_string();
+    seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"Cid","pin":"{pin}"}}"#));
     for name in ["Ana", "Bia"] {
         let pin = seat_call(p, "POST", "/seat/v1/profiles", None, &format!(r#"{{"name":"{name}"}}"#))["pin"].as_str().unwrap().to_string();
         let v = seat_call(p, "POST", "/seat/v1/sessions", None, &format!(r#"{{"name":"{name}","pin":"{pin}"}}"#));
@@ -421,7 +424,8 @@ async fn a_status_page_reads_the_live_lobbies() {
     let mut names: Vec<&str> = l["players"].as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["Ana", "Bia"]);
-    assert_eq!(v["players"], serde_json::json!({"online": 2, "inLobbies": 2, "searching": 0}));
+    assert_eq!(v["players"], serde_json::json!({"online": 3, "inLobbies": 2, "searching": 0}));
+    assert_eq!(v["idle"], serde_json::json!([{"name": "Cid", "players": 1, "searching": false}]));
     assert_eq!(seat_call(p, "GET", "/seat/v1/lobbies", None, "")["error"]["code"], "FORBIDDEN");
 }
 

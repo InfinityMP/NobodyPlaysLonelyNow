@@ -645,6 +645,11 @@ impl Core {
     pub fn listing(&self) -> Listing {
         self.run(|s, _| {
             let ms = |t: f64| (t * 1000.0) as u64;
+            let member = |uid: &str, players: usize| ListedMember {
+                session: s.seat_sessions.get(uid).cloned(),
+                name: s.users.name(uid).map(str::to_owned),
+                players,
+            };
             let mut live: Vec<&Lobby> = s.mm.lobbies.values().collect();
             live.sort_by(|a, b| a.created.total_cmp(&b.created).then(a.id.cmp(&b.id)));
             let lobbies = live
@@ -656,11 +661,7 @@ impl Core {
                     members: l
                         .seats
                         .iter()
-                        .map(|x| ListedMember {
-                            session: s.seat_sessions.get(x.uid()).cloned(),
-                            name: s.users.name(x.uid()).map(str::to_owned),
-                            players: x.players,
-                        })
+                        .map(|x| member(x.uid(), x.players))
                         .filter(|m| m.session.is_some() || m.name.is_some())
                         .collect(),
                     started_at: l.event_started_at.filter(|_| l.state == LobbyState::InEvent).map(ms),
@@ -669,9 +670,9 @@ impl Core {
                 })
                 .collect();
             let seated: HashSet<&str> = live.iter().flat_map(|l| l.seats.iter().map(|x| x.uid())).collect();
-            let searching: HashMap<&str, usize> =
+            let searching: BTreeMap<&str, usize> =
                 s.mm.tickets.values().filter(|t| t.lobby.is_none() && !seated.contains(t.uid())).map(|t| (t.uid(), t.players)).collect();
-            Listing { lobbies, searching: (searching.len(), searching.values().sum()) }
+            Listing { lobbies, searching: searching.into_iter().map(|(uid, n)| member(uid, n)).collect() }
         })
     }
 

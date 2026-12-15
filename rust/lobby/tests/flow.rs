@@ -150,9 +150,15 @@ fn the_listing_follows_the_lobbies() {
     assert_eq!(w.core.listing(), lobby::Listing::default());
     search(&w, &mut a, "versus");
     search(&w, &mut b, "versus");
+    let names = |m: &[lobby::ListedMember]| -> Vec<_> { m.iter().filter_map(|m| m.name.clone()).collect() };
+    let l = w.core.listing();
+    let mut named = [names(&l.searching), l.lobbies.iter().flat_map(|l| names(&l.members)).collect()].concat();
+    named.sort();
+    assert_eq!(named, ["Ana", "Bia"], "searching or gathering: each once, and not Cid in the menus");
     w.advance(11.0);
     create_room(&w, &c, "versus");
     let l = w.core.listing();
+    assert!(l.searching.is_empty());
     assert_eq!(l.lobbies.iter().map(|l| l.kind).collect::<Vec<_>>(), ["race", "friend"], "oldest first; a room is a friend room");
     let member = |session: Option<&str>, name: &str| lobby::ListedMember { session: session.map(str::to_owned), name: Some(name.into()), players: 1 };
     assert_eq!((l.lobbies[0].state, l.lobbies[0].members.clone()), (State::Open, vec![member(Some("s-ana"), "Ana"), member(Some("s-bia"), "Bia")]));
