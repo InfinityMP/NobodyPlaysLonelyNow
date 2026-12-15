@@ -234,6 +234,59 @@ fn two_players_match_play_and_leave() {
     assert!(w.core.counts().is_empty());
 }
 
+/// `host_by_connection`: at a matchmade lobby's first assignment the steadiest measured connection takes the first
+/// join place (`upcsid` 1, the game's mesh host); switched off, the first arrival keeps it.
+#[test]
+fn the_steadiest_connection_hosts_when_the_server_chooses() {
+    for choose in [false, true] {
+        let w = world(Policy { host_by_connection: choose, ..Policy::default() });
+        let mut a = sign_in(&w, "dev");
+        let mut b = sign_in(&w, &lobby::users::second_local_token());
+        search(&w, &mut a, "fill"); // A arrives first
+        search(&w, &mut b, "fill");
+        for (i, ms) in [10u64, 200, 10, 200].into_iter().enumerate() {
+            w.core.rtt(a.conn, std::time::Duration::from_millis(ms)); // A: jitter 95 ms, never hosts
+            w.core.rtt(b.conn, std::time::Duration::from_millis(50 + i as u64)); // B: steady
+        }
+        w.advance(11.0);
+        assignment(&mut a).expect("assigned");
+        assignment(&mut b).expect("assigned");
+        let upcsid = |got: &[Vec<u8>]| changes(got)[0].3.get("upcsid").and_then(Value::as_int).unwrap();
+        let a_us = join_session(&w, &mut a);
+        let b_us = join_session(&w, &mut b);
+        if choose {
+            assert_eq!((upcsid(&b_us), upcsid(&a_us)), (1, 2), "B, the steady one, hosts");
+        } else {
+            assert_eq!((upcsid(&a_us), upcsid(&b_us)), (1, 2), "switched off: the first arrival hosts");
+        }
+    }
+}
+
+/// Relay notices come and go per address without upsetting the choice (the exclusion itself: quality::tests).
+#[test]
+fn relay_notices_come_and_go_without_upsetting_the_choice() {
+    let w = world(Policy { host_by_connection: true, ..Policy::default() });
+    let mut a = sign_in(&w, "dev");
+    let mut b = sign_in(&w, &lobby::users::second_local_token());
+    search(&w, &mut a, "fill");
+    search(&w, &mut b, "fill");
+    for _ in 0..3 {
+        w.core.rtt(a.conn, std::time::Duration::from_millis(10)); // A: the best numbers, but relayed
+        w.core.rtt(b.conn, std::time::Duration::from_millis(80));
+    }
+    // The test harness connects from 127.0.0.1: relaying that address makes both relayed, so nobody is fit and
+    // the order stays; that is the "nobody fit" case. Then the allocation ends and B, steady, takes the lead.
+    w.core.relay("127.0.0.1:5000".parse().unwrap(), true);
+    w.core.relay("127.0.0.1:5000".parse().unwrap(), false);
+    w.advance(11.0);
+    assignment(&mut a).expect("assigned");
+    assignment(&mut b).expect("assigned");
+    let upcsid = |got: &[Vec<u8>]| changes(got)[0].3.get("upcsid").and_then(Value::as_int).unwrap();
+    let a_us = join_session(&w, &mut a);
+    let b_us = join_session(&w, &mut b);
+    assert_eq!((upcsid(&a_us), upcsid(&b_us)), (1, 2), "no relay any more: both fit, A has the lower jitter-then-rtt");
+}
+
 /// The game's mesh host is the lowest `upcsid` it
 /// sees in `__pus`; `upcsid` is the join order inside the lobby (the real `__upcsidn` counter), not the
 /// global user number. B signs in second (higher global number) but is seated first: B hosts, A waits.
