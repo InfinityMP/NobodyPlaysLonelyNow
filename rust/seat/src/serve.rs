@@ -100,7 +100,11 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
         .with_mod_gate(mods);
     let id = &cfg.identity;
     if id.is_remote() {
-        let remote = Arc::new(Remote::new(&id.url, &id.internal_url, cfg.announce.endpoint.trim().trim_end_matches('/')));
+        let remote = Remote::new(&id.url, &id.internal_url, cfg.announce.endpoint.trim().trim_end_matches('/')).also_accept(&id.also_accept);
+        let remote = Arc::new(remote);
+        if !remote.also_accepted().is_empty() {
+            println!("identity: tokens for {} are taken too ([identity] also_accept)", remote.also_accepted().join(", "));
+        }
         // Unreachable at start: seats wait for the keys, fetched again every 30 s until they come.
         match remote.refresh(state.now()).await {
             Ok(()) => println!("identity: players' accounts are {}'s; tokens for {}", remote.url(), remote.audience()),

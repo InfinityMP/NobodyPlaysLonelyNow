@@ -23,6 +23,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const AUD: &str = "https://play.example.net:8001";
+/// An address the server had before.
+const OLD_AUD: &str = "http://203.0.113.5:7000";
 const LOBBY: &str = "lobby-token";
 
 struct H {
@@ -44,6 +46,11 @@ fn now_ms() -> u64 {
 impl H {
     /// An Identity Provider on a loopback port (its policy `policy`) and a seat server trusting it.
     async fn new(policy: Policy) -> Self {
+        Self::accepting(policy, &[]).await
+    }
+
+    /// The same, with other addresses whose tokens the seat server takes.
+    async fn accepting(policy: Policy, also: &[String]) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let idp = format!("http://{}", listener.local_addr().unwrap());
         let accounts = Accounts::new(Registry::open(None, &[], 30).unwrap(), None, system_clock(), Arc::new(NoSeats)).with_privacy(policy);
@@ -55,7 +62,7 @@ impl H {
         });
 
         let clock = Arc::new(AtomicU64::new(now_ms()));
-        let remote = Arc::new(Remote::new(&idp, "", AUD));
+        let remote = Arc::new(Remote::new(&idp, "", AUD).also_accept(also));
         remote.refresh(now_ms()).await.unwrap();
         let rules = Rules { capacity: 5, lobby_endpoint: "203.0.113.5:8905".into(), ..Rules::default() };
         let roster = Roster::new(rules, ticket::Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
@@ -315,6 +322,62 @@ async fn a_seated_player_the_identity_provider_bans_loses_the_seat() {
     assert!(refused(&h).await.is_empty());
 }
 
+/// A server that moved: tokens for its old address seat players, refresh their friends and are checked again as those
+/// for its new one. Without the setting, or for any other address, they are refused as before.
+#[tokio::test]
+async fn a_server_takes_the_tokens_of_its_old_address_too() {
+    let h = H::accepting(Policy::default(), &[OLD_AUD.into(), AUD.into()]).await;
+    assert_eq!((h.remote.audience(), h.remote.also_accepted()), (AUD, &[OLD_AUD.to_string()][..]));
+    let names = ["Ana", "Bia", "Cid", "Dan"];
+    let mut signed_in = Vec::new();
+    for name in names {
+        signed_in.push(h.sign_up(name).await);
+    }
+    h.befriend(&signed_in[1], &signed_in[0], "Ana", "Bia").await;
+    let mut seats = Vec::new();
+    for (i, s) in signed_in.iter().enumerate() {
+        seats.push(h.seat_with(&h.token(s, [AUD, OLD_AUD][i % 2]).await).await);
+    }
+    let (sid, key) = &seats[1];
+    assert_eq!(h.roster_friends(&[sid]).await, vec![vec![("Ana".to_string(), true)]]);
+    // A heartbeat's token may be for either address.
+    for aud in [AUD, OLD_AUD] {
+        let fresh = json!({"identityToken": h.token(&signed_in[1], aud).await});
+        let (st, v) = h.seat("PUT", &format!("/seat/v1/sessions/{sid}/identity"), Some(key), Some(fresh), &[]).await;
+        assert_eq!(st, StatusCode::NO_CONTENT, "{aud}: {v}");
+    }
+    // Everyone is asked about, whichever address their token names, and only the banned lose their seat.
+    assert_eq!(recheck::once(&h.state, &h.remote).await.unwrap(), recheck::Outcome { asked: 4, ..Default::default() });
+    for name in ["Cid", "Dan"] {
+        h.idp_accounts.apply_ban(name, None, "cheating", "").unwrap();
+    }
+    let mut ended = recheck::once(&h.state, &h.remote).await.unwrap().ended;
+    ended.sort();
+    assert_eq!(ended, vec![("Cid".to_string(), "BANNED".to_string()), ("Dan".to_string(), "BANNED".to_string())]);
+    let sids: Vec<&str> = seats.iter().map(|(sid, _)| sid.as_str()).collect();
+    assert_eq!(alive(&h, &sids).await, vec![true, true, false, false]);
+    for name in ["Cid", "Dan"] {
+        h.idp_accounts.registry().unban(name).unwrap();
+    }
+    let mut forgiven = recheck::once(&h.state, &h.remote).await.unwrap().forgiven;
+    forgiven.sort();
+    assert_eq!(forgiven, vec!["Cid", "Dan"]);
+
+    // A third address is still another server's, and so is the old one without the setting.
+    let refused = |h: &H, token: String| {
+        let seat = h.seat.clone();
+        async move {
+            let join = Request::post("/seat/v1/sessions").header("content-type", "application/json");
+            let res = seat.oneshot(join.body(Body::from(json!({"identityToken": token}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+    };
+    refused(&h, h.token(&signed_in[0], "https://play.example.net:8000").await).await;
+    let plain = H::new(Policy::default()).await;
+    let eva = plain.sign_up("Eva").await;
+    refused(&plain, plain.token(&eva, OLD_AUD).await).await;
+}
+
 /// Taking a seat again with a new token (the Identity Provider gave it, so they play) lifts the refusal at once.
 #[tokio::test]
 async fn a_new_seat_lifts_the_refusal() {
@@ -360,8 +423,8 @@ async fn without_an_answer_nobody_s_seat_ends() {
     let old = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
     let t = ["nplnid1.a.b".to_string()];
-    assert_eq!(Remote::new(&old, "", AUD).seats_check(&t).await, Err(SeatsCheckError::Unsupported));
-    assert!(matches!(Remote::new("http://127.0.0.1:9", "", AUD).seats_check(&t).await, Err(SeatsCheckError::Failed(_))));
+    assert_eq!(Remote::new(&old, "", AUD).seats_check(AUD, &t).await, Err(SeatsCheckError::Unsupported));
+    assert!(matches!(Remote::new("http://127.0.0.1:9", "", AUD).seats_check(AUD, &t).await, Err(SeatsCheckError::Failed(_))));
 }
 
 /// Friends on the server see where each other's player is only while both have the other as a friend, whatever an older

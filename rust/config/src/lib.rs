@@ -60,6 +60,10 @@ pub struct RemoteIdentity {
     /// this server forwards, for its per-address limits). Empty: `url`.
     #[serde(default)]
     pub internal_url: String,
+    /// Other addresses of this server whose tokens it takes too, besides `[announce] endpoint`: the address it had
+    /// before it moved, which players still have in their settings (each http(s)://host[:port], no path).
+    #[serde(default)]
+    pub also_accept: Vec<String>,
 }
 
 impl RemoteIdentity {
@@ -623,6 +627,12 @@ impl ServerConfig {
         let id = &mut cfg.identity;
         id.url = id.url.trim().trim_end_matches('/').to_string();
         id.internal_url = id.internal_url.trim().trim_end_matches('/').to_string();
+        for a in &mut id.also_accept {
+            *a = a.trim().trim_end_matches('/').to_string();
+        }
+        if !id.also_accept.iter().all(|a| base_url(a)) {
+            return Err(ConfigError::Invalid("identity.also_accept: each one http(s)://host[:port], no path, as players have it"));
+        }
         if id.is_remote() {
             if !base_url(&id.url) || !(id.internal_url.is_empty() || base_url(&id.internal_url)) {
                 return Err(ConfigError::Invalid("identity.url and internal_url must be http(s)://host[:port], no path"));
@@ -632,6 +642,8 @@ impl ServerConfig {
             }
         } else if !id.internal_url.is_empty() {
             return Err(ConfigError::Invalid("identity.internal_url needs identity.url"));
+        } else if !id.also_accept.is_empty() {
+            return Err(ConfigError::Invalid("identity.also_accept needs identity.url"));
         }
         if cfg.seats.capacity == 0 {
             return Err(ConfigError::Invalid("seats.capacity must be > 0"));
@@ -799,8 +811,16 @@ mod tests {
             "[announce]\nendpoint=\"https://play.example.net:8001\"\n");
         let cfg = load(ok).unwrap();
         assert_eq!((cfg.identity.url.as_str(), cfg.identity.internal_url.as_str()), ("https://id.example.net", "http://127.0.0.1:7999"));
+        assert!(cfg.identity.also_accept.is_empty(), "absent: only its endpoint");
         let bad = "[identity]\nurl=\"https://id.example.net/v1\"\n[announce]\nendpoint=\"https://play.example.net\"\n";
         assert!(matches!(load(bad), Err(ConfigError::Invalid(_))));
+        // Its other addresses: whole ones, and only where an Identity Provider's tokens are taken.
+        let also = |list: &str| load(&format!("[identity]\nurl=\"https://id.example.net\"\nalso_accept=[{list}]\n[announce]\nendpoint=\"https://play.example.net\"\n"));
+        assert_eq!(also("\"http://203.0.113.5:7000/\"").unwrap().identity.also_accept, ["http://203.0.113.5:7000"]);
+        for bad in ["\"203.0.113.5:7000\"", "\"http://203.0.113.5:7000/seat\"", "\"\""] {
+            assert!(matches!(also(bad), Err(ConfigError::Invalid(_))), "{bad}");
+        }
+        assert!(matches!(load("[identity]\nalso_accept=[\"http://203.0.113.5:7000\"]\n"), Err(ConfigError::Invalid(_))));
     }
 
     #[test]
