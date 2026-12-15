@@ -104,6 +104,8 @@ struct Session {
     ip: Option<String>,
     /// The player's friends as the Identity Provider last said, and when (remote identity only).
     friends: Option<(Vec<String>, u64)>,
+    /// What the game says of where its player is, for their friends' games ([`Roster::show`]).
+    shown: String,
     /// The identity token the player took the seat with, or a heartbeat's fresher one (remote identity only): what
     /// the server shows the Identity Provider to ask whether they still play ([`crate::recheck`]).
     identity: Option<String>,
@@ -316,7 +318,7 @@ impl Roster {
         let key = random_hex(32);
         self.sessions.insert(
             sid.clone(),
-            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, identity: None },
+            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, shown: String::new(), identity: None },
         );
         self.by_name.insert(names::key(name), sid.clone());
         self.queue.push_back(sid.clone());
@@ -332,7 +334,7 @@ impl Roster {
         let sid = random_hex(16);
         let key = random_hex(32);
         let seated = prev.seat.is_some();
-        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, identity: None });
+        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, shown: String::new(), identity: None });
         self.by_name.insert(names::key(name), sid.clone());
         if seated {
             let seat = self.sign(&sid, now); // the ticket names the new session
@@ -490,6 +492,23 @@ impl Roster {
                 s.friends.iter().flat_map(|(l, _)| l.iter()).map(move |f| (key.clone(), f.clone()))
             })
             .collect()
+    }
+
+    /// What the game of a seated session shows its player's friends: only that game knows what it means. False when
+    /// the session has no seat.
+    pub fn show(&mut self, sid: &str, data: String) -> bool {
+        match self.sessions.get_mut(sid) {
+            Some(s) if s.seat.is_some() => {
+                s.shown = data;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What a seated session shows.
+    pub fn shown(&self, sid: &str) -> Option<&str> {
+        self.sessions.get(sid).filter(|s| s.seat.is_some()).map(|s| s.shown.as_str())
     }
 
     /// Note the address a session was created from.

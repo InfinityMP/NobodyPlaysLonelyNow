@@ -1075,6 +1075,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
+name = "nex"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "gateway",
+ "hmac",
+ "md-5",
+ "rand 0.8.8",
+ "rustls",
+ "rustls-pki-types",
+ "sha1",
+ "sha2",
+ "ticket",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "npln-server"
 version = "0.1.1"
 dependencies = [
@@ -1087,6 +1107,7 @@ dependencies = [
  "http",
  "identity",
  "lobby",
+ "nex",
  "product",
  "rand 0.8.8",
  "rcgen",
@@ -1101,6 +1122,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 

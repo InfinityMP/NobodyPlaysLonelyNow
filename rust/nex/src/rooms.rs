@@ -1,0 +1,634 @@
+//! Matchmaking rooms ("gatherings"): who is in, who owns and hosts them, and who is told what.
+//!
+//! Nothing here sends anything: each change answers the notifications it causes.
+
+use std::collections::BTreeMap;
+
+use rand::Rng;
+
+use crate::rmc::Error;
+use crate::types::{AutoMatchmake, DateTime, Join, MatchmakeSession, Notification, SearchCriteria, Variant};
+
+/// Bits of a room's `flags`.
+pub mod flag {
+    /// When the owner leaves, another player becomes the owner (otherwise the room closes).
+    pub const MIGRATE_OWNER: u32 = 0x10;
+    /// A player who becomes the host may take the ownership too.
+    pub const HOST_TAKES_OWNERSHIP: u32 = 0x200;
+    /// Everyone is told who comes and goes, not only the owner.
+    pub const NOTIFY_ALL: u32 = 0x400;
+    /// The same, and a newcomer is also told who was there before it.
+    pub const NOTIFY_ALL_WITH_RECAP: u32 = 0x800;
+}
+
+/// Kinds of notification.
+pub mod event {
+    pub const JOINED: u32 = 3001;
+    pub const DISCONNECTED: u32 = 3007;
+    pub const LEFT: u32 = 3008;
+    pub const OWNER_CHANGED: u32 = 4000;
+    pub const ROOM_CLOSED: u32 = 109_000;
+    pub const HOST_CHANGED: u32 = 110_000;
+}
+
+/// The attribute that holds a rating: a search takes the closest, not an equal one.
+const RATING: usize = 1;
+/// The most players a room may hold, whatever its creator asks.
+const MAX_PARTICIPANTS: u16 = 32;
+/// The most players at one console.
+const MAX_AT_CONSOLE: u16 = 4;
+/// The most bytes of a message said on joining or leaving.
+const MAX_MESSAGE: usize = 256;
+/// Codes are numbers of five digits: a game's keyboard may take exactly that many characters. There are far more of
+/// them than rooms a server holds.
+const CODES: std::ops::Range<u32> = 10_000..100_000;
+/// The `participation_policy` of rooms only the owner's friends may join.
+const FRIENDS_ONLY: u32 = 98;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub to: u64,
+    pub notification: Notification,
+}
+
+fn tell(to: &[u64], notification: &Notification, out: &mut Vec<Event>) {
+    out.extend(to.iter().map(|to| Event { to: *to, notification: notification.clone() }));
+}
+
+struct Room {
+    session: MatchmakeSession,
+    players: Vec<u64>,
+    /// Of `players`, those with guests at their console, once per guest.
+    guests: Vec<u64>,
+    /// What its owner asks of who joins it by id. Never told to anyone.
+    password: String,
+    /// What names it to those who are told, once a player in it has asked for one.
+    code: Option<String>,
+}
+
+impl Room {
+    fn note(&self, source: u64, kind: u32, param2: u64) -> Notification {
+        Notification { source, kind, param1: self.session.id.into(), param2, ..Default::default() }
+    }
+    fn tells_everyone(&self) -> bool {
+        self.session.flags & (flag::NOTIFY_ALL | flag::NOTIFY_ALL_WITH_RECAP) != 0
+    }
+
+    /// Places taken: every player and every guest.
+    fn taken(&self) -> u32 {
+        (self.players.len() + self.guests.len()) as u32
+    }
+
+    fn add(&mut self, player: u64, places: u16, message: &str, out: &mut Vec<Event>) {
+        self.players.push(player);
+        self.guests.extend((1..places).map(|_| player));
+        self.session.num_participants = self.taken();
+        let count = self.taken().into();
+        let joined = |who| Notification {
+            text: message.to_owned(),
+            param3: count,
+            ..self.note(player, event::JOINED, who)
+        };
+        let owner = [self.session.owner];
+        let told = if self.tells_everyone() { &self.players[..] } else { &owner[..] };
+        tell(told, &joined(player), out);
+        if self.session.flags & flag::NOTIFY_ALL_WITH_RECAP != 0 {
+            for other in self.players.iter().filter(|p| **p != player) {
+                tell(&[player], &joined(*other), out);
+            }
+        }
+    }
+
+    fn fits(&self, want: &MatchmakeSession, c: &SearchCriteria, places: u16) -> bool {
+        let s = &self.session;
+        let vacant = u32::from(s.max_participants).saturating_sub(self.taken());
+        // A room is never overfilled, whatever the search says of vacancies.
+        vacant >= u32::from(c.vacant_participants.max(places))
+            && s.participation_policy != FRIENDS_ONLY
+            && (c.attribs.is_empty() || c.attribs.len() == s.attribs.len())
+            && (s.open_participation || !c.exclude_locked)
+            && !s.user_password_enabled
+            && !s.system_password_enabled
+            && s.codeword == c.codeword
+            && s.refer_gid == c.refer_gid
+            && s.game_mode == want.game_mode
+            && s.matchmake_system == want.matchmake_system
+            && matches(&c.game_mode, s.game_mode)
+            && matches(&c.matchmake_system, s.matchmake_system)
+            && matches(&c.min_participants, s.min_participants.into())
+            && matches(&c.max_participants, s.max_participants.into())
+            && c.attribs
+                .iter()
+                .enumerate()
+                .all(|(i, a)| i == RATING || matches(a, s.attribs.get(i).copied().unwrap_or(0)))
+    }
+}
+
+/// Whether `value` is what a search asks: nothing, a number, or `low,high`.
+fn matches(asked: &str, value: u32) -> bool {
+    let number = |s: &str| s.trim().parse::<u32>().ok();
+    match asked.split_once(',') {
+        _ if asked.is_empty() => true,
+        None => number(asked) == Some(value),
+        Some((low, high)) => {
+            number(low).is_some_and(|low| low <= value) && number(high).is_some_and(|high| value <= high)
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Rooms {
+    rooms: BTreeMap<u32, Room>,
+    last_id: u32,
+}
+
+type Outcome<T> = Result<T, Error>;
+
+impl Rooms {
+    /// Puts `player` in the fitting room whose rating is closest to its own (the oldest of equals), or in a new one.
+    pub fn matchmake(
+        &mut self,
+        player: u64,
+        want: AutoMatchmake,
+        out: &mut Vec<Event>,
+    ) -> Outcome<MatchmakeSession> {
+        if want.join_message.len() > MAX_MESSAGE {
+            return Err(Error::INVALID_ARGUMENT);
+        }
+        if want.shared_room != 0 {
+            self.room(want.shared_room, player)?;
+        }
+        // Whatever it was in, the player is there no more: it would be matched with its own ghost.
+        self.leave_all(player, out);
+        let AutoMatchmake { session, join_message, players, mut criteria, .. } = want;
+        // A game may say its guests as players joining or only as the places it searches.
+        let searched = criteria.iter().map(|c| c.vacant_participants).max().unwrap_or(0);
+        let places = players.max(searched).clamp(1, MAX_AT_CONSOLE);
+        if criteria.is_empty() {
+            criteria.push(SearchCriteria { exclude_locked: true, ..Default::default() });
+        }
+        let rating = |s: &MatchmakeSession| s.attribs.get(RATING).copied().unwrap_or(0);
+        let found = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| criteria.iter().any(|c| r.fits(&session, c, places)))
+            .min_by_key(|(id, r)| (rating(&r.session).abs_diff(rating(&session)), **id))
+            .map(|(id, _)| *id);
+        let id = found.unwrap_or_else(|| self.open(player, session));
+        Ok(self.enter(id, player, places, &join_message, found.is_none(), out))
+    }
+
+    fn enter(
+        &mut self,
+        id: u32,
+        player: u64,
+        places: u16,
+        message: &str,
+        opened: bool,
+        out: &mut Vec<Event>,
+    ) -> MatchmakeSession {
+        let room = self.rooms.get_mut(&id).expect("found or just opened");
+        room.add(player, places, message, out);
+        let policy = room.session.participation_policy;
+        tracing::info!(room = id, player, players = room.players.len(), opened, policy, "joined a room");
+        room.session.clone()
+    }
+
+    /// Opens the room `player` asks for.
+    pub fn create(&mut self, player: u64, want: AutoMatchmake, out: &mut Vec<Event>) -> Outcome<MatchmakeSession> {
+        let AutoMatchmake { session, shared_room, join_message, players, .. } = want;
+        if join_message.len() > MAX_MESSAGE {
+            return Err(Error::INVALID_ARGUMENT);
+        }
+        if shared_room != 0 {
+            self.room(shared_room, player)?;
+        }
+        self.leave_all(player, out);
+        let id = self.open(player, session);
+        Ok(self.enter(id, player, players.clamp(1, MAX_AT_CONSOLE), &join_message, true, out))
+    }
+
+    /// Puts `player` in one room, found by its id. `friend` says who is their friend.
+    pub fn join(
+        &mut self,
+        player: u64,
+        want: &Join,
+        friend: impl Fn(u64) -> bool,
+        out: &mut Vec<Event>,
+    ) -> Outcome<MatchmakeSession> {
+        if want.message.len() > MAX_MESSAGE {
+            return Err(Error::INVALID_ARGUMENT);
+        }
+        if want.shared_room != 0 {
+            self.room(want.shared_room, player)?;
+        }
+        if want.again {
+            return Ok(self.room(want.room, player)?.session.clone());
+        }
+        let room = self.rooms.get(&want.room).ok_or(Error::SESSION_VOID)?;
+        let places = want.players.clamp(1, MAX_AT_CONSOLE);
+        let s = &room.session;
+        if room.players.contains(&player) {
+            return Err(Error::ALREADY_PARTICIPATED);
+        }
+        if s.participation_policy == FRIENDS_ONLY && !friend(s.owner) {
+            return Err(Error::NOT_FRIEND);
+        }
+        if room.password != want.password {
+            return Err(Error::WRONG_PASSWORD);
+        }
+        if !s.open_participation {
+            return Err(Error::SESSION_CLOSED);
+        }
+        if room.taken() + u32::from(places) > s.max_participants.into() {
+            return Err(Error::SESSION_FULL);
+        }
+        Ok(self.enter(want.room, player, places, &want.message, false, out))
+    }
+
+    /// The room `id` as `player` may see it: with the key its players talk with only when in it, and not at all when
+    /// it is for friends and they have none there.
+    pub fn seen(&self, id: u32, player: u64, friend: impl Fn(u64) -> bool) -> Outcome<MatchmakeSession> {
+        let room = self.rooms.get(&id).ok_or(Error::SESSION_VOID)?;
+        let mut session = room.session.clone();
+        if !room.players.contains(&player) {
+            if session.participation_policy == FRIENDS_ONLY && !room.players.iter().any(|p| friend(*p)) {
+                return Err(Error::SESSION_VOID);
+            }
+            session.session_key.clear();
+        }
+        Ok(session)
+    }
+
+    /// The code that names the room `id`, for a player in it. The same one for as long as the room lives.
+    pub fn code(&mut self, id: u32, player: u64) -> Outcome<String> {
+        if let Some(code) = &self.room(id, player)?.code {
+            return Ok(code.clone());
+        }
+        let code = loop {
+            let code = rand::thread_rng().gen_range(CODES).to_string();
+            if self.coded(&code).is_err() {
+                break code;
+            }
+        };
+        self.room(id, player)?.code = Some(code.clone());
+        Ok(code)
+    }
+
+    /// The id of the room a code names. Joining it still takes what it takes by id.
+    pub fn coded(&self, code: &str) -> Outcome<u32> {
+        let named = |r: &Room| r.code.as_deref() == Some(code);
+        self.rooms.iter().find(|(_, r)| named(r)).map(|(id, _)| *id).ok_or(Error::SESSION_VOID)
+    }
+
+    /// The room `player` is in.
+    pub fn of(&self, player: u64) -> Option<&MatchmakeSession> {
+        self.rooms.values().rev().find(|r| r.players.contains(&player)).map(|r| &r.session)
+    }
+
+    fn open(&mut self, owner: u64, mut session: MatchmakeSession) -> u32 {
+        // An id comes back only after all the others.
+        loop {
+            self.last_id = self.last_id.wrapping_add(1).max(1);
+            if !self.rooms.contains_key(&self.last_id) {
+                break;
+            }
+        }
+        session.id = self.last_id;
+        (session.owner, session.host) = (owner, owner);
+        session.max_participants = session.max_participants.clamp(1, MAX_PARTICIPANTS);
+        session.session_key = rand::random::<[u8; 32]>().to_vec();
+        session.started_time = DateTime::now();
+        session.user_password_enabled |= !session.user_password.is_empty();
+        let password = std::mem::take(&mut session.user_password);
+        session.params.retain(|(k, _)| k != "@SR" && k != "@GIR");
+        session.params.push(("@SR".into(), Variant::Bool(true)));
+        session.params.push(("@GIR".into(), Variant::Int(3)));
+        self.rooms.insert(session.id, Room { session, players: Vec::new(), guests: Vec::new(), password, code: None });
+        self.last_id
+    }
+
+    /// The room `id`, for `player`, who must be in it.
+    fn room(&mut self, id: u32, player: u64) -> Outcome<&mut Room> {
+        let room = self.rooms.get_mut(&id).ok_or(Error::SESSION_VOID)?;
+        if room.players.contains(&player) {
+            Ok(room)
+        } else {
+            Err(Error::NOT_PARTICIPATED)
+        }
+    }
+
+    /// The session of the room `id`, for its owner to change.
+    pub fn owned(&mut self, id: u32, player: u64) -> Outcome<&mut MatchmakeSession> {
+        let session = &mut self.room(id, player)?.session;
+        if session.owner == player {
+            Ok(session)
+        } else {
+            Err(Error::PERMISSION_DENIED)
+        }
+    }
+
+    pub fn host(&mut self, id: u32, player: u64) -> Outcome<u64> {
+        Ok(self.room(id, player)?.session.host)
+    }
+
+    pub fn share_a_room(&self, a: u64, b: u64) -> bool {
+        self.rooms.values().any(|r| r.players.contains(&a) && r.players.contains(&b))
+    }
+
+    /// `player` becomes the host, and the owner too when `owner` says so (`None`: when the room allows it).
+    pub fn take_host(&mut self, id: u32, player: u64, owner: Option<bool>, out: &mut Vec<Event>) -> Outcome<()> {
+        let room = self.room(id, player)?;
+        let allowed = room.session.flags & flag::HOST_TAKES_OWNERSHIP != 0;
+        let owner = owner.unwrap_or(allowed);
+        if owner && !allowed {
+            return Err(Error::INVALID_OPERATION);
+        }
+        room.session.host = player;
+        if owner && room.session.owner != player {
+            room.session.owner = player;
+            tell(&room.players, &room.note(player, event::OWNER_CHANGED, player), out);
+        }
+        tracing::info!(room = id, player, owner, "new host");
+        Ok(())
+    }
+
+    /// The owner closes the room.
+    pub fn close(&mut self, id: u32, player: u64, out: &mut Vec<Event>) -> Outcome<()> {
+        self.owned(id, player)?;
+        if let Some(room) = self.rooms.remove(&id) {
+            tell(&room.players, &room.note(player, event::ROOM_CLOSED, 0), out);
+            tracing::info!(room = id, player, "room closed");
+        }
+        Ok(())
+    }
+
+    /// `player` leaves by itself.
+    pub fn leave(&mut self, id: u32, player: u64, message: &str, out: &mut Vec<Event>) -> Outcome<()> {
+        if message.len() > MAX_MESSAGE {
+            return Err(Error::INVALID_ARGUMENT);
+        }
+        self.room(id, player)?;
+        self.remove(id, player, event::LEFT, message, out);
+        Ok(())
+    }
+
+    /// `player` is gone from wherever it was.
+    pub fn leave_all(&mut self, player: u64, out: &mut Vec<Event>) {
+        let ids: Vec<u32> = self.rooms.iter().filter(|(_, r)| r.players.contains(&player)).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.remove(id, player, event::DISCONNECTED, "", out);
+        }
+    }
+
+    fn remove(&mut self, id: u32, player: u64, kind: u32, message: &str, out: &mut Vec<Event>) {
+        let Some(mut room) = self.rooms.remove(&id) else { return };
+        let mut told = room.players.clone();
+        room.players.retain(|p| *p != player);
+        room.guests.retain(|p| *p != player);
+        if kind == event::DISCONNECTED {
+            told.clone_from(&room.players); // it can't be told any more
+        }
+        room.session.num_participants = room.taken();
+        tracing::info!(room = id, player, kind, left = room.players.len(), "left a room");
+
+        let was_owner = room.session.owner == player;
+        if room.players.is_empty() || (was_owner && room.session.flags & flag::MIGRATE_OWNER == 0) {
+            tell(&room.players, &room.note(player, event::ROOM_CLOSED, 0), out);
+            return;
+        }
+        if was_owner {
+            room.session.owner = room.players[0];
+            tell(&told, &room.note(player, event::OWNER_CHANGED, room.session.owner), out);
+        }
+        if room.session.host == player {
+            room.session.host = room.session.owner;
+            tell(&told, &room.note(player, event::HOST_CHANGED, 0), out);
+        }
+        if !room.tells_everyone() {
+            told = vec![room.session.owner];
+        }
+        tell(&told, &Notification { text: message.to_owned(), ..room.note(player, kind, player) }, out);
+        self.rooms.insert(id, room);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn search() -> AutoMatchmake {
+        AutoMatchmake {
+            session: MatchmakeSession {
+                min_participants: 2,
+                max_participants: 3,
+                flags: flag::MIGRATE_OWNER | flag::HOST_TAKES_OWNERSHIP | flag::NOTIFY_ALL_WITH_RECAP,
+                game_mode: 1,
+                attribs: vec![0, 1000, 7],
+                open_participation: true,
+                matchmake_system: 1,
+                ..Default::default()
+            },
+            criteria: vec![SearchCriteria {
+                attribs: vec!["0".into(), "1000".into(), "7".into()],
+                game_mode: "1".into(),
+                max_participants: "3".into(),
+                vacant_only: true,
+                exclude_locked: true,
+                vacant_participants: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn rated(rating: u32) -> AutoMatchmake {
+        let mut s = search();
+        s.session.attribs[RATING] = rating;
+        s
+    }
+
+    fn told(out: &mut Vec<Event>) -> Vec<(u64, u32, u64)> {
+        let mut v: Vec<_> =
+            out.drain(..).map(|e| (e.to, e.notification.kind, e.notification.param2)).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn players_meet_and_the_newcomer_is_told_who_is_there() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let first = rooms.matchmake(1, search(), &mut out).unwrap();
+        assert_eq!((first.owner, first.host, first.num_participants, first.session_key.len()), (1, 1, 1, 32));
+        assert_eq!(told(&mut out), [(1, event::JOINED, 1)]);
+        let second = rooms.matchmake(2, search(), &mut out).unwrap();
+        assert_eq!((second.id, second.num_participants), (first.id, 2));
+        assert_eq!((second.session_key, second.params), (first.session_key, first.params));
+        assert_eq!(told(&mut out), [(1, event::JOINED, 2), (2, event::JOINED, 1), (2, event::JOINED, 2)]);
+        assert!(rooms.share_a_room(1, 2) && !rooms.share_a_room(1, 3));
+    }
+
+    #[test]
+    fn a_search_respects_the_room() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let id = rooms.matchmake(1, search(), &mut out).unwrap().id;
+        let mut other = search();
+        other.session.attribs[2] = 8;
+        other.criteria[0].attribs[2] = "8".into();
+        let other = rooms.matchmake(2, other, &mut out).unwrap().id;
+        assert_ne!(other, id, "another kind of game");
+
+        rooms.owned(id, 1).unwrap().open_participation = false;
+        assert_ne!(rooms.matchmake(3, search(), &mut out).unwrap().id, id, "closed to newcomers");
+        rooms.leave_all(3, &mut out);
+        rooms.owned(id, 1).unwrap().open_participation = true;
+        for p in [3, 4] {
+            assert_eq!(rooms.matchmake(p, search(), &mut out).unwrap().id, id);
+        }
+        assert_ne!(rooms.matchmake(5, search(), &mut out).unwrap().id, id, "full");
+    }
+
+    #[test]
+    fn friends_meet_in_a_room_of_their_own() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let mut want = search();
+        want.session.participation_policy = FRIENDS_ONLY;
+        let id = rooms.create(1, want, &mut out).unwrap().id;
+        let of_one = |p: u64| p == 1;
+        let join = |players| Join { room: id, players, ..Default::default() };
+        assert_ne!(rooms.matchmake(9, search(), &mut out).unwrap().id, id, "nobody finds it");
+        assert_eq!(rooms.join(2, &join(1), |_| false, &mut out), Err(Error::NOT_FRIEND));
+        assert_eq!(rooms.seen(id, 2, |_| false), Err(Error::SESSION_VOID));
+        assert!(rooms.seen(id, 2, of_one).unwrap().session_key.is_empty(), "to talk there, join it");
+        out.clear();
+        let joined = rooms.join(2, &join(1), of_one, &mut out).unwrap();
+        assert_eq!((joined.num_participants, joined.session_key.len()), (2, 32));
+        assert_eq!(told(&mut out), [(1, event::JOINED, 2), (2, event::JOINED, 1), (2, event::JOINED, 2)]);
+        assert_eq!(rooms.join(2, &join(1), of_one, &mut out), Err(Error::ALREADY_PARTICIPATED));
+        assert_eq!(rooms.join(2, &Join { again: true, ..join(1) }, of_one, &mut out).unwrap().id, id);
+        assert_eq!(rooms.join(3, &join(2), of_one, &mut out), Err(Error::SESSION_FULL));
+        rooms.owned(id, 1).unwrap().open_participation = false;
+        assert_eq!(rooms.join(3, &join(1), of_one, &mut out), Err(Error::SESSION_CLOSED));
+        assert_eq!((rooms.of(2).map(|s| s.id), rooms.of(3).map(|s| s.id)), (Some(id), None));
+        assert_eq!(rooms.join(3, &Join { room: 99, ..join(1) }, of_one, &mut out), Err(Error::SESSION_VOID));
+
+        let mut want = search();
+        want.session.user_password = "1234".into();
+        let locked = rooms.create(4, want, &mut out).unwrap();
+        assert!(locked.user_password_enabled && locked.user_password.is_empty());
+        let mut try_it = Join { room: locked.id, ..Default::default() };
+        assert_eq!(rooms.join(5, &try_it, |_| false, &mut out), Err(Error::WRONG_PASSWORD));
+        try_it.password = "1234".into();
+        assert_eq!(rooms.join(5, &try_it, |_| false, &mut out).unwrap().num_participants, 2);
+    }
+
+    #[test]
+    fn a_code_names_a_room_while_it_lives() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let id = rooms.create(1, search(), &mut out).unwrap().id;
+        let code = rooms.code(id, 1).unwrap();
+        assert!(code.len() == 5 && code.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!((rooms.code(id, 1), rooms.coded(&code)), (Ok(code.clone()), Ok(id)));
+        assert_eq!(rooms.code(id, 2), Err(Error::NOT_PARTICIPATED));
+        assert_eq!((rooms.code(99, 1), rooms.coded("")), (Err(Error::SESSION_VOID), Err(Error::SESSION_VOID)));
+        rooms.leave_all(1, &mut out);
+        assert_eq!(rooms.coded(&code), Err(Error::SESSION_VOID));
+    }
+
+    #[test]
+    fn the_closest_rating_wins() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let low = rooms.matchmake(1, rated(1000), &mut out).unwrap().id;
+        rooms.owned(low, 1).unwrap().open_participation = false;
+        let high = rooms.matchmake(2, rated(5000), &mut out).unwrap().id;
+        rooms.owned(low, 1).unwrap().open_participation = true;
+        assert_eq!(rooms.matchmake(3, rated(4000), &mut out).unwrap().id, high);
+        assert_eq!(rooms.matchmake(4, rated(1100), &mut out).unwrap().id, low);
+    }
+
+    #[test]
+    fn a_lost_host_is_replaced() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let id = rooms.matchmake(1, search(), &mut out).unwrap().id;
+        rooms.matchmake(2, search(), &mut out).unwrap();
+        rooms.matchmake(3, search(), &mut out).unwrap();
+        out.clear();
+        rooms.leave_all(1, &mut out);
+        let gone = [(event::DISCONNECTED, 1), (event::OWNER_CHANGED, 2), (event::HOST_CHANGED, 0)];
+        let expected: Vec<_> = [2, 3].iter().flat_map(|p| gone.map(|(kind, who)| (*p, kind, who))).collect();
+        assert_eq!(told(&mut out), expected);
+        assert_eq!(rooms.host(id, 3), Ok(2));
+        assert_eq!(rooms.host(id, 1), Err(Error::NOT_PARTICIPATED));
+        let now = rooms.seen(id, 3, |_| false).unwrap();
+        assert_eq!((now.owner, now.host, now.num_participants, now.session_key.len()), (2, 2, 2, 32));
+        assert!(rooms.seen(id, 1, |_| false).unwrap().session_key.is_empty(), "no longer in it");
+
+        rooms.take_host(id, 3, Some(true), &mut out).unwrap();
+        assert_eq!(rooms.owned(id, 3).unwrap().host, 3);
+        assert_eq!(rooms.owned(id, 2).err(), Some(Error::PERMISSION_DENIED));
+        out.clear();
+        rooms.leave(id, 2, "bye", &mut out).unwrap();
+        assert_eq!(told(&mut out), [(2, event::LEFT, 2), (3, event::LEFT, 2)]);
+        rooms.leave(id, 3, "", &mut out).unwrap();
+        assert_eq!(rooms.host(id, 3), Err(Error::SESSION_VOID));
+    }
+
+    #[test]
+    fn a_room_that_cannot_change_owner_closes() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let mut s = search();
+        s.session.flags = 0;
+        let id = rooms.matchmake(1, s, &mut out).unwrap().id;
+        rooms.matchmake(2, search(), &mut out).unwrap();
+        assert_eq!(rooms.take_host(id, 2, Some(true), &mut out), Err(Error::INVALID_OPERATION));
+        assert_eq!(rooms.close(id, 2, &mut out), Err(Error::PERMISSION_DENIED));
+        out.clear();
+        rooms.leave_all(1, &mut out);
+        assert_eq!(told(&mut out), [(2, event::ROOM_CLOSED, 0)]);
+        assert_eq!(rooms.host(id, 2), Err(Error::SESSION_VOID));
+    }
+
+    #[test]
+    fn searching_again_leaves_no_ghost() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let first = rooms.matchmake(1, search(), &mut out).unwrap().id;
+        let second = rooms.matchmake(1, search(), &mut out).unwrap();
+        assert_ne!(second.id, first);
+        assert_eq!((second.num_participants, rooms.rooms.len()), (1, 1));
+    }
+
+    #[test]
+    fn guests_take_places() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let pair = AutoMatchmake { players: 2, ..search() };
+        let room = rooms.matchmake(1, pair.clone(), &mut out).unwrap();
+        assert_eq!((room.num_participants, out[0].notification.param3), (2, 2));
+        assert_ne!(rooms.matchmake(2, pair, &mut out).unwrap().id, room.id, "one place left, two wanted");
+        assert_eq!(rooms.matchmake(3, search(), &mut out).unwrap().num_participants, 3);
+        rooms.leave(room.id, 1, "", &mut out).unwrap();
+        assert_eq!(rooms.owned(room.id, 3).unwrap().num_participants, 1);
+    }
+
+    #[test]
+    fn what_a_search_may_not_ask() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        let long = AutoMatchmake { join_message: "x".repeat(MAX_MESSAGE + 1), ..search() };
+        assert_eq!(rooms.matchmake(1, long, &mut out), Err(Error::INVALID_ARGUMENT));
+        let shared = AutoMatchmake { shared_room: 9, ..search() };
+        assert_eq!(rooms.matchmake(1, shared, &mut out), Err(Error::SESSION_VOID));
+        let mut private = search();
+        private.session.user_password = "secret".into();
+        let private = rooms.matchmake(1, private, &mut out).unwrap();
+        assert!(private.user_password_enabled && private.user_password.is_empty());
+        let mut friends = search();
+        friends.session.participation_policy = FRIENDS_ONLY;
+        rooms.matchmake(2, friends, &mut out).unwrap();
+        assert_eq!(rooms.matchmake(3, search(), &mut out).unwrap().num_participants, 1, "neither is open to all");
+    }
+
+    #[test]
+    fn asked_numbers() {
+        assert!(matches("", 5) && matches("5", 5) && matches("1,9", 5));
+        assert!(!matches("4", 5) && !matches("6,9", 5) && !matches("x", 0) && !matches("1,", 5));
+    }
+}

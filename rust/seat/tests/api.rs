@@ -696,3 +696,35 @@ async fn bans_survive_a_restart() {
 fn rand_suffix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64
 }
+
+/// A game shows its player's friends on the server where they are, and nobody else.
+#[tokio::test]
+async fn games_show_friends_where_their_player_is() {
+    let h = Harness::new(3);
+    let (ana, bia) = (h.presence("Ana").await, h.presence("Bia").await);
+    h.call("POST", "/seat/v1/friends", Some(&ana), Some(json!({"name": "Bia"}))).await;
+    let mut seats = Vec::new();
+    for name in ["Ana", "Bia", "Cai", "Dio"] {
+        let (_, v) = h.join(name, &[]).await;
+        let text = |k: &str| v[k].as_str().unwrap().to_owned();
+        seats.push((text("sessionId"), text("sessionKey")));
+    }
+    let h = &h;
+    let show = |who: usize, data: &str| {
+        let ((sid, key), body) = (seats[who].clone(), json!({"data": data}));
+        async move { h.call("PUT", &format!("/seat/v1/sessions/{sid}/presence"), Some(&key), Some(body)).await }
+    };
+    let nobody = (StatusCode::OK, json!({"friends": []}));
+    assert_eq!(show(0, "room=5").await, nobody);
+    assert_eq!(show(1, "").await, nobody, "only asked so far");
+    assert_eq!(h.call("POST", "/seat/v1/friends/Ana/accept", Some(&bia), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(show(1, "").await.1, json!({"friends": [{"name": "Ana", "data": "room=5"}]}));
+    assert_eq!(show(2, "room=5").await, nobody, "a stranger");
+    assert_eq!(show(3, "room=9").await, nobody, "in line");
+    assert_eq!(show(0, &"x".repeat(1025)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(show(0, "two words").await.0, StatusCode::BAD_REQUEST);
+    let path = format!("/seat/v1/sessions/{}/presence", seats[0].0);
+    assert_eq!(h.call("PUT", &path, Some("wrong"), Some(json!({"data": ""}))).await.0, StatusCode::NOT_FOUND);
+    h.call("DELETE", &format!("/seat/v1/sessions/{}", seats[0].0), Some(&seats[0].1), None).await;
+    assert_eq!(show(1, "").await, nobody, "gone with the seat");
+}

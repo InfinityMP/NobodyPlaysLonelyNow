@@ -69,6 +69,22 @@ gamesync_host = "gamesync.npln.nintendo.net"  # advertised; the patch redirects 
 # join_at_start_secs = 5       # a match takes new players this long after its start, where the game fills its lobbies (0 = none; 900 = the whole match)
 # join_window_secs = 0        # an assigned lobby still takes players this long (0 = never)
 
+# [nex]
+# `server nex`: the game server of a game that speaks NEX, instead of `server lobby`. Players need a seat ticket
+# ([ticket] public_keys), and [lobby] roster_url and roster_token_file say who still has a seat.
+# access_key = "00000000"          # the game's
+# host = "0.0.0.0"
+# port = 44300                     # TCP, TLS WebSocket (the [tls] pair)
+# public_host = "203.0.113.5"      # IPv4 players reach this server at
+# public_port = 44300              # default: port
+# nat_check = ["203.0.113.5:44300", "203.0.113.5:44302"]  # UDP, each with the next port (10025: 10125); a mod that
+#                                  # cannot choose the port needs 10025 on two addresses
+# relay_port = 12525               # UDP, for players who cannot reach each other (0 = off)
+# game_server = 0x00000000         # the game's server id
+# max_connections = 512            # a game holds one or two
+# no_common_data = ""              # hexadecimal: what friends who never played here are shown with, as the game
+#                                  # would upload it
+
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.
 # file = "privacy.md"          # absent: the built-in policy for self-hosted servers

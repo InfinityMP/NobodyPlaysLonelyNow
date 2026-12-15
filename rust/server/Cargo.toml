@@ -20,6 +20,8 @@ identity = { path = "../identity" }
 beholder = { path = "../beholder" }
 lobby = { path = "../lobby" }
 gateway = { path = "../gateway" }
+nex = { path = "../nex" }
+tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 tokio.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json"] }

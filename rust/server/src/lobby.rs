@@ -269,7 +269,7 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
         }
         failing = !ok;
         if ok {
-            seen.alive_in.retain(|sid, _| sids.contains(sid));
+            seen.keep(&sids);
         }
         // Never act on a partial or failed answer: a missing seat would be
         // kicked mid-race.
@@ -386,12 +386,17 @@ async fn ban_sync(core: lobby::Core, url: String, token: String, every: u64, que
 /// (left or timed out); a seat server restart forgets every seat, and that
 /// must not end running games.
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     alive_in: std::collections::HashMap<String, (String, String)>, // sid -> (bootId, name)
 }
 
 impl Seen {
-    fn entries(&mut self, v: &serde_json::Value) -> Vec<lobby::RosterEntry> {
+    /// Forgets the seats that are not in `sids`.
+    pub(crate) fn keep(&mut self, sids: &[String]) {
+        self.alive_in.retain(|sid, _| sids.contains(sid));
+    }
+
+    pub(crate) fn entries(&mut self, v: &serde_json::Value) -> Vec<lobby::RosterEntry> {
         let boot = v["bootId"].as_str().unwrap_or("").to_string();
         let mut out = vec![];
         for s in v["sessions"].as_array().into_iter().flatten() {

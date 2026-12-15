@@ -4,6 +4,7 @@
 //!   server seat  [config/server.toml]   seats, queue and signed tickets (HTTP); `server server`
 //!                                       is the same (older units and docs)
 //!   server lobby [config/server.toml]   the game-facing lobby (matches)
+//!   server nex   [config/server.toml]   the lobby of a game that speaks NEX ([nex])
 //!   server host [--public-ip IP] ...    both parts in one process, set up
 //!                                       on first run (also: no arguments)
 //!   server beholder [config/beholder.toml] the public server directory
@@ -19,20 +20,47 @@
 
 mod host;
 mod lobby;
+mod nex;
 
-const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
+pub use ::nex::seats::Watch;
+pub use ::nex::types::MatchmakeSession;
+
+/// A game that speaks NEX: `server nex` serves it, and `server host` runs that in place of the lobby.
+pub struct NexGame {
+    pub access_key: &'static str,
+    /// Its server id, which relayed packets carry.
+    pub game_server: u32,
+    /// Told of every player who looks for others.
+    pub watch: Option<Watch>,
+}
+
+const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
 
 /// Run the server program for `product`, with the game's `rules`, on the process's arguments. Returns when the
 /// command is done; exits the process on a usage error or a failure.
 pub async fn run(product: product::Product, rules: std::sync::Arc<dyn ::lobby::GameRules>) {
+    run_game(product, Game::Npln(rules)).await
+}
+
+/// [`run`] for a game that speaks NEX.
+pub async fn run_nex(product: product::Product, game: NexGame) {
+    run_game(product, Game::Nex(game)).await
+}
+
+pub(crate) enum Game {
+    Npln(std::sync::Arc<dyn ::lobby::GameRules>),
+    Nex(NexGame),
+}
+
+async fn run_game(product: product::Product, game: Game) {
     product::install(product);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str);
     let arg = args.get(1).map(String::as_str);
     let result: Result<(), Box<dyn std::error::Error>> = match cmd {
         // No arguments (e.g. double-clicked): host a server.
-        None => host::run(&[], rules).await,
-        Some("host") => host::run(&args[1..], rules).await,
+        None => host::run(&[], game).await,
+        Some("host") => host::run(&args[1..], game).await,
         Some("keygen") => {
             seat::keygen(arg.unwrap_or("k1"));
             Ok(())
@@ -46,12 +74,20 @@ pub async fn run(product: product::Product, rules: std::sync::Arc<dyn ::lobby::G
             Ok(cfg) => identity::serve::serve(&cfg).await,
             Err(e) => Err(e.into()),
         },
-        Some("seat") | Some("server") | Some("lobby") => match config::ServerConfig::load(arg.unwrap_or("config/server.toml")) {
-            Ok(cfg) if cmd != Some("lobby") => seat::serve(&cfg).await,
-            Ok(cfg) => {
+        Some("seat") | Some("server") | Some("lobby") | Some("nex") => match config::ServerConfig::load(arg.unwrap_or("config/server.toml")) {
+            Ok(cfg) if cmd == Some("nex") => {
                 logging();
-                lobby::serve(&cfg, rules).await
+                let watch = if let Game::Nex(g) = game { g.watch } else { None };
+                nex::serve(&cfg, watch).await
             }
+            Ok(cfg) if cmd != Some("lobby") => seat::serve(&cfg).await,
+            Ok(cfg) => match game {
+                Game::Npln(rules) => {
+                    logging();
+                    lobby::serve(&cfg, rules).await
+                }
+                Game::Nex(_) => Err("this game has no lobby: server nex".into()),
+            },
             Err(e) => Err(e.into()),
         },
         _ => {

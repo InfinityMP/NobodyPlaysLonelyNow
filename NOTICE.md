@@ -28,4 +28,5 @@ ids).
 
 | Component | Where | License |
 | --- | --- | --- |
+| NintendoClients (github.com/kinnay/NintendoClients), Copyright (c) 2017 Yannik Marchand: the NEX wire formats | `rust/nex`, written from its documentation and code | MIT |
 | Rust crates (tokio, axum, reqwest, rustls, ed25519-dalek, serde and others) | the server crates | MIT and/or Apache-2.0 (each crate's own license; `rust/Cargo.lock` lists them) |
