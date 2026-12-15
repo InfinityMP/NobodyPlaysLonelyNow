@@ -2347,17 +2347,16 @@ impl State {
         let (ussid, streams) = (seat.ussid, seat.streams.clone());
         // For the log: whether the game's mesh host goes (the lowest join_seq), and how its session ended.
         let (join_seq, mesh_host) = (seat.join_seq, lobby.mesh_host().is_some_and(|h| h.join_seq == seat.join_seq));
-        if mesh_host {
-            let q = self.quality.get(users::tail(uid)).and_then(|q| q.summary(now));
-            info!(lobby = %lobby_id, user = %users::tail(uid).chars().take(8).collect::<String>(), join_seq, numbers = %crate::quality::shown(q.as_ref()),
-                  "host quality: the mesh host leaves");
-        }
-        let Some(lobby) = self.mm.lobbies.get_mut(&lobby_id) else { return };
-        let Some(seat) = lobby.seat(uid) else { return };
         let how = if !seat.streams.is_empty() { "streams open" } else { seat.stream_end.unwrap_or("no stream") };
         let streamless = seat.streamless_since.map_or_else(|| "-".to_owned(), |t| format!("{:.1}", now - t));
         let state = lobby.state;
         let (since_verdict, since_event_start) = lobby.event_timing(now);
+        if mesh_host {
+            // A host lost between races (mid-vote) freezes the lobby: its state, how and when say which case.
+            let q = self.quality.get(users::tail(uid)).and_then(|q| q.summary(now));
+            info!(lobby = %lobby_id, user = %users::tail(uid).chars().take(8).collect::<String>(), join_seq, state = state.as_str(), how,
+                  since_verdict = %since_verdict, numbers = %crate::quality::shown(q.as_ref()), "host quality: the mesh host leaves");
+        }
         let deferred: Vec<Write> = seat.deferments.values().flatten().cloned().collect();
         let t = now as u64;
         for w in deferred {
