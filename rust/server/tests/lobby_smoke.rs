@@ -526,10 +526,10 @@ async fn a_game_that_outlived_a_restart_gets_its_seat_back() {
     assert!(!log.contains("roster call"), "roster errors: {log}");
 }
 
-/// A launcher that loses its seat for a moment while the game plays on: the player stays in the lobby, whether the new
-/// seat comes before the lobby hears that the old one ended or after. One who takes no new seat leaves it.
+/// A launcher that lost its seat and holds another when the lobby hears of it: the player stays in the lobby, however
+/// often that happens. One who holds none leaves it at once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_seat_lost_for_a_moment_keeps_its_place_in_the_lobby() {
+async fn a_player_with_another_seat_keeps_their_place_in_the_lobby() {
     let (mut lobby, cert) = start_with(true);
     // Rosters far enough apart to act between two of them.
     let cfg = lobby.dir.join("server.toml");
@@ -575,29 +575,23 @@ async fn a_seat_lost_for_a_moment_keeps_its_place_in_the_lobby() {
 
     // The new seat is there before the lobby asks again.
     let (name, pin) = (players[0].0, players[0].1.clone());
-    leave(&players[0].2);
-    players[0].2 = seat(name, &pin);
-    for _ in 0..3 {
-        report().await;
+    for time in 1..=2 {
+        leave(&players[0].2);
+        players[0].2 = seat(name, &pin);
+        for _ in 0..3 {
+            report().await;
+        }
+        assert_eq!((ended(&lobby), in_lobby(&list())), (0, 2), "another seat, time {time}");
     }
-    assert_eq!((ended(&lobby), in_lobby(&list())), (0, 2), "a new seat at once");
-
-    // The lobby hears that the seat ended; the new one comes after that.
-    leave(&players[0].2);
-    report().await;
-    players[0].2 = seat(name, &pin);
-    for _ in 0..3 {
-        report().await;
-    }
-    assert_eq!((ended(&lobby), in_lobby(&list())), (0, 2), "a new seat a moment later");
     let room = seat_call(p, "GET", &format!("/seat/v1/sessions/{}", players[0].2 .0), Some(&players[0].2 .1), "")["room"].clone();
     assert_eq!(room["ussids"].as_array().map(Vec::len), Some(2), "the new seat knows its room: {room}");
 
-    // No new seat: out of the lobby, and only that player.
+    // No other seat: out of the lobby with the round that finds out, not one later; and only that player.
     leave(&players[0].2);
-    for _ in 0..4 {
-        report().await;
-    }
+    report().await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(ended(&lobby), 1, "at once");
+    report().await;
     let v = list();
     assert_eq!((ended(&lobby), in_lobby(&v), v["lobbies"][0]["players"][0]["name"].as_str()), (1, 1, Some("Bia")), "{v}");
 }
