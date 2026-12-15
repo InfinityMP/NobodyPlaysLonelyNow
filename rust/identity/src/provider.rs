@@ -80,6 +80,7 @@ pub fn router(provider: Provider) -> Router {
         .merge(own)
         .merge(crate::discord::router(provider.accounts.clone(), PREFIX))
         .merge(crate::oauth::router(provider.accounts.clone(), PREFIX))
+        .merge(crate::web::router(provider.accounts.clone(), PREFIX))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024));
     crate::http::log_requests(all, "identity")
 }

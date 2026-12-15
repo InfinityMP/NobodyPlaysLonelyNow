@@ -506,3 +506,31 @@ async fn friends_see_each_others_discord_avatar_from_discord() {
     assert_eq!(friends_of(&app, &bia).await["friends"][0]["avatarUrl"], default.as_str());
     assert!(registry.discord_of("Ana").is_some());
 }
+
+/// The portal's calls: a player signed in there with Discord manages friends; anyone sees a public profile.
+#[tokio::test]
+async fn the_portal_manages_friends_for_a_discord_account() {
+    let (app, _) = idp(true);
+    let other = made(30);
+    for (id, name) in [(OLD, "Ana"), (other.as_str(), "Bia")] {
+        let (st, r) = call(&app, "POST", "/identity/v1/discord/register", Some(BOT), Some(json!({"discordId": id, "name": name}))).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+    }
+    let (st, _) = call(&app, "GET", &format!("/identity/v1/web/friends?discordId={OLD}"), Some("wrong-token-wrong-token-wrong-token-x"), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, r) = call(&app, "POST", "/identity/v1/web/friends", Some(BOT), Some(json!({"discordId": OLD, "name": "bia"}))).await;
+    assert_eq!((st, r["state"].as_str()), (StatusCode::OK, Some("pending")), "{r}");
+    let (_, r) = call(&app, "GET", &format!("/identity/v1/web/friends?discordId={other}"), Some(BOT), None).await;
+    assert_eq!((r["name"].as_str(), r["incoming"][0]["name"].as_str()), (Some("Bia"), Some("Ana")), "{r}");
+    let (st, _) = call(&app, "POST", "/identity/v1/web/friends/accept", Some(BOT), Some(json!({"discordId": other, "name": "Ana"}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, r) = call(&app, "GET", "/identity/v1/web/profile?name=ana", Some(BOT), None).await;
+    assert_eq!((st, r["name"].as_str(), r["friends"][0]["name"].as_str()), (StatusCode::OK, Some("Ana"), Some("Bia")), "{r}");
+    assert!(r["avatarUrl"].as_str().unwrap().starts_with("https://cdn.discordapp.com/") && r["friends"][0].get("state").is_none());
+    let (st, _) = call(&app, "POST", "/identity/v1/web/friends/remove", Some(BOT), Some(json!({"discordId": OLD, "name": "Bia"}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, r) = call(&app, "GET", "/identity/v1/web/profile?name=Bia", Some(BOT), None).await;
+    assert_eq!(r["friends"], json!([]));
+    let (st, r) = call(&app, "GET", "/identity/v1/web/profile?name=Nobody", Some(BOT), None).await;
+    assert_eq!((st, code(&r)), (StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND"));
+}
