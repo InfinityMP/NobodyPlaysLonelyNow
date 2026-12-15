@@ -361,6 +361,21 @@ pub struct Created {
 /// correct-PIN join of the same name takes it over.
 pub const STALE_GRACE_MS: u64 = 5_000;
 
+/// The log line of a seat that ends: why, how long its launcher had been silent, and whether the lobby had the player
+/// in a room. None for a place in line.
+fn end_line(s: &Session, now: u64, why: &str) -> Option<String> {
+    s.seat.as_ref()?;
+    let silent = now.saturating_sub(s.last_seen) as f64 / 1000.0;
+    let in_lobby = s.room.as_ref().is_some_and(|r| now.saturating_sub(r.at) < ROOM_STALE_MS);
+    Some(format!("seat: {} ended: {why} (last heard {silent:.1} s ago, in a lobby: {})", s.name, if in_lobby { "yes" } else { "no" }))
+}
+
+fn log_end(s: &Session, now: u64, why: &str) {
+    if let Some(line) = end_line(s, now, why) {
+        println!("{line}");
+    }
+}
+
 fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     rand::rngs::OsRng.fill_bytes(&mut b);
@@ -439,6 +454,7 @@ impl Roster {
     /// same seat or place in line.
     fn take_over(&mut self, old: &str, name: &str, now: u64) -> Created {
         let prev = self.sessions.remove(old).expect("by_name points at a session");
+        log_end(&prev, now, "taken over by a new session of the same player");
         let sid = random_hex(16);
         let key = random_hex(32);
         let seated = prev.seat.is_some();
@@ -502,7 +518,7 @@ impl Roster {
     /// Leave: frees the seat or the place in line. Idempotent.
     pub fn leave(&mut self, sid: &str, key: &str, now: u64) {
         if self.session_mut(sid, key).is_ok() {
-            self.remove(sid);
+            self.remove(sid, now, "given back by the player's game or launcher");
             self.promote(now);
         }
     }
@@ -510,7 +526,7 @@ impl Roster {
     /// End the live session using `name`, if any (its profile was deleted).
     pub fn drop_name(&mut self, name: &str, now: u64) {
         if let Some(sid) = self.by_name.get(&names::key(name)).cloned() {
-            self.remove(&sid);
+            self.remove(&sid, now, "banned or profile deleted");
             self.promote(now);
         }
     }
@@ -533,7 +549,7 @@ impl Roster {
     pub fn drop_if_identity(&mut self, sid: &str, token: &str, now: u64) -> Option<String> {
         let s = self.sessions.get(sid).filter(|s| s.identity.as_deref() == Some(token))?;
         let name = s.name.clone();
-        self.remove(sid);
+        self.remove(sid, now, "refused by the Identity Provider");
         self.promote(now);
         let until = now + self.rules.ticket_ttl_secs * 1000;
         self.ended.insert(names::key(&name), Ended { name: name.clone(), token: token.to_string(), until });
@@ -628,13 +644,14 @@ impl Roster {
             .map(|(sid, _)| sid.clone())
             .collect();
         for sid in &dead {
-            self.remove(sid);
+            self.remove(sid, now, "no heartbeat");
         }
         self.promote(now);
     }
 
-    fn remove(&mut self, sid: &str) {
+    fn remove(&mut self, sid: &str, now: u64, why: &str) {
         if let Some(s) = self.sessions.remove(sid) {
+            log_end(&s, now, why);
             self.changes += 1;
             self.by_name.remove(&names::key(&s.name));
             if s.seat.is_some() {
@@ -967,6 +984,19 @@ mod tests {
         }
         assert_eq!(r.touch(&b.view.session_id, &b.session_key, 60_001).unwrap().state, "seated");
         assert_eq!(r.touch(&a.view.session_id, &a.session_key, 60_001), Err(RosterError::NotFound));
+    }
+
+    #[test]
+    fn a_seat_that_ends_says_why() {
+        let mut r = roster(1);
+        let a = r.join("Ana", 0).unwrap().view.session_id;
+        let b = r.join("Bia", 0).unwrap().view.session_id;
+        let line = |r: &Roster, sid: &str| end_line(&r.sessions[sid], 60_100, "no heartbeat");
+        assert_eq!(line(&r, &a).unwrap(), "seat: Ana ended: no heartbeat (last heard 60.1 s ago, in a lobby: no)");
+        let room = RoomView { lobby: "l".into(), ussid: 1, ussids: vec![1], at: 0 };
+        r.report_rooms(&[a.clone()], &HashMap::from([(a.clone(), room)]), 50_000);
+        assert!(line(&r, &a).unwrap().ends_with("in a lobby: yes)"));
+        assert_eq!(line(&r, &b), None, "a place in line is no seat");
     }
 
     #[test]
