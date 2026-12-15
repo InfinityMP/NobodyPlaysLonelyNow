@@ -70,21 +70,28 @@ pub async fn once(state: &AppState, remote: &Remote) -> Result<Outcome, SeatsChe
         let r = state.roster().lock().unwrap();
         (r.identities(), r.ended_identities())
     };
-    let asked: Vec<(Asked, String)> = sessions
+    let mut asked: Vec<(Asked, String)> = sessions
         .into_iter()
         .map(|(sid, t)| (Asked::Session(sid), t))
         .chain(ended.into_iter().map(|(key, t)| (Asked::Ended(key), t)))
         .collect();
+    // One address of this server a call.
+    asked.sort_by_key(|(_, t)| remote.addressed_to(t));
     let tokens: Vec<String> = asked.iter().map(|(_, t)| t.clone()).collect();
     let (mut gone, mut known) = (vec![None; tokens.len()], vec![true; tokens.len()]);
-    for range in batches(&tokens) {
-        let answer = remote.seats_check(&tokens[range.clone()]).await?;
-        for (i, reason) in answer.gone {
-            gone[range.start + i] = Some(reason);
+    let mut first = 0;
+    for same in tokens.chunk_by(|a, b| remote.addressed_to(a) == remote.addressed_to(b)) {
+        let aud = remote.addressed_to(&same[0]);
+        for range in batches(same) {
+            let answer = remote.seats_check(aud, &same[range.clone()]).await?;
+            for (i, reason) in answer.gone {
+                gone[first + range.start + i] = Some(reason);
+            }
+            for i in answer.unread {
+                known[first + range.start + i] = false;
+            }
         }
-        for i in answer.unread {
-            known[range.start + i] = false;
-        }
+        first += same.len();
     }
     let seated = asked.iter().filter(|(a, _)| matches!(a, Asked::Session(_))).count();
     let gone_seated = asked.iter().zip(&gone).filter(|((a, _), g)| matches!(a, Asked::Session(_)) && g.is_some()).count();

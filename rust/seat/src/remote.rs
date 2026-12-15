@@ -49,6 +49,8 @@ pub struct Remote {
     base: String,
     /// This server's public seat endpoint: what tokens for it are addressed to.
     aud: String,
+    /// Its other addresses, whose tokens it takes too (`[identity] also_accept`).
+    also: Vec<String>,
     http: reqwest::Client,
     known: Mutex<Known>,
 }
@@ -84,9 +86,16 @@ impl Remote {
             url: url.to_string(),
             base: base.to_string(),
             aud: aud.to_string(),
+            also: Vec::new(),
             http,
             known: Mutex::new(Known { verifier: Verifier::new(url), privacy: None, fetched_at: None }),
         }
+    }
+
+    /// Take tokens addressed to these addresses of this server too. Its own stays the one it lists and asks tokens for.
+    pub fn also_accept(mut self, also: &[String]) -> Self {
+        self.also = also.iter().filter(|a| **a != self.aud).cloned().collect();
+        self
     }
 
     /// The Identity Provider's public URL (what `/seat/v1/status` and the announcement name).
@@ -96,6 +105,32 @@ impl Remote {
 
     pub fn audience(&self) -> &str {
         &self.aud
+    }
+
+    /// The other addresses whose tokens it takes.
+    pub fn also_accepted(&self) -> &[String] {
+        &self.also
+    }
+
+    /// Which of this server's addresses `token` is for, however old it is; its endpoint when that can't be told.
+    pub fn addressed_to(&self, token: &str) -> &str {
+        if self.also.is_empty() {
+            return &self.aud;
+        }
+        let aud = self.known.lock().unwrap().verifier.verify_signed(token, None).map(|c| c.aud);
+        self.also.iter().find(|a| aud.as_ref() == Ok(*a)).unwrap_or(&self.aud)
+    }
+
+    fn verify(&self, token: &str, now: u64) -> Result<Claims, TokenError> {
+        let known = self.known.lock().unwrap();
+        let mut r = known.verifier.verify(token, Some(&self.aud), now / 1000);
+        for aud in &self.also {
+            if r != Err(TokenError::WrongAudience) {
+                break;
+            }
+            r = known.verifier.verify(token, Some(aud), now / 1000);
+        }
+        r
     }
 
     /// The Identity Provider's privacy policy, once it was read.
@@ -142,7 +177,7 @@ impl Remote {
     /// The claims of a token addressed to this server. A token signed by a key not known yet fetches the keys again
     /// (at most every 30 s).
     pub async fn check(&self, token: &str, now: u64) -> Result<Claims, TokenError> {
-        let first = self.known.lock().unwrap().verifier.verify(token, Some(&self.aud), now / 1000);
+        let first = self.verify(token, now);
         if first != Err(TokenError::UnknownKey) {
             return first;
         }
@@ -152,7 +187,7 @@ impl Remote {
                 eprintln!("seat: identity keys: {e}");
             }
         }
-        self.known.lock().unwrap().verifier.verify(token, Some(&self.aud), now / 1000)
+        self.verify(token, now)
     }
 
     /// The token's player's friends, by name.
@@ -167,13 +202,14 @@ impl Remote {
     }
 
     /// Which of these identity tokens' players no longer play (`POST /identity/v1/seats/check`). At most
-    /// `identity::provider::MAX_SEAT_CHECK` tokens.
-    pub async fn seats_check(&self, tokens: &[String]) -> Result<SeatsCheck, SeatsCheckError> {
+    /// `identity::provider::MAX_SEAT_CHECK` tokens, all for the same address `aud` of this server
+    /// ([`Self::addressed_to`]): the Identity Provider reads no others.
+    pub async fn seats_check(&self, aud: &str, tokens: &[String]) -> Result<SeatsCheck, SeatsCheckError> {
         let url = format!("{}{ID_PREFIX}/seats/check", self.base);
         let r = self
             .http
             .post(&url)
-            .json(&json!({"aud": self.aud, "tokens": tokens}))
+            .json(&json!({"aud": aud, "tokens": tokens}))
             .timeout(TIMEOUT)
             .send()
             .await
