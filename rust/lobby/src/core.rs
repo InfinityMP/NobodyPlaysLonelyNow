@@ -1033,7 +1033,8 @@ impl State {
 
     /// GameSessionService `IssueUserDelegationToken`: a follower's token to follow its leader. The
     /// request names two user resources (fields 2 and 3: which is which isn't traced); the one that
-    /// isn't the caller is taken as the leader.
+    /// isn't the caller is taken as the leader. Nothing is bound here: the leader binds the follower by presenting
+    /// the token ([`Self::group_strings`]), and only the leader named may.
     fn delegation(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
         let user = self.caller(key).ok_or_else(|| Out::status(code::UNAUTHENTICATED, "sign in again"))?;
         let me = users::tail(&user).to_owned();
@@ -1052,7 +1053,8 @@ impl State {
     }
 
     /// A game-supplied string list (ticket, join, room creation): logged (the group flow is still
-    /// being learned), and our delegation tokens in it bind their followers to the caller.
+    /// being learned), and our delegation tokens in it bind their followers to the caller (the leader's consent),
+    /// unless a token's request named another leader.
     fn group_strings(&mut self, uid: &str, body: &[u8], field: u32, what: &'static str, now: f64) {
         let strings: Vec<String> = crate::wire::repeated_bytes(body, field)
             .unwrap_or_default()
@@ -1075,9 +1077,15 @@ impl State {
             let Write::Update { name, fields, .. } = w else { continue };
             match self.rules.group_write(name, fields) {
                 Some(GroupWrite::Follow(leader)) => {
+                    // The follower's own document: binds only to a leader that presented the follower's token.
                     let leader = users::tail(&leader).to_owned();
-                    if !leader.is_empty() && self.groups.bind(writer, &leader, "document", now) {
-                        info!(follower = %writer, %leader, via = "document", "group bound");
+                    if leader.is_empty() {
+                        continue;
+                    }
+                    match self.groups.follow(writer, &leader, now) {
+                        Some(true) => info!(follower = %writer, %leader, via = "document", "group bound"),
+                        Some(false) => {}
+                        None => warn!(follower = %writer, %leader, "group document names a leader that never presented the follower's token: not bound"),
                     }
                 }
                 Some(GroupWrite::Leave) => {

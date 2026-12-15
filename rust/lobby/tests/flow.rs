@@ -852,8 +852,8 @@ fn a_follower_lands_in_its_leaders_lobby_and_follows_it_to_the_next() {
     let w = world(policy);
     let mut ana = sign_in(&w, &dev_ticket("Ana"));
     let mut bia = sign_in(&w, &dev_ticket("Bia"));
-    delegate(&w, &bia, &ana.user); // Bia follows Ana
-    search(&w, &mut ana, "race");
+    let token = delegation_token(&w, &bia, &ana.user); // Bia follows Ana, who agrees: her search carries the token
+    search_carrying(&w, &mut ana, "race", &token);
     let first = lobby_name(&mut ana);
     search(&w, &mut bia, "race");
     assert_eq!(lobby_name(&mut bia), first, "the follower joins the leader's lobby");
@@ -1145,23 +1145,93 @@ fn a_ticket_seats_nobody_who_did_not_agree() {
     refused(&mut a, &mut b, &token, "left the party");
 }
 
+/// Search in `mode` with `strings` in the ticket's game-supplied list (CreateMatchmakingTicket field 3), and track it.
+fn search_carrying(w: &World, p: &mut Player, mode: &str, token: &str) {
+    let player = Msg::new().bytes(1, "tenants/current/users/current").bytes(2, "attrs");
+    let body = Msg::new()
+        .msg(2, &Msg::new().bytes(2, format!("tenants/current/matchmakingConfigs/{mode}")).msg(4, &player))
+        .bytes(3, token)
+        .into_bytes();
+    let reply = w.unary(p.conn, CREATE, Some(&p.token), &body).unwrap();
+    let name = wire::str_field(&reply, 1).unwrap().unwrap();
+    p.ticket = format!("tenants/current/matchmakingTickets/{}", name.rsplit('/').next().unwrap());
+    track(w, p);
+}
+
+/// Ana alone in her "race" lobby, Eva and Fay in the fuller one: where Bia's search lands says whether she follows Ana.
+/// `ana_carries`: the token Ana's search carries.
+fn race_lobbies(w: &World, ana_carries: Option<&str>) -> (Player, String, String) {
+    let [mut a, mut c, mut d, mut e, mut f] = ["ana", "cris", "dan", "eva", "fay"].map(|n| sign_in(w, &dev_ticket(n)));
+    match ana_carries {
+        Some(token) => search_carrying(w, &mut a, "race", token),
+        None => search(w, &mut a, "race"),
+    }
+    for p in [&mut c, &mut d, &mut e, &mut f] {
+        search(w, p, "race");
+    }
+    let (ana_s, eva_s) = (lobby_name(&mut a), lobby_name(&mut e));
+    assert_ne!(ana_s, eva_s);
+    search(w, &mut c, "versus");
+    search(w, &mut d, "versus");
+    (a, ana_s, eva_s)
+}
+
+fn race_policy() -> Policy {
+    let mut policy = Policy { min_start: 1, gather_secs: 0.0, join_window_secs: 600.0, ..Policy::default() };
+    policy.capacity.insert("race".into(), 3);
+    policy
+}
+
+#[test]
+fn naming_a_leader_binds_nobody_without_the_leaders_consent() {
+    // Without a group, Bia's search takes the fuller lobby.
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let ana_user = format!("tenants/current/users/{}", lobby::users::ticket_user_id("ana"));
+    delegation_token(&w, &bia, &ana_user); // Bia names Ana; Ana never presents the token
+    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana_user)), None);
+    let (_ana, ana_s, eva_s) = race_lobbies(&w, None);
+    search(&w, &mut bia, "race");
+    let got = lobby_name(&mut bia);
+    assert_eq!(got, eva_s, "not bound to Ana");
+    assert_ne!(got, ana_s);
+
+    // Ana's search carries Bia's token: Bia joins her.
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let token = delegation_token(&w, &bia, &ana_user);
+    let (_ana, ana_s, _) = race_lobbies(&w, Some(&token));
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), ana_s, "bound by the leader's ticket");
+
+    // A token that names Ana, presented by Cris: refused, Bia follows nobody.
+    let w = world(race_policy());
+    let (mut bia, mut cris) = (sign_in(&w, &dev_ticket("bia")), sign_in(&w, &dev_ticket("cris2")));
+    let token = delegation_token(&w, &bia, &ana_user);
+    search_carrying(&w, &mut cris, "versus", &token);
+    let cris_s = lobby_name(&mut cris);
+    let (_ana, _, eva_s) = race_lobbies(&w, None);
+    search(&w, &mut bia, "race");
+    let got = lobby_name(&mut bia);
+    assert_eq!(got, eva_s);
+    assert_ne!(got, cris_s);
+}
+
 #[test]
 fn a_document_of_the_game_binds_and_unbinds_a_group() {
-    let mut policy = Policy::default();
-    policy.min_start = 1;
-    policy.gather_secs = 0.0;
-    policy.join_window_secs = 600.0;
-    let w = world(policy);
-    let mut ana = sign_in(&w, &dev_ticket("Ana"));
-    let mut bia = sign_in(&w, &dev_ticket("Bia"));
-    // Bia (not yet seated: its own solo space) says it follows Ana.
-    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana.user)), None);
-    search(&w, &mut ana, "race");
-    let first = lobby_name(&mut ana);
-    search(&w, &mut bia, "race");
-    assert_eq!(lobby_name(&mut bia), first);
-    // No leader any more: the group is over (placement is normal again).
+    let w = world(race_policy());
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    let ana_user = format!("tenants/current/users/{}", lobby::users::ticket_user_id("ana"));
+    let token = delegation_token(&w, &bia, &ana_user);
+    let (_ana, ana_s, eva_s) = race_lobbies(&w, Some(&token)); // Ana agreed: her search carried Bia's token
+    // No leader any more: the group is over (placement is normal again: the fuller lobby).
     write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str("")), None);
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), eva_s);
+    // Bia's document names Ana again: Ana's consent still stands, they are a group again.
+    write(&w, &bia, "docs/Party/2", Fields::new().with("leader", Value::str(&ana_user)), None);
+    search(&w, &mut bia, "race");
+    assert_eq!(lobby_name(&mut bia), ana_s);
 }
 
 // ---- deferments ------------------------------------------------------------------------------
