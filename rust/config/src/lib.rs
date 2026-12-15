@@ -518,6 +518,8 @@ pub struct LobbyPolicy {
     /// Seconds between two waiting searches seated into one lobby (unset or 0 = no limit; 20 = one per verdict or
     /// match start). Several at once made the members already there drop about a minute later.
     pub late_join_spacing_secs: Option<f64>,
+    /// Newcomers between events in a lobby that fills (unset = true). False: they wait for the next match's start.
+    pub intermission_joins: Option<bool>,
     /// Seconds after assignment an open lobby still takes players (0 = never).
     pub join_window_secs: Option<f64>,
 }
