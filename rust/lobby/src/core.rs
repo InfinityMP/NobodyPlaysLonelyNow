@@ -1403,11 +1403,7 @@ impl State {
             match write {
                 Write::Update { name, fields, mask, exists } => {
                     let mut fields = fields.clone();
-                    if let (Some(display), Some(field)) = (&writer_name, rules.name_field(name, &writer, writer_number)) {
-                        if fields.contains(field) {
-                            fields.set(field, Value::str(display)); // others see the registered name
-                        }
-                    }
+                    show_registered_name(&*rules, name, &mut fields, &writer, writer_number, writer_name.as_deref());
                     if let Some(n) = transformed.get(name) {
                         fields.set("upcsid", Value::Int(*n));
                     }
@@ -1443,8 +1439,10 @@ impl State {
             }
         }
         if lobby.seat(&writer).is_some() && !req.deferments.is_empty() {
-            // What runs when the seat leaves: the same rules as a write now (its own documents, never __us, and no
-            // document over DOC_BYTES). DOCS_PER_LOBBY is the lobby's when they run (`leave`).
+            // What runs when the seat leaves: the same rules as a write now (its own documents, never __us, the ticket's
+            // name in its name field, and no document over DOC_BYTES). DOCS_PER_LOBBY is the lobby's when they run
+            // (`leave`). No `upcsid`: the transforms of a request are its direct writes', and the leaver's number means
+            // nothing once it is gone.
             let deferments: Vec<(&str, Vec<Write>)> = req
                 .deferments
                 .iter()
@@ -1453,6 +1451,13 @@ impl State {
                         .writes
                         .iter()
                         .filter(|w| may_write(&*rules, w.name(), &writer, writer_number))
+                        .cloned()
+                        .map(|mut w| {
+                            if let Write::Update { name, fields, .. } = &mut w {
+                                show_registered_name(&*rules, name, fields, &writer, writer_number, writer_name.as_deref());
+                            }
+                            w
+                        })
                         .filter(|w| match w {
                             Write::Update { name, fields, .. } if size_cap(&lobby.docs, name, fields).0 => {
                                 warn!(lobby = %lobby.id, user = %writer, %name, deferment = %d.name, "deferred document refused (size cap)");
@@ -1460,7 +1465,6 @@ impl State {
                             }
                             _ => true,
                         })
-                        .cloned()
                         .collect();
                     (d.name.as_str(), writes)
                 })
@@ -2592,6 +2596,17 @@ fn size_cap(docs: &Store, name: &str, fields: &Fields) -> (bool, bool) {
     let too_big = fields.encode().0.len() > caps::DOC_BYTES;
     let lobby_full = docs.get(name).is_none() && docs.len() >= caps::DOCS_PER_LOBBY;
     (too_big, lobby_full)
+}
+
+/// What others see in the writer's own name field ([`GameRules::name_field`]) of the document `name`: the name of its
+/// seat ticket (`registered`), whatever the game wrote there. Direct writes and deferments alike; nothing without a
+/// ticket name, or where the write sets no such field.
+fn show_registered_name(rules: &dyn GameRules, name: &str, fields: &mut Fields, writer: &str, writer_ussid: u32, registered: Option<&str>) {
+    if let (Some(display), Some(field)) = (registered, rules.name_field(name, writer, writer_ussid)) {
+        if fields.contains(field) {
+            fields.set(field, Value::str(display));
+        }
+    }
 }
 
 /// May a member's game write (or delete) this document? `__us/*` is the server's: each member's identity, written

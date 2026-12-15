@@ -1335,6 +1335,25 @@ fn with_bans_off_a_claimed_name_is_only_logged_and_replaced() {
 }
 
 #[test]
+fn with_bans_off_a_deferred_claimed_name_is_replaced_too() {
+    let w = World::with_rules(CoreConfig { ban_enforce: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
+    let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
+    let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
+    let ps = format!("docs/Profile/{ussid_b}");
+    defer(&w, &bia, "Leave/Profile", &[update(&ps, &name_field("Ana"))]);
+    assert!(w.core.pending_bans().is_empty());
+    pushes(&mut ana);
+    let (sid, _) = bia.kus.take().unwrap();
+    w.core.half_closed(bia.gs_conn, sid);
+    w.advance(6.0);
+    let shown: Vec<_> = changes(&pushes(&mut ana)).into_iter().filter(|c| c.2 == ps && c.1 != ChangeKind::Removed as u64).collect();
+    assert_eq!(shown.len(), 1, "the deferment ran at the leave");
+    assert_eq!(shown[0].3.get("name").and_then(Value::as_str), Some("Bia"), "the ticket's name, not the claimed one");
+    assert_eq!(get(&w, &ana, &ps).unwrap().get("name").and_then(Value::as_str), Some("Bia"));
+}
+
+#[test]
 fn a_game_claiming_another_name_is_banned_and_dropped_at_once() {
     let w = world(Policy::default());
     let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
