@@ -734,6 +734,16 @@ async fn the_live_lobbies_for_a_status_page() {
         ]}));
     assert!(!sids.iter().any(|sid| v.to_string().contains(sid.as_str())));
 
+    // Members whose session is not one of ours are who their gamertag says, when that one is seated here.
+    let named = json!({"sessionIds": [], "lobbyList": {"lobbies": [
+        {"kind": "race", "state": "open", "capacity": 12, "members": [["", 2], ["before-the-restart", 1], [sids[2], 1], ["", 1], ["", 1]],
+         "names": ["ana", "Bia", "Cid", "Nobody", null]}]}});
+    let (st, _) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(named)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    assert_eq!(v["lobbies"][0]["players"], json!([{"name": "Ana", "players": 2}, {"name": "Bia", "players": 1}, {"name": "Cid", "players": 1}]));
+    assert_eq!(v["players"], json!({"online": 5, "inLobbies": 4, "searching": 0}));
+
     // A report without a list (an older lobby) leaves the last one, which goes stale.
     h.advance(60_000);
     h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(json!({"sessionIds": []}))).await;

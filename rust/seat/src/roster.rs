@@ -125,8 +125,11 @@ pub struct LobbyReport {
     /// `gathering`, `open`, `in_event` or `intermission`.
     pub state: String,
     pub capacity: usize,
-    /// Seat session id and local players of each member.
+    /// Seat session id (empty: the lobby does not know it) and local players of each member.
     pub members: Vec<(String, usize)>,
+    /// The members' gamertags, in the same order: who a member is when its session is not one of this server's (the
+    /// game outlived a restart, or its launcher took the seat again).
+    pub names: Vec<Option<String>>,
     /// When the match being played started, and when the last one was over (ms since 1970).
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
@@ -745,8 +748,8 @@ impl Roster {
         self.list = Some((list, now));
     }
 
-    /// The live lobbies with their players' names. A member with no seat here (it just left, or this server restarted)
-    /// is left out, and so is a lobby with no one else.
+    /// The live lobbies with their players' names. A member with no seat here (it just left, or its launcher has
+    /// not come back since a restart) is left out, and so is a lobby with no one else.
     pub fn lobbies(&mut self, now: u64) -> LobbiesView {
         self.sweep(now);
         let Some((list, at)) = self.list.as_ref().filter(|(_, at)| now.saturating_sub(*at) < LOBBIES_STALE_MS) else {
@@ -759,8 +762,11 @@ impl Roster {
             let members: Vec<(&Session, usize)> = l
                 .members
                 .iter()
+                .enumerate()
                 .take(MAX_LISTED_MEMBERS)
-                .filter_map(|(sid, n)| {
+                .filter_map(|(i, (sid, n))| {
+                    let named = || l.names.get(i)?.as_deref().and_then(|n| self.by_name.get(&names::key(n)));
+                    let sid = if self.sessions.contains_key(sid) { sid } else { named()? };
                     let s = self.sessions.get(sid).filter(|s| s.seat.is_some())?;
                     let n = (*n).clamp(1, MAX_LOCAL_PLAYERS);
                     let most = inside.entry(sid).or_insert(n);

@@ -306,7 +306,9 @@ fn list_json(l: &lobby::Listing) -> serde_json::Value {
         .lobbies
         .iter()
         .map(|l| {
-            serde_json::json!({"kind": l.kind, "state": l.state.as_str(), "capacity": l.capacity, "members": l.members,
+            let members: Vec<_> = l.members.iter().map(|m| (m.session.as_deref().unwrap_or(""), m.players)).collect();
+            let names: Vec<_> = l.members.iter().map(|m| m.name.as_deref()).collect();
+            serde_json::json!({"kind": l.kind, "state": l.state.as_str(), "capacity": l.capacity, "members": members, "names": names,
                                "startedAt": l.started_at, "endedAt": l.ended_at, "course": l.course})
         })
         .collect();

@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
 use crate::docs::{ChangeKind, Store, Write, WriteRequest};
-use crate::lobbies::{Assignment, ListedLobby, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, State as LobbyState, StreamKey, Watcher};
+use crate::lobbies::{Assignment, ListedLobby, ListedMember, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, State as LobbyState, StreamKey, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
 use crate::rules::{GameRules, GroupWrite, NoRules};
@@ -618,7 +618,7 @@ impl Core {
     }
 
     /// Every live lobby, and how many search outside them, for the seat server's list. Members without a seat session
-    /// (a development sign-in) are left out.
+    /// or a name (a development sign-in) are left out.
     pub fn listing(&self) -> Listing {
         self.run(|s, _| {
             let ms = |t: f64| (t * 1000.0) as u64;
@@ -630,7 +630,16 @@ impl Core {
                     kind: if l.room.is_some() { "friend" } else { s.rules.lobby_kind(&l.mode) },
                     state: l.state,
                     capacity: l.capacity,
-                    members: l.seats.iter().filter_map(|x| Some((s.seat_sessions.get(x.uid())?.clone(), x.players))).collect(),
+                    members: l
+                        .seats
+                        .iter()
+                        .map(|x| ListedMember {
+                            session: s.seat_sessions.get(x.uid()).cloned(),
+                            name: s.users.name(x.uid()).map(str::to_owned),
+                            players: x.players,
+                        })
+                        .filter(|m| m.session.is_some() || m.name.is_some())
+                        .collect(),
                     started_at: l.event_started_at.filter(|_| l.state == LobbyState::InEvent).map(ms),
                     ended_at: l.event_ended_at.map(ms),
                     course: if l.state == LobbyState::InEvent { l.rules.course() } else { None },

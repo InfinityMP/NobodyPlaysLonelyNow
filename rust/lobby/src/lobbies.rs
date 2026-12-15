@@ -1060,6 +1060,17 @@ pub struct Listing {
     pub searching: (usize, usize),
 }
 
+/// One member of a [`ListedLobby`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedMember {
+    /// The session of the seat ticket it signed in with. None for a game that outlived a restart of the lobby: it goes
+    /// on with its token and shows no ticket again.
+    pub session: Option<String>,
+    /// The ticket's profile name, which the token carries too.
+    pub name: Option<String>,
+    pub players: usize,
+}
+
 /// One lobby of a [`Listing`]. It carries no id: the list is for a page that must not name one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedLobby {
@@ -1067,8 +1078,8 @@ pub struct ListedLobby {
     pub kind: &'static str,
     pub state: State,
     pub capacity: usize,
-    /// Each member's seat session id and its local players, in join order.
-    pub members: Vec<(String, usize)>,
+    /// In join order.
+    pub members: Vec<ListedMember>,
     /// When the match being played started (ms since 1970); none between matches.
     pub started_at: Option<u64>,
     /// When the last match's verdict went final.

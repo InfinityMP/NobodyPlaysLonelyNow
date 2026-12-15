@@ -142,7 +142,8 @@ fn world(policy: Policy) -> World {
 #[test]
 fn the_listing_follows_the_lobbies() {
     use lobby::lobbies::State;
-    let w = world(Policy::default());
+    let lobby = || World::with_rules(CoreConfig { token_secret: Some(b"kept across restarts".to_vec()), ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let w = lobby();
     let mut a = sign_in(&w, &seat_ticket("Ana", "s-ana"));
     let mut b = sign_in(&w, &seat_ticket("Bia", "s-bia"));
     let c = sign_in(&w, &seat_ticket("Cid", "s-cid"));
@@ -153,7 +154,8 @@ fn the_listing_follows_the_lobbies() {
     create_room(&w, &c, "versus");
     let l = w.core.listing();
     assert_eq!(l.lobbies.iter().map(|l| l.kind).collect::<Vec<_>>(), ["race", "friend"], "oldest first; a room is a friend room");
-    assert_eq!((l.lobbies[0].state, l.lobbies[0].members.clone()), (State::Open, vec![("s-ana".to_string(), 1), ("s-bia".to_string(), 1)]));
+    let member = |session: Option<&str>, name: &str| lobby::ListedMember { session: session.map(str::to_owned), name: Some(name.into()), players: 1 };
+    assert_eq!((l.lobbies[0].state, l.lobbies[0].members.clone()), (State::Open, vec![member(Some("s-ana"), "Ana"), member(Some("s-bia"), "Bia")]));
     assert_eq!((l.lobbies[0].started_at, l.lobbies[0].ended_at, l.lobbies[0].course), (None, None, None));
 
     join_session(&w, &mut a);
@@ -167,6 +169,12 @@ fn the_listing_follows_the_lobbies() {
     w.advance(1.0);
     let over = w.core.listing().lobbies[0].clone();
     assert_eq!((over.state, over.started_at, over.ended_at, over.course), (State::Intermission, None, Some(started + 90_000), None));
+
+    // A game that outlived a restart goes on with its token: no seat session here, but its name.
+    let w2 = lobby();
+    a.conn = w2.id();
+    create_room(&w2, &a, "versus");
+    assert_eq!(w2.core.listing().lobbies[0].members, [member(None, "Ana")]);
 }
 
 #[test]
