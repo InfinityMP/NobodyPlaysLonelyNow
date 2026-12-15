@@ -729,6 +729,12 @@ impl Registry {
         db.query_row("SELECT discord_id FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get(0)).optional().ok().flatten().flatten()
     }
 
+    /// A gamertag as registered (its spelling), whatever case it is asked in. `None`: no such profile.
+    pub fn spelling(&self, name: &str) -> Option<String> {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT name FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get(0)).optional().ok().flatten()
+    }
+
     /// The gamertag of a Discord account, as registered.
     pub fn name_of_discord(&self, discord: &str) -> Option<String> {
         let db = self.db.lock().unwrap();

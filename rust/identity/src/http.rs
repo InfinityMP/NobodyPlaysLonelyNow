@@ -1019,7 +1019,7 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
 
 /// What a friends answer shows, without its cursor.
 #[allow(clippy::result_large_err)]
-fn friends_answer(s: &Accounts, who: &Who) -> Result<serde_json::Value, Response> {
+pub(crate) fn friends_answer(s: &Accounts, who: &Who) -> Result<serde_json::Value, Response> {
     let lists = s.registry.friend_lists(&who.name).map_err(registry_error)?;
     let now = s.now();
     // The seats' states first, then the presences: no two locks held at once.

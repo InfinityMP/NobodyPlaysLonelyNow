@@ -111,7 +111,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
 
 /// The caller is the bot: its token, compared in constant time.
 #[allow(clippy::result_large_err)]
-fn the_bot(a: &Accounts, h: &HeaderMap) -> Result<Arc<DiscordLinks>, Response> {
+pub(crate) fn the_bot(a: &Accounts, h: &HeaderMap) -> Result<Arc<DiscordLinks>, Response> {
     let d = a.discord().cloned().ok_or_else(|| error(StatusCode::NOT_FOUND, "NOT_FOUND", "no Discord links here"))?;
     let sent = bearer(h).unwrap_or("").as_bytes();
     let want = d.token.as_bytes();
@@ -123,7 +123,7 @@ fn the_bot(a: &Accounts, h: &HeaderMap) -> Result<Arc<DiscordLinks>, Response> {
 }
 
 #[allow(clippy::result_large_err)]
-fn discord_id(id: &str) -> Result<(), Response> {
+pub(crate) fn discord_id(id: &str) -> Result<(), Response> {
     if config::snowflake(id) {
         Ok(())
     } else {

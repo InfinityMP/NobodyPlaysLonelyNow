@@ -17,3 +17,4 @@ pub mod provider;
 pub mod registry;
 pub mod serve;
 pub mod token;
+pub mod web;
