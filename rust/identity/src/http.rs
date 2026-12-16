@@ -414,6 +414,28 @@ pub fn admin_router(accounts: Accounts, prefix: &str) -> Router {
         .with_state(accounts)
 }
 
+/// `<PRODUCT>_LOG_REQUESTS=1`: one line per request, `<who>: GET /path -> 200 (3 ms)` (the path without its query;
+/// `/ping` left out), for a server being set up. Off when unset: a public server's log keeps to its own events, and the
+/// gamertags in paths stay out of it.
+pub fn log_requests(router: Router, who: &'static str) -> Router {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var(product::get().env("LOG_REQUESTS")).is_ok_and(|v| v == "1"));
+    if on { with_request_log(router, who) } else { router }
+}
+
+/// The same, always on (the tests').
+pub fn with_request_log(router: Router, who: &'static str) -> Router {
+    router.layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+        let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+        let started = std::time::Instant::now();
+        let res = next.run(req).await;
+        if path != "/ping" {
+            println!("{who}: {method} {path} -> {} ({} ms)", res.status().as_u16(), started.elapsed().as_millis());
+        }
+        res
+    }))
+}
+
 pub fn error(status: StatusCode, code: &str, message: impl ToString) -> Response {
     (status, Json(json!({"error": {"code": code, "message": message.to_string()}}))).into_response()
 }

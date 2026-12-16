@@ -162,7 +162,7 @@ pub fn router(state: AppState) -> Router {
                 .merge(identity::http::admin_router(state.accounts.clone(), PREFIX))
         }
     };
-    accounts.merge(seats).layer(DefaultBodyLimit::max(16 * 1024))
+    identity::http::log_requests(accounts.merge(seats).layer(DefaultBodyLimit::max(16 * 1024)), "seat")
 }
 
 impl IntoResponse for RosterError {

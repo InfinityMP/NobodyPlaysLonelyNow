@@ -342,6 +342,28 @@ static void screen_gamertag(const InfUi *ui, const InfAccountView *v, const InfA
 
 // ---- step 3: Our rules - the privacy policy (read at the side) and its switch. Switched on, it goes on by itself:
 // a new account is made then (fresh), or the consent of one there is sent.
+// Our rules is on screen (under the policy's own part too): fresh, a Discord sign-in's new gamertag; else a gamertag
+// whose consent the server lacks
+static int rules_open(const InfAccountView *v, int *fresh) {
+    const int s = v->signin_state;
+    *fresh = !v->signed_in;
+    if (*fresh) return g.rules && (s == INF_SIGNIN_CHOOSE || s == INF_SIGNIN_CHECKING || s == INF_SIGNIN_FINISHING);
+    return s == INF_SIGNIN_NONE && !v->pin_new && v->consent_needed;
+}
+static int rules_saving(const InfAccountView *v, int fresh) {
+    return fresh ? v->signin_state == INF_SIGNIN_FINISHING : g.consent && (v->busy || !g.consent_sent);
+}
+// the switch; 1 when it was switched on
+static int rules_switch(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a, int fresh) {
+    int on = 0;
+    if (!toggle(ui, "inf.consent", INF_TR("inf.consent_switch", "I'm 18 or older and I accept the privacy policy"), NULL, &on,
+                INF_TR("inf.accepted", "Accepted"), INF_TR("inf.not_accepted", "Not accepted")) || !on || v->busy)
+        return 0;
+    g.consent = 1, g.sidebar = 0;
+    if (fresh) g.consent_sent = 0, a->discord_finish(a->ctx, g.name);
+    else g.consent_sent = 1, a->accept_privacy(a->ctx);
+    return 1;
+}
 static void screen_rules(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a, int fresh) {
     hero(ui, v, INF_HERO_WELCOME, INF_TR("inf.our_rules", "Our rules"), NULL, NULL);
     centered(ui, 1);
@@ -349,22 +371,20 @@ static void screen_rules(const InfUi *ui, const InfAccountView *v, const InfAcco
         g.consent_sent = 1;
         a->accept_privacy(a->ctx);
     }
-    const int saving = fresh ? v->signin_state == INF_SIGNIN_FINISHING : g.consent && (v->busy || !g.consent_sent);
-    if (saving) {
+    if (rules_saving(v, fresh)) {
         ui->busy(ui->ctx, INF_TR("inf.saving", "Saving your account..."));
     } else {
         ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.privacy_why", "Accept the privacy policy to play online."));
         if (ui->button(ui->ctx, "inf.read_privacy", INF_TR("inf.read_privacy", "Read the privacy policy"), INF_BUTTON_NORMAL))
             g.sidebar = 1;
-        int on = 0;
-        if (toggle(ui, "inf.consent", INF_TR("inf.consent_switch", "I'm 18 or older and I accept the privacy policy"), NULL, &on,
-                   INF_TR("inf.accepted", "Accepted"), INF_TR("inf.not_accepted", "Not accepted")) && on && !v->busy) {
-            g.consent = 1, g.sidebar = 0;
-            if (fresh) g.consent_sent = 0, a->discord_finish(a->ctx, g.name);
-            else g.consent_sent = 1, a->accept_privacy(a->ctx);
-        }
+        rules_switch(ui, v, a, fresh);
     }
-    if (fresh) cancel(ui, a);
+    if (fresh) {
+        cancel(ui, a);
+    } else if (!v->locked) {   // never a dead end: another server, or another gamertag, without accepting
+        if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.advanced = 1;
+        if (ui->button(ui->ctx, "inf.sign_out", INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_QUIET)) g.asking = ASK_SIGN_OUT;
+    }
     centered(ui, 0);
 }
 
@@ -573,11 +593,14 @@ static void privacy(const InfUi *ui, const InfAccountView *v, const InfAccountAc
     policy_body(ui, v, a);
 }
 
-// ---- the policy alone (Our rules, on a runtime without a sidebar)
+// ---- the policy alone (Our rules, on a runtime without a sidebar): read, it can be accepted here, under it
 static void policy_part(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     if (back(ui)) return;
     ui->section(ui->ctx, INF_TR("inf.policy", "Privacy policy"));
     policy_body(ui, v, a);
+    int fresh;
+    if (rules_open(v, &fresh) && !rules_saving(v, fresh) && rules_switch(ui, v, a, fresh))
+        g.part = PART_MAIN;   // back to Our rules, which says it is saving
 }
 
 static void questions(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
