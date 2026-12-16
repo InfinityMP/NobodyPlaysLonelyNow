@@ -674,6 +674,34 @@ static void test_bounded(const Ports *b) {
     printf("module: 60 listed, 51 contacted (the first 50 and the one with a profile), hiding one lets the 51st in\n");
 }
 
+// ---- the mod's debug log of each request: the URL without its query, the status, or why there was no answer
+static char g_logged[700];
+static int g_logs;
+static void on_http(const char *method, const char *url, int status, size_t bytes, unsigned ms, const char *err) {
+    (void)ms;
+    g_logs++;
+    snprintf(g_logged, sizeof g_logged, "%s %s %d %d %s", method, url, status, bytes > 0, err ? (err[0] ? "err" : "empty") : "-");
+}
+static void test_http_log(const Ports *p) {
+    char url[160];
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/ctl/reverse?on=0&code=secret", p->beholder);
+    ctl(p, "/ctl/clear");   // (no log set: nothing seen)
+    assert(g_logs == 0);
+    plat_http_set_logger(on_http);
+    PlatHttpResult r = plat_http("GET", url, "bearer-never-logged", NULL, g_ctl, sizeof g_ctl, 5000);
+    assert(r.status == 200);
+    char want[200];
+    snprintf(want, sizeof want, "GET http://127.0.0.1:%d/ctl/reverse 200 %d -", p->beholder, r.length > 0);
+    assert(g_logs == 1 && !strcmp(g_logged, want));
+    assert(!strstr(g_logged, "secret") && !strstr(g_logged, "bearer"));
+    const PlatHttpRequest q = {.method = "GET", .url = "http://127.0.0.1:1/nobody?code=secret", .timeout_ms = 2000};
+    r = plat_http_ex(&q, g_ctl, sizeof g_ctl);
+    assert(r.status == 0 && g_logs == 2 && !strcmp(g_logged, "GET http://127.0.0.1:1/nobody 0 0 err"));
+    plat_http_set_logger(NULL);
+    ctl(p, "/ctl/clear");
+    assert(g_logs == 2);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 4);
     snprintf(g_dir, sizeof g_dir, "%s", argv[3]);
@@ -683,6 +711,7 @@ int main(int argc, char **argv) {
     Ports a = read_ports(argv[1], 7), b = read_ports(argv[2], 60);
     test_module(&a);
     test_bounded(&b);
+    test_http_log(&a);
     printf("test_servers: ok\n");
     return 0;
 }

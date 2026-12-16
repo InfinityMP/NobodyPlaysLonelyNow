@@ -342,6 +342,28 @@ static void screen_gamertag(const InfUi *ui, const InfAccountView *v, const InfA
 
 // ---- step 3: Our rules - the privacy policy (read at the side) and its switch. Switched on, it goes on by itself:
 // a new account is made then (fresh), or the consent of one there is sent.
+// Our rules is on screen (under the policy's own part too): fresh, a Discord sign-in's new gamertag; else a gamertag
+// whose consent the server lacks
+static int rules_open(const InfAccountView *v, int *fresh) {
+    const int s = v->signin_state;
+    *fresh = !v->signed_in;
+    if (*fresh) return g.rules && (s == INF_SIGNIN_CHOOSE || s == INF_SIGNIN_CHECKING || s == INF_SIGNIN_FINISHING);
+    return s == INF_SIGNIN_NONE && !v->pin_new && v->consent_needed;
+}
+static int rules_saving(const InfAccountView *v, int fresh) {
+    return fresh ? v->signin_state == INF_SIGNIN_FINISHING : g.consent && (v->busy || !g.consent_sent);
+}
+// the switch; 1 when it was switched on
+static int rules_switch(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a, int fresh) {
+    int on = 0;
+    if (!toggle(ui, "inf.consent", INF_TR("inf.consent_switch", "I'm 18 or older and I accept the privacy policy"), NULL, &on,
+                INF_TR("inf.accepted", "Accepted"), INF_TR("inf.not_accepted", "Not accepted")) || !on || v->busy)
+        return 0;
+    g.consent = 1, g.sidebar = 0;
+    if (fresh) g.consent_sent = 0, a->discord_finish(a->ctx, g.name);
+    else g.consent_sent = 1, a->accept_privacy(a->ctx);
+    return 1;
+}
 static void screen_rules(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a, int fresh) {
     hero(ui, v, INF_HERO_WELCOME, INF_TR("inf.our_rules", "Our rules"), NULL, NULL);
     centered(ui, 1);
@@ -349,27 +371,20 @@ static void screen_rules(const InfUi *ui, const InfAccountView *v, const InfAcco
         g.consent_sent = 1;
         a->accept_privacy(a->ctx);
     }
-    const int saving = fresh ? v->signin_state == INF_SIGNIN_FINISHING : g.consent && (v->busy || !g.consent_sent);
-    if (saving) {
+    if (rules_saving(v, fresh)) {
         ui->busy(ui->ctx, INF_TR("inf.saving", "Saving your account..."));
     } else {
         ui->text(ui->ctx, INF_TONE_NORMAL, INF_TR("inf.privacy_why", "Accept the privacy policy to play online."));
         if (ui->button(ui->ctx, "inf.read_privacy", INF_TR("inf.read_privacy", "Read the privacy policy"), INF_BUTTON_NORMAL))
             g.sidebar = 1;
-        int on = 0;
-        if (toggle(ui, "inf.consent", INF_TR("inf.consent_switch", "I'm 18 or older and I accept the privacy policy"), NULL, &on,
-                   INF_TR("inf.accepted", "Accepted"), INF_TR("inf.not_accepted", "Not accepted")) && on && !v->busy) {
-            g.consent = 1, g.sidebar = 0;
-            if (fresh) g.consent_sent = 0, a->discord_finish(a->ctx, g.name);
-            else g.consent_sent = 1, a->accept_privacy(a->ctx);
-        }
-        if (!fresh && !v->locked) {
-            if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.advanced = 1;
-            if (ui->button(ui->ctx, "inf.sign_out", INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_QUIET))
-                g.asking = ASK_SIGN_OUT;
-        }
+        rules_switch(ui, v, a, fresh);
     }
-    if (fresh) cancel(ui, a);
+    if (fresh) {
+        cancel(ui, a);
+    } else if (!v->locked) {   // never a dead end: another server, or another gamertag, without accepting
+        if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET)) g.advanced = 1;
+        if (ui->button(ui->ctx, "inf.sign_out", INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_QUIET)) g.asking = ASK_SIGN_OUT;
+    }
     centered(ui, 0);
 }
 
@@ -578,25 +593,14 @@ static void privacy(const InfUi *ui, const InfAccountView *v, const InfAccountAc
     policy_body(ui, v, a);
 }
 
-// ---- the policy alone (Our rules, on a runtime without a sidebar)
+// ---- the policy alone (Our rules, on a runtime without a sidebar): read, it can be accepted here, under it
 static void policy_part(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
     if (back(ui)) return;
     ui->section(ui->ctx, INF_TR("inf.policy", "Privacy policy"));
     policy_body(ui, v, a);
-    if ((v->consent_needed || g.rules) && !v->busy &&
-        primary(ui, v, "inf.accept_policy", INF_TR("inf.consent_switch", "I'm 18 or older and I accept the privacy policy"), 1)) {
-        g.consent = 1;
-        g.sidebar = 0;
-        g.part = PART_MAIN;
-        if (g.rules) g.consent_sent = 0, a->discord_finish(a->ctx, g.name);
-        else g.consent_sent = 1, a->accept_privacy(a->ctx);
-    }
-    if (!v->locked) {
-        if (ui->button(ui->ctx, "inf.advanced", INF_TR("inf.advanced", "Advanced"), INF_BUTTON_QUIET))
-            g.advanced = 1, g.part = PART_MAIN;
-        if (v->signed_in && ui->button(ui->ctx, "inf.sign_out", INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_QUIET))
-            g.asking = ASK_SIGN_OUT;
-    }
+    int fresh;
+    if (rules_open(v, &fresh) && !rules_saving(v, fresh) && rules_switch(ui, v, a, fresh))
+        g.part = PART_MAIN;   // back to Our rules, which says it is saving
 }
 
 static void questions(const InfUi *ui, const InfAccountView *v, const InfAccountActions *a) {
@@ -615,13 +619,13 @@ static void questions(const InfUi *ui, const InfAccountView *v, const InfAccount
                  INF_TR("inf.sign_out_unlinked", "%s isn't linked to Discord, so once you sign out you can't sign in to it again. Link Discord first to keep it."),
                  v->name);
         answer = ui->ask(ui->ctx, "inf.ask.sign_out", q, text, INF_TR("inf.sign_out_anyway", "Sign out anyway"), INF_BUTTON_DANGER);
-        if (answer > 0) a->sign_out(a->ctx), g.part = PART_MAIN;
+        if (answer > 0) a->sign_out(a->ctx);
     } else if (g.asking == ASK_SIGN_OUT) {
         answer = ui->ask(ui->ctx, "inf.ask.sign_out", INF_TR("inf.sign_out_q", "Sign out on this PC?"),
                          v->discord_idp ? INF_TR("inf.sign_out_discord", "Your gamertag stays on the server. Sign in again with Discord.")
                                             : INF_TR("inf.sign_out_text", "Your gamertag stays on the server. Sign in again with its PIN."),
                          INF_TR("inf.sign_out", "Sign out"), INF_BUTTON_NORMAL);
-        if (answer > 0) a->sign_out(a->ctx), g.part = PART_MAIN;
+        if (answer > 0) a->sign_out(a->ctx);
     } else if (g.asking == ASK_WITHDRAW) {
         answer = ui->ask(ui->ctx, "inf.ask.withdraw", INF_TR("inf.withdraw_q", "Withdraw your consent?"),
                          INF_TR("inf.withdraw_text", "Friends, voice chat and seats stop until you accept the privacy policy again. Your gamertag stays."),
@@ -650,10 +654,7 @@ void inf_page_build(const InfUi *ui, const InfAccountView *v, const InfAccountAc
         g.welcome = needs_gamertag(v);
     }
     if (needs_gamertag(v)) g.welcome = 1;
-    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) {
-        g.via_discord = 0, g.chose = 0, g.rules = 0, g.checking = 0;
-        if (!g.advanced) g.part = PART_MAIN;
-    }
+    if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.via_discord = 0, g.chose = 0, g.rules = 0, g.checking = 0;
     if (!v->signed_in && v->signin_state == INF_SIGNIN_NONE) g.consent = g.consent_sent = 0;
     g.adv_was = g.adv_now, g.adv_now = 0;
 

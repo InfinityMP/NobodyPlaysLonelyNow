@@ -575,6 +575,36 @@ int main(int argc, char **argv) {
     build(&v, 1);
     LACKS("Thank you!");
     SHOWS("|Nova|Online on");
+    // a gamertag made with Discord whose first name was free, then a new policy on the same page, read without a
+    // sidebar and accepted under it: the consent is sent (the sign-up's Our rules is long done: never a second sign-up)
+    inf_page_reset();
+    v = signed_out();
+    v.discord_idp = 1;
+    build(&v, 1);
+    v.signin_state = INF_SIGNIN_CHOOSE;
+    snprintf(v.signin_suggested, sizeof v.signin_suggested, "nova_star");
+    build(&v, 0);
+    press(&v, "inf.continue");
+    DID("discord_check nova_star");
+    snprintf(v.signin_checked, sizeof v.signin_checked, "nova_star");
+    build(&v, 0);
+    SHOWS("|Our rules|");
+    press(&v, "inf.consent");
+    DID("discord_finish nova_star");
+    v.signin_state = INF_SIGNIN_NONE, v.signed_in = 1, v.consent_given = 1, v.pin_is_key = 1, v.discord_linked = 1;
+    snprintf(v.name, sizeof v.name, "nova_star");
+    build(&v, 0);
+    SHOWS("|Thank you!|");
+    g_ui.sidebar = NULL;
+    v.consent_given = 0, v.consent_needed = 1;
+    build(&v, 0);
+    SHOWS("|Our rules|");
+    press(&v, "inf.read_privacy");
+    build(&v, 0);
+    press(&v, "inf.consent");
+    DID("accept");
+    g_ui.sidebar = u_sidebar;
+    v.consent_needed = 0, v.consent_given = 1;
     // one without the consent the server holds: Our rules, switched on: sent
     inf_page_reset();
     v.consent_given = 0, v.consent_needed = 1;
@@ -582,7 +612,28 @@ int main(int argc, char **argv) {
     SHOWS("|Our rules|");
     press(&v, "inf.consent");
     DID("accept");
-    // a runtime without a sidebar: the policy as a part of its own, with Back
+    // never a dead end: another server under Advanced (Back: Our rules again), or another gamertag
+    inf_page_reset();
+    build(&v, 1);
+    SHOWS("button 3 inf.advanced|Advanced");
+    SHOWS("button 3 inf.sign_out|Sign out");
+    LACKS("inf.cancel");
+    press(&v, "inf.advanced");
+    build(&v, 0);
+    SHOWS("button 0 inf.back|Back");
+    LACKS("Our rules");
+    press(&v, "inf.back");
+    build(&v, 0);
+    SHOWS("|Our rules|");
+    press(&v, "inf.sign_out");
+    build(&v, 0);
+    SHOWS("ask inf.ask.sign_out|");
+    v.locked = 1;   // in online play: neither
+    build(&v, 0);
+    LACKS("inf.advanced");
+    LACKS("inf.sign_out");
+    v.locked = 0;
+    // a runtime without a sidebar: the policy as a part of its own, with Back; and its switch under it
     inf_page_reset();
     g_ui.sidebar = NULL;
     v.policy_state = INF_POLICY_READY, v.policy_text = kPolicy, v.policy_len = sizeof kPolicy - 1, v.policy_rev = 7;
@@ -591,10 +642,30 @@ int main(int argc, char **argv) {
     build(&v, 0);
     SHOWS("section|Privacy policy");
     SHOWS("document inf.policy|");
-    LACKS("toggle");
+    SHOWS("toggle inf.consent|I'm 18 or older and I accept the privacy policy=0");
     press(&v, "inf.back");
     build(&v, 0);
     SHOWS("|Our rules|");
+    press(&v, "inf.read_privacy");
+    build(&v, 0);
+    press(&v, "inf.consent");   // accepted where it was read: sent, and Our rules again
+    DID("accept");
+    build(&v, 0);
+    SHOWS("|Our rules|");
+    v.busy = 1;
+    build(&v, 0);
+    SHOWS("busy|Saving your account...");
+    v.busy = 0, v.consent_needed = 0, v.consent_given = 1;
+    // the policy read with the consent given already: no switch under it
+    inf_page_reset();
+    g_ui.sidebar = NULL;
+    v.consent_given = 0, v.consent_needed = 1;
+    build(&v, 1);
+    press(&v, "inf.read_privacy");
+    v.consent_needed = 0, v.consent_given = 1;   // (given on another PC meanwhile)
+    build(&v, 0);
+    SHOWS("document inf.policy|");
+    LACKS("toggle");
     g_ui.sidebar = u_sidebar;
     // a failed sign-in: the reason on top, and the button again
     inf_page_reset();

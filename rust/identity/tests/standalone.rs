@@ -62,3 +62,14 @@ async fn accounts_and_friends_work_without_seats() {
     assert_eq!(call(&app, "GET", "/identity/v1/status", None, None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "GET", "/seat/v1/friends", Some(&ana), None).await.0, StatusCode::NOT_FOUND);
 }
+
+/// The request log (`<PRODUCT>_LOG_REQUESTS=1`) only watches: what is answered stays the same.
+#[tokio::test]
+async fn the_request_log_changes_no_answer() {
+    let app = identity::http::with_request_log(app(), "identity");
+    let token = sign_up(&app, "Logged").await;
+    let (st, r) = call(&app, "GET", "/identity/v1/friends", Some(&token), None).await;
+    assert_eq!((st, r["friends"].clone()), (StatusCode::OK, json!([])));
+    let (st, _) = call(&app, "GET", "/identity/v1/friends", Some("not-a-token"), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}

@@ -62,24 +62,6 @@ impl Provider {
     }
 }
 
-async fn log_requests(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip().to_string())
-        .unwrap_or_else(|| "-".to_string());
-    let started = std::time::Instant::now();
-    let res = next.run(req).await;
-    if path != "/ping" {
-        let ms = started.elapsed().as_millis();
-        println!("[identity] {ip} {method} {path} -> {} ({ms} ms)", res.status().as_u16());
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-    }
-    res
-}
-
 pub fn router(provider: Provider) -> Router {
     let p = |path: &str| format!("{PREFIX}{path}");
     let own = Router::new()
@@ -90,12 +72,12 @@ pub fn router(provider: Provider) -> Router {
         .route(&p("/friends/names"), get(friend_names))
         .route(&p("/seats/check"), post(seats_check))
         .with_state(provider.clone());
-    crate::http::router(provider.accounts.clone(), PREFIX)
+    let all = crate::http::router(provider.accounts.clone(), PREFIX)
         .merge(own)
         .merge(crate::discord::router(provider.accounts.clone(), PREFIX))
         .merge(crate::oauth::router(provider.accounts.clone(), PREFIX))
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
-        .layer(axum::middleware::from_fn(log_requests))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024));
+    crate::http::log_requests(all, "identity")
 }
 
 /// Public and read-only, so any page may read it.
