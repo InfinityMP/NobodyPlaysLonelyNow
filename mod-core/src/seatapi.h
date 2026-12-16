@@ -97,6 +97,7 @@ enum { SEATAPI_PRIVACY_VERSION_MAX = 64 };   // lower-case hex SHA-256 of the po
 typedef struct {
     char lobby[128];       // NPLN host:port
     int voice_port;        // 0: the server has voice off
+    int nat_port;          // UDP port of its NAT check responder; 0: off, or an older server (then the stock 10025)
     // The certificate the lobby's TLS answers with: PEM, malloc'd (free it), NULL when the server has none. The mod
     // itself must make the game trust it before the game's first connection; nothing in the mod core does (README.md)
     char *lobby_ca;

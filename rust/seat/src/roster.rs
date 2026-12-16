@@ -30,6 +30,8 @@ pub struct Rules {
     pub lobby_ca: Option<String>,
     /// UDP port of the lobby's voice relay (0 = voice off).
     pub voice_port: u16,
+    /// UDP port of the lobby's NAT check responder (0 = off).
+    pub nat_port: u16,
 }
 
 impl Default for Rules {
@@ -46,6 +48,7 @@ impl Default for Rules {
             lobby_endpoint: "127.0.0.1:8905".into(),
             lobby_ca: None,
             voice_port: 8907,
+            nat_port: 10025,
         }
     }
 }
@@ -299,6 +302,9 @@ pub struct Status {
     pub lobby_ca: Option<String>,
     /// UDP port of the lobby's voice relay, on the lobby host (0 = voice off).
     pub voice_port: u16,
+    /// UDP port of the lobby's NAT check responder, on the lobby host (0 = off). Games name the stock port, 10025;
+    /// a host with several games gives each its own.
+    pub nat_port: u16,
     pub seats_total: usize,
     pub seated: usize,
     pub queued: usize,
@@ -768,6 +774,7 @@ impl Roster {
             lobby_endpoint: self.rules.lobby_endpoint.clone(),
             lobby_ca: self.rules.lobby_ca.clone(),
             voice_port: self.rules.voice_port,
+            nat_port: self.rules.nat_port,
             seats_total: self.rules.capacity,
             seated: self.seated,
             queued: self.queue.len(),
