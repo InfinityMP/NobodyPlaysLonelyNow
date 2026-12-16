@@ -72,6 +72,13 @@ pub fn received_message(message: &[u8], sender: &str, request_id: &str, now: u64
     Msg::new().msg(1, &received).into_bytes()
 }
 
+/// Messaging `RecvMessage` response for a receipt (`SendAck`): `{2: ReceivedAck{1 Ack{1 message id, 2 the message's
+/// sender} (as sent), 2 user the receipt is from, 3 request id, 4 Timestamp}}`.
+pub fn received_ack(ack: &[u8], sender: &str, request_id: &str, now: u64) -> Vec<u8> {
+    let received = Msg::new().bytes(1, ack).bytes(2, sender).bytes(3, request_id).msg(4, &wire::seconds(now));
+    Msg::new().msg(2, &received).into_bytes()
+}
+
 /// `<u>` of a well-formed user resource "tenants/<t>/users/<u>" (the game aborts on a malformed one).
 pub fn user_resource_uid(s: &str) -> Option<&str> {
     let rest = s.strip_prefix("tenants/")?;
@@ -156,10 +163,19 @@ pub fn ice_server_set(host: &str, port: u16, now: u64) -> Vec<u8> {
 }
 
 /// `<PRODUCT>_LATENCY_SERVER="s1|s2|s3|n4|n5"`: answer ListLatencyMeasurementServers with one
-/// server whose five fields (3 strings, 2 int32, meaning not yet known; matchmaking.proto) are
-/// these, for live tests. Unset (or malformed): the empty list, which games are known to accept.
+/// server whose five fields (name, region, host, port, an enum; matchmaking.proto) are these, for live tests. Unset:
+/// this server in the region of the game's rules ([`crate::GameRules::latency_region`]), else the empty list.
 pub fn latency_server_env() -> String {
     product::get().env("LATENCY_SERVER")
+}
+
+/// `ListLatencyMeasurementServers` response with the one server there is: this one, by its STUN port. The client sends
+/// it STUN binding requests and orders the regions by the answers' delay (seen with Mario Tennis Fever). 5 is 1 in
+/// what it was seen to accept.
+pub fn latency_server(region: &str, host: &str, port: u16) -> Vec<u8> {
+    let name = format!("tenants/current/latencyMeasurementServers/{region}");
+    let server = Msg::new().bytes(1, name).bytes(2, region).bytes(3, host).varint(4, port.into()).varint(5, 1);
+    Msg::new().msg(1, &server).into_bytes()
 }
 
 pub fn latency_servers(spec: Option<&str>) -> Vec<u8> {

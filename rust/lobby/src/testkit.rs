@@ -214,8 +214,14 @@ pub fn assignment(p: &mut Player) -> Option<(String, Vec<String>)> {
 
 /// Create a room of `mode` and return its GameSession (name, message).
 pub fn create_room(w: &World, p: &Player, mode: &str) -> (String, Vec<u8>) {
+    create_room_with(w, p, mode, &Fields::new())
+}
+
+/// [`create_room`] with the room's attributes.
+pub fn create_room_with(w: &World, p: &Player, mode: &str, attributes: &Fields) -> (String, Vec<u8>) {
+    let session = if attributes.0.is_empty() { Msg::new() } else { Msg::new().msg(11, &attributes.encode()) };
     let player = Msg::new().bytes(1, "tenants/current/users/current");
-    let ticket = Msg::new().bytes(2, format!("tenants/current/matchmakingConfigs/{mode}")).msg(3, &player).msg(6, &Msg::new());
+    let ticket = Msg::new().bytes(2, format!("tenants/current/matchmakingConfigs/{mode}")).msg(3, &player).msg(6, &session);
     let reply = w.unary(p.conn, &format!("{GSS}CreateGameSessionCreationTicket"), Some(&p.token),
         &Msg::new().bytes(1, "tenants/current").msg(2, &ticket).0).unwrap();
     let ct = wire::str_field(&reply, 1).unwrap().unwrap();
@@ -224,6 +230,28 @@ pub fn create_room(w: &World, p: &Player, mode: &str) -> (String, Vec<u8>) {
     let Out::Message(created) = &out[0] else { panic!() };
     let gs = wire::bytes_field(created, 6).unwrap().unwrap().to_vec();
     (wire::str_field(&gs, 1).unwrap().unwrap(), gs)
+}
+
+/// Search for rooms by attributes: the names of those found.
+pub fn find_rooms(w: &World, p: &Player, config: &str, wanted: &Fields) -> Vec<String> {
+    let body = Msg::new().bytes(1, "tenants/current").bytes(3, format!("tenants/current/gameSessionSearchConfigs/{config}"))
+        .msg(6, &wanted.encode()).varint(8, 50);
+    let reply = w.unary(p.conn, &format!("{GSS}QueryGameSessions"), Some(&p.token), &body.0).unwrap();
+    wire::repeated_bytes(&reply, 1).unwrap().into_iter().map(|s| wire::str_field(s, 1).unwrap().unwrap()).collect()
+}
+
+/// Join the session `name`; the GameSession, or the gRPC status of a refusal.
+pub fn join_room(w: &World, p: &Player, name: &str) -> Result<Vec<u8>, u32> {
+    let player = Msg::new().bytes(1, "tenants/current/users/current");
+    let reply = w.unary(p.conn, &format!("{GSS}JoinGameSession"), Some(&p.token), &Msg::new().bytes(1, name).bytes(2, "").msg(3, &player).0)?;
+    Ok(wire::bytes_field(&reply, 2).unwrap().unwrap().to_vec())
+}
+
+/// Open the player's message inbox.
+pub fn open_inbox(w: &World, p: &Player) -> UnboundedReceiver<Out> {
+    let (_, mut rx) = w.call(p.conn, "/nn.npln.messaging.v1.Messaging/RecvMessage", Some(&p.token), Some(&Msg::new().bytes(1, &p.user).0), false);
+    drain(&mut rx);
+    rx
 }
 
 /// A session's own Gamesync connection, as a game opens one per session: IssueToken without a bearer (the

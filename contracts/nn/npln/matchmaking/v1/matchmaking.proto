@@ -437,9 +437,13 @@ message ListLatencyMeasurementServersResponse {
 }
 
 message LatencyMeasurementServer {
+  // A resource name by its place; the client doesn't look inside it.
   string unknown_1 = 1;
-  string unknown_2 = 2;
-  string unknown_3 = 3;
-  int32 unknown_4 = 4;
+  // The region's name: the key of Latencies, and what a game searches rooms by.
+  string region = 2;
+  // Name or address. The client sends STUN binding requests (RFC 5389) there over UDP.
+  string host = 3;
+  int32 port = 4;
+  // Varint; 1 was accepted.
   int32 unknown_5 = 5;
 }

@@ -36,11 +36,37 @@ pub trait GameRules: Send + Sync + 'static {
         None
     }
 
+    /// Whether a message a client sends to its own user comes back to that client too, as to the user's other devices.
+    /// A game that waits for a receipt of it (`SendAck`, which its own inbox answers) needs this; others take it for
+    /// a second device signed in.
+    fn own_messages_return(&self) -> bool {
+        false
+    }
+
+    /// The region this server's players are in, for a game that measures its delay to each region and needs one
+    /// (Mario Tennis Fever reads the nearest without asking whether there is any). `None`: no region is listed.
+    fn latency_region(&self) -> Option<&str> {
+        None
+    }
+
     // ---- sessions ---------------------------------------------------------------------------
+
+    /// Whether a search for rooms (`QueryGameSessions`) of `config` for the attributes `wanted` finds the room with
+    /// the attributes `room` and `players` in it. By default no search finds a room: one is for those given its id.
+    fn search_finds(&self, config: &str, wanted: &Fields, room: &Fields, players: usize) -> bool {
+        let _ = (config, wanted, room, players);
+        false
+    }
 
     /// Players a session of `mode` holds, when the server's policy does not say. `None`: the policy's default.
     fn capacity(&self, mode: &str) -> Option<usize> {
         let _ = mode;
+        None
+    }
+
+    /// Players a room of `mode` holds by the attributes its creator gave it. `None`: what a session of the mode holds.
+    fn room_capacity(&self, mode: &str, attributes: &Fields) -> Option<usize> {
+        let _ = (mode, attributes);
         None
     }
 
@@ -117,6 +143,14 @@ pub trait GameRules: Send + Sync + 'static {
         ussid.to_string()
     }
 
+    /// Whether the members of a session of `mode` are listed under their user ids (`docs/__us/<user id>`) in place of
+    /// [`Self::member_document_id`]. Each then adds attributes of its own (`att`) to its document and gives the
+    /// session up when it can't (Mario Tennis Fever); the rest of the document stays the server's.
+    fn members_by_user(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
     /// The team names of a session of `mode`, one per member in the order given, when the game takes them from the
     /// server (`tn` in the member's `docs/__us/<id>`). An empty answer: the game has none, or makes its own.
     ///
@@ -136,6 +170,21 @@ pub trait GameRules: Send + Sync + 'static {
         attributes
     }
 
+    /// Whether a room of `mode` has a session document (`docs/__gs/m`) from the start, with its attributes as `prp`.
+    /// The game then changes the attributes there, on the condition that the document exists, and waits for the
+    /// server's copy of them (`prp` of `docs/__gs/s`, which is the server's alone). The room shows the changed ones.
+    fn room_properties(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
+    /// Whether a room of `mode` takes new players by `meta`, its session document (`docs/__gs/m`) as the game last
+    /// wrote it: a game that shuts its rooms during a match says so there. A shut room is in no search's answer.
+    fn room_open(&self, mode: &str, meta: &Fields) -> bool {
+        let _ = (mode, meta);
+        true
+    }
+
     /// Whether a match assignment for a player of `build` carries the session's size (GameSession fields 2 and 3).
     fn sized_assignment(&self, build: Option<&str>) -> bool {
         let _ = build;
@@ -151,7 +200,7 @@ pub trait GameRules: Send + Sync + 'static {
     // ---- documents --------------------------------------------------------------------------
 
     /// May the member `writer` (its user id; `ussid` its number) write or delete the document `name`? The member
-    /// documents (`docs/__us/*`) are the server's whatever the answer.
+    /// documents (`docs/__us/*`) are the server's whatever the answer (but see [`Self::members_by_user`]).
     fn may_write(&self, name: &str, writer: &str, ussid: u32) -> bool {
         let _ = (name, writer, ussid);
         true

@@ -58,6 +58,8 @@ pub const SUBSCRIBE_FRIEND_USERS: &str = "/nn.npln.friends.v1.Friends/SubscribeF
 /// A user's message inbox (opened at sign-in): kept open; [`SEND_MESSAGE`] delivers into it.
 pub const RECV_MESSAGE: &str = "/nn.npln.messaging.v1.Messaging/RecvMessage";
 pub const SEND_MESSAGE: &str = "/nn.npln.messaging.v1.Messaging/SendMessage";
+/// A client's receipt for a message of its inbox; the message's sender gets it in its own.
+pub const SEND_ACK: &str = "/nn.npln.messaging.v1.Messaging/SendAck";
 pub const ROOM_CREATE: &str = "/nn.npln.matchmaking.v1.GameSessionService/CreateGameSessionCreationTicket";
 pub const ROOM_TRACK: &str = "/nn.npln.matchmaking.v1.GameSessionService/TrackGameSessionCreationTicket";
 pub const ROOM_CANCEL: &str = "/nn.npln.matchmaking.v1.GameSessionService/CancelGameSessionCreationTicket";
@@ -65,6 +67,7 @@ pub const ALIAS_CREATE: &str = "/nn.npln.matchmaking.v1.GameSessionService/Creat
 pub const ALIAS_GET: &str = "/nn.npln.matchmaking.v1.GameSessionService/GetGameSessionShortAlias";
 pub const SESSION_GET: &str = "/nn.npln.matchmaking.v1.GameSessionService/GetGameSession";
 pub const SESSION_BATCH_GET: &str = "/nn.npln.matchmaking.v1.GameSessionService/BatchGetGameSessions";
+pub const SESSION_QUERY: &str = "/nn.npln.matchmaking.v1.GameSessionService/QueryGameSessions";
 pub const SESSION_JOIN: &str = "/nn.npln.matchmaking.v1.GameSessionService/JoinGameSession";
 /// Services newer games have and older ones do not: answered empty/OK and logged, since whether a game's online
 /// flow waits on them is not known.
@@ -113,6 +116,22 @@ enum Kind {
     Inbox,
 }
 
+/// `<PRODUCT>_TRACE_BODIES=1`: every message of every call in hex, for learning a game's traffic on a server of
+/// one's own. Never on a server with other players: the messages are theirs. Tokens are left out (the Auth service
+/// and every `IssueToken`, `RefreshToken` and delegation call).
+fn trace_body(way: &str, key: StreamKey, path: &str, body: &[u8]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var(product::get().env("TRACE_BODIES")).is_ok_and(|v| v == "1")) {
+        return;
+    }
+    if path.contains(".auth.") || path.contains("Token") {
+        info!(target: "bodies", conn = key.0, stream = key.1, path, bytes = body.len(), "{way} (left out: tokens)");
+        return;
+    }
+    let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+    info!(target: "bodies", conn = key.0, stream = key.1, path, bytes = body.len(), hex, "{way}");
+}
+
 fn kind_of(path: &str) -> Kind {
     match path {
         MM_TRACK => Kind::Track,
@@ -154,7 +173,7 @@ fn unary_rule(path: &str) -> Rule {
         ALIAS_GET => Rule::RoomLookup,
         // A friend list polls its friends' sessions every few seconds: names it learned from presence,
         // not a Room ID scan.
-        SESSION_GET | SESSION_BATCH_GET => Rule::Read,
+        SESSION_GET | SESSION_BATCH_GET | SESSION_QUERY => Rule::Read,
         SESSION_JOIN => Rule::Join,
         GS_WRITE_DOCUMENTS => Rule::Write,
         GS_GET_DOCUMENT | GS_LIST_DOCUMENTS | BULK_GET => Rule::Read,
@@ -407,6 +426,7 @@ impl Core {
         self.run(|s, now| {
             let key = (conn, stream);
             let Some(kind) = s.streams.get(&key).map(|st| st.kind) else { return };
+            trace_body("in", key, &s.streams[&key].path, body);
             if let Some(uid) = s.conn_uid(conn) {
                 s.quality.entry(uid).or_default().message(now);
             }
@@ -799,6 +819,9 @@ impl State {
                         _ => tracing::debug!(target: "session_out", conn = key.0, stream = key.1, %user, "session out: end"),
                     }
                 }
+                if let Out::Message(b) = &out {
+                    trace_body("out", key, &st.path, b);
+                }
                 let _ = st.out.send(out);
             }
             if end {
@@ -1024,6 +1047,7 @@ impl State {
             GS_GET_DOCUMENT => Ok(self.get_document(key, body, now)),
             GS_LIST_DOCUMENTS => Ok(self.list_documents(key, body, now)),
             SEND_MESSAGE => Ok(self.relay_message(key, body, now, sends)),
+            SEND_ACK => Ok(self.relay_ack(key, body, now, sends)),
             GS_WRITE_DOCUMENTS => self.write_documents(key, body, now, sends),
             MM_CREATE => self.create_ticket(key, body, now, sends),
             MM_CANCEL => {
@@ -1031,7 +1055,10 @@ impl State {
                 self.cancel_ticket(key, body, now, if first { &mut *sends } else { &mut after });
                 Ok(Vec::new())
             }
-            LATENCY_SERVERS => Ok(msgs::latency_servers(std::env::var(msgs::latency_server_env()).ok().as_deref())),
+            LATENCY_SERVERS => Ok(match (std::env::var(msgs::latency_server_env()), self.rules.latency_region()) {
+                (Err(_), Some(region)) => msgs::latency_server(region, &self.cfg.public_host, self.cfg.turn_port),
+                (spec, _) => msgs::latency_servers(spec.ok().as_deref()),
+            }),
             ICE_SERVER_SET => Ok(msgs::ice_server_set(&self.cfg.public_host, self.cfg.turn_port, now as u64)),
             ROOM_CREATE => self.room_create(key, body, now),
             ROOM_CANCEL => {
@@ -1042,6 +1069,7 @@ impl State {
             ALIAS_GET => self.alias_get(key, body, now),
             SESSION_GET => self.session_get(body, now),
             SESSION_BATCH_GET => Ok(self.session_batch_get(key, body, now)),
+            SESSION_QUERY => Ok(self.session_query(key, body, now)),
             SESSION_JOIN => self.session_join(key, body, now, sends),
             p if STUBS.contains(&p) => {
                 info!(path = p, user = %subject, bytes = body.len(), body = %body.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>(), "stub call");
@@ -1089,7 +1117,8 @@ impl State {
     /// Messaging `SendMessage {1 sender, 2 repeated recipient, 3 Message, 4 request id}` (invites, kicks,
     /// duplicate sign-ins): delivered to each recipient's open `RecvMessage` stream(s). A game may shorten user
     /// ids, so a recipient matches a user whose id starts with it; "current" is
-    /// the sender. Not delivered on the sender's own connection; nothing is kept for a recipient without an open inbox.
+    /// the sender. Delivered on the sender's own connection only where the game's rules say so
+    /// ([`crate::GameRules::own_messages_return`]); nothing is kept for a recipient without an open inbox.
     fn relay_message(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Vec<u8> {
         let sender = self.caller(key).unwrap_or_default();
         let sender_id = msgs::user_resource_uid(&sender).unwrap_or("").to_owned();
@@ -1097,9 +1126,6 @@ impl State {
             warn!(peer = ?self.streams.get(&key).map(|s| s.peer), "message without a signed-in sender: dropped");
             return Vec::new();
         }
-        // Who may get it: the sender's own other sessions, players it sits with, and its mutual friends.
-        let sits_with = |s: &Self, other: &str| s.mm.lobbies.values().any(|l| l.seat(&sender_id).is_some() && l.seat(other).is_some());
-        let may_reach = |s: &Self, other: &str| users::same_user(other, &sender_id) || sits_with(s, other) || s.are_friends(&sender_id, other);
         let message = crate::wire::bytes_field(body, 3).ok().flatten().unwrap_or(&[]).to_vec();
         let request_id = crate::wire::str_field(body, 4).ok().flatten().unwrap_or_default();
         let received = msgs::received_message(&message, &sender, &request_id, now as u64);
@@ -1107,30 +1133,57 @@ impl State {
         let mut delivered = 0;
         for recipient in crate::wire::repeated_bytes(body, 2).unwrap_or_default() {
             let Ok(recipient) = std::str::from_utf8(recipient) else { continue };
-            let want = match recipient.rsplit('/').next().unwrap_or("") {
-                "current" => sender_id.as_str(),
-                id => id,
-            };
-            // A whole id or a game's short form of one: never a few characters that start many players' ids.
-            if !(want.len() >= users::SHORT_ID_MIN && users::is_user_id(want)) {
-                warn!(from = %sender_id, recipient = %want.chars().take(40).collect::<String>(), "message to no one player's id: dropped");
-                continue;
-            }
-            let mut to: Vec<StreamKey> = Vec::new();
-            for (k, s) in &self.streams {
-                let id = s.user.as_deref().and_then(msgs::user_resource_uid).unwrap_or("");
-                // never back to the sending client (its "signin" message looks for its other sessions)
-                if s.kind == Kind::Inbox && k.0 != key.0 && !id.is_empty() && id.starts_with(want) && may_reach(self, id) {
-                    to.push(*k);
-                }
-            }
-            for k in to {
-                sends.push((k, Out::Message(received.clone())));
-                delivered += 1;
-            }
+            delivered += self.deliver(key, &sender_id, recipient, &received, sends);
         }
         info!(from = %sender_id, kind = %kind, delivered, "message relayed");
         Vec::new()
+    }
+
+    /// Messaging `SendAck {1 user, 2 Ack{1 message id, 2 the message's sender}, 3 request id}`: a client's receipt for
+    /// a message of its inbox, delivered to the inboxes of the one who sent that message, which may be waiting for it.
+    fn relay_ack(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Vec<u8> {
+        let from = self.caller(key).unwrap_or_default();
+        let from_id = msgs::user_resource_uid(&from).unwrap_or("").to_owned();
+        let ack = crate::wire::bytes_field(body, 2).ok().flatten().unwrap_or(&[]);
+        let to = crate::wire::str_field(ack, 2).ok().flatten().unwrap_or_default();
+        if from_id.is_empty() || to.is_empty() {
+            warn!(peer = ?self.streams.get(&key).map(|s| s.peer), "receipt without a signed-in user or a sender: dropped");
+            return Vec::new();
+        }
+        let request_id = crate::wire::str_field(body, 3).ok().flatten().unwrap_or_default();
+        let received = msgs::received_ack(ack, &from, &request_id, now as u64);
+        let delivered = self.deliver(key, &from_id, &to, &received, sends);
+        debug!(from = %from_id, delivered, "receipt relayed");
+        Vec::new()
+    }
+
+    /// Send `received` to the open inboxes of the user resource `recipient`, as far as the player `sender_id` (whose
+    /// call is `key`) may reach it. Returns how many.
+    fn deliver(&self, key: StreamKey, sender_id: &str, recipient: &str, received: &[u8], sends: &mut Sends) -> usize {
+        let own = self.rules.own_messages_return();
+        // Who may get it: the sender's own other sessions, players it sits with, and its mutual friends.
+        let sits_with = |other: &str| self.mm.lobbies.values().any(|l| l.seat(sender_id).is_some() && l.seat(other).is_some());
+        let may_reach = |other: &str| users::same_user(other, sender_id) || sits_with(other) || self.are_friends(sender_id, other);
+        let want = match recipient.rsplit('/').next().unwrap_or("") {
+            "current" => sender_id,
+            id => id,
+        };
+        // A whole id or a game's short form of one: never a few characters that start many players' ids.
+        if !(want.len() >= users::SHORT_ID_MIN && users::is_user_id(want)) {
+            warn!(from = %sender_id, recipient = %want.chars().take(40).collect::<String>(), "message to no one player's id: dropped");
+            return 0;
+        }
+        let mut to: Vec<StreamKey> = Vec::new();
+        for (k, s) in &self.streams {
+            let id = s.user.as_deref().and_then(msgs::user_resource_uid).unwrap_or("");
+            // not back to the sending client by default (its "signin" message looks for its other sessions)
+            if s.kind == Kind::Inbox && (own || k.0 != key.0) && !id.is_empty() && id.starts_with(want) && may_reach(id) {
+                to.push(*k);
+            }
+        }
+        let delivered = to.len();
+        sends.extend(to.into_iter().map(|k| (k, Out::Message(received.to_vec()))));
+        delivered
     }
 
     fn sign_in(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
@@ -1459,7 +1512,13 @@ impl State {
         let Some(scope) = self.caller_scope(key, now) else { return Vec::new() };
         let (cfg, policy, rules) = (self.cfg.clone(), self.mm.policy.clone(), self.rules.clone());
         let Some(lobby) = self.lobby_mut(&scope) else { return Vec::new() };
-        let doc = if name == GS_FIXED { Some(fixed_document(lobby, &cfg, &policy, now as u64)) } else { lobby.docs.get(&name).cloned() };
+        let doc = if name == GS_FIXED {
+            Some(fixed_document(lobby, &cfg, &policy, now as u64))
+        } else if let Some(id) = name.strip_prefix(US_PREFIX).filter(|_| rules.members_by_user(&lobby.mode)) {
+            lobby.seat(id).map(|s| member_document(&*rules, &lobby.mode, s, &lobby.id.to_string(), now as u64))
+        } else {
+            lobby.docs.get(&name).cloned()
+        };
         if rules.traces_documents(&lobby.mode) && name != GS_FIXED {
             info!(lobby = %lobby.id, mode = %lobby.mode, %name, found = doc.is_some(), "GetDocument (traced)");
         }
@@ -1568,7 +1627,20 @@ impl State {
         let lobby = self.lobby_mut(&scope).expect("scope exists");
         let members = lobby.ussids();
         for write in &req.writes {
-            if !may_write(&*rules, write.name(), &writer, writer_number) {
+            if rules.members_by_user(&lobby.mode) && write.name().strip_prefix(US_PREFIX) == Some(writer.as_str()) {
+                // Its own member document: its attributes are its own, the rest is the server's.
+                if let Write::Update { fields, .. } = write {
+                    let att = fields.get("att").filter(|_| !size_cap(&lobby.docs, write.name(), fields).0).cloned();
+                    if let (Some(att), Some(seat)) = (att, lobby.seat_mut(&writer)) {
+                        seat.attributes = Some(att);
+                        let doc = member_document(&*rules, &lobby.mode, lobby.seat(&writer).expect("seated"), &lobby.id.to_string(), now as u64);
+                        publish(lobby, &doc, ChangeKind::Modified, sends);
+                    }
+                }
+                continue;
+            }
+            let shared = write.name() == crate::lobbies::GS_SHARED && rules.room_properties(&lobby.mode);
+            if shared || !may_write(&*rules, write.name(), &writer, writer_number) {
                 warn!(lobby = %lobby.id, user = %writer, name = %write.name(), "document refused (not the writer's own)");
                 continue;
             }
@@ -1591,6 +1663,17 @@ impl State {
                     }
                     if let Some((doc, kind)) = lobby.docs.update(name, fields.clone(), mask.as_deref(), *exists, Some(&writer), now as u64) {
                         publish(lobby, &doc, kind, sends);
+                        // Only of a write that was made: one on a condition may not be.
+                        let properties = fields.get("prp").and_then(Value::entries);
+                        if let Some(prp) = properties.filter(|_| name == crate::lobbies::GS_META && rules.room_properties(&lobby.mode)) {
+                            if let Some(room) = &mut lobby.room {
+                                room.attributes = prp.encode().into_bytes();
+                            }
+                            let copy = Fields::new().with("prp", Value::Map(prp.clone()));
+                            if let Some((doc, kind)) = lobby.docs.update(crate::lobbies::GS_SHARED, copy, None, None, None, now as u64) {
+                                publish(lobby, &doc, kind, sends);
+                            }
+                        }
                     }
                     if name == crate::lobbies::GS_META {
                         info!(lobby = %lobby.id, user = %writer, state = lobby.state.as_str(), participation_closed = lobby.participation_closed(),
@@ -1974,7 +2057,7 @@ impl State {
             let lobby = self.mm.lobbies.get_mut(&a.lobby).expect("exists");
             for tid in &a.recipients {
                 if let Some(seat) = lobby.seats.iter().find(|s| s.ticket == *tid) {
-                    let doc = user_session_document(&us_name(&*self.rules, &lobby.mode, seat.ussid), seat.uid(), seat.ussid, seat.join_seq, seat.team.as_deref(), &lobby.id.to_string(), now as u64);
+                    let doc = member_document(&*self.rules, &lobby.mode, seat, &lobby.id.to_string(), now as u64);
                     publish(lobby, &doc, ChangeKind::Added, sends);
                 }
             }
@@ -2123,6 +2206,13 @@ impl State {
 
     // ---- rooms ------------------------------------------------------------------------------
 
+    /// Whether `players` more may enter this session now, by its state ([`Lobby::accepts_join`]) and by the game's own
+    /// word on a room ([`crate::GameRules::room_open`]).
+    fn takes_players(&self, lobby: &Lobby, players: usize, now: f64) -> bool {
+        let open = lobby.room.is_none() || lobby.docs.get(crate::lobbies::GS_META).is_none_or(|d| self.rules.room_open(&lobby.mode, &d.fields));
+        open && lobby.accepts_join(&self.mm.policy, players, now)
+    }
+
     fn session_view_msg(&self, lobby: &Lobby, tenant: &str, now: f64) -> crate::wire::Msg {
         let members: Vec<(String, Vec<u8>)> = lobby
             .seats
@@ -2136,7 +2226,7 @@ impl State {
             lobby: &lobby.id.to_string(),
             players: lobby.players(),
             capacity: lobby.capacity,
-            joinable: lobby.accepts_join(&self.mm.policy, 1, now),
+            joinable: self.takes_players(lobby, 1, now),
             password: room.is_some_and(|r| !r.password.is_empty()),
             attributes: room.map_or(&[][..], |r| &r.attributes),
             members: &refs,
@@ -2185,7 +2275,13 @@ impl State {
         let (lobby, _) = self.mm.create_room(&user, &req.mode, player, req.players.len(), room, ussid, now);
         self.settle_teams(lobby, now);
         info!(lobby = %lobby, user = %uid, game = game.unwrap_or("unknown"), "room created by");
-        if let Some(l) = self.mm.lobbies.get(&lobby) {
+        if let Some(l) = self.mm.lobbies.get_mut(&lobby) {
+            if let Some(room) = l.room.as_ref().filter(|_| self.rules.room_properties(&l.mode)) {
+                let prp = Value::Map(Fields::decode(&room.attributes).unwrap_or_default());
+                for name in [crate::lobbies::GS_META, crate::lobbies::GS_SHARED] {
+                    l.docs.put(Document::new(name, Fields::new().with("prp", prp.clone()), now as u64));
+                }
+            }
             room_order(l, "room created");
         }
         let name = format!("{}/gameSessionCreationTickets/{creation}", users::tenant(&user));
@@ -2298,6 +2394,25 @@ impl State {
         out.into_bytes()
     }
 
+    /// `QueryGameSessions {3 search config, 6 attributes searched for, 8 page size}`: the rooms that take players now
+    /// and that the game's rules let this search find ([`crate::GameRules::search_finds`]), in one page.
+    fn session_query(&self, key: StreamKey, body: &[u8], now: f64) -> Vec<u8> {
+        let game = self.caller_game(key);
+        let config = msgs::resource_id(body, 3).unwrap_or_default();
+        let wanted = crate::wire::bytes_field(body, 6).ok().flatten().and_then(|b| Fields::decode(b).ok()).unwrap_or_default();
+        let page = crate::wire::varint_field(body, 8).ok().flatten().filter(|n| *n > 0).unwrap_or(u64::MAX).min(caps::BATCH_NAMES as u64) as usize;
+        let mut out = crate::wire::Msg::new();
+        let found = self.mm.lobbies.values().filter(|l| l.same_game(game) && self.takes_players(l, 1, now)).filter(|l| {
+            let Some(room) = &l.room else { return false };
+            self.rules.search_finds(&config, &wanted, &Fields::decode(&room.attributes).unwrap_or_default(), l.players())
+        });
+        for lobby in found.take(page) {
+            let tenant = lobby.seats.first().map_or("tenants/current".to_owned(), |s| users::tenant(&s.user).to_owned());
+            out = out.msg(1, &self.session_view_msg(lobby, &tenant, now));
+        }
+        out.into_bytes()
+    }
+
     fn session_join(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Result<Vec<u8>, Out> {
         let user = self.caller(key).ok_or_else(|| Out::status(code::UNAUTHENTICATED, "not signed in"))?;
         let req = msgs::parse_join(body).ok_or_else(|| Out::status(code::INVALID_ARGUMENT, "invalid join request"))?;
@@ -2323,7 +2438,7 @@ impl State {
                         return Err(Out::status(code::PERMISSION_DENIED, "wrong password"));
                     }
                 }
-                if !lobby.accepts_join(&self.mm.policy, players, now) {
+                if !self.takes_players(lobby, players, now) {
                     let (since_verdict, since_event_start) = lobby.event_timing(now);
                     info!(lobby = %lobby_id, user = %uid, state = lobby.state.as_str(), since_verdict = %since_verdict, since_event_start = %since_event_start,
                           participation_closed = lobby.participation_closed(), "join refused: not taking players now");
@@ -2341,7 +2456,7 @@ impl State {
             self.solos.remove(&uid);
             let lobby = self.mm.lobbies.get(&lobby_id).expect("exists");
             if let Some(seat) = lobby.seat(&uid) {
-                let doc = user_session_document(&us_name(&*self.rules, &lobby.mode, seat.ussid), &uid, seat.ussid, seat.join_seq, seat.team.as_deref(), &lobby_id.to_string(), now as u64);
+                let doc = member_document(&*self.rules, &lobby.mode, seat, &lobby_id.to_string(), now as u64);
                 publish(lobby, &doc, ChangeKind::Added, sends);
             }
             let (since_verdict, since_event_start) = lobby.event_timing(now);
@@ -2459,7 +2574,7 @@ impl State {
                 publish(lobby, &doc, ChangeKind::Removed, sends);
             }
         }
-        let gone = Document::new(us_name(&*rules, &lobby.mode, ussid), Fields::new(), t);
+        let gone = Document::new(us_name(&*rules, &lobby.mode, uid, ussid), Fields::new(), t);
         publish(lobby, &gone, ChangeKind::Removed, sends);
         let made = lobby.rules.on_leave(ussid, now);
         publish_made(lobby, made, now, sends);
@@ -2760,7 +2875,7 @@ fn answer(lobby: &mut Lobby, cfg: &CoreConfig, policy: &Policy, rules: &dyn Game
         // Every member, named as the game keys its members ([`GameRules::member_document_id`]: the ussid, unless
         // the game says otherwise).
         for s in &lobby.seats {
-            docs.push(user_session_document(&us_name(rules, &lobby.mode, s.ussid), s.uid(), s.ussid, s.join_seq, s.team.as_deref(), &pgn, now));
+            docs.push(member_document(rules, &lobby.mode, s, &pgn, now));
         }
     } else if w.target == "docs/__gs/" {
         docs.push(fixed_document(lobby, cfg, policy, now));
@@ -2768,7 +2883,10 @@ fn answer(lobby: &mut Lobby, cfg: &CoreConfig, policy: &Policy, rules: &dyn Game
     } else if let Some(id) = w.target.strip_prefix(US_PREFIX).filter(|id| !id.is_empty()) {
         let (ussid, seq, team) =
             lobby.seat(id).or_else(|| lobby.seat(uid)).map_or((1, 1, None), |s| (s.ussid, s.join_seq, s.team.as_deref()));
-        docs.push(user_session_document(&w.target, id, ussid, seq, team, &pgn, now));
+        match lobby.seat(id).filter(|_| rules.members_by_user(&lobby.mode)) {
+            Some(s) => docs.push(member_document(rules, &lobby.mode, s, &pgn, now)),
+            None => docs.push(user_session_document(&w.target, id, ussid, seq, team, &pgn, now)),
+        }
         docs.push(fixed_document(lobby, cfg, policy, now));
     } else {
         docs.extend(lobby.docs.matching(&w.target).into_iter().cloned());
@@ -2833,8 +2951,21 @@ fn name_matches(registered: &str, claimed: &str) -> bool {
 
 /// A member's `__us/<id>` document name in the member collection. `st` 2 = present; a game's member listener erases
 /// members with any other state. `tn` = the member's team name, when the game takes teams from the server.
-fn us_name(rules: &dyn GameRules, mode: &str, ussid: u32) -> String {
+fn us_name(rules: &dyn GameRules, mode: &str, uid: &str, ussid: u32) -> String {
+    if rules.members_by_user(mode) {
+        return format!("{US_PREFIX}{uid}");
+    }
     format!("{US_PREFIX}{}", rules.member_document_id(mode, ussid))
+}
+
+/// The member document of `seat`, with the attributes the member gave itself.
+fn member_document(rules: &dyn GameRules, mode: &str, seat: &crate::lobbies::Seat, pgn: &str, now: u64) -> Document {
+    let name = us_name(rules, mode, seat.uid(), seat.ussid);
+    let mut doc = user_session_document(&name, seat.uid(), seat.ussid, seat.join_seq, seat.team.as_deref(), pgn, now);
+    if let Some(att) = &seat.attributes {
+        doc.fields.set("att", att.clone());
+    }
+    doc
 }
 
 fn user_session_document(name: &str, uid: &str, ussid: u32, upcsid: u64, team: Option<&str>, pgn: &str, now: u64) -> Document {

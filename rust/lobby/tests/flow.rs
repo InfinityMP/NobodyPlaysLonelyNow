@@ -2145,3 +2145,156 @@ fn a_room_of_a_game_that_fills_its_lobbies_takes_players_at_a_matchs_start() {
     assert_eq!(join(&sign_in(&w, &dev_ticket("Caio"))), Err(9), "the vote has begun");
     assert_eq!(w.core.counts()["fill-room"].players, 2);
 }
+
+/// A game that keeps its rooms' settings in documents, lists its members by user and waits for receipts.
+struct Settled;
+
+impl GameRules for Settled {
+    fn own_messages_return(&self) -> bool {
+        true
+    }
+    fn latency_region(&self) -> Option<&str> {
+        Some("here")
+    }
+    fn search_finds(&self, _config: &str, wanted: &Fields, room: &Fields, _players: usize) -> bool {
+        wanted.0.iter().all(|(k, v)| room.get(k) == Some(v))
+    }
+    fn room_capacity(&self, _mode: &str, attributes: &Fields) -> Option<usize> {
+        attributes.get("size")?.as_int().map(|n| n as usize)
+    }
+    fn members_by_user(&self, _mode: &str) -> bool {
+        true
+    }
+    fn room_properties(&self, _mode: &str) -> bool {
+        true
+    }
+    fn room_open(&self, _mode: &str, meta: &Fields) -> bool {
+        meta.get("open") != Some(&Value::Bool(false))
+    }
+}
+
+fn settled() -> World {
+    World::with_rules(CoreConfig::default(), Policy::default(), Arc::new(Settled))
+}
+
+const SEND: &str = "/nn.npln.messaging.v1.Messaging/SendMessage";
+const ACK: &str = "/nn.npln.messaging.v1.Messaging/SendAck";
+
+fn message_to(p: &Player, id: &str) -> Msg {
+    Msg::new().bytes(1, &p.user).bytes(2, &p.user).msg(3, &Msg::new().bytes(1, id).bytes(4, "DeviceId")).bytes(4, "r1")
+}
+
+#[test]
+fn a_message_to_oneself_returns_only_where_the_game_wants_it() {
+    for (w, returns) in [(settled(), true), (world(Policy::default()), false)] {
+        let a = sign_in(&w, &dev_ticket("Ana"));
+        let mut inbox = open_inbox(&w, &a);
+        w.unary(a.conn, SEND, Some(&a.token), &message_to(&a, "m1").0).unwrap();
+        let got = messages(&mut inbox);
+        assert_eq!(got.len(), usize::from(returns));
+        if let Some(m) = got.first() {
+            let received = wire::bytes_field(m, 1).unwrap().unwrap();
+            let message = wire::bytes_field(received, 1).unwrap().unwrap();
+            assert_eq!(wire::str_field(message, 1).unwrap().as_deref(), Some("m1"));
+        }
+    }
+}
+
+#[test]
+fn a_receipt_reaches_the_messages_sender_with_the_messages_id() {
+    let w = settled();
+    let a = sign_in(&w, &dev_ticket("Ana"));
+    let mut inbox = open_inbox(&w, &a);
+    let ack = Msg::new().bytes(1, "m1").bytes(2, &a.user);
+    w.unary(a.conn, ACK, Some(&a.token), &Msg::new().bytes(1, &a.user).msg(2, &ack).bytes(3, "r2").0).unwrap();
+    let got = messages(&mut inbox);
+    let received = wire::bytes_field(&got[0], 2).unwrap().expect("a receipt");
+    assert_eq!(wire::bytes_field(received, 1).unwrap(), Some(ack.0.as_slice()));
+    assert_eq!(wire::str_field(received, 2).unwrap().as_deref(), Some(a.user.as_str()));
+    assert_eq!(wire::str_field(received, 3).unwrap().as_deref(), Some("r2"));
+}
+
+#[test]
+fn receipts_and_messages_do_not_reach_strangers() {
+    let w = settled();
+    let a = sign_in(&w, &seat_ticket("Ana", "s1"));
+    let b = sign_in(&w, &seat_ticket("Bia", "s2"));
+    let entry = |name: &str, id: &str| lobby::RosterEntry { session_id: id.into(), name: name.into(), alive: true, friends: Vec::new() };
+    w.core.roster(vec![entry("Ana", "s1"), entry("Bia", "s2")]);
+    let mut inbox = open_inbox(&w, &b);
+    let ack = Msg::new().bytes(1, "m1").bytes(2, &b.user);
+    w.unary(a.conn, ACK, Some(&a.token), &Msg::new().bytes(1, &a.user).msg(2, &ack).bytes(3, "r").0).unwrap();
+    w.unary(a.conn, SEND, Some(&a.token), &Msg::new().bytes(1, &a.user).bytes(2, &b.user).msg(3, &Msg::new().bytes(1, "m")).bytes(4, "r").0).unwrap();
+    assert!(messages(&mut inbox).is_empty());
+}
+
+#[test]
+fn rooms_are_found_by_their_settings_while_they_take_players() {
+    let w = settled();
+    let mut host = sign_in(&w, &dev_ticket("Ana"));
+    let guest = sign_in(&w, &dev_ticket("Bia"));
+    let third = sign_in(&w, &dev_ticket("Caio"));
+    let settings = |public: i64| Fields::new().with("public", Value::Int(public)).with("size", Value::Int(2));
+    let (name, gs) = create_room_with(&w, &host, "room", &settings(1));
+    assert_eq!(wire::varint_field(&gs, 2).unwrap(), Some(2), "the size its creator gave it");
+    join_session(&w, &mut host);
+    let public = Fields::new().with("public", Value::Int(1));
+    assert_eq!(find_rooms(&w, &guest, "rooms", &public), [name.clone()]);
+    assert!(find_rooms(&w, &guest, "rooms", &Fields::new().with("public", Value::Int(0))).is_empty());
+
+    // New settings: the server's copy follows, and the search with it.
+    send_frame(&w, &mut host, Msg::new().bytes(1, "userSessions/current").msg(3, &listen(2, false, "docs/__gs/s")));
+    write(&w, &host, "docs/__gs/m", Fields::new().with("prp", Value::Map(settings(0))), Some(&["prp"]));
+    let copy = changes(&pushes(&mut host)).into_iter().find(|c| c.2 == "docs/__gs/s").expect("the copy is published");
+    assert_eq!(copy.3.get("prp"), Some(&Value::Map(settings(0))));
+    assert!(find_rooms(&w, &guest, "rooms", &public).is_empty());
+    write(&w, &host, "docs/__gs/m", Fields::new().with("prp", Value::Map(settings(1))), Some(&["prp"]));
+
+    // The copy is the server's alone.
+    let _ = try_write(&w, &host, "docs/__gs/s", Fields::new().with("prp", Value::Int(1)));
+    assert_eq!(get(&w, &host, "docs/__gs/s").unwrap().get("prp"), Some(&Value::Map(settings(1))));
+
+    // Shut by the game, then open again, then full.
+    write(&w, &host, "docs/__gs/m", Fields::new().with("open", Value::Bool(false)), Some(&["open"]));
+    assert!(find_rooms(&w, &guest, "rooms", &public).is_empty());
+    assert_eq!(join_room(&w, &guest, &name), Err(9));
+    write(&w, &host, "docs/__gs/m", Fields::new().with("open", Value::Bool(true)), Some(&["open"]));
+    join_room(&w, &guest, &name).unwrap();
+    assert!(find_rooms(&w, &third, "rooms", &public).is_empty());
+    assert_eq!(join_room(&w, &third, &name), Err(9));
+}
+
+#[test]
+fn a_member_gives_its_own_document_attributes_and_nothing_else() {
+    let w = settled();
+    let mut host = sign_in(&w, &dev_ticket("Ana"));
+    let mut guest = sign_in(&w, &dev_ticket("Bia"));
+    let (name, _) = create_room(&w, &host, "room");
+    join_session(&w, &mut host);
+    join_room(&w, &guest, &name).unwrap();
+    join_session(&w, &mut guest);
+    send_frame(&w, &mut host, Msg::new().bytes(1, "userSessions/current").msg(3, &listen(2, true, "docs/__us")));
+    let own = format!("docs/__us/{}", guest.uid);
+    let att = Value::Map(Fields::new().with("mainuser", Value::str("x")));
+    write(&w, &guest, &own, Fields::new().with("att", att.clone()).with("uid", Value::str("someone")), None);
+    let seen = changes(&pushes(&mut host)).into_iter().find(|c| c.2 == own).expect("the others see it");
+    assert_eq!(seen.3.get("att"), Some(&att));
+    assert_eq!(seen.3.get("uid"), Some(&Value::str(guest.uid.as_str())), "the rest is the server's");
+    // Nobody else's.
+    let _ = try_write(&w, &host, &own, Fields::new().with("att", Value::Int(1)));
+    assert_eq!(get(&w, &host, &own).unwrap().get("att"), Some(&att));
+}
+
+#[test]
+fn the_latency_server_is_this_one_in_the_games_region() {
+    let w = settled();
+    let a = sign_in(&w, &dev_ticket("Ana"));
+    let path = "/nn.npln.matchmaking.v1.GameSessionService/ListLatencyMeasurementServers";
+    let reply = w.unary(a.conn, path, Some(&a.token), &Msg::new().bytes(1, "tenants/current").0).unwrap();
+    let server = wire::bytes_field(&reply, 1).unwrap().expect("one server");
+    assert_eq!(wire::str_field(server, 2).unwrap().as_deref(), Some("here"));
+    assert!(wire::varint_field(server, 4).unwrap().is_some_and(|port| port > 0));
+    let plain = world(Policy::default());
+    let b = sign_in(&plain, &dev_ticket("Bia"));
+    assert!(plain.unary(b.conn, path, Some(&b.token), &Msg::new().bytes(1, "tenants/current").0).unwrap().is_empty());
+}

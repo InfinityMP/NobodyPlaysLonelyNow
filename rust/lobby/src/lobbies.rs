@@ -54,6 +54,9 @@ pub const LATE_JOIN_SPACING_SECS: f64 = 0.0;
 
 /// The session's mutable settings a game writes itself; its `cp` = participation closed.
 pub const GS_META: &str = "docs/__gs/m";
+/// The server's copy of a room's attributes, after each change of them in [`GS_META`]
+/// ([`crate::GameRules::room_properties`]).
+pub const GS_SHARED: &str = "docs/__gs/s";
 
 /// Matchmaking rules. Defaults use only client behaviour seen working live.
 #[derive(Clone, Debug)]
@@ -230,6 +233,8 @@ pub struct Seat {
     pub party: String,
     /// Its team's name ([`GameRules::teams`]), from the assignment until it leaves.
     pub team: Option<String>,
+    /// What it wrote as its member document's `att` ([`crate::GameRules::members_by_user`]).
+    pub attributes: Option<crate::value::Value>,
     /// Seat has received its match assignment.
     pub assigned_at: Option<f64>,
     pub streams: HashSet<StreamKey>,
@@ -513,6 +518,7 @@ impl Lobby {
             join_seq: self.next_seq,
             party: ticket.party.clone(),
             team: None,
+            attributes: None,
             assigned_at: None,
             streams: HashSet::new(),
             connected_at: None,
@@ -943,6 +949,11 @@ impl Matchmaker {
         let mut lobby = Lobby::new(mode, game, self.policy.capacity(mode, &*self.rules), &*self.rules, now);
         lobby.state = State::Open;
         lobby.assigned_at = Some(now);
+        let attributes = crate::value::Fields::decode(&room.attributes).unwrap_or_default();
+        if let Some(holds) = self.rules.room_capacity(mode, &attributes) {
+            // The creator's number: never more than the mode's.
+            lobby.capacity = holds.clamp(1, lobby.capacity);
+        }
         lobby.room = Some(room);
         lobby.fills = false;
         let id = lobby.id;
