@@ -675,8 +675,16 @@ impl Core {
             let lobbies = live
                 .iter()
                 .map(|l| ListedLobby {
-                    kind: if l.room.is_some() { "friend" } else { s.rules.lobby_kind(&l.mode) },
-                    state: l.state,
+                    kind: match &l.room {
+                        Some(room) => s.rules.room_kind(&l.mode, &Fields::decode(&room.attributes).unwrap_or_default()),
+                        None => s.rules.lobby_kind(&l.mode),
+                    },
+                    // A room whose matches only its game's word tells of ([`Room::shut_since`]) is open to the server.
+                    state: match &l.room {
+                        Some(room) if l.state == LobbyState::Open && room.shut_since.is_some() => LobbyState::InEvent,
+                        Some(room) if l.state == LobbyState::Open && room.reopened_at.is_some() => LobbyState::Intermission,
+                        _ => l.state,
+                    },
                     capacity: l.capacity,
                     members: l
                         .seats
@@ -684,8 +692,8 @@ impl Core {
                         .map(|x| member(x.uid(), x.players))
                         .filter(|m| m.session.is_some() || m.name.is_some())
                         .collect(),
-                    started_at: l.event_started_at.filter(|_| l.state == LobbyState::InEvent).map(ms),
-                    ended_at: l.event_ended_at.map(ms),
+                    started_at: l.event_started_at.filter(|_| l.state == LobbyState::InEvent).or(l.room.as_ref().and_then(|r| r.shut_since)).map(ms),
+                    ended_at: l.event_ended_at.or(l.room.as_ref().and_then(|r| r.reopened_at)).map(ms),
                     course: if l.state == LobbyState::InEvent { l.rules.course() } else { None },
                 })
                 .collect();
@@ -1676,6 +1684,10 @@ impl State {
                         }
                     }
                     if name == crate::lobbies::GS_META {
+                        let open = lobby.docs.get(name).is_none_or(|d| rules.room_open(&lobby.mode, &d.fields));
+                        if let Some(room) = &mut lobby.room {
+                            room.set_open(open, now);
+                        }
                         info!(lobby = %lobby.id, user = %writer, state = lobby.state.as_str(), participation_closed = lobby.participation_closed(),
                               fields = ?fields, "participation flag written");
                     }
@@ -2268,7 +2280,7 @@ impl State {
         self.deferred_sends.extend(sends);
         let ussid = self.users.number(&uid);
         let creation = uuid::Uuid::new_v4();
-        let room = Room { password: req.password, attributes: self.rules.room_attributes(&req.mode, req.attributes), creation_ticket: creation, alias: None };
+        let room = Room { password: req.password, attributes: self.rules.room_attributes(&req.mode, req.attributes), creation_ticket: creation, ..Default::default() };
         let player = req.players.first().cloned().unwrap_or_default();
         let game = self.rules.build_of(&player);
         self.note_game(&uid, game);

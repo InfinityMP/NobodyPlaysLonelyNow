@@ -2171,6 +2171,9 @@ impl GameRules for Settled {
     fn room_open(&self, _mode: &str, meta: &Fields) -> bool {
         meta.get("open") != Some(&Value::Bool(false))
     }
+    fn room_kind(&self, _mode: &str, attributes: &Fields) -> &'static str {
+        if attributes.get("public") == Some(&Value::Int(1)) { "room-public" } else { "room-private" }
+    }
 }
 
 fn settled() -> World {
@@ -2297,4 +2300,27 @@ fn the_latency_server_is_this_one_in_the_games_region() {
     let plain = world(Policy::default());
     let b = sign_in(&plain, &dev_ticket("Bia"));
     assert!(plain.unary(b.conn, path, Some(&b.token), &Msg::new().bytes(1, "tenants/current").0).unwrap().is_empty());
+}
+
+#[test]
+fn the_listing_shows_a_rooms_kind_and_its_matches_by_the_games_word() {
+    let w = settled();
+    let mut host = sign_in(&w, &dev_ticket("Ana"));
+    let public = |n: i64| Fields::new().with("public", Value::Int(n));
+    create_room_with(&w, &host, "room", &public(1));
+    join_session(&w, &mut host);
+    let row = || w.core.listing().lobbies[0].clone();
+    let open = |yes: bool| write(&w, &host, "docs/__gs/m", Fields::new().with("open", Value::Bool(yes)), Some(&["open"]));
+    open(true);
+    assert_eq!((row().kind, row().state.as_str(), row().started_at, row().ended_at), ("room-public", "open", None, None));
+    open(false);
+    let started = row().started_at;
+    assert!(row().state.as_str() == "in_event" && started.is_some() && row().ended_at.is_none());
+    w.advance(60.0);
+    open(false);
+    assert_eq!(row().started_at, started, "the same match");
+    open(true);
+    assert!(row().state.as_str() == "intermission" && row().started_at.is_none() && row().ended_at > started);
+    write(&w, &host, "docs/__gs/m", Fields::new().with("prp", Value::Map(public(0))), Some(&["prp"]));
+    assert_eq!(row().kind, "room-private");
 }

@@ -82,10 +82,16 @@ pub trait GameRules: Send + Sync + 'static {
     }
 
     /// What a matchmade lobby of `mode` is called in the list of live lobbies ([`crate::Core::listing`]), for a status
-    /// page: one lower-case word of ours, never the game's own mode name (`race`, `battle`). A room is always `friend`.
+    /// page: one lower-case word of ours, never the game's own mode name (`race`, `battle`). A room: [`Self::room_kind`].
     fn lobby_kind(&self, mode: &str) -> &'static str {
         let _ = mode;
         "match"
+    }
+
+    /// What a room of `mode` with these attributes is called in that list: letters, digits, `-` and `_` only.
+    fn room_kind(&self, mode: &str, attributes: &Fields) -> &'static str {
+        let _ = (mode, attributes);
+        "friend"
     }
 
     /// Whether a player of `mode` holds two sessions at once: a main one and a side one ([`Self::side_session`]).
@@ -179,7 +185,8 @@ pub trait GameRules: Send + Sync + 'static {
     }
 
     /// Whether a room of `mode` takes new players by `meta`, its session document (`docs/__gs/m`) as the game last
-    /// wrote it: a game that shuts its rooms during a match says so there. A shut room is in no search's answer.
+    /// wrote it: a game that shuts its rooms during a match says so there. A shut room is in no search's answer, and
+    /// the list of live lobbies shows it as in a match.
     fn room_open(&self, mode: &str, meta: &Fields) -> bool {
         let _ = (mode, meta);
         true

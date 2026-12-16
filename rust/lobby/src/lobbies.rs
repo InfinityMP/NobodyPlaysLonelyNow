@@ -309,6 +309,21 @@ pub struct Room {
     pub creation_ticket: TicketId,
     /// Room ID shown to players (GameSessionShortAlias).
     pub alias: Option<String>,
+    /// Since when the game has it shut ([`GameRules::room_open`]): a match is on. Only for the list of live lobbies.
+    pub shut_since: Option<f64>,
+    /// When the game last opened it again: its last match was over.
+    pub reopened_at: Option<f64>,
+}
+
+impl Room {
+    /// The game wrote the room's session document: whether it takes players by it now.
+    pub fn set_open(&mut self, open: bool, now: f64) {
+        match (open, self.shut_since) {
+            (false, None) => self.shut_since = Some(now),
+            (true, Some(_)) => (self.shut_since, self.reopened_at) = (None, Some(now)),
+            _ => {}
+        }
+    }
 }
 
 impl Lobby {
@@ -1085,7 +1100,7 @@ pub struct ListedMember {
 /// One lobby of a [`Listing`]. It carries no id: the list is for a page that must not name one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedLobby {
-    /// `friend` for a room, else [`GameRules::lobby_kind`].
+    /// [`GameRules::room_kind`] for a room, else [`GameRules::lobby_kind`].
     pub kind: &'static str,
     pub state: State,
     pub capacity: usize,
