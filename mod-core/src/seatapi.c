@@ -307,6 +307,7 @@ SeatApiResult seatapi_status(const char *base, SeatApiStatus *s) {
     long long v;
     seatapi_json_str(out, "lobbyEndpoint", s->lobby, sizeof s->lobby);
     if (seatapi_json_int(out, "voicePort", &v)) s->voice_port = (int)v;
+    if (seatapi_json_int(out, "natPort", &v) && v > 0 && v <= 65535) s->nat_port = (int)v;
     if (seatapi_json_int(out, "seatsTotal", &v)) s->seats_total = (int)v;
     if (seatapi_json_int(out, "seated", &v)) s->seated = (int)v;
     if (seatapi_json_int(out, "queued", &v)) s->queued = (int)v;

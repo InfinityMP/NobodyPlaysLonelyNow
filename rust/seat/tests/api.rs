@@ -329,6 +329,7 @@ async fn status_is_public() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!((s["seatsTotal"].as_u64(), s["seated"].as_u64(), s["queued"].as_u64()), (Some(2), Some(1), Some(0)));
     assert_eq!(s["lobbyEndpoint"], "203.0.113.5:8905");
+    assert_eq!(s["natPort"], 10025);
     assert_eq!(s["reportKinds"], json!(["voice", "camera"]));
 }
 

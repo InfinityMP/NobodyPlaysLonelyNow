@@ -56,8 +56,17 @@ pub fn refresh_token_response(user: &str, access: &str, refresh: &str, ttl: u64)
     Msg::new().msg(1, &token).msg(2, &token).into_bytes()
 }
 
+/// Messaging `RecvMessage` response that opens the stream: `{3: {1 Duration, 2 text, 3 text}}`. Only this one
+/// completes the client's wait for its inbox (Mario Tennis Fever makes no other call until it has come); the
+/// Duration becomes its read deadline, re-armed by every message. The two texts are places to resume from, which
+/// this server doesn't keep: the client skips them when they are empty.
+pub fn inbox_opening() -> Vec<u8> {
+    Msg::new().msg(3, &Msg::new().msg(1, &wire::seconds(crate::social::WATCHDOG_SECS))).into_bytes()
+}
+
 /// Messaging `RecvMessage` response for a relayed message:
-/// `{1: Received{1 Message (as sent), 2 sender user, 3 request id, 4 Timestamp}}`. Fields 2-4 are inferred.
+/// `{1: Received{1 Message (as sent), 2 sender user, 3 request id, 4 Timestamp}}`. The types of the four fields are
+/// those the client parses; what 2 and 3 mean is inferred.
 pub fn received_message(message: &[u8], sender: &str, request_id: &str, now: u64) -> Vec<u8> {
     let received = Msg::new().bytes(1, message).bytes(2, sender).bytes(3, request_id).msg(4, &wire::seconds(now));
     Msg::new().msg(1, &received).into_bytes()

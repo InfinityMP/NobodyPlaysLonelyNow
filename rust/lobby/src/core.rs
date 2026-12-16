@@ -109,7 +109,7 @@ enum Kind {
     Presences,
     FriendUsers,
     RoomTrack,
-    /// Kept open and silent (messaging inbox).
+    /// The messaging inbox: the opening at half-close, then relayed messages, refreshed like the social streams.
     Inbox,
 }
 
@@ -469,8 +469,8 @@ impl Core {
             match kind {
                 Kind::Unary => s.unary(key, &path, &body, now, &mut sends),
                 Kind::Subscription => sends.push((key, Out::Message(Vec::new()))),
-                // an empty first message: the stream is up (the game waits for it before going on)
-                Kind::Inbox => sends.push((key, Out::Message(Vec::new()))),
+                // The game waits for the opening before it makes any other online call.
+                Kind::Inbox => sends.push((key, Out::Message(msgs::inbox_opening()))),
                 Kind::Track => s.track(key, &body, now, &mut sends),
                 Kind::Presences => sends.push((key, Out::Message(s.presence_snapshot(key)))),
                 Kind::FriendUsers if s.friend_wait.contains_key(&key) => {}
@@ -2663,7 +2663,7 @@ impl State {
             self.friend_wait.remove(&k);
             sends.push((k, Out::Message(self.friend_snapshot(k))));
         }
-        // Friends/presence streams: refresh before the client's 60 s watchdog fires.
+        // Friends/presence/messaging streams: refresh before the client's 60 s watchdog fires.
         if now - self.social_refreshed >= SOCIAL_REFRESH_SECS {
             self.social_refreshed = now;
             let timing = social::presence_timing();
@@ -2675,6 +2675,9 @@ impl State {
                     // client send one heartbeat and re-arms its read deadline (audit 1).
                     Kind::PresenceKeepAlive => sends.push((*k, Out::Message(ping.clone()))),
                     Kind::FriendUsers if !self.friend_wait.contains_key(k) => sends.push((*k, Out::Message(self.friend_snapshot(*k)))),
+                    // Any message re-arms the inbox's watchdog; an empty one carries nothing to act on. Not before
+                    // the opening, which answers the client's half-close.
+                    Kind::Inbox if !s.messages.is_empty() => sends.push((*k, Out::Message(Vec::new()))),
                     _ => {}
                 }
             }
