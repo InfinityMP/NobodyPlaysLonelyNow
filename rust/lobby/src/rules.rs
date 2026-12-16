@@ -115,6 +115,21 @@ pub trait GameRules: Send + Sync + 'static {
         mode
     }
 
+    /// Which searches of `mode` meet, and how many players their match has, when the game says it in the attributes of
+    /// its player (one config for several modes) and starts no match with fewer. Searches of one queue then meet only
+    /// with the same `key`, and get their match when its `players` are there, not before. `None`: the mode alone says.
+    fn match_group(&self, mode: &str, attributes: &Fields) -> Option<MatchGroup> {
+        let _ = (mode, attributes);
+        None
+    }
+
+    /// Whether a search of `mode` without a match ends now as timed out, for a game that goes on by itself then (asks
+    /// its player, or searches for something else). By default a search lasts until its player ends it.
+    fn search_over(&self, mode: &str, search: &Search) -> bool {
+        let _ = (mode, search);
+        false
+    }
+
     /// Whether matchmade lobbies of `mode` fill up before another one opens: one takes players in every state,
     /// whoever left it, during a match too (a late join: the game itself tells the newcomer a match is on and seats it
     /// in the next one; a room of `mode` takes them by its id then as well), unless the match is stuck. By default a
@@ -233,11 +248,60 @@ pub trait GameRules: Send + Sync + 'static {
         Fields::new()
     }
 
+    // ---- other services ---------------------------------------------------------------------
+
+    /// The game's answer to a unary call the lobby leaves to it: the leaderboard's, the application config's
+    /// and one stored document's ([`crate::leaderboard`] has their messages). `user`: the signed-in caller's id; `name`:
+    /// its seat ticket's. `Err`: a gRPC status. `None`: the lobby's own answer (an empty OK, or UNIMPLEMENTED).
+    fn call(&self, path: &str, user: &str, name: Option<&str>, body: &[u8], now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
+        let _ = (path, user, name, body, now);
+        None
+    }
+
     /// Whether the documents of a session of `mode` are logged whole (a game whose flow is still being learned).
     fn traces_documents(&self, mode: &str) -> bool {
         let _ = mode;
         false
     }
+}
+
+/// What a search looks for ([`GameRules::match_group`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchGroup {
+    pub key: String,
+    /// Players of the match: all of them, or there is none.
+    pub players: usize,
+}
+
+/// A search that has no match yet ([`GameRules::search_over`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Search {
+    /// Seconds since the last one came to the lobby it gathers in (itself, when alone).
+    pub waited: f64,
+    /// What it did when its last search timed out: searched for another [`MatchGroup`] at once (true) or for the same
+    /// one again. `None`: there was no such search.
+    pub moves: Option<bool>,
+    /// Nobody else is in its lobby.
+    pub alone: bool,
+    /// Players its match still needs ([`MatchGroup::players`]).
+    pub missing: usize,
+    /// Searches of its queue for another [`MatchGroup`], and whether one of them began before it.
+    pub others: usize,
+    pub older: bool,
+    /// Seconds since the last player behind those began to search (not: went on after a timeout).
+    pub settled: f64,
+}
+
+/// A `CreateRound` request's Round: `{1 name (the answer's), 2 config, 3 scope, 4 repeated user, 5 fields}`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Round {
+    /// `roundConfigs/<config>`, without the collection.
+    pub config: String,
+    /// `tenants/current/gameRecordScopes/<scope>`, likewise: what the result counts for.
+    pub scope: String,
+    /// The players' user ids.
+    pub users: Vec<String>,
+    pub fields: Fields,
 }
 
 /// A member of a session as [`GameRules::teams`] sees it, in join order.
@@ -269,6 +333,13 @@ pub trait SessionRules: Send + std::fmt::Debug {
     fn on_write(&mut self, name: &str, fields: &Fields, members: &[u32], now: f64) -> Vec<Document> {
         let _ = (name, fields, members, now);
         Vec::new()
+    }
+
+    /// A member asks for an official round of the session (Gamesync `CreateRound`): its name and the documents that
+    /// open it. `members`: the session's (number, user id) in join order. `None`: the game has none (UNIMPLEMENTED).
+    fn create_round(&mut self, round: &Round, members: &[(u32, String)], now: f64) -> Option<(String, Vec<Document>)> {
+        let _ = (round, members, now);
+        None
     }
 
     /// The member `ussid` left.

@@ -37,7 +37,8 @@ service Matchmaker {
   // gives up after a time of the game's own without a message (150 s in one
   // game, 210 s in Star Fox 2.0.0, seen live: it resets the stream, sends no
   // Cancel and signs out). That a message which is not final extends it is
-  // likely from the code, not seen.
+  // likely from the code, not seen. TIMED_OUT is how a search that found nobody
+  // ends: one game then goes on with another of its modes by itself.
   rpc TrackMatchmakingTicket(TrackMatchmakingTicketRequest) returns (stream MatchmakingTicket);
   // Sent when the player backs out of a search. Answer, then finish the
   // Track stream with CANCELLED.

@@ -41,6 +41,8 @@ pub const GS_ISSUE_TOKEN: &str = "/nn.npln.gamesync.v1.Gamesync/IssueToken";
 pub const GS_REFRESH_TOKEN: &str = "/nn.npln.gamesync.v1.Gamesync/RefreshToken";
 pub const GS_GET_DOCUMENT: &str = "/nn.npln.gamesync.v1.Gamesync/GetDocument";
 pub const GS_WRITE_DOCUMENTS: &str = "/nn.npln.gamesync.v1.Gamesync/WriteDocuments";
+/// An official round of a session ([`crate::SessionRules::create_round`]).
+pub const GS_CREATE_ROUND: &str = "/nn.npln.gamesync.v1.Gamesync/CreateRound";
 /// The documents of a collection (a game's block list, for one).
 pub const GS_LIST_DOCUMENTS: &str = "/nn.npln.gamesync.v1.Gamesync/ListDocuments";
 pub const GS_KEEP_USER_SESSION: &str = "/nn.npln.gamesync.v1.Gamesync/KeepUserSession";
@@ -51,6 +53,10 @@ pub const ICE_SERVER_SET: &str = "/nn.npln.matchmaking.v1.GameSessionService/All
 /// A peer's network service account id, asked by a game's host once NAT traversal to it completed.
 pub const USER_EXTERNAL_IDS: &str = "/nn.npln.auth.v1.UserService/QueryUserExternalIds";
 pub const LATENCY_SERVERS: &str = "/nn.npln.matchmaking.v1.GameSessionService/ListLatencyMeasurementServers";
+/// One stored document, by its name: the game's rules answer it ([`GameRules::call`]).
+pub const GET_STORED: &str = "/nn.npln.ugcstore.v1.Ugcstore/GetDocument";
+/// Writes of stored documents, likewise.
+pub const COMMIT_STORED: &str = "/nn.npln.ugcstore.v1.Ugcstore/CommitDocuments";
 pub const BULK_GET: &str = "/nn.npln.ugcstore.v1.Ugcstore/BulkGetDocuments";
 pub const PRESENCE_KEEPALIVE: &str = "/nn.npln.friends.v1.PresenceService/KeepAlive";
 pub const SUBSCRIBE_PRESENCES: &str = "/nn.npln.friends.v1.PresenceService/SubscribePresences";
@@ -1045,6 +1051,12 @@ impl State {
             return;
         }
         let mut after = Sends::new(); // what follows the answer
+        let mut game_answer = match self.caller(key) {
+            Some(user) if path.contains(".leaderboard.") || path.contains(".appconfig.") || matches!(path, GET_STORED | COMMIT_STORED) => {
+                self.rules.call(path, users::tail(&user), self.users.name(&user), body, now)
+            }
+            _ => None,
+        };
         let reply = match path {
             AUTH_SIGN_IN => self.sign_in(key, body, now),
             AUTH_ISSUE => self.issue_token(key, body, now),
@@ -1053,6 +1065,7 @@ impl State {
             GS_ISSUE_TOKEN | GS_REFRESH_TOKEN => self.gamesync_token(key, body, now, sends),
             USER_EXTERNAL_IDS => Ok(self.user_external_ids(key, body, now)),
             GS_GET_DOCUMENT => Ok(self.get_document(key, body, now)),
+            GS_CREATE_ROUND => self.create_round(key, body, now, sends),
             GS_LIST_DOCUMENTS => Ok(self.list_documents(key, body, now)),
             SEND_MESSAGE => Ok(self.relay_message(key, body, now, sends)),
             SEND_ACK => Ok(self.relay_ack(key, body, now, sends)),
@@ -1079,6 +1092,10 @@ impl State {
             SESSION_BATCH_GET => Ok(self.session_batch_get(key, body, now)),
             SESSION_QUERY => Ok(self.session_query(key, body, now)),
             SESSION_JOIN => self.session_join(key, body, now, sends),
+            p if game_answer.is_some() => {
+                debug!(path = p, user = %subject, "the game's rules answer");
+                game_answer.take().unwrap().map_err(|(status, why)| Out::status(status, why))
+            }
             p if STUBS.contains(&p) => {
                 info!(path = p, user = %subject, bytes = body.len(), body = %body.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>(), "stub call");
                 Ok(Vec::new())
@@ -1546,6 +1563,28 @@ impl State {
         docs.into_iter().fold(crate::wire::Msg::new(), |m, d| m.msg(1, &d.encode())).into_bytes()
     }
 
+    /// `CreateRound{1 Round}`: the answer is the Round with its name.
+    fn create_round(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Result<Vec<u8>, Out> {
+        let round = msgs::parse_round(body).ok_or_else(|| Out::status(code::INVALID_ARGUMENT, "invalid round"))?;
+        let Some(Scope::Lobby(id)) = self.caller_scope(key, now) else {
+            return Err(Out::status(code::FAILED_PRECONDITION, "not in a session"));
+        };
+        let lobby = self.mm.lobbies.get_mut(&id).expect("scope exists");
+        let members: Vec<(u32, String)> = lobby.seats.iter().map(|s| (s.ussid, s.uid().to_owned())).collect();
+        if round.users.is_empty() || !round.users.iter().all(|u| members.iter().any(|(_, m)| users::same_user(m, u))) {
+            warn!(lobby = %id, "CreateRound for someone who is not in the session: refused");
+            return Err(Out::status(code::INVALID_ARGUMENT, "a player of the round is not in the session"));
+        }
+        let Some((name, made)) = lobby.rules.create_round(&round, &members, now) else {
+            warn!(lobby = %id, config = %round.config, "CreateRound: the game has no rounds");
+            return Err(Out::status(code::UNIMPLEMENTED, "not implemented"));
+        };
+        info!(lobby = %id, config = %round.config, scope = %round.scope, players = round.users.len(), %name, "round created");
+        publish_made(lobby, made, now, sends);
+        lobby.refresh_state(now);
+        Ok(msgs::round_created(body, &name))
+    }
+
     fn write_documents(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Result<Vec<u8>, Out> {
         // Before anything is read: a caller with no signed-in user writes nothing (2026-12-11, an unauthenticated
         // attack), and a request larger than any the lobby would keep is refused.
@@ -1841,7 +1880,7 @@ impl State {
         if let Some(old) = self.previous_search(&uid, &req.mode) {
             let t = &self.mm.tickets[&old];
             let with: HashSet<&str> = t.companions.iter().filter_map(|c| self.mm.tickets.get(c)).map(|c| c.uid()).collect();
-            let same = t.leader.is_none() && t.mode == req.mode && with == companions.iter().map(|(u, _)| u.as_str()).collect();
+            let same = t.leader.is_none() && t.mode == req.mode && t.group == self.mm.group_of(&req.mode, own.first().map_or(&[][..], |p| p)) && with == companions.iter().map(|(u, _)| u.as_str()).collect();
             if same && !self.mm.assigned(old) {
                 return Ok(ticket_name(&tenant, &old.to_string()));
             }
@@ -2614,6 +2653,19 @@ impl State {
     /// Searches that wait for a match to end: seat those whose turn came, and tell the rest that the search goes on.
     fn serve_waiting(&mut self, now: f64, sends: &mut Sends) {
         self.mm.fold(now);
+        for id in self.mm.over(now) {
+            for t in self.mm.search_of(id) {
+                if let Some(t) = self.mm.tickets.get_mut(&t) {
+                    info!(user = %t.uid(), ticket = %t.id, "search timed out");
+                    let last = msgs::ticket_timed_out(users::tenant(&t.user), &t.name_id().to_string(), &t.mode);
+                    for k in t.trackers.drain() {
+                        sends.push((k, Out::Message(last.clone())));
+                        sends.push((k, Out::ok()));
+                    }
+                }
+                self.mm.cancel(t);
+            }
+        }
         for id in self.mm.waiting() {
             let Some((uid, mode)) = self.mm.tickets.get(&id).map(|t| (t.uid().to_owned(), t.mode.clone())) else { continue };
             let prefer = self.group_lobby(&uid, &mode, now).map(|(l, _)| l);

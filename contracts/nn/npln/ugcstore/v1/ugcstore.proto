@@ -16,6 +16,14 @@ import "nn/npln/gamesync/v1/values.proto";
 service Ugcstore {
   // One result per requested name.
   rpc BulkGetDocuments(BulkGetDocumentsRequest) returns (stream BulkGetDocumentsResult);
+  // One document. A ranked match reads each player's rating at
+  // `tenants/current/documents/__grs_scopes/<scope>/__grs_users/<user>/__grs_profiles/default`: `rating {rating, deviation,
+  // volatility}` (doubles) and `stats {match_total, win_total, lose_total, disconnect_total}`.
+  rpc GetDocument(GetDocumentRequest) returns (Document);
+}
+
+message GetDocumentRequest {
+  string name = 1;
 }
 
 message BulkGetDocumentsRequest {

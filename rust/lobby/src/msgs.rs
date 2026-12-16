@@ -272,6 +272,26 @@ pub fn parse_ticket_request(buf: &[u8]) -> Option<TicketRequest> {
     Some(TicketRequest { mode, players })
 }
 
+/// `CreateRound` request: `{1 Round}` ([`crate::rules::Round`]).
+pub fn parse_round(buf: &[u8]) -> Option<crate::rules::Round> {
+    let round = wire::bytes_field(buf, 1).ok()??;
+    let last = |n| Some(wire::str_field(round, n).ok()??.rsplit('/').next()?.to_owned()).filter(|s| !s.is_empty());
+    let users = wire::repeated_bytes(round, 4).ok()?;
+    Some(crate::rules::Round {
+        config: last(2)?,
+        scope: last(3).unwrap_or_default(),
+        users: users.into_iter().filter_map(|u| std::str::from_utf8(u).ok()).map(|u| crate::users::tail(u).to_owned()).collect(),
+        fields: wire::bytes_field(round, 5).ok()?.and_then(|f| Fields::decode(f).ok()).unwrap_or_default(),
+    })
+}
+
+/// The answer: the Round asked for, with its `name`.
+pub fn round_created(buf: &[u8], name: &str) -> Vec<u8> {
+    let round = wire::bytes_field(buf, 1).ok().flatten().unwrap_or_default();
+    let rest = wire::raw_fields(round).unwrap_or_default();
+    rest.into_iter().filter(|(n, _)| *n != 1).fold(Msg::new().bytes(1, name), |m, (_, raw)| m.raw(raw)).into_bytes()
+}
+
 /// Ticket id from `{1 "tenants/current/matchmakingTickets/<uuid>"}` (Track / Cancel).
 pub fn parse_ticket_name(buf: &[u8]) -> Option<uuid::Uuid> {
     let name = wire::str_field(buf, 1).ok()??;
@@ -340,6 +360,11 @@ pub fn assignment(
 /// (6 = cancelled).
 pub fn ticket_cancelled(tenant: &str, ticket: &str, mode: &str) -> Vec<u8> {
     ticket_state(tenant, ticket, mode, 6)
+}
+
+/// The same of a search that found nobody in its time (state 4 = timed out).
+pub fn ticket_timed_out(tenant: &str, ticket: &str, mode: &str) -> Vec<u8> {
+    ticket_state(tenant, ticket, mode, 4)
 }
 
 /// A `TrackMatchmakingTicket` message of a search that goes on (state 1, not final): every message restarts the

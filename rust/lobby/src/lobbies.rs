@@ -28,7 +28,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::docs::{Store, Write};
-use crate::rules::{GameRules, NoRules, NoSessionRules, SessionRules, TeamMember};
+use crate::rules::{GameRules, MatchGroup, NoRules, NoSessionRules, Search, SessionRules, TeamMember};
 use crate::{ConnId, StreamId};
 
 pub type LobbyId = Uuid;
@@ -175,6 +175,8 @@ pub struct Ticket {
     /// The client's serialized Player (ticket field 4), echoed in assignments.
     pub player: Vec<u8>,
     pub players: usize,
+    /// Whom it may meet, when its player says so ([`GameRules::match_group`]).
+    pub group: Option<MatchGroup>,
     pub lobby: Option<LobbyId>,
     pub trackers: HashSet<StreamKey>,
     /// What names its user's party, the same for everyone in it.
@@ -187,7 +189,26 @@ pub struct Ticket {
     pub waiting: Option<Waiting>,
     /// When its trackers last got a message (or opened).
     pub told: f64,
+    /// When it was first tracked.
+    pub tracked: Option<f64>,
+    /// When its player's first search of this row began (searches that time out and go on), and [`Search::moves`].
+    pub row: Option<f64>,
+    pub moves: Option<bool>,
 }
+
+/// A search that timed out: the next one of its player may go on from it.
+#[derive(Clone, Debug)]
+struct TimedOut {
+    group: Option<MatchGroup>,
+    row: f64,
+    moves: Option<bool>,
+    at: f64,
+}
+
+/// Seconds in which a game that searches for something else after a timeout does so by itself.
+const MOVES_SECS: f64 = 8.0;
+/// Seconds in which a search for the same thing goes on from one that timed out (the game may ask its player).
+const AGAIN_SECS: f64 = 120.0;
 
 /// A search that waits for the next match of a lobby with room to start (past the window after a verdict).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -261,6 +282,8 @@ pub struct Lobby {
     pub game: Option<&'static str>,
     pub state: State,
     pub capacity: usize,
+    /// Its searches' [`Ticket::group`]: it starts only with everyone there. `None` for a room.
+    pub group: Option<MatchGroup>,
     pub created: f64,
     pub assigned_at: Option<f64>,
     pub gather_since: Option<f64>,
@@ -383,6 +406,7 @@ impl Lobby {
             game,
             state: State::Gathering,
             capacity,
+            group: None,
             created: now,
             assigned_at: None,
             gather_since: None,
@@ -439,6 +463,7 @@ impl Lobby {
             game: None,
             player: Vec::new(),
             players: 1,
+            group: None,
             lobby: Some(lobby.id),
             trackers: HashSet::new(),
             party: String::new(),
@@ -446,6 +471,9 @@ impl Lobby {
             companions: Vec::new(),
             waiting: None,
             told: now,
+            tracked: None,
+            row: None,
+            moves: None,
         };
         lobby.add_seat(&ticket, ussid);
         lobby.seats[0].assigned_at = Some(now);
@@ -475,6 +503,8 @@ impl Lobby {
         }
         match self.state {
             State::Gathering => true,
+            // its match was for those it started with
+            _ if self.group.is_some() => false,
             State::Open => self.fills || self.assigned_at.is_some_and(|t| now - t < policy.join_window_secs),
             State::Intermission => {
                 (self.fills || policy.rejoin) && self.takes_between_events(policy) && self.in_rejoin_window(policy, now)
@@ -563,7 +593,7 @@ impl Lobby {
     /// Start the wait for more players once there are enough for a match, and stop it when there no longer are: the
     /// policy's number and, in a game with teams here, someone on two of them.
     fn gather(&mut self, policy: &Policy, rules: &dyn GameRules, now: f64) {
-        let enough = self.players() >= policy.min_start && {
+        let enough = self.group.is_none() && self.players() >= policy.min_start && {
             let teams = self.teams(rules);
             let named: HashSet<&str> = teams.iter().flatten().map(String::as_str).collect();
             named.len() != 1
@@ -641,6 +671,8 @@ pub struct Matchmaker {
     pub lobbies: HashMap<LobbyId, Lobby>,
     /// The last [`Waiting::turn`] given.
     turns: u64,
+    /// The last search of a user id that timed out.
+    timed_out: HashMap<String, TimedOut>,
 }
 
 impl Default for Matchmaker {
@@ -656,7 +688,7 @@ impl Matchmaker {
     }
 
     pub fn with_rules(policy: Policy, rules: Arc<dyn GameRules>) -> Self {
-        Self { policy, rules, tickets: HashMap::new(), lobbies: HashMap::new(), turns: 0 }
+        Self { policy, rules, tickets: HashMap::new(), lobbies: HashMap::new(), turns: 0, timed_out: HashMap::new() }
     }
 
     /// The user's ticket, if any (one search per user).
@@ -713,9 +745,16 @@ impl Matchmaker {
         self.tickets.values().filter(|t| t.uid() == uid).collect()
     }
 
+    /// What a search of `mode` by `player` (a serialized Player) looks for ([`GameRules::match_group`]).
+    pub fn group_of(&self, mode: &str, player: &[u8]) -> Option<MatchGroup> {
+        let attributes = crate::wire::bytes_field(player, 2).ok().flatten().and_then(|a| crate::value::Fields::decode(a).ok());
+        self.rules.match_group(mode, &attributes.unwrap_or_default())
+    }
+
     pub fn create(&mut self, user: &str, mode: &str, player: Vec<u8>, players: usize) -> TicketId {
         let ticket = Ticket {
             id: Uuid::new_v4(),
+            group: self.group_of(mode, &player),
             user: user.to_owned(),
             mode: mode.to_owned(),
             game: self.rules.build_of(&player),
@@ -728,6 +767,9 @@ impl Matchmaker {
             companions: Vec::new(),
             waiting: None,
             told: 0.0,
+            tracked: None,
+            row: None,
+            moves: None,
         };
         let id = ticket.id;
         self.tickets.insert(id, ticket);
@@ -769,6 +811,15 @@ impl Matchmaker {
         let ticket = self.tickets.get_mut(&ticket_id)?;
         ticket.trackers.insert(stream);
         ticket.told = now;
+        if ticket.tracked.is_none() {
+            ticket.tracked = Some(now);
+            let last = self.timed_out.remove(ticket.uid());
+            (ticket.row, ticket.moves) = match last {
+                Some(l) if l.group != ticket.group && now - l.at < MOVES_SECS => (Some(l.row), Some(true)),
+                Some(l) if l.group == ticket.group && now - l.at < AGAIN_SECS => (Some(l.row), l.moves.or(Some(false))),
+                _ => (Some(now), None),
+            };
+        }
         if let Some(lobby_id) = ticket.lobby {
             // A reconnecting tracker of an assigned seat would wait forever; re-send.
             let lobby = self.lobbies.get(&lobby_id)?;
@@ -860,6 +911,7 @@ impl Matchmaker {
         let fits = |l: &Lobby| {
             self.rules.queue(&l.mode) == self.rules.queue(&ticket.mode)
                 && l.game == ticket.game
+                && l.group == ticket.group
                 && l.players() + self.kept(l.id, turn) + players <= l.capacity
                 && together.iter().all(|t| l.seat(t.uid()).is_none())
         };
@@ -882,7 +934,10 @@ impl Matchmaker {
         if let Some(l) = self.lobbies.values().filter(|l| later(l)).max_by(fullest) {
             return Place::Wait(l.id);
         }
-        let lobby = Lobby::new(&ticket.mode, ticket.game, self.policy.capacity(&ticket.mode, &*self.rules), &*self.rules, now);
+        let mut lobby = Lobby::new(&ticket.mode, ticket.game, self.policy.capacity(&ticket.mode, &*self.rules), &*self.rules, now);
+        if let Some(group) = &ticket.group {
+            (lobby.capacity, lobby.group) = (group.players.max(players), Some(group.clone()));
+        }
         let id = lobby.id;
         tracing::info!(lobby = %id, mode = %ticket.mode, game = ticket.game.unwrap_or("unknown"), "lobby created");
         self.lobbies.insert(id, lobby);
@@ -904,6 +959,7 @@ impl Matchmaker {
                         && l.fills
                         && self.rules.queue(&l.mode) == self.rules.queue(&from.mode)
                         && l.game == from.game
+                        && l.group == from.group
                         && l.joinable(&self.policy, players + self.kept(l.id, u64::MAX), now)
                         && from.seats.iter().all(|s| l.seat(s.uid()).is_none())
                 })
@@ -926,6 +982,38 @@ impl Matchmaker {
                 }
             }
         }
+    }
+
+    /// The searches that are over without a match ([`GameRules::search_over`]), by their leaders' tickets. The caller
+    /// ends them; what their players search for next goes on from here.
+    pub fn over(&mut self, now: f64) -> Vec<TicketId> {
+        self.timed_out.retain(|_, l| now - l.at < AGAIN_SECS);
+        let searching: Vec<&Ticket> = self.tickets.values().filter(|t| t.leader.is_none() && t.tracked.is_some() && !self.assigned(t.id)).collect();
+        let began = |t: &Ticket| (t.row.unwrap_or(now), t.id);
+        let over: Vec<TicketId> = searching
+            .iter()
+            .filter(|t| {
+                let with = t.lobby.and_then(|l| self.lobbies.get(&l)).map(|l| &l.seats[..]).unwrap_or_default();
+                let last = with.iter().filter_map(|s| self.tickets.get(&s.ticket)?.tracked).chain(t.tracked).fold(0.0, f64::max);
+                let others: Vec<_> = searching.iter().filter(|o| self.rules.queue(&o.mode) == self.rules.queue(&t.mode) && o.group != t.group).collect();
+                let search = Search {
+                    waited: now - last,
+                    moves: t.moves,
+                    alone: with.len() <= 1,
+                    missing: t.group.as_ref().map_or(0, |g| g.players.saturating_sub(with.iter().map(|s| s.players).sum())),
+                    others: others.len(),
+                    older: others.iter().any(|o| began(o) < began(t)),
+                    settled: others.iter().map(|o| now - began(o).0).fold(f64::INFINITY, f64::min),
+                };
+                self.rules.search_over(&t.mode, &search)
+            })
+            .map(|t| t.id)
+            .collect();
+        for t in over.iter().filter_map(|id| self.tickets.get(id)) {
+            let last = TimedOut { group: t.group.clone(), row: t.row.unwrap_or(now), moves: t.moves, at: now };
+            self.timed_out.insert(t.uid().to_owned(), last);
+        }
+        over
     }
 
     /// The tickets still searching whose trackers got nothing for `secs`, where the game fills its lobbies (a

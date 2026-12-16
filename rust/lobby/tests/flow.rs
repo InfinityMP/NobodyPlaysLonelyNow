@@ -2324,3 +2324,77 @@ fn the_listing_shows_a_rooms_kind_and_its_matches_by_the_games_word() {
     write(&w, &host, "docs/__gs/m", Fields::new().with("prp", Value::Map(public(0))), Some(&["prp"]));
     assert_eq!(row().kind, "room-private");
 }
+
+/// A game whose searches say whom they meet, that has rounds, and that answers the leaderboard's calls.
+#[derive(Debug)]
+struct Grouped;
+impl GameRules for Grouped {
+    fn match_group(&self, _mode: &str, attributes: &Fields) -> Option<lobby::rules::MatchGroup> {
+        let players = attributes.get("n")?.as_int()? as usize;
+        Some(lobby::rules::MatchGroup { key: format!("{players}"), players })
+    }
+    fn search_over(&self, _mode: &str, s: &lobby::Search) -> bool {
+        s.waited >= if s.moves == Some(true) { 5.0 } else { 20.0 }
+    }
+    fn session(&self, _lobby: &str, _mode: &str, _build: Option<&'static str>) -> Box<dyn SessionRules> {
+        Box::new(Rounds)
+    }
+    fn call(&self, path: &str, user: &str, _name: Option<&str>, _body: &[u8], _now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
+        (path == lobby::leaderboard::GET_SEASON).then(|| Ok(user.as_bytes().to_vec()))
+    }
+}
+#[derive(Debug)]
+struct Rounds;
+impl SessionRules for Rounds {
+    fn create_round(&mut self, round: &lobby::rules::Round, members: &[(u32, String)], now: f64) -> Option<(String, Vec<Document>)> {
+        assert_eq!((members.len(), round.config.as_str(), round.scope.as_str()), (2, "c", "s"));
+        Some(("rounds/c".into(), vec![Document::new("docs/__rs/c", Fields::new().with("status", Value::Int(1)), now as u64)]))
+    }
+}
+
+fn search_for(w: &World, p: &mut Player, n: i64) {
+    let player = Msg::new().bytes(1, "tenants/current/users/current").msg(2, &Fields::new().with("n", Value::Int(n)).encode());
+    search_with(w, p, "play", &player).unwrap();
+}
+
+/// The state a search ended with, if it did.
+fn search_end(p: &mut Player) -> Option<u64> {
+    drain(p.track.as_mut().unwrap()).iter().find_map(|o| if let Out::Message(m) = o { wire::varint_field(m, 5).unwrap() } else { None })
+}
+
+#[test]
+fn searches_that_want_the_same_meet_and_the_others_time_out() {
+    let w = World::with_rules(CoreConfig::default(), Policy::default(), Arc::new(Grouped));
+    let (mut a, mut b) = (sign_in(&w, &dev_ticket("Ana")), sign_in(&w, &dev_ticket("Bia")));
+    search_for(&w, &mut a, 4);
+    search_for(&w, &mut b, 2);
+    w.advance(19.0);
+    assert_eq!((search_end(&mut a), search_end(&mut b)), (None, None));
+    w.advance(2.0);
+    assert_eq!((search_end(&mut a), search_end(&mut b)), (Some(4), Some(4)));
+    // at once for something else: it goes through the game's modes
+    search_for(&w, &mut a, 3);
+    w.advance(6.0);
+    assert_eq!(search_end(&mut a), Some(4));
+    // a search for something else replaces one that was not ended
+    search_for(&w, &mut a, 4);
+    search_for(&w, &mut a, 2);
+    search_for(&w, &mut b, 2);
+    assert!(assignment(&mut a).is_some() || assignment(&mut b).is_some());
+    join_session(&w, &mut a);
+    join_session(&w, &mut b);
+
+    let round = |users: &[&str]| {
+        let m = Msg::new().bytes(2, "roundConfigs/c").bytes(3, "tenants/current/gameRecordScopes/s");
+        Msg::new().msg(1, &users.iter().fold(m, |m, u| m.bytes(4, format!("tenants/current/users/{u}")))).into_bytes()
+    };
+    let create = "/nn.npln.gamesync.v1.Gamesync/CreateRound";
+    let made = w.unary(a.gs_conn, create, Some(&a.token), &round(&[&a.uid, &b.uid])).unwrap();
+    assert_eq!(wire::str_field(&made, 1).unwrap().as_deref(), Some("rounds/c"));
+    assert_eq!(get(&w, &b, "docs/__rs/c").unwrap().get("status"), Some(&Value::Int(1)));
+    assert!(w.unary(a.gs_conn, create, Some(&a.token), &round(&[&a.uid, "someone-else"])).is_err());
+
+    let season = w.unary(a.conn, lobby::leaderboard::GET_SEASON, Some(&a.token), &[]).unwrap();
+    assert_eq!(season, a.uid.as_bytes(), "asked with the caller's id");
+    assert!(w.unary(a.conn, lobby::leaderboard::GET_HOLDER, Some(&a.token), &[]).is_err(), "what the rules leave stays unimplemented");
+}

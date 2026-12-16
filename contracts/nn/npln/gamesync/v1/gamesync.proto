@@ -27,6 +27,12 @@ service Gamesync {
   // exist is answered with an empty message by the reference server.
   rpc GetDocument(GetDocumentRequest) returns (Document);
   rpc WriteDocuments(WriteDocumentsRequest) returns (WriteDocumentsResponse);
+  // An official round (a ranked match), asked for by the host. While it is played `docs/__rs/<config>` has status 1; each
+  // player writes its report to `docs/__rs/<config>/reports/<user>`; the server then writes
+  // `docs/__rs/<config>/results/<grid>` and sets status 2 (3: no result). Report and result are in one map, `gr {grid,
+  // spu, teams [{rank, uids}], users {<user>: {records, and in the result rating {r, d, v}}}}`; a result that is not in
+  // `gr` is an error to the game.
+  rpc CreateRound(CreateRoundRequest) returns (Round);
   rpc KeepUserSession(stream KeepUserSessionRequest) returns (stream KeepUserSessionResponse);
 }
 
@@ -275,4 +281,19 @@ enum OpKind {
   OP_KIND_CURRENT = 2;
   // Fails the target with Op.status.
   OP_KIND_FAILED = 4;
+}
+
+message CreateRoundRequest {
+  Round round = 1;
+}
+
+message Round {
+  // `rounds/<id>`, in the answer.
+  string name = 1;
+  // `roundConfigs/<config>`
+  string round_config = 2;
+  // `tenants/current/gameRecordScopes/<scope>`: what the result counts for.
+  string game_record_scope = 3;
+  repeated string users = 4;
+  MapValue fields = 5;
 }
