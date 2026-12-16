@@ -82,6 +82,8 @@ pub struct Listed {
     pub players: Vec<(u64, usize)>,
     /// It was opened for those its owner brings; a search opens the others.
     pub made: bool,
+    /// What names it to those who are told, if anybody asked for it.
+    pub code: Option<String>,
     pub started: Option<u64>,
     pub ended: Option<u64>,
 }
@@ -377,6 +379,7 @@ impl Rooms {
                 session: r.session.clone(),
                 players: r.players.iter().map(|p| (*p, places(r, *p))).collect(),
                 made: r.made,
+                code: r.code.clone(),
                 started: r.started,
                 ended: r.ended,
             })

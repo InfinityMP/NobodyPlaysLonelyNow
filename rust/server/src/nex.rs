@@ -81,7 +81,7 @@ fn list(rooms: &[Listed], seats: &Seats, kind: fn(&MatchmakeSession) -> &'static
             (None, Some(_)) => "intermission",
             (None, None) => "open",
         };
-        json!({"kind": if r.made { "friend" } else { kind(&r.session) }, "state": state,
+        json!({"code": r.code, "kind": if r.made { "friend" } else { kind(&r.session) }, "state": state,
                "capacity": r.session.max_participants, "members": members, "names": names,
                "startedAt": r.started, "endedAt": r.ended})
     };
@@ -179,6 +179,7 @@ mod tests {
             session: MatchmakeSession { max_participants: 12, ..Default::default() },
             players: players.to_vec(),
             made,
+            code: None,
             started,
             ended,
         };
