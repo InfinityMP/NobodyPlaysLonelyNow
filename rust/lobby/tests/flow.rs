@@ -1914,6 +1914,26 @@ fn a_game_with_short_user_ids_keeps_its_players() {
     assert!(w.core.counts().is_empty());
 }
 
+/// The inbox opens with the message the game waits for, and is refreshed before its 60 s read deadline.
+/// Without the first, Mario Tennis Fever signed in and made no other call; without the second, it ended the stream
+/// after 60 s with an error (2026-12-16).
+#[test]
+fn an_inbox_opens_with_its_deadline_and_is_kept_alive() {
+    const RECV: &str = "/nn.npln.messaging.v1.Messaging/RecvMessage";
+    let w = world(Policy::default());
+    let ana = sign_in(&w, &dev_ticket("Ana"));
+    let (_, mut inbox) = w.call(ana.conn, RECV, Some(&ana.token), Some(&Msg::new().bytes(1, &ana.user).0), true);
+    let got = messages(&mut inbox);
+    assert_eq!(got.len(), 1);
+    let opening = wire::bytes_field(&got[0], 3).unwrap().expect("the opening");
+    assert_eq!(wire::bytes_field(opening, 1).unwrap().unwrap(), wire::seconds(60).0);
+    for _ in 0..4 {
+        w.advance(21.0);
+        w.core.tick();
+        assert!(!messages(&mut inbox).is_empty(), "silent for more than a third of the deadline");
+    }
+}
+
 /// 2026-12-11: an unauthenticated WriteDocuments of 2.4 MB, a value nested ~2 300 levels deep, overflowed a worker's
 /// stack three times at peak and took the lobby down with everyone in it. Now: no signed-in user, refused before it
 /// is read; signed in, the deep value is INVALID_ARGUMENT; too large, RESOURCE_EXHAUSTED; and the lobby goes on.
