@@ -315,6 +315,10 @@ and Send Messages there.
      machine, so the Identity Provider's per-address limits see each player's address, which the server forwards).
      The server's audience is `[announce] endpoint`. Keys and the privacy policy are fetched at start, every 5
      minutes, and when a token names an unknown key (at most every 30 s).
+   - `[identity] also_accept`: other addresses of this server whose tokens it takes too. A server that moves to another
+     address lists the old one here while players still have it in their settings; it announces only its endpoint. List
+     only addresses that are this server's: a token for an address someone else runs could be replayed here. An
+     Identity Provider with `[token] audiences` needs both.
    - `POST /seat/v1/sessions {"identityToken"}`; this server's bans still apply. A server with local identity answers
      400 `IDENTITY_LOCAL`.
    - Either body may carry `"modVersion"` (the mod's release, `seatapi_set_mod_version`). With a minimum (`[seats]
