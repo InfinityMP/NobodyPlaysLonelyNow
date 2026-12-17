@@ -9,7 +9,7 @@ use nex::seats::Seats;
 use serde_json::{json, Value};
 
 use crate::lobby::Seen;
-use crate::{MatchmakeSession, NexGame};
+use crate::{MatchmakeSession, NexGame, RoomNow};
 
 pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<dyn Error>> {
     let n = cfg.nex.as_ref().ok_or("the config has no [nex]")?;
@@ -54,7 +54,11 @@ pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<
         () = server.run() => {}
         () = async {
             loop {
-                sync.round(list(&service.rooms(), &seats, game.kind)).await;
+                let rooms = service.rooms();
+                if let Some(look) = &game.rooms {
+                    look(&shown(&rooms, &seats));
+                }
+                sync.round(list(&rooms, &seats, game.kind)).await;
                 tokio::select! {
                     () = tokio::time::sleep(every) => {}
                     () = joined.joined() => {}
@@ -69,6 +73,18 @@ fn hex(text: &str) -> Option<Vec<u8>> {
     let digits: Option<Vec<u8>> = text.chars().map(|c| Some(c.to_digit(16)? as u8)).collect();
     let digits = digits.filter(|d| d.len() % 2 == 0)?;
     Some(digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())
+}
+
+/// The rooms as a game's rules are shown them ([`NexGame::rooms`]): the players with a seat, by gamertag, once each.
+fn shown<'a>(rooms: &'a [Listed], seats: &Seats) -> Vec<RoomNow<'a>> {
+    rooms
+        .iter()
+        .map(|r| {
+            let mut players: Vec<String> = r.players.iter().filter_map(|(pid, _)| Some(seats.who(*pid)?.1)).collect();
+            players.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            RoomNow { session: &r.session, made: r.made, players }
+        })
+        .collect()
 }
 
 /// The rooms as the seat server takes them (`seat::roster::LobbyList`). Who searches is in a room already, alone.
@@ -188,6 +204,9 @@ mod tests {
             room(&[(cid, 1)], true, None, Some(10)),
         ];
         sync.try_round(list(&rooms, &seats, |_| "race")).await.unwrap();
+        // the game's rules see the same rooms, by gamertag, without players who have no seat here
+        let seen: Vec<(bool, Vec<String>)> = shown(&rooms, &seats).into_iter().map(|r| (r.made, r.players)).collect();
+        assert_eq!(seen, [(false, vec!["Ana".to_owned(), "Bia".to_owned()]), (true, vec!["Cid".to_owned()])]);
 
         let view = state.roster().lock().unwrap().lobbies(state.now());
         let view = serde_json::to_value(view).unwrap();

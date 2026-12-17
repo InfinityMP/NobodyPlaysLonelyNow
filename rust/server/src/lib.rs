@@ -34,7 +34,22 @@ pub struct NexGame {
     pub watch: Option<Watch>,
     /// What a status page calls a room a search opened, in one word (`race`). One opened for friends is `friend`.
     pub kind: fn(&MatchmakeSession) -> &'static str,
+    /// Shown every room each time the seat server is told of them (every `[lobby] roster_secs`, and when somebody
+    /// signs in): a game's rules can see who plays with whom, and for how long.
+    pub rooms: Option<Look>,
 }
+
+/// A room as [`NexGame::rooms`] is shown it.
+pub struct RoomNow<'a> {
+    pub session: &'a MatchmakeSession,
+    /// Opened for those its owner brings (friends, a code), not by a search.
+    pub made: bool,
+    /// The gamertags of its players who have a seat here, once each.
+    pub players: Vec<String>,
+}
+
+/// See [`NexGame::rooms`].
+pub type Look = Box<dyn Fn(&[RoomNow<'_>]) + Send + Sync>;
 
 const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
 
