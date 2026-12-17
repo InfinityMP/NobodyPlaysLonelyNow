@@ -158,11 +158,12 @@ static void kept_name(const char *accounts, char *out, size_t cap) {
     if (n && !strncmp(kept, base, n) && kept[n] == ' ') snprintf(out, cap, "%s", kept + n + 1);
 }
 
-typedef struct { char accounts[300], name[64]; } Named;
+typedef struct { char accounts[300], name[64]; int discord; } Named;
 static void named_apply(OnlineSnapshot *s, void *arg) {
     const Named *n = arg;
     if (strcmp(s->accounts, n->accounts)) return;   // another server was chosen meanwhile
     snprintf(s->identity_name, sizeof s->identity_name, "%s", n->name);
+    s->discord_sign_in = n->discord, s->identity_read = 1;
     s->reloads++;
 }
 
@@ -180,18 +181,33 @@ static void job_identity_name(void *arg) {
     char base[300], kept[400];
     seatapi_untag(n.accounts, base, sizeof base);
     snprintf(n.name, sizeof n.name, "%s", st.name);
+    n.discord = st.discord_sign_in;
     snprintf(kept, sizeof kept, "%s %s", base, n.name);
     online_core_setting_set(ONLINE_IDENTITY_NAME_KEY, kept);
     online_core_edit(named_apply, &n);
 }
 
 // ---- the account as the settings have it (<id>.ini: consent18, the server's key, identity, pin_name, pin)
-typedef struct { int consent, has_pin; char server[256], identity[256], accounts[300], identity_name[64], name[64]; } Account;
+typedef struct { int consent, has_pin, pin_is_key, discord_made; char server[256], identity[256], accounts[300], identity_name[64], name[64]; } Account;
+
+// online_core_ask_identity: the Identity Provider's status asked again, at most every 5 s (any thread)
+static uint64_t g_identity_asked;
+int online_core_ask_identity(void) {
+    OnlineSnapshot s;
+    online_core_snapshot(&s);
+    if (!s.running || s.identity_read || !seatapi_is_identity(s.accounts)) return 0;
+    const uint64_t now = plat_ms(), was = __atomic_load_n(&g_identity_asked, __ATOMIC_ACQUIRE);
+    if (was && now - was < 5000) return 0;
+    uint64_t expect = was;
+    if (!__atomic_compare_exchange_n(&g_identity_asked, &expect, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    return online_core_post(job_identity_name, NULL);
+}
 
 static void account_apply(OnlineSnapshot *s, void *arg) {
     const Account *a = arg;
     s->account_read = 1;
-    s->consent = a->consent, s->has_pin = a->has_pin;
+    if (strcmp(s->accounts, a->accounts)) s->discord_sign_in = s->identity_read = 0;   // another Identity Provider: asked again (job_reload)
+    s->consent = a->consent, s->has_pin = a->has_pin, s->pin_is_key = a->pin_is_key, s->discord_made = a->discord_made;
     memcpy(s->server, a->server, sizeof s->server);
     memcpy(s->identity, a->identity, sizeof s->identity);
     memcpy(s->accounts, a->accounts, sizeof s->accounts);
@@ -203,7 +219,7 @@ static void account_apply(OnlineSnapshot *s, void *arg) {
 static void job_reload(void *arg) {
     (void)arg;
     Account a = {0};
-    char consent[8] = "", pin[16] = "";
+    char consent[8] = "", pin[SEATAPI_SECRET_MAX + 1] = "";
     online_core_setting_get("consent18", consent, sizeof consent);
     online_core_setting_get(g_server_key, a.server, sizeof a.server);
     online_core_setting_get(ONLINE_IDENTITY_KEY, a.identity, sizeof a.identity);
@@ -213,6 +229,11 @@ static void job_reload(void *arg) {
     online_core_setting_get("pin", pin, sizeof pin);
     a.consent = !strcmp(consent, "1");
     a.has_pin = pin[0] != 0;
+    a.pin_is_key = seatapi_is_device_key(pin);
+    char discord[8] = "";
+    online_core_setting_get(DISCORD_KEY, discord, sizeof discord);
+    a.discord_made = !strcmp(discord, "1");
+    memset(pin, 0, sizeof pin);
     online_core_edit(account_apply, &a);
     // its name is read once a run (it may have changed), or again a minute after a failure; behind the jobs queued now
     if (seatapi_is_identity(a.accounts) && (strcmp(g_named, a.accounts) || (!a.identity_name[0] && plat_ms() - g_named_at >= 60000))) {
@@ -223,6 +244,31 @@ static void job_reload(void *arg) {
 }
 
 int online_core_reload(void) { return online_core_post(job_reload, NULL); }
+
+// ---- what the worker does by itself (online_core_on_tick)
+static PlatLock g_tick_lock = PLAT_LOCK_INIT;
+static void (*g_tick_hooks[4])(void);
+static int g_ntick;
+
+int online_core_on_tick(void (*fn)(void)) {
+    int kept = 0;
+    plat_lock(&g_tick_lock);
+    for (int i = 0; i < g_ntick && !kept; i++) kept = g_tick_hooks[i] == fn;
+    if (!kept && fn && g_ntick < 4) g_tick_hooks[g_ntick++] = fn, kept = 1;
+    plat_unlock(&g_tick_lock);
+    return kept;
+}
+
+static void job_tick(void *arg) {
+    (void)arg;
+    for (int i = 0;; i++) {
+        plat_lock_shared(&g_tick_lock);
+        void (*fn)(void) = i < g_ntick ? g_tick_hooks[i] : NULL;
+        plat_unlock_shared(&g_tick_lock);
+        if (!fn) break;
+        fn();
+    }
+}
 
 // ---- the worker: the queue in order, asleep between jobs
 static void worker(void *arg) {
@@ -239,7 +285,7 @@ static void worker(void *arg) {
         plat_unlock(&g_lock);
         if (quit) break;
         if (fn) fn(job_arg);
-        else plat_event_wait(g_wake, PLAT_FOREVER);
+        else if (!plat_event_wait(g_wake, ONLINE_CORE_TICK_MS)) job_tick(NULL);   // nothing to do for a while
     }
     plat_add(&g_threads, -1);
 }
@@ -248,12 +294,12 @@ static void running_set(const OnlineHost *host) {   // host NULL: stopped
     plat_lock(&g_lock);
     g_running = host != NULL, g_quit = host == NULL;
     g_head = g_count = 0;
-    if (host) g_host = *host;
+    if (host) g_host = *host, g_named[0] = 0, g_named_at = 0;   // (no worker yet) the name is asked again this run
     else memset(&g_host, 0, sizeof g_host);
     g_state.rev++;
     g_state.running = g_running, g_state.where = host ? host->where : 0;
     if (host) {   // whatever a run before read may be another player's: empty until this one reads
-        g_state.account_read = g_state.consent = g_state.has_pin = 0;
+        g_state.account_read = g_state.consent = g_state.has_pin = g_state.pin_is_key = g_state.discord_made = g_state.identity_read = 0;
         g_state.server[0] = g_state.name[0] = 0;
         g_state.reloads = 0;
         memset(&g_state.acct, 0, sizeof g_state.acct);
@@ -275,6 +321,7 @@ int online_core_start(const OnlineHost *host) {
             if (g_thread) {
                 on = 1;
                 online_core_reload();
+                online_core_post(job_tick, NULL);
             } else {
                 plat_add(&g_threads, -1);
                 running_set(NULL);

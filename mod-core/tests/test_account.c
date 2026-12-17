@@ -11,6 +11,8 @@
 //     one someone else took), each refusal of the server, a server that does not answer (the PIN kept), the PIN per
 //     server, the consent, signing out, deleting, and a game that went online (nothing changes);
 //   - an Identity Provider: the profile goes along, also when the server is found to name one at a start (servers_follow);
+//   - Sign in with Discord (src/online/signin.c): a new player picks a gamertag (and keeps its PIN), a second device gets a
+//     key of its own (no PIN shown, signs in, never logged), a refusal, a code that lapsed, a cancel;
 //   - the providers: the setting read and written, and the announcer the server list asks by default.
 // The server's setting is `seat` here, as a mod sets it whose `server` is something else.
 #undef NDEBUG
@@ -18,6 +20,8 @@
 #include "../src/online/core.h"
 #include "../src/online/providers.h"
 #include "../src/online/servers.h"
+#include "../src/online/signin.h"
+#include "../src/online/store.h"
 #include "../src/plat.h"
 #include "../src/plat_http.h"
 
@@ -91,6 +95,13 @@ static int logged(const char *text) {
 }
 static OnlineHost host_of(int where) {
     return (OnlineHost){.where = where, .log = h_log, .setting_get = h_get, .setting_set = h_set};
+}
+
+// Each part its own shared account store, in the test's folder: never the user's.
+static void own_store(const char *name) {
+    char dir[600];
+    snprintf(dir, sizeof dir, "%s/store-%s", g_dir, name);
+    store_set_dir(dir);
 }
 
 static OnlineSnapshot snap(void) {
@@ -211,6 +222,7 @@ static void view_loaded(void) {
 }
 
 static void test_providers(void) {
+    own_store("providers");
     OnlineHost host = host_of(ONLINE_HOST_GAME);
     h_set(NULL, "provider", "Beta");
     servers_reset();
@@ -263,6 +275,7 @@ static void pin_is_secret(const char *pin) {
 }
 
 static void test_account(void) {
+    own_store("account");
     OnlineHost host = host_of(ONLINE_HOST_GAME);
     char pin[SEATAPI_PIN_LEN + 1], first[SEATAPI_PIN_LEN + 1];
     plat_lock(&G.lock);
@@ -369,9 +382,10 @@ static void test_account(void) {
     assert(g_nlisted == 2 && listed(g_server) && listed(DEAD));
     assert(done(account_set_server("not an address", NULL)) == ACCOUNT_E_NO_SERVER && setting_is("seat", g_server));
 
-    // signing out forgets the account here; the profile stays on the server
+    // signing out forgets the account here; the profile stays on the server, and the server stays chosen
     assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT);
     assert(setting_none("pin_name") && setting_none("pin") && !snap().has_pin && !snap().name[0]);
+    assert(setting_is("seat", g_server) && snap().server[0]);
     assert(strstr(fake("GET", "/test/v1/state", NULL), "\"Nobody\""));
     assert(done(account_delete()) == ACCOUNT_E_NO_ACCOUNT);
     // deleting takes it from the server too
@@ -408,6 +422,7 @@ static int calls_identity(void) {
 }
 
 static void test_identity(void) {
+    own_store("identity");
     OnlineHost host = host_of(ONLINE_HOST_GAME);
     char idp[160], accounts[300];
     snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);
@@ -453,6 +468,168 @@ static void test_identity(void) {
     online_core_stop();
 }
 
+// ---- Sign in with Discord, at the Identity Provider: the fake plays the browser's part (POST /test/v1/discord)
+static char g_opened[300];
+static int g_nopened;
+static void opener(const char *url) {
+    snprintf(g_opened, sizeof g_opened, "%s", url);
+    g_nopened++;
+}
+static SigninView wait_signin(int state) {
+    SigninView v;
+    for (uint64_t until = plat_ms() + 20000; plat_ms() < until; plat_sleep_ms(5)) {
+        signin_view(&v);
+        if (v.state == state) return v;
+    }
+    fprintf(stderr, "signin: state %d, not %d (%s)\n", v.state, state, v.error_code);
+    assert(!"the sign-in did not get there");
+    return v;
+}
+static SigninView browser(const char *json, int then) {
+    fake("POST", "/test/v1/discord", json);
+    return wait_signin(then);
+}
+
+static void test_discord(void) {
+    own_store("discord");
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    char idp[160], json[200], pin[SEATAPI_SECRET_MAX + 1];
+    snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);
+    plat_lock(&G.lock);
+    G.n = 0, G.log[0] = 0;
+    plat_unlock(&G.lock);
+    signin_set_pace(20);   // the fake's second between polls: 20 ms
+    signin_set_opener(opener);
+    signin_set_device("Test Rig");
+    assert(!signin_start());   // no core
+    fake("POST", "/test/v1/config", "{\"discord\":true}");
+    assert(online_core_start(&host));
+    wait_read();
+    assert(done(account_set_server(g_server, idp)) == ACCOUNT_SERVER_SET);
+    // the Identity Provider's status says it signs in with Discord (until it is read, the page waits for it)
+    for (uint64_t until = plat_ms() + 10000; !snap().discord_sign_in && plat_ms() < until; plat_sleep_ms(5)) on_worker(job_nothing, NULL);
+    assert(snap().discord_sign_in && snap().identity_read && !snap().has_pin);
+
+    // a new player: the code and the page, opened in the browser; the gamertag is chosen; a taken one is refused
+    assert(signin_start());
+    SigninView v = wait_signin(SIGNIN_WAITING);
+    assert(strlen(v.code) == 9 && v.code[4] == '-' && !strncmp(v.url, idp, strlen(idp)) && v.seconds_left > 590);
+    assert(g_nopened == 1 && !strcmp(g_opened, v.url));
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"signinDevices\": [\"Test Rig\"]"));
+    assert(signin_reopen());
+    for (uint64_t until = plat_ms() + 5000; g_nopened < 2 && plat_ms() < until; plat_sleep_ms(5)) {}
+    assert(g_nopened == 2);
+    v = browser("{\"username\":\"nova_star\"}", SIGNIN_CHOOSE);
+    assert(!strcmp(v.suggested, "nova_star") && !strcmp(v.discord_name, "nova_star"));
+    // whether a name is free, before the rules: a taken one is said, a free one is "checked"; still CHOOSE
+    assert(!signin_check("no"));   // not a gamertag: said at once
+    signin_view(&v);
+    assert(v.state == SIGNIN_CHOOSE && !strcmp(v.error_code, "NAME_INVALID"));
+    assert(signin_check("rafa"));
+    for (uint64_t until = plat_ms() + 10000; plat_ms() < until; plat_sleep_ms(5)) {
+        signin_view(&v);
+        if (v.state == SIGNIN_CHOOSE) break;
+    }
+    assert(v.state == SIGNIN_CHOOSE && !strcmp(v.error_code, "NAME_REGISTERED") && !v.checked[0]);
+    assert(signin_check("Nova"));
+    for (uint64_t until = plat_ms() + 10000; plat_ms() < until; plat_sleep_ms(5)) {
+        signin_view(&v);
+        if (v.state == SIGNIN_CHOOSE) break;
+    }
+    assert(v.state == SIGNIN_CHOOSE && !v.error_code[0] && !strcmp(v.checked, "Nova"));
+    assert(!signin_finish("no"));   // not a gamertag: refused at once
+    assert(signin_finish("Rafa"));
+    for (uint64_t until = plat_ms() + 10000; plat_ms() < until; plat_sleep_ms(5)) {
+        signin_view(&v);
+        if (v.state == SIGNIN_CHOOSE && v.error_code[0]) break;
+    }
+    assert(v.state == SIGNIN_CHOOSE && !strcmp(v.error_code, "NAME_REGISTERED"));
+    assert(signin_finish("Nova"));
+    v = wait_signin(SIGNIN_IDLE);
+    assert(!v.error_code[0] && !v.code[0]);
+    assert(!strcmp(snap().name, "Nova") && snap().has_pin && !snap().pin_is_key && snap().acct.result == ACCOUNT_SIGNED_IN);
+    assert(setting_is("pin_name", "Nova") && h_get(NULL, "pin", pin, sizeof pin) && strlen(pin) == 6);   // its PIN, kept
+    assert(snap().discord_made && setting_is(DISCORD_KEY, "1"));   // made with Discord: that PIN is not shown
+    assert(done(account_check()) == ACCOUNT_SIGNED_IN);
+    char made[8];
+    snprintf(made, sizeof made, "%s", pin);
+    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT && !snap().has_pin && !snap().discord_made && setting_none(DISCORD_KEY));
+
+    // another device of the same Discord account: a key of its own, no PIN to show, and it signs in
+    assert(signin_start());
+    wait_signin(SIGNIN_WAITING);
+    v = browser("{\"as\":\"Nova\"}", SIGNIN_IDLE);
+    assert(!v.error_code[0]);
+    assert(!strcmp(snap().name, "Nova") && snap().has_pin && snap().pin_is_key);
+    assert(h_get(NULL, "pin", pin, sizeof pin) && seatapi_is_device_key(pin) && seatapi_pin_ok(pin));
+    char shown[SEATAPI_SECRET_MAX + 1];
+    assert(!account_pin(shown));
+    assert(done(account_check()) == ACCOUNT_SIGNED_IN);
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"devices\": [\"Nova\"]"));
+    pin_is_secret(pin);
+    pin_is_secret(made);
+
+    // refused at Discord's end: the reason, and nothing changes
+    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT);
+    assert(signin_start());
+    wait_signin(SIGNIN_WAITING);
+    v = browser("{\"fail\":\"BANNED\"}", SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "BANNED") && !snap().has_pin);
+    signin_clear_error();
+    signin_view(&v);
+    assert(!v.error_code[0]);
+    // a sign-in the server forgot (it lapsed): EXPIRED
+    assert(signin_start());
+    wait_signin(SIGNIN_WAITING);
+    v = browser("{\"drop\":true}", SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "EXPIRED"));
+    // cancelled: no error, and the browser's answer after it goes nowhere
+    assert(signin_start());
+    wait_signin(SIGNIN_WAITING);
+    signin_cancel();
+    signin_view(&v);
+    assert(v.state == SIGNIN_IDLE && !v.error_code[0]);
+    fake("POST", "/test/v1/discord", "{\"as\":\"Nova\"}");
+    plat_sleep_ms(200);
+    assert(!snap().has_pin);
+
+    // Link Discord: a gamertag made with a PIN, tied through the browser; its PIN stays, a hidden key from then on
+    assert(!signin_link());   // nobody signed in: nothing to link
+    assert(!account_failed(done(account_use_pin("Luz", "333333"))) && !snap().discord_made);   // (restored, if it lapsed)
+    assert(signin_link());
+    v = wait_signin(SIGNIN_WAITING);
+    assert(v.linking && v.code[0]);
+    v = browser("{\"as\":\"Luz\"}", SIGNIN_IDLE);
+    assert(!v.error_code[0]);
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"linked\": [\"Luz\"]"));
+    assert(!strcmp(snap().name, "Luz") && snap().discord_made && !snap().pin_is_key && setting_is(DISCORD_KEY, "1"));
+    assert(h_get(NULL, "pin", pin, sizeof pin) && !strcmp(pin, "333333"));   // the same PIN, kept
+    // tied already: refused at the start
+    assert(signin_link());
+    v = wait_signin(SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "GAMERTAG_HAS_DISCORD"));
+    // a Discord account that has a gamertag of its own: refused, named; nothing changes
+    assert(!account_failed(done(account_use_pin("Rafa", "222222"))) && !snap().discord_made && setting_none(DISCORD_KEY));
+    assert(signin_link());
+    wait_signin(SIGNIN_WAITING);
+    v = browser("{\"as\":\"Nova\"}", SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "DISCORD_HAS_GAMERTAG") && !strcmp(v.gamertag, "Nova") && strstr(v.error, "Nova"));
+    assert(!strcmp(snap().name, "Rafa") && !snap().discord_made);
+    // a PIN that isn't the gamertag's any more: refused before any page
+    h_set(NULL, "pin", "999999");
+    assert(signin_link());
+    v = wait_signin(SIGNIN_IDLE);
+    assert(!strcmp(v.error_code, "PIN_WRONG") && !v.code[0]);
+    h_set(NULL, "pin", "222222");
+    signin_clear_error();
+
+    online_core_stop();
+    assert(signin_threads() == 0 && !signin_start());
+    snprintf(json, sizeof json, "{\"discord\":false}");
+    fake("POST", "/test/v1/config", json);
+    signin_set_opener(NULL);
+}
+
 // ---- servers_follow: the settings of a version that knew no Identity Provider, and a server that names one by now
 static int calls_status(void) {
     const char *s = strstr(fake("GET", "/test/v1/state", NULL), "\"status\": ");
@@ -469,6 +646,7 @@ static void old_settings(const char *server) {
     h_set(NULL, "consent18", "1");
 }
 static void test_follow(void) {
+    own_store("follow");
     OnlineHost host = host_of(ONLINE_HOST_GAME);
     char idp[160], json[200];
     snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);
@@ -535,6 +713,99 @@ static void test_follow(void) {
     online_core_set_server_key(NULL);
 }
 
+// ---- the shared account store (store.h), as another game sees it: the test thread writes it as that game would
+static int wait_setting(const char *key, const char *want) {   // want NULL: until the key is gone
+    for (uint64_t until = plat_ms() + 20000; plat_ms() < until; plat_sleep_ms(20))
+        if (want ? setting_is(key, want) : setting_none(key)) return 1;
+    return 0;
+}
+static StoreAccount stored(const char *name, const char *pin) {
+    StoreAccount a;
+    memset(&a, 0, sizeof a);
+    snprintf(a.name, sizeof a.name, "%s", name);
+    snprintf(a.pin, sizeof a.pin, "%s", pin);
+    a.consent = 1;
+    return a;
+}
+static void start_shared(void) {
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    assert(online_core_start(&host));
+    wait_read();
+    assert(wait_setting("infinity.store", "1"));   // the migration ran at the start
+    on_worker(job_nothing, NULL);
+}
+
+static void test_shared(void) {
+    own_store("shared");
+    StoreAccount got;
+    online_core_set_server_key("seat");
+
+    // the first start of this version: the account of the settings goes to the store, nothing asked of the player
+    old_settings(g_server);
+    assert(store_get(g_server, &got) == 0);
+    start_shared();
+    assert(store_get(g_server, &got) == 1 && !strcmp(got.name, "Rafa") && !strcmp(got.pin, "222222") && got.consent);
+    assert(setting_is("pin_name", "Rafa") && logged("account: moved to the shared account store"));
+
+    // another game signs in with another gamertag: this one follows, while it runs
+    StoreAccount luz = stored("Luz", "333333");
+    assert(store_put(g_server, &luz));
+    assert(wait_setting("pin_name", "Luz") && setting_is("pin", "333333") && setting_is("consent18", "1"));
+    on_worker(job_nothing, NULL);
+    assert(!strcmp(snap().name, "Luz") && snap().has_pin);
+    // ... and signs out: here too
+    assert(store_remove(g_server, "Luz"));
+    assert(wait_setting("pin_name", NULL) && setting_none("pin"));
+    on_worker(job_nothing, NULL);
+    assert(!snap().has_pin && logged("was signed out in another game"));
+
+    // here: a sign-in goes to the store, a sign-out leaves it (every game signs out)
+    assert(done(account_use_pin("Rafa", "222222")) == ACCOUNT_SIGNED_IN);
+    assert(store_get(g_server, &got) == 1 && !strcmp(got.name, "Rafa"));
+    assert(done(account_sign_out()) == ACCOUNT_SIGNED_OUT);
+    assert(store_get(g_server, &got) == 0 && !strcmp(got.out_name, "Rafa"));
+    online_core_stop();
+
+    // the migration, the store holding another gamertag (another game came first): the store's is the one
+    assert(store_put(g_server, &luz));
+    old_settings(g_server);
+    start_shared();
+    assert(setting_is("pin_name", "Luz") && setting_is("pin", "333333"));
+    assert(store_get(g_server, &got) == 1 && !strcmp(got.name, "Luz"));
+    online_core_stop();
+
+    // ... holding this gamertag with another PIN: the one the server takes stays, in both
+    StoreAccount stale = stored("Rafa", "999999");
+    assert(store_put(g_server, &stale));
+    old_settings(g_server);
+    start_shared();
+    assert(store_get(g_server, &got) == 1 && !strcmp(got.pin, "222222"));
+    assert(setting_is("pin_name", "Rafa") && setting_is("pin", "222222"));
+    online_core_stop();
+
+    // ... saying this gamertag was signed out: signed out here too
+    assert(store_remove(g_server, "Rafa"));
+    old_settings(g_server);
+    start_shared();
+    assert(setting_none("pin_name") && setting_none("pin"));
+    online_core_stop();
+
+    // ... unreadable: the settings stay, and the migration is tried at the next start
+    old_settings(g_server);
+    char path[1100];
+    assert(store_path(path, sizeof path) && plat_write_private(path, "not a store", 11));
+    OnlineHost host = host_of(ONLINE_HOST_GAME);
+    assert(online_core_start(&host));
+    wait_read();
+    on_worker(job_nothing, NULL);
+    on_worker(job_nothing, NULL);
+    assert(setting_is("pin_name", "Rafa") && setting_is("pin", "222222") && setting_none("infinity.store"));
+    online_core_stop();
+    pin_is_secret("222222");
+    pin_is_secret("333333");
+    online_core_set_server_key(NULL);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     char text[32];
@@ -548,6 +819,8 @@ int main(int argc, char **argv) {
     test_account();
     test_identity();
     test_follow();
+    test_discord();
+    test_shared();
     printf("test_account: ok\n");
     return 0;
 }

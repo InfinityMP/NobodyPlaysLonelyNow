@@ -81,6 +81,9 @@ typedef struct FriendsView {
 void friends_view(FriendsView *out);                    // any thread; waits for nothing but a copy (some 49 KB: keep it off small stacks)
 uint32_t friends_rev(void);
 void friends_counts(int *online, int *requests);        // for a badge
+// The signed-in player's own Discord avatar (SeatApiFriends.my_avatar_url, "" when none) into avatar; 1 once the
+// account's first list came (before that avatar is ""). Cheap: for every build of a page.
+int friends_me(char *avatar, size_t cap);
 // What the player asks for: 1 queued on the core's worker; 0 when another action runs or the core does not. How it
 // ended is the view's note.
 int friends_act(int action, const char *name);

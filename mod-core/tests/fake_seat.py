@@ -14,11 +14,19 @@ Provider its status names; lobbyCa: the certificate in its status, "" for none),
 It is an Identity Provider too (docs/identity-provider.md): the same account routes under /identity/v1, its status,
 and POST /identity/v1/tokens {aud}; a seat takes {identityToken} as well as {name, pin}. A test reaches it under
 another spelling of its address (http://localhost:port) so that it is another identity origin.
+
+It signs in with Discord too, when POST /test/v1/config {discord: true} says so: /discord/oauth/begin, poll and finish,
+and the fake's own POST /test/v1/discord, the browser's part for the newest sign-in: {as: name} (a Discord account tied
+to that gamertag: this device gets a key), {username} (a new player: the gamertag is chosen), {fail: code}, or
+{drop: true} (forgotten, as a lapsed one). A device key signs in wherever the PIN does. A Link Discord (begin {mode:
+"link", name, pin}: the PIN proven first) ends with {as: the same name} (tied: done, linked) or {as: another gamertag}
+(that Discord account has one: DISCORD_HAS_GAMERTAG).
 """
 import hashlib
 import json
 import random
 import re
+import socket
 import sys
 import threading
 import uuid
@@ -30,7 +38,7 @@ PROFILES = {"Rafa": "222222", "Luz": "333333"}   # name -> PIN; two players alre
 PRESENCE = {}    # token -> name
 SESSIONS = {}    # id -> {key, name}: the seats
 POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a PIN.\n", "enforce": False, "legacy": False,
-          "identity": "",
+          "identity": "", "discord": False,
           # what a mod must make its game trust; not a real certificate, only bytes a test can compare
           "lobbyCa": "-----BEGIN CERTIFICATE-----\nMIIBC8r+AQIDBAUG\n-----END CERTIFICATE-----\n"}
 TOKENS = {}      # identity token -> (name, aud)
@@ -41,6 +49,9 @@ FRIENDS = set()  # frozenset({a, b}): two names that are friends
 REQUESTS = set() # (from, to): a friend request waiting
 AVATAR = {}      # name -> the avatarUrl an Identity Provider's list gives a friend tied to Discord
 ACTIVITY = {}    # name -> what an Identity Provider's list says of a friend who plays: {game, gameName?, server, joinable}
+DEVICES = {}     # device key -> name: the keys Discord sign-ins gave
+SIGNINS = {}     # poll token -> {code, device, state, link, ...}: the Discord sign-ins that run, the newest last
+LINKED = set()   # gamertags made with a PIN that Link Discord tied
 CHANGES = [0]    # counts the changes of the two above: the friends list's cursor
 RESERVED = {"admin"}
 # name (lower case) -> what every profile and sign-in call about it answers: (status, code, headers)
@@ -91,6 +102,11 @@ def forget_friends(name):
     for req in [r for r in REQUESTS if name in r]:
         REQUESTS.discard(req)
     touch()
+
+
+def secret_ok(name, given):
+    """The PIN of name, or a key of one of its devices."""
+    return PROFILES.get(name) == given or (given in DEVICES and DEVICES[given] == name)
 
 
 def canon(name):
@@ -193,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
                     status["privacy"] = {"version": version(), "enforced": POLICY["enforce"]}
                 if POLICY["identity"]:
                     status["identity"] = POLICY["identity"]
+                if POLICY["discord"]:
+                    status["discordSignIn"] = True
                 if POLICY["lobbyCa"]:
                     status["lobbyCa"] = POLICY["lobbyCa"]
                 return self.send(200, status)
@@ -214,6 +232,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, answer)
             if p == "/test/v1/state":   # the fake's own: what the tests look at
                 return self.send(200, {"profiles": sorted(PROFILES), "presences": sorted(PRESENCE.values()),
+                                       "devices": sorted(DEVICES.values()),
+                                       "signinDevices": [s["device"] for s in SIGNINS.values()], "linked": sorted(LINKED),
                                        "accepted": sorted(n for n in ACCEPTED if accepted(n)), "calls": CALLS})
             m = re.match(r"^/seat/v1/profiles/([^/]+)$", p)
             if m:
@@ -227,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             p, b = self.route(), self.body()
             if p == "/test/v1/config":   # the fake's own: the tests set the policy
-                for k in ("text", "enforce", "legacy", "identity", "lobbyCa"):
+                for k in ("text", "enforce", "legacy", "identity", "lobbyCa", "discord"):
                     if k in b:
                         POLICY[k] = b[k]
                 return self.send(204)
@@ -244,6 +264,75 @@ class Handler(BaseHTTPRequestHandler):
                     REQUESTS.add((a, c))
                 touch()
                 return self.send(204)
+            if p == "/test/v1/discord":   # the fake's own: what the player did in the browser, for the newest sign-in
+                if not SIGNINS:
+                    return self.error(404, "SIGN_IN_NOT_FOUND")
+                poll = list(SIGNINS)[-1]
+                s = SIGNINS[poll]
+                if b.get("drop"):
+                    del SIGNINS[poll]
+                elif b.get("fail"):
+                    s.update(state="failed", failCode=b["fail"])
+                elif s.get("link") and canon(b.get("as", "")):   # Link Discord: tied, or that account has another
+                    has = canon(b["as"])
+                    if has == s["link"]:
+                        LINKED.add(has)
+                        s.update(state="linked", name=has)
+                    else:
+                        s.update(state="failed", failCode="DISCORD_HAS_GAMERTAG", gamertag=has)
+                elif canon(b.get("as", "")):
+                    key = "d.%s.%s" % (uuid.uuid4().hex[:8], uuid.uuid4().hex)
+                    DEVICES[key] = canon(b["as"])
+                    s.update(state="done", name=canon(b["as"]), deviceKey=key)
+                else:
+                    s.update(state="choose", suggested=b.get("username", "Player"), discordName=b.get("username", "Player"))
+                return self.send(204)
+            if p == "/seat/v1/discord/oauth/begin" and POLICY["discord"]:
+                link = None
+                if b.get("mode") == "link":   # the gamertag proven with its PIN first
+                    link = canon(str(b.get("name", "")))
+                    if not link:
+                        return self.error(404, "NOT_FOUND")
+                    if link in LINKED:
+                        return self.error(409, "GAMERTAG_HAS_DISCORD")
+                    if PROFILES.get(link) != str(b.get("pin", "")):
+                        return self.error(401, "PIN_WRONG")
+                poll = uuid.uuid4().hex
+                code = "".join(random.choice("23456789ABCDEFGHJKMNPQRSTUVWXYZ") for _ in range(8))
+                SIGNINS[poll] = {"code": code, "device": str(b.get("device", "")), "state": "waiting", "link": link}
+                return self.send(200, {"shownCode": code[:4] + "-" + code[4:], "url": "http://%s/link" % self.headers["Host"],
+                                       "pollToken": poll, "expiresIn": 600, "interval": 1})
+            if p in ("/seat/v1/discord/oauth/poll", "/seat/v1/discord/oauth/finish") and POLICY["discord"]:
+                poll = str(b.get("pollToken", ""))
+                s = SIGNINS.get(poll)
+                if not s:
+                    return self.error(404, "SIGN_IN_NOT_FOUND")
+                if p.endswith("/finish"):
+                    if s["state"] != "choose":
+                        return self.error(409, "SIGN_IN_NOT_READY")
+                    name = str(b.get("name", ""))
+                    if not NAME.match(name):
+                        return self.error(400, "NAME_INVALID")
+                    if canon(name) or name.lower() in RESERVED:
+                        return self.error(409, "NAME_REGISTERED")
+                    PROFILES[name] = "%06d" % random.randrange(10**6)
+                    del SIGNINS[poll]
+                    return self.send(200, {"state": "done", "name": name, "pin": PROFILES[name], "created": True})
+                if s["state"] == "choose":
+                    return self.send(200, {"state": "choose", "suggested": s["suggested"], "discordName": s["discordName"]})
+                if s["state"] == "done":
+                    del SIGNINS[poll]
+                    return self.send(200, {"state": "done", "name": s["name"], "deviceKey": s["deviceKey"], "created": False})
+                if s["state"] == "linked":
+                    del SIGNINS[poll]
+                    return self.send(200, {"state": "done", "name": s["name"], "linked": True})
+                if s["state"] == "failed":
+                    del SIGNINS[poll]
+                    if s.get("gamertag"):
+                        return self.send(200, {"state": "failed", "code": s["failCode"], "gamertag": s["gamertag"],
+                                               "message": "This Discord account already has a gamertag: %s" % s["gamertag"]})
+                    return self.send(200, {"state": "failed", "code": s["failCode"], "message": "refused"})
+                return self.send(200, {"state": "waiting"})
             if p == "/test/v1/avatar":
                 AVATAR.pop(b["name"], None)
                 if b.get("avatarUrl") is not None:
@@ -331,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
                 name = canon(b.get("name", ""))
                 if not name:
                     return self.error(404, "PROFILE_NOT_FOUND")
-                if PROFILES[name] != b.get("pin"):
+                if not secret_ok(name, b.get("pin")):
                     return self.error(401, "PIN_WRONG")
                 if p == "/seat/v1/sessions":   # a seat, for a mod's own tests of its sign-in
                     if POLICY["enforce"] and not POLICY["legacy"] and not accepted(name):
@@ -380,9 +469,11 @@ class Handler(BaseHTTPRequestHandler):
                 name = canon(m.group(1))
                 if not name:
                     return self.error(404, "PROFILE_NOT_FOUND")
-                if PROFILES[name] != b.get("pin"):
+                if not secret_ok(name, b.get("pin")):
                     return self.error(403, "PIN_WRONG")
                 del PROFILES[name]
+                for k in [k for k, n in DEVICES.items() if n == name]:
+                    del DEVICES[k]
                 forget_friends(name)
                 ACCEPTED.pop(name, None)
                 for t in [t for t, n in PRESENCE.items() if n == name]:
@@ -413,10 +504,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(404, "NOT_FOUND")
 
 
+class Server6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    try:   # ::1 too, on the same port: "localhost" (the tests' other spelling) tries it first on Windows, 2 s apart
+        six = Server6(("::1", port), Handler)
+        threading.Thread(target=six.serve_forever, daemon=True).start()
+    except OSError:
+        pass
     with open(sys.argv[1], "w") as f:
-        f.write(str(server.server_address[1]))
+        f.write(str(port))
     server.serve_forever()
 
 

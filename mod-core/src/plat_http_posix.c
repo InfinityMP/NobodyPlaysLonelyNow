@@ -4,6 +4,7 @@
 // The curl_easy option and info numbers are libcurl's stable ABI (curl/curl.h: CURLOPT_* = type base + number).
 #include "product.h"
 #include "plat_http.h"
+#include "plat.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -39,6 +40,20 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static _Thread_local char g_error[160];
 
 const char *plat_http_error(void) { return g_error; }
+
+// ---- the mod's debug log (plat_http_set_logger)
+static PlatHttpLogFn g_log;
+
+void plat_http_set_logger(PlatHttpLogFn fn) { plat_store(&g_log, fn); }
+
+static void logged(const char *method, const char *url, PlatHttpResult r, uint64_t t0) {
+    PlatHttpLogFn fn = plat_load(&g_log);
+    if (!fn) return;
+    char where[600];
+    const size_t n = url ? strcspn(url, "?#") : 0;
+    snprintf(where, sizeof where, "%.*s", (int)n, url ? url : "");
+    fn(method ? method : "?", where, r.status, r.length, (unsigned)(plat_ms() - t0), r.status ? NULL : g_error);
+}
 
 static void load(void) {
     static const char *const names[] = {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"};
@@ -96,8 +111,8 @@ static void follow(void *h, const char *url, int on) {
     C.easy_setopt(h, OPT_REDIR_PROTOCOLS, !strncasecmp(url, "https:", 6) ? (long)PROTO_HTTPS : (long)(PROTO_HTTP | PROTO_HTTPS));
 }
 
-PlatHttpResult plat_http(const char *method, const char *url, const char *bearer, const char *json, char *out,
-                         size_t cap, int timeout_ms) {
+static PlatHttpResult request(const char *method, const char *url, const char *bearer, const char *json, char *out,
+                              size_t cap, int timeout_ms) {
     PlatHttpResult r = {0};
     if (cap) out[0] = 0;
     g_error[0] = 0;
@@ -152,7 +167,7 @@ PlatHttpResult plat_http(const char *method, const char *url, const char *bearer
 }
 
 // ---- plat_http_ex: as above, with the request's own headers
-PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
+static PlatHttpResult request_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
     PlatHttpResult r = {0};
     if (cap) out[0] = 0;
     g_error[0] = 0;
@@ -215,5 +230,20 @@ PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
     if (cap) out[sink.got < cap ? sink.got : cap - 1] = 0;
     if (headers) C.slist_free_all(headers);
     C.easy_cleanup(h);
+    return r;
+}
+
+PlatHttpResult plat_http(const char *method, const char *url, const char *bearer, const char *json, char *out,
+                         size_t cap, int timeout_ms) {
+    const uint64_t t0 = plat_ms();
+    PlatHttpResult r = request(method, url, bearer, json, out, cap, timeout_ms);
+    logged(method, url, r, t0);
+    return r;
+}
+
+PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
+    const uint64_t t0 = plat_ms();
+    PlatHttpResult r = request_ex(rq, out, cap);
+    logged(rq ? rq->method : NULL, rq ? rq->url : NULL, r, t0);
     return r;
 }

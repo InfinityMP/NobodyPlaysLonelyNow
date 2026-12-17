@@ -399,6 +399,8 @@ int servers_parse(const char *json, size_t len, ServerEntry *out, int max) {
         if (!e.name[0]) snprintf(e.name, sizeof e.name, "%s", e.address);
         if (js_member(eb, ee, "region", &fb, &fe)) js_str(fb, fe, e.region, sizeof e.region, 1, 32);
         if (js_member(eb, ee, "version", &fb, &fe)) js_str(fb, fe, e.version, sizeof e.version, 1, 32);
+        // (the Beholder says it, from the key the server announces with; nothing else makes a server official)
+        e.official = js_member(eb, ee, "official", &fb, &fe) && fe - fb == 4 && !memcmp(fb, "true", 4);
         // an address by the same rules as the endpoint's, or none (a malformed one is no reason to drop the row)
         if (!js_member(eb, ee, "identity", &fb, &fe) || *fb != '"' || js_str(fb, fe, raw, sizeof raw, 0, 0) < 1 ||
             !servers_endpoint(raw, e.identity, sizeof e.identity) || servers_same(e.identity, e.address))
@@ -464,6 +466,7 @@ size_t servers_serialize(const ServerEntry *list, int n, char *out, size_t cap) 
         out_raw(&o, ",\"seated\":"), out_num(&o, e->seated);
         out_raw(&o, ",\"queued\":"), out_num(&o, e->queued);
         if (e->identity[0]) out_raw(&o, ",\"identity\":"), out_str(&o, e->identity);
+        if (e->official) out_raw(&o, ",\"official\":true");
         out_raw(&o, "}");
     }
     out_raw(&o, "]}\n");
@@ -610,7 +613,7 @@ static struct {
     char typed_version[49], typed_identity[256];
     // the server in use, as the last probe found it: cur is the address it was asked at
     int cur_state, cur_seats, cur_seated, cur_queued, cur_latency;
-    char cur[256], cur_name[97], cur_version[49];
+    char cur[256], cur_name[97], cur_version[49], cur_identity[256];
     char want_server[256], want_identity[256];
     unsigned want;                // W_* asked and not taken yet by job_run
     uint64_t last_measure_ms;
@@ -804,7 +807,8 @@ static void do_load(void) {
     free(hidden);
     int allowed = beholder_base(base, sizeof base);
     plat_lock(&g_lock);
-    S.state = !allowed ? SERVERS_OFF : S.nlist > 0 ? SERVERS_CACHED : SERVERS_LOADING;
+    // (a list the beholder gave this run stays READY: the files read again, for another folder, are only the fallback)
+    S.state = !allowed ? SERVERS_OFF : S.state == SERVERS_READY ? SERVERS_READY : S.nlist > 0 ? SERVERS_CACHED : SERVERS_LOADING;
     rerank();
     plat_unlock(&g_lock);
     online_core_log("servers: %d listed (file), %d hidden", ncached, nhidden);
@@ -1194,6 +1198,7 @@ static void do_probe(void) {
         S.cur_state = state;
         snprintf(S.cur_name, sizeof S.cur_name, "%s", st.name);
         snprintf(S.cur_version, sizeof S.cur_version, "%s", st.version);
+        snprintf(S.cur_identity, sizeof S.cur_identity, "%s", servers_same(st.identity, base) ? "" : st.identity);   // (itself: its own)
         S.cur_seats = st.seats, S.cur_seated = st.seated, S.cur_queued = st.queued;
         S.cur_latency = latency;
         S.rev++;
@@ -1286,6 +1291,7 @@ void servers_view(ServersView *out, int limit) {
     out->note = S.note;
     snprintf(out->note_detail, sizeof out->note_detail, "%s", S.note_detail);
     snprintf(out->beholder, sizeof out->beholder, "%s", S.beholder);
+    snprintf(out->default_beholder, sizeof out->default_beholder, "%s", g_default_beholder[0] ? g_default_beholder : SERVERS_DEFAULT_BEHOLDER);
     snprintf(out->selected, sizeof out->selected, "%s", core.server);
     out->typed_state = S.typed_state;
     snprintf(out->typed, sizeof out->typed, "%s", S.typed);
@@ -1299,6 +1305,7 @@ void servers_view(ServersView *out, int limit) {
         out->current_state = S.cur_state;
         snprintf(out->current_name, sizeof out->current_name, "%s", S.cur_name);
         snprintf(out->current_version, sizeof out->current_version, "%s", S.cur_version);
+        snprintf(out->current_identity, sizeof out->current_identity, "%s", S.cur_identity);
         out->current_seats = S.cur_seats, out->current_seated = S.cur_seated, out->current_queued = S.cur_queued;
         if (S.cur_state == SERVERS_TYPED_OK) out->current_latency_ms = S.cur_latency;
     }
@@ -1325,6 +1332,7 @@ void servers_view(ServersView *out, int limit) {
         r->latency_ms = S.closest ? e->latency_ms : -1;   // a measure taken while it was on is not shown
         r->online = S.closest ? e->online : -1;
         r->in_use = core.server[0] && servers_same(core.server, e->address);
+        r->official = e->official;
         if (e->identity[0])
             snprintf(r->identity_host, sizeof r->identity_host, "%s", url_split(e->identity, &u) ? u.authority : e->identity);
         char accounts[300];
@@ -1380,6 +1388,18 @@ int servers_use(const char *row_id) {
     }
     plat_unlock_shared(&g_lock);
     return at < 0 ? SERVERS_NO_SUCH : select_base(base, identity);
+}
+
+int servers_auto(char out[16]) {
+    int at = -1;
+    plat_lock_shared(&g_lock);
+    for (int k = 0; k < S.norder && at < 0; k++)   // (the order: the best first; the hidden ones left out)
+        if (S.list[S.order[k]].official && S.list[S.order[k]].online != 0) at = S.order[k];
+    for (int k = 0; k < S.norder && at < 0; k++)
+        if (S.list[S.order[k]].online != 0) at = S.order[k];
+    if (at >= 0) servers_row_id(servers_entry_id(&S.list[at]), out);
+    plat_unlock_shared(&g_lock);
+    return at >= 0;
 }
 
 int servers_use_address(const char *address) {
@@ -1497,7 +1517,7 @@ int servers_probe(void) {
     plat_lock(&g_lock);
     if (strcmp(S.cur, base)) {   // another server than the last one asked: nothing is known of it
         snprintf(S.cur, sizeof S.cur, "%s", base);
-        S.cur_name[0] = S.cur_version[0] = 0;
+        S.cur_name[0] = S.cur_version[0] = S.cur_identity[0] = 0;
         S.cur_seats = S.cur_seated = S.cur_queued = 0;
         S.cur_latency = -1;
         S.cur_state = SERVERS_TYPED_NONE;

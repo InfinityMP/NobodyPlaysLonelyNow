@@ -14,6 +14,24 @@ static volatile int g_timeout_ms = 10000;
 
 void seatapi_set_timeout_ms(int ms) { g_timeout_ms = ms > 0 ? ms : 10000; }
 
+static char g_mod_version[32];
+
+void seatapi_set_mod_version(const char *version) {
+    size_t n = version ? strlen(version) : 0;
+    g_mod_version[0] = 0;
+    if (!n || n >= sizeof g_mod_version) return;
+    for (size_t i = 0; i < n; i++)
+        if (!isalnum((unsigned char)version[i]) && !strchr(".+-", version[i])) return;
+    memcpy(g_mod_version, version, n + 1);
+}
+
+// ,"modVersion":"..." for a join's body, or "" when no version was set.
+static const char *mod_version_field(char *out, size_t cap) {
+    if (g_mod_version[0]) snprintf(out, cap, ",\"modVersion\":\"%s\"", g_mod_version);
+    else if (cap) out[0] = 0;
+    return out;
+}
+
 int seatapi_name_ok(const char *name) {
     size_t n = name ? strlen(name) : 0;
     if (n < 3 || n > SEATAPI_NAME_MAX) return 0;
@@ -22,12 +40,25 @@ int seatapi_name_ok(const char *name) {
     return 1;
 }
 
-int seatapi_pin_ok(const char *pin) {
+static int six_digits(const char *pin) {
     if (!pin || strlen(pin) != SEATAPI_PIN_LEN) return 0;
     for (int i = 0; i < SEATAPI_PIN_LEN; i++)
         if (!isdigit((unsigned char)pin[i])) return 0;
     return 1;
 }
+
+static int lower_hex(const char *s, int n) {
+    for (int i = 0; i < n; i++)
+        if (!isdigit((unsigned char)s[i]) && !(s[i] >= 'a' && s[i] <= 'f')) return 0;
+    return 1;
+}
+
+int seatapi_is_device_key(const char *pin) {
+    return pin && strlen(pin) == SEATAPI_DEVICE_KEY_LEN && pin[0] == 'd' && pin[1] == '.' && pin[10] == '.' &&
+           lower_hex(pin + 2, 8) && lower_hex(pin + 11, 32);
+}
+
+int seatapi_pin_ok(const char *pin) { return six_digits(pin) || seatapi_is_device_key(pin); }
 
 int seatapi_retired(const char *setting) {
     if (!setting || !SEATAPI_RETIRED_SERVER[0]) return 0;
@@ -201,7 +232,7 @@ static SeatApiResult call(const char *method, const char *base, const char *path
 SeatApiResult seatapi_register_with(const char *base, const char *name, const char *pin, char got[SEATAPI_PIN_LEN + 1]) {
     char json[96], out[1024];
     got[0] = 0;
-    if (!seatapi_name_ok(name) || (pin && !seatapi_pin_ok(pin))) {
+    if (!seatapi_name_ok(name) || (pin && !six_digits(pin))) {
         SeatApiResult r = {400, 0, "NAME_INVALID", "3-16 letters, digits, - or _"};
         if (pin) snprintf(r.message, sizeof r.message, "3-16 letters, digits, - or _, and a 6-digit PIN");
         return r;
@@ -209,7 +240,7 @@ SeatApiResult seatapi_register_with(const char *base, const char *name, const ch
     if (pin) snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"}", name, pin);
     else snprintf(json, sizeof json, "{\"name\":\"%s\"}", name);
     SeatApiResult r = call("POST", base, "/seat/v1/profiles", NULL, json, out, sizeof out);
-    if (r.status == 201 && !(seatapi_json_str(out, "pin", got, SEATAPI_PIN_LEN + 1) && seatapi_pin_ok(got))) {
+    if (r.status == 201 && !(seatapi_json_str(out, "pin", got, SEATAPI_PIN_LEN + 1) && six_digits(got))) {
         got[0] = 0;
         r.status = 0;
         snprintf(r.code, sizeof r.code, "BAD_ANSWER");
@@ -243,7 +274,7 @@ SeatApiResult seatapi_profile_get(const char *base, const char *name, SeatApiPro
 
 SeatApiResult seatapi_restore(const char *base, const char *name, const char *pin) {
     char json[96], out[1024];
-    if (!seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
+    if (!seatapi_name_ok(name) || !six_digits(pin)) {   // a device key never registers: it is no PIN
         SeatApiResult r = {400, 0, "NAME_INVALID", "3-16 letters, digits, - or _, and a 6-digit PIN"};
         return r;
     }
@@ -276,6 +307,7 @@ SeatApiResult seatapi_status(const char *base, SeatApiStatus *s) {
     long long v;
     seatapi_json_str(out, "lobbyEndpoint", s->lobby, sizeof s->lobby);
     if (seatapi_json_int(out, "voicePort", &v)) s->voice_port = (int)v;
+    if (seatapi_json_int(out, "natPort", &v) && v > 0 && v <= 65535) s->nat_port = (int)v;
     if (seatapi_json_int(out, "seatsTotal", &v)) s->seats_total = (int)v;
     if (seatapi_json_int(out, "seated", &v)) s->seated = (int)v;
     if (seatapi_json_int(out, "queued", &v)) s->queued = (int)v;
@@ -294,6 +326,7 @@ SeatApiResult seatapi_status(const char *base, SeatApiStatus *s) {
     if (seatapi_json_str(out, "identity", identity, sizeof identity) && identity[0] &&
         !seatapi_base(identity, s->identity, sizeof s->identity))
         s->identity[0] = 0;
+    seatapi_json_bool(out, "discordSignIn", &s->discord_sign_in);
     char *ca = malloc(16384 + 1);
     if (ca && seatapi_json_str(out, "lobbyCa", ca, 16384 + 1) && strstr(ca, "-----BEGIN CERTIFICATE-----")) s->lobby_ca = ca;
     else free(ca);
@@ -335,13 +368,13 @@ static void parse_view(const char *out, SeatApiView *v) {
 }
 
 SeatApiResult seatapi_join(const char *base, const char *name, const char *pin, SeatApiView *v) {
-    char json[96], out[2048];
+    char json[SEATAPI_NAME_MAX + SEATAPI_SECRET_MAX + 160], out[2048], ver[64];
     memset(v, 0, sizeof *v);
     if (!seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
         SeatApiResult r = {400, 0, "NAME_INVALID", "the name or the PIN is not valid"};
         return r;
     }
-    snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"}", name, pin);
+    snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"%s}", name, pin, mod_version_field(ver, sizeof ver));
     SeatApiResult r = call("POST", base, "/seat/v1/sessions", NULL, json, out, sizeof out);
     if (r.status == 201 || r.status == 200) parse_view(out, v);
     return r;
@@ -405,13 +438,13 @@ SeatApiResult seatapi_identity_token_for(const char *accounts, const char *name,
 }
 
 SeatApiResult seatapi_join_token(const char *base, const char *identity_token, SeatApiView *v) {
-    char json[SEATAPI_TOKEN_MAX + 32], out[2048];
+    char json[SEATAPI_TOKEN_MAX + 96], out[2048], ver[64];
     memset(v, 0, sizeof *v);
     if (!token_ok(identity_token)) {
         SeatApiResult r = {401, 0, "TOKEN_INVALID", "no identity token"};
         return r;
     }
-    snprintf(json, sizeof json, "{\"identityToken\":\"%s\"}", identity_token);
+    snprintf(json, sizeof json, "{\"identityToken\":\"%s\"%s}", identity_token, mod_version_field(ver, sizeof ver));
     SeatApiResult r = call("POST", base, "/seat/v1/sessions", NULL, json, out, sizeof out);
     if (r.status == 201 || r.status == 200) parse_view(out, v);
     return r;
@@ -460,7 +493,7 @@ SeatApiResult seatapi_activity(const char *accounts, const char *token, const ch
 }
 
 SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pin, SeatApiPresence *p) {
-    char json[96], out[1024];
+    char json[SEATAPI_NAME_MAX + SEATAPI_SECRET_MAX + 96], out[1024];
     memset(p, 0, sizeof *p);
     if (!seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
         SeatApiResult r = {400, 0, "NAME_INVALID", "the name or the PIN is not valid"};
@@ -678,7 +711,7 @@ SeatApiResult seatapi_friend_remove(const char *base, const char *token, const c
 
 // ---- the account and voice-chat reports
 SeatApiResult seatapi_profile_delete(const char *base, const char *name, const char *pin) {
-    char path[96], json[48], out[512];
+    char path[96], json[SEATAPI_SECRET_MAX + 64], out[512];
     if (!seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
         SeatApiResult r = {400, 0, "NAME_INVALID", ""};
         return r;
@@ -766,4 +799,130 @@ SeatApiResult seatapi_report_file(const char *base, const char *token, const cha
 SeatApiResult seatapi_report_withdraw(const char *base, const char *token) {
     char out[512];
     return call("DELETE", base, "/seat/v1/reports", token, NULL, out, sizeof out);
+}
+
+// ---- sign in with Discord
+static int signin_token_ok(const char *t) {
+    size_t n = t ? strlen(t) : 0;
+    return n && n <= SEATAPI_SIGNIN_TOKEN_MAX && lower_hex(t, (int)n);
+}
+
+static SeatApiResult signin_begin(const char *accounts, const char *device, const char *name, const char *pin, SeatApiSignin *s) {
+    char json[300], label[100], out[1024];
+    memset(s, 0, sizeof *s);
+    if (!seatapi_is_identity(accounts)) {
+        SeatApiResult r = {400, 0, "IDENTITY_LOCAL", "only an Identity Provider signs in with Discord"};
+        return r;
+    }
+    json_escape(device ? device : "", 40, label, sizeof label);
+    if (name) {   // (a gamertag and six digits: nothing to escape)
+        if (!seatapi_name_ok(name) || !pin || !six_digits(pin)) {
+            SeatApiResult r = {400, 0, "PIN_INVALID", "Link Discord needs the gamertag's PIN"};
+            return r;
+        }
+        snprintf(json, sizeof json, "{\"device\":\"%s\",\"mode\":\"link\",\"name\":\"%s\",\"pin\":\"%s\"}", label, name, pin);
+    } else {
+        snprintf(json, sizeof json, "{\"device\":\"%s\"}", label);
+    }
+    SeatApiResult r = call("POST", accounts, "/seat/v1/discord/oauth/begin", NULL, json, out, sizeof out);
+    memset(json, 0, sizeof json);   // it held the PIN
+    if (r.status != 200) return r;
+    long long v;
+    seatapi_json_str(out, "shownCode", s->code, sizeof s->code);
+    seatapi_json_str(out, "url", s->url, sizeof s->url);
+    seatapi_json_str(out, "pollToken", s->poll_token, sizeof s->poll_token);
+    s->expires_in = seatapi_json_int(out, "expiresIn", &v) && v > 0 && v <= 3600 ? (int)v : 600;
+    s->interval = seatapi_json_int(out, "interval", &v) && v >= 1 && v <= 30 ? (int)v : 2;
+    // the page must be the Identity Provider's own: a QR code of anything else would send the player elsewhere
+    char base[300];
+    seatapi_untag(accounts, base, sizeof base);
+    size_t n = strlen(base);
+    int own = n && !strncmp(s->url, base, n) && s->url[n] == '/' && !strchr(s->url, '"') && !strchr(s->url, ' ');
+    if (!s->code[0] || !own || !signin_token_ok(s->poll_token)) {
+        memset(s, 0, sizeof *s);
+        r.status = 0;
+        snprintf(r.code, sizeof r.code, "BAD_ANSWER");
+        snprintf(r.message, sizeof r.message, "the Identity Provider's answer is not a sign-in");
+    }
+    return r;
+}
+
+SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, SeatApiSignin *s) {
+    return signin_begin(accounts, device, NULL, NULL, s);
+}
+
+SeatApiResult seatapi_signin_begin_link(const char *accounts, const char *device, const char *name, const char *pin, SeatApiSignin *s) {
+    return signin_begin(accounts, device, name ? name : "", pin, s);
+}
+
+int seatapi_signin_parse(const char *body, SeatApiSigninState *o) {
+    char state[16] = "", url[SEATAPI_AVATAR_URL_MAX + 1] = "", shown[200] = "";
+    memset(o, 0, sizeof *o);
+    if (!seatapi_json_str(body, "state", state, sizeof state)) return 0;
+    if (seatapi_json_str(body, "avatarUrl", url, sizeof url) && avatar_url_ok(url)) memcpy(o->avatar_url, url, sizeof url);
+    if (!strcmp(state, "waiting")) o->state = SEATAPI_SIGNIN_WAITING;
+    else if (!strcmp(state, "confirming")) o->state = SEATAPI_SIGNIN_CONFIRMING;
+    else if (!strcmp(state, "choose")) {
+        o->state = SEATAPI_SIGNIN_CHOOSE;
+        if (!seatapi_json_str(body, "suggested", o->suggested, sizeof o->suggested) || !seatapi_name_ok(o->suggested))
+            o->suggested[0] = 0;
+        if (seatapi_json_str(body, "discordName", shown, sizeof shown)) plain_text(shown, o->discord_name, sizeof o->discord_name);
+    } else if (!strcmp(state, "done")) {
+        o->state = SEATAPI_SIGNIN_DONE;
+        seatapi_json_bool(body, "created", &o->created);
+        seatapi_json_bool(body, "linked", &o->linked);
+        if (o->linked) {   // Link Discord: the gamertag tied; the game keeps the PIN it has
+            if (!seatapi_json_str(body, "name", o->name, sizeof o->name) || !seatapi_name_ok(o->name)) return memset(o, 0, sizeof *o), 0;
+            return 1;
+        }
+        // a gamertag the Discord account had: this device's key; one made now: its PIN
+        if (!seatapi_json_str(body, "deviceKey", o->secret, sizeof o->secret) || !seatapi_is_device_key(o->secret)) {
+            o->secret[0] = 0;
+            if (seatapi_json_str(body, "pin", o->pin, sizeof o->pin) && six_digits(o->pin)) memcpy(o->secret, o->pin, sizeof o->pin);
+            else o->pin[0] = 0;
+        }
+        if (!seatapi_json_str(body, "name", o->name, sizeof o->name) || !seatapi_name_ok(o->name) || !o->secret[0])
+            return memset(o, 0, sizeof *o), 0;
+    } else if (!strcmp(state, "failed")) {
+        o->state = SEATAPI_SIGNIN_FAILED;
+        if (!seatapi_json_str(body, "code", o->code, sizeof o->code)) snprintf(o->code, sizeof o->code, "FAILED");
+        if (seatapi_json_str(body, "message", shown, sizeof shown)) plain_text(shown, o->message, sizeof o->message);
+        if (!seatapi_json_str(body, "gamertag", o->gamertag, sizeof o->gamertag) || !seatapi_name_ok(o->gamertag)) o->gamertag[0] = 0;
+    } else return 0;
+    return 1;
+}
+
+static SeatApiResult signin_call(const char *accounts, const char *path, const char *json, SeatApiSigninState *o) {
+    char out[2048];
+    memset(o, 0, sizeof *o);
+    SeatApiResult r = call("POST", accounts, path, NULL, json, out, sizeof out);
+    if (r.status == 200 && !seatapi_signin_parse(out, o)) {
+        r.status = 0;
+        snprintf(r.code, sizeof r.code, "BAD_ANSWER");
+        snprintf(r.message, sizeof r.message, "the Identity Provider's answer is not a sign-in's");
+    }
+    memset(out, 0, sizeof out);   // it held the key
+    return r;
+}
+
+SeatApiResult seatapi_signin_poll(const char *accounts, const char *poll_token, SeatApiSigninState *o) {
+    char json[SEATAPI_SIGNIN_TOKEN_MAX + 32];
+    if (!signin_token_ok(poll_token)) {
+        memset(o, 0, sizeof *o);
+        SeatApiResult r = {404, 0, "SIGN_IN_NOT_FOUND", "no sign-in"};
+        return r;
+    }
+    snprintf(json, sizeof json, "{\"pollToken\":\"%s\"}", poll_token);
+    return signin_call(accounts, "/seat/v1/discord/oauth/poll", json, o);
+}
+
+SeatApiResult seatapi_signin_finish(const char *accounts, const char *poll_token, const char *name, SeatApiSigninState *o) {
+    char json[SEATAPI_SIGNIN_TOKEN_MAX + 64];
+    if (!signin_token_ok(poll_token) || !seatapi_name_ok(name)) {
+        memset(o, 0, sizeof *o);
+        SeatApiResult r = {400, 0, "NAME_INVALID", "3-16 letters, digits, - or _"};
+        return r;
+    }
+    snprintf(json, sizeof json, "{\"pollToken\":\"%s\",\"name\":\"%s\"}", poll_token, name);
+    return signin_call(accounts, "/seat/v1/discord/oauth/finish", json, o);
 }

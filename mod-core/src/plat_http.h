@@ -39,4 +39,10 @@ typedef struct {
 } PlatHttpRequest;
 PlatHttpResult plat_http_ex(const PlatHttpRequest *q, char *out, size_t cap);
 
+// A mod's debug log of every request above, when it has one: called once each request ends, on its thread, with its
+// method, the URL up to its query (which may carry a code), the status (0: no answer, err says why), the body's bytes
+// and how long it took. NULL (the default): none. A bearer or a body never reaches it.
+typedef void (*PlatHttpLogFn)(const char *method, const char *url, int status, size_t bytes, unsigned ms, const char *err);
+void plat_http_set_logger(PlatHttpLogFn fn);
+
 #endif

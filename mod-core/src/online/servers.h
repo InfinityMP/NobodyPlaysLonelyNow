@@ -49,6 +49,9 @@ typedef struct ServerEntry {
     // The Identity Provider whose accounts its players use (`identity`), as a base URL; "" when the listing names
     // none: the server keeps its own (or a beholder that does not carry it).
     char identity[256];
+    // An official server of the network: the Beholder's `official: true` (it decides by the key the server announces
+    // with). The first a player is connected to without choosing (servers_auto). Kept in the cache file.
+    int official;
 } ServerEntry;
 
 typedef struct HiddenEntry {
@@ -113,6 +116,7 @@ typedef struct ServerRow {
     char name[97], region[49], version[49], host[96];
     int capacity, seated, queued, latency_ms, online;   // as ServerEntry; latency and online -1 when closest is off
     int in_use;           // the server in the mod's settings
+    int official;         // ServerEntry.official
     // host[:port] of the Identity Provider it names ("" when its own accounts), and whether the account in use is
     // kept there already: choosing it asks the player for nothing
     char identity_host[96];
@@ -127,6 +131,7 @@ typedef struct ServersView {
     int note;             // SERVERS_NOTE_*: why the list is cached or missing
     char note_detail[120];   // what the transport said ("HTTP 503", "timed out"); "" when nothing
     char beholder[256];   // the setting as typed ("" for the default)
+    char default_beholder[256];   // what "" means: the provider's (servers_set_default_beholder), else the release's
     int beholder_ok;      // the address in use may be asked
     char selected[256];   // the server in the mod's settings ("" when none)
     int typed_state;      // SERVERS_TYPED_*
@@ -139,6 +144,7 @@ typedef struct ServersView {
     // the server in use, as servers_probe last found it (current_state NONE: not asked since it was selected)
     int current_state;    // SERVERS_TYPED_*: NONE, CHECKING, OK, UNREACHABLE, NOT_OURS, TOO_OLD
     char current_name[97], current_version[49];   // the version: the status's, else the listing's; "" when neither
+    char current_identity[256];   // the Identity Provider its status names ("" its own accounts), once OK
     int current_seats, current_seated, current_queued, current_latency_ms;   // latency -1: not measured
     uint32_t rev;         // changes whenever the list or the view's state does
     ServerRow rows[SERVERS_MAX_VIEW];
@@ -161,6 +167,10 @@ enum { SERVERS_OK, SERVERS_NO_SUCH, SERVERS_IN_USE, SERVERS_LOCKED, SERVERS_BAD_
 // Takes the server of a row into the settings (`server`, and its Identity Provider as ONLINE_IDENTITY_KEY), then asks
 // the core to read the account again. A row with id "" is not a row: use servers_use_address.
 int servers_use(const char *row_id);
+// The server a player is connected to without choosing: the best official one, else the best community one - the
+// first as the list shows them (nearest first when closest is on; the directory's order else), never a hidden one nor
+// one that did not answer as a server of the product. Its row id, 1; 0 an empty list.
+int servers_auto(char out[16]);
 // A typed address that servers_check found to be a server of the product.
 int servers_use_address(const char *address);
 // Clears `server` (offline again); name and PINs stay.

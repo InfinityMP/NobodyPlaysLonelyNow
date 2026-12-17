@@ -20,7 +20,9 @@
 // 1 when a setting names the retired official address (trimmed, any case, with or without a trailing '/').
 int seatapi_retired(const char *setting);
 
-enum { SEATAPI_NAME_MAX = 16, SEATAPI_PIN_LEN = 6 };
+// SEATAPI_SECRET_MAX: the longest secret a profile signs in with where a PIN goes: a PIN, or a device key that a Discord
+// sign-in gave this device ("d.<8 hex>.<32 hex>", docs/identity-provider.md). What keeps one has room for that.
+enum { SEATAPI_NAME_MAX = 16, SEATAPI_PIN_LEN = 6, SEATAPI_DEVICE_KEY_LEN = 43, SEATAPI_SECRET_MAX = 47 };
 
 // The answer of a call, and when it failed, why: the server's error code (NAME_REGISTERED, PIN_WRONG, ...) and its
 // message, the Retry-After of a 429, or status 0 with what the transport said.
@@ -33,10 +35,17 @@ typedef struct {
 
 // Every call's timeout from now on (default 10 s); the game's exit uses a short one for its goodbyes.
 void seatapi_set_timeout_ms(int ms);
+// The mod's own version ("2.0.9"), sent as modVersion when it asks for a seat: a server with a minimum
+// ([seats] min_mod_version / latest_mod_url) refuses an older mod, and one that says none, with UPDATE_REQUIRED.
+// Only [0-9A-Za-z.+-], at most 31 characters; anything else (or NULL) sends none. Call it before the first seat.
+void seatapi_set_mod_version(const char *version);
 
 // A player's name by the server's rules: 3-16 of [A-Za-z0-9_-]. 1 when valid.
 int seatapi_name_ok(const char *name);
-int seatapi_pin_ok(const char *pin);    // six digits
+// What signs a profile in where a PIN goes: six digits, or a device key (seatapi_is_device_key).
+int seatapi_pin_ok(const char *pin);
+// A device key: "d." 8 hex digits "." 32 hex digits, lowercase. It is never shown as a PIN, and never registers.
+int seatapi_is_device_key(const char *pin);
 // The server's base URL from a setting: trimmed, a missing scheme gets https://, no trailing '/'. 0 when unusable.
 int seatapi_base(const char *setting, char *out, size_t cap);
 
@@ -88,6 +97,7 @@ enum { SEATAPI_PRIVACY_VERSION_MAX = 64 };   // lower-case hex SHA-256 of the po
 typedef struct {
     char lobby[128];       // NPLN host:port
     int voice_port;        // 0: the server has voice off
+    int nat_port;          // UDP port of its NAT check responder; 0: off, or an older server (then the stock 10025)
     // The certificate the lobby's TLS answers with: PEM, malloc'd (free it), NULL when the server has none. The mod
     // itself must make the game trust it before the game's first connection; nothing in the mod core does (README.md)
     char *lobby_ca;
@@ -101,6 +111,8 @@ typedef struct {
     // The Identity Provider whose accounts the server's players use, as a base URL; "" when its own (local
     // identity). The policy above is then that Identity Provider's.
     char identity[256];
+    // An Identity Provider's status: players sign in with Discord there (`discordSignIn`, seatapi_signin_*)
+    int discord_sign_in;
 } SeatApiStatus;
 SeatApiResult seatapi_status(const char *base, SeatApiStatus *out);
 // The kinds a status body lists in `reportKinds` (["voice","camera"]), as SEATAPI_KIND_* bits; 0 without the field.
@@ -209,6 +221,49 @@ SeatApiResult seatapi_friends_wait(const char *base, const char *token, const ch
 SeatApiResult seatapi_friend_request(const char *base, const char *token, const char *name);   // POST: ask / accept theirs
 SeatApiResult seatapi_friend_accept(const char *base, const char *token, const char *name);
 SeatApiResult seatapi_friend_remove(const char *base, const char *token, const char *name);  // reject, cancel or end
+
+// ---- sign in with Discord (an Identity Provider whose status says discordSignIn; docs/identity-provider.md)
+enum { SEATAPI_SIGNIN_CODE_MAX = 16, SEATAPI_SIGNIN_TOKEN_MAX = 80 };
+typedef struct {
+    char code[SEATAPI_SIGNIN_CODE_MAX + 1];         // "K7Q2-M9XD": what the game shows
+    char url[300];                                  // the page the browser opens (and the QR code holds)
+    char poll_token[SEATAPI_SIGNIN_TOKEN_MAX + 1];
+    int expires_in, interval;                       // seconds
+} SeatApiSignin;
+// POST /seat/v1/discord/oauth/begin {device}: a sign-in starts. accounts must be an Identity Provider's accounts address;
+// device (what the game calls this device) may be NULL. 200 on success.
+SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, SeatApiSignin *out);
+// Link Discord: the same, {"mode":"link", name, pin} - the gamertag (made with a PIN) is tied to the Discord account
+// that logs in. 401 PIN_WRONG, 409 GAMERTAG_HAS_DISCORD (tied already) before any page.
+SeatApiResult seatapi_signin_begin_link(const char *accounts, const char *device, const char *name, const char *pin, SeatApiSignin *out);
+enum {
+    SEATAPI_SIGNIN_WAITING = 1,     // the browser has not come back from Discord
+    SEATAPI_SIGNIN_CONFIRMING,      // the browser shows the confirmation page
+    SEATAPI_SIGNIN_CHOOSE,          // a Discord account with no gamertag: suggested; seatapi_signin_finish
+    SEATAPI_SIGNIN_DONE,            // name and secret to keep: the device key, or the PIN of a gamertag made now
+    SEATAPI_SIGNIN_FAILED,          // code and message say why (CANCELLED, BANNED, DISCORD_TOO_NEW, NOT_JOINED, ...)
+};
+typedef struct {
+    int state;                                      // SEATAPI_SIGNIN_*
+    char suggested[SEATAPI_NAME_MAX + 1];           // CHOOSE
+    char discord_name[64];                          // CHOOSE: the Discord account's display name
+    char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];    // CHOOSE, DONE: Discord's CDN only, else ""
+    char name[SEATAPI_NAME_MAX + 1];                // DONE
+    char secret[SEATAPI_SECRET_MAX + 1];            // DONE: what signs in where a PIN goes: this device's key, or pin
+    char pin[SEATAPI_PIN_LEN + 1];                  // DONE after finish: the new gamertag's PIN (keep it unseen); else ""
+    int created;                                    // DONE: the gamertag was made now
+    int linked;                                     // DONE of a Link Discord: name is tied (no secret: the PIN kept)
+    char code[48], message[200];                    // FAILED
+    char gamertag[SEATAPI_NAME_MAX + 1];            // FAILED with DISCORD_HAS_GAMERTAG: the one that account has
+} SeatApiSigninState;
+// POST /seat/v1/discord/oauth/poll {pollToken}: where the sign-in is. 200 with out->state; 404 SIGN_IN_NOT_FOUND: over
+// or older than 10 minutes. DONE and FAILED come once.
+SeatApiResult seatapi_signin_poll(const char *accounts, const char *poll_token, SeatApiSigninState *out);
+// POST /seat/v1/discord/oauth/finish {pollToken, name}: the gamertag of a CHOOSE sign-in. 200 with out->state DONE; a
+// refused name (NAME_INVALID, NAME_REGISTERED, NAME_RESERVED, CREATE_WAIT, ...) leaves the sign-in at CHOOSE.
+SeatApiResult seatapi_signin_finish(const char *accounts, const char *poll_token, const char *name, SeatApiSigninState *out);
+// The answer of a poll or a finish into out. Pure (tests/test_seatapi.c). 0 when it is none of the states.
+int seatapi_signin_parse(const char *body, SeatApiSigninState *out);
 
 // ---- the account and voice-chat reports (seat server 1.2.0)
 // DELETE /seat/v1/profiles/{name} {pin}: the profile, its PIN, friendships, presences and seats, and the reports it

@@ -2,6 +2,7 @@
 // plat_http.h on Windows: WinHTTP, synchronous, one session per request (a few requests a minute at most).
 #include "product.h"
 #include "plat_http.h"
+#include "plat.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -13,6 +14,20 @@
 static _Thread_local char g_error[160];
 
 const char *plat_http_error(void) { return g_error; }
+
+// ---- the mod's debug log (plat_http_set_logger)
+static PlatHttpLogFn g_log;
+
+void plat_http_set_logger(PlatHttpLogFn fn) { plat_store(&g_log, fn); }
+
+static void logged(const char *method, const char *url, PlatHttpResult r, uint64_t t0) {
+    PlatHttpLogFn fn = plat_load(&g_log);
+    if (!fn) return;
+    char where[600];
+    const size_t n = url ? strcspn(url, "?#") : 0;
+    snprintf(where, sizeof where, "%.*s", (int)n, url ? url : "");
+    fn(method ? method : "?", where, r.status, r.length, (unsigned)(plat_ms() - t0), r.status ? NULL : g_error);
+}
 
 static void fail(const char *what) {
     snprintf(g_error, sizeof g_error, "%s (error %lu)", what, GetLastError());
@@ -29,8 +44,8 @@ static int retry_after_of(HINTERNET q) {
     return seconds > 0 && seconds < 1000000 ? (int)seconds : 0;
 }
 
-PlatHttpResult plat_http(const char *method, const char *url, const char *bearer, const char *json, char *out,
-                         size_t cap, int timeout_ms) {
+static PlatHttpResult request(const char *method, const char *url, const char *bearer, const char *json, char *out,
+                              size_t cap, int timeout_ms) {
     PlatHttpResult r = {0};
     if (cap) out[0] = 0;
     g_error[0] = 0;
@@ -113,7 +128,7 @@ PlatHttpResult plat_http(const char *method, const char *url, const char *bearer
 // ---- plat_http_ex: as above, with the request's own headers (built on the heap: a bearer may be 4 KiB)
 #include <stdlib.h>
 
-PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
+static PlatHttpResult request_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
     PlatHttpResult r = {0};
     if (cap) out[0] = 0;
     g_error[0] = 0;
@@ -203,5 +218,20 @@ PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
     SecureZeroMemory(headers, HEADERS * sizeof(wchar_t));   // the bearer was in both
     SecureZeroMemory(wide, 4200 * sizeof(wchar_t));
     free(headers), free(wide);
+    return r;
+}
+
+PlatHttpResult plat_http(const char *method, const char *url, const char *bearer, const char *json, char *out,
+                         size_t cap, int timeout_ms) {
+    const uint64_t t0 = plat_ms();
+    PlatHttpResult r = request(method, url, bearer, json, out, cap, timeout_ms);
+    logged(method, url, r, t0);
+    return r;
+}
+
+PlatHttpResult plat_http_ex(const PlatHttpRequest *rq, char *out, size_t cap) {
+    const uint64_t t0 = plat_ms();
+    PlatHttpResult r = request_ex(rq, out, cap);
+    logged(rq ? rq->method : NULL, rq ? rq->url : NULL, r, t0);
     return r;
 }

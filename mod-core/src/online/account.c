@@ -8,6 +8,7 @@
 
 #include "core.h"
 #include "servers.h"
+#include "store.h"
 #include "../plat.h"
 
 #include <ctype.h>
@@ -17,7 +18,7 @@
 
 typedef struct Request {
     int op, accepted;
-    char name[SEATAPI_NAME_MAX + 4], pin[SEATAPI_PIN_LEN + 2], server[256], identity[256], version[SEATAPI_PRIVACY_VERSION_MAX + 1];
+    char name[SEATAPI_NAME_MAX + 4], pin[SEATAPI_SECRET_MAX + 2], server[256], identity[256], version[SEATAPI_PRIVACY_VERSION_MAX + 1];
 } Request;
 
 static PlatLock g_alock = PLAT_LOCK_INIT;   // g_req and g_shown
@@ -178,6 +179,46 @@ static void tell_servers(void) {
     servers_set_used(addresses, m);
 }
 
+// ---- the shared account store (store.h): what is kept for an origin here goes there too, and comes from there.
+// The settings stay the copy the rest of the mod reads (the game's own sign-in, the seat, the friends service); the
+// store is the copy every game shares. Each change of a kept profile is written there at once (store_put does nothing
+// when the store holds it already). The worker's thread only.
+typedef struct Local { char name[64], pin[SEATAPI_SECRET_MAX + 1], consent[8], privacy[SEATAPI_PRIVACY_VERSION_MAX + 1], discord[8]; } Local;
+static void local_read(const char *slot, Local *l) {
+    slot_get(slot, "name", l->name, sizeof l->name);
+    slot_get(slot, "pin", l->pin, sizeof l->pin);
+    slot_get(slot, "consent", l->consent, sizeof l->consent);
+    slot_get(slot, "privacy", l->privacy, sizeof l->privacy);
+    slot_get(slot, "discord", l->discord, sizeof l->discord);
+}
+static int local_has(const Local *l) { return seatapi_name_ok(l->name) && seatapi_pin_ok(l->pin); }
+static void local_to_store(const Local *l, StoreAccount *s) {
+    memset(s, 0, sizeof *s);
+    snprintf(s->name, sizeof s->name, "%s", l->name);
+    snprintf(s->pin, sizeof s->pin, "%s", l->pin);
+    s->consent = !strcmp(l->consent, "1");
+    snprintf(s->privacy, sizeof s->privacy, "%s", l->privacy);
+    s->discord = !strcmp(l->discord, "1");
+}
+
+// What is kept here for the origin of accounts goes to the store.
+static void push(const char *accounts) {
+    char slot[17];
+    Local l = {0};
+    if (!accounts || !accounts[0] || !slot_of(accounts, slot)) return;
+    local_read(slot, &l);
+    StoreAccount s;
+    local_to_store(&l, &s);
+    if (local_has(&l) && !store_put(accounts, &s)) online_core_log("account: the shared account store could not be written");
+    memset(&l, 0, sizeof l), memset(&s, 0, sizeof s);
+}
+
+// The account name leaves the store at the origin of accounts: signed out (or deleted) in every game.
+static void drop(const char *accounts, const char *name) {
+    if (accounts && accounts[0] && seatapi_name_ok(name) && !store_remove(accounts, name))
+        online_core_log("account: the shared account store could not be written (sign-out)");
+}
+
 // The profile kept for an identity origin (its accounts address) from now on.
 static void remember(const char *accounts, const char *name, const char *pin, int consent) {
     char slot[17];
@@ -187,22 +228,32 @@ static void remember(const char *accounts, const char *name, const char *pin, in
     slot_put(slot, "name", name);
     slot_put(slot, "pin", pin);
     slot_put(slot, "consent", consent ? "1" : "0");
+    char in_use[64], discord[8];   // made with Discord: the account in use says so (DISCORD_KEY)
+    get("pin_name", in_use, sizeof in_use);
+    get(DISCORD_KEY, discord, sizeof discord);
+    slot_put(slot, "discord", same_name(in_use, name) && !strcmp(discord, "1") ? "1" : NULL);
+    push(accounts);
 }
 
-// Nothing is kept for an identity origin any more.
-static void forget_slot(const char *accounts) {
-    static const char *const fields[] = {"server", "name", "pin", "consent", "privacy"};
-    char slot[17];
+// Nothing is kept for an identity origin any more: here, and (store) in the shared store too, so every game signs out.
+static void forget_slot_ex(const char *accounts, int store) {
+    static const char *const fields[] = {"server", "name", "pin", "consent", "privacy", "discord"};
+    char slot[17], name[64] = "";
     if (!slot_of(accounts, slot)) return;
+    slot_get(slot, "name", name, sizeof name);
+    if (store) drop(accounts, name);
     for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) slot_put(slot, fields[i], NULL);
     list_set(slot, 0);
 }
+static void forget_slot(const char *accounts) { forget_slot_ex(accounts, 1); }
 
 typedef struct Saved {
-    char server[256], identity[256], name[64], pin[16];
+    char server[256], identity[256], name[64], pin[SEATAPI_SECRET_MAX + 1];
     char base[300];   // the accounts address: where the profile, the sign-in and the consent are
     int consent;
     int has;   // a name and a PIN the server could take
+    int is_key;   // the PIN is a device key (a Discord sign-in's)
+    int discord;  // the account was made or signed in with Discord (DISCORD_KEY)
 } Saved;
 
 static void saved_read(Saved *a) {
@@ -215,6 +266,10 @@ static void saved_read(Saved *a) {
     get("consent18", consent, sizeof consent);
     a->consent = !strcmp(consent, "1");
     a->has = seatapi_name_ok(a->name) && seatapi_pin_ok(a->pin);
+    a->is_key = seatapi_is_device_key(a->pin);
+    char discord[8];
+    get(DISCORD_KEY, discord, sizeof discord);
+    a->discord = !strcmp(discord, "1");
     accounts_of(a->server, a->identity, a->base, sizeof a->base);
 }
 
@@ -234,7 +289,7 @@ typedef struct Finish {
 
 static void account_part(OnlineSnapshot *s, const Saved *a) {
     s->account_read = 1;
-    s->consent = a->consent, s->has_pin = a->pin[0] != 0;
+    s->consent = a->consent, s->has_pin = a->pin[0] != 0, s->pin_is_key = a->is_key, s->discord_made = a->discord;
     snprintf(s->server, sizeof s->server, "%s", a->server);
     snprintf(s->name, sizeof s->name, "%s", a->name);
 }
@@ -292,6 +347,7 @@ static void consent_from(const char *server, const SeatApiPresence *p, Finish *f
     if (slot_of(server, slot)) {
         slot_put(slot, "consent", p->privacy_accepted ? "1" : "0");
         if (!p->privacy_accepted) slot_put(slot, "privacy", NULL);
+        push(server);
     }
 }
 
@@ -303,6 +359,7 @@ static int adopt(const char *server, const char *name, const char *pin, int fres
     get("pin_name", was, sizeof was);
     get("consent18", consent, sizeof consent);
     int keep = !fresh && same_name(was, name) && !strcmp(consent, "1");
+    if (fresh || !same_name(was, name)) put(DISCORD_KEY, NULL);
     int ok = put("pin_name", name) && put("pin", pin);
     if (!keep) put("consent18", "0");
     remember(server, name, pin, keep);
@@ -314,9 +371,170 @@ static void forget(const char *server) {
     put("pin_name", NULL);
     put("pin", NULL);
     put("consent18", "0");
+    put(DISCORD_KEY, NULL);
     forget_slot(server);
     shown_set(NULL);
 }
+
+// ---- from the shared store to the settings (the worker's thread)
+#define STORE_MIGRATED_KEY "infinity.store"   // "1": this player's settings went to the store once (the migration)
+
+// What the store holds for the origin of accounts, into the profile kept here (in_use: and into the account in use,
+// the keys the rest of the mod reads). A store that has no account there while this one is kept: the store's sign-out
+// (another game signed out or deleted it) signs out here too; else the store is missing it (made anew, or older than
+// this profile) and gets it. 1 when the settings changed.
+static int pull_origin(const char *accounts, int in_use) {
+    char slot[17];
+    StoreAccount s;
+    if (!accounts || !accounts[0] || !slot_of(accounts, slot)) return 0;
+    int got = store_get(accounts, &s);
+    if (got < 0) return 0;   // unreadable: what is here holds
+    Local l = {0};
+    local_read(slot, &l);
+    int changed = 0;
+    if (got == 1) {
+        int consent = s.consent;
+        if (strcmp(l.name, s.name) || strcmp(l.pin, s.pin) || strcmp(l.consent, consent ? "1" : "0") || strcmp(l.privacy, s.privacy) ||
+            strcmp(l.discord, s.discord ? "1" : "")) {
+            list_set(slot, 1);
+            slot_put(slot, "server", accounts);
+            slot_put(slot, "name", s.name);
+            slot_put(slot, "pin", s.pin);
+            slot_put(slot, "consent", consent ? "1" : "0");
+            slot_put(slot, "privacy", s.privacy);
+            slot_put(slot, "discord", s.discord ? "1" : NULL);
+            changed = 1;
+        }
+        if (in_use) {
+            char name[64], pin[SEATAPI_SECRET_MAX + 1], c18[8], discord[8];
+            get("pin_name", name, sizeof name);
+            get("pin", pin, sizeof pin);
+            get("consent18", c18, sizeof c18);
+            get(DISCORD_KEY, discord, sizeof discord);
+            if (strcmp(name, s.name) || strcmp(pin, s.pin) || strcmp(c18, consent ? "1" : "0") || strcmp(discord, s.discord ? "1" : "")) {
+                put("pin_name", s.name), put("pin", s.pin), put("consent18", consent ? "1" : "0");
+                put(DISCORD_KEY, s.discord ? "1" : NULL);
+                shown_set(NULL);
+                changed = 1;
+            }
+        }
+        if (changed) online_core_log("account: the shared account store has another sign-in for %s: taken", s.name);
+    } else if (local_has(&l)) {
+        if (s.out && same_name(s.out_name, l.name)) {
+            forget_slot_ex(accounts, 0);
+            if (in_use) {
+                put("pin_name", NULL), put("pin", NULL), put("consent18", "0"), put(DISCORD_KEY, NULL);
+                shown_set(NULL);
+            }
+            changed = 1;
+            online_core_log("account: %s was signed out in another game: signed out here too", l.name);
+        } else {
+            push(accounts);
+        }
+    }
+    memset(&s, 0, sizeof s), memset(&l, 0, sizeof l);
+    return changed;
+}
+
+// The PIN that holds for name at accounts, of two: 1 the first, 2 the second, 0 neither said (no answer).
+static int pin_that_holds(const char *accounts, const char *name, const char *first, const char *second) {
+    const char *pins[2] = {first, second};
+    for (int i = 0; i < 2; i++) {
+        SeatApiPresence p;
+        SeatApiResult r = seatapi_sign_in(accounts, name, pins[i], &p);
+        if (r.status == 200 || r.status == 201) {
+            seatapi_presence_end(accounts, p.token);
+            return i + 1;
+        }
+        if (transient(&r)) return 0;
+    }
+    return 0;
+}
+
+// Once per player's settings: the profiles kept here go to the store, which keeps one account per origin. An origin the
+// store has no account for gets this one (unless the store says this very gamertag was signed out); the same gamertag
+// with another PIN keeps the PIN the server takes; another gamertag: the store's stays (the other game came first),
+// and pull_origin then brings it here. 1 done; 0 the store cannot be read now (tried again at the next look).
+static int migrate(void) {
+    char accounts[ACCOUNT_SERVERS_MAX][256];
+    int moved = 0;
+    Saved a;
+    saved_read(&a);
+    // settings written by hand have no profile for the account in use: it gets one (only here: not to the store yet)
+    if (a.has && a.base[0]) {
+        char slot[17];
+        if (slot_of(a.base, slot)) {
+            list_set(slot, 1);
+            slot_put(slot, "server", a.base), slot_put(slot, "name", a.name), slot_put(slot, "pin", a.pin);
+            slot_put(slot, "consent", a.consent ? "1" : "0");
+        }
+    }
+    int n = account_servers(accounts, ACCOUNT_SERVERS_MAX);
+    for (int i = 0; i < n; i++) {
+        char slot[17];
+        Local l = {0};
+        StoreAccount s, mine;
+        if (!slot_of(accounts[i], slot)) continue;
+        local_read(slot, &l);
+        if (!local_has(&l)) continue;
+        int got = store_get(accounts[i], &s);
+        if (got < 0) return 0;
+        local_to_store(&l, &mine);
+        if (got == 0 && !(s.out && same_name(s.out_name, l.name))) {
+            moved += store_put(accounts[i], &mine);
+        } else if (got == 1 && same_name(s.name, l.name) && strcmp(s.pin, l.pin)) {
+            if (pin_that_holds(accounts[i], l.name, s.pin, l.pin) == 2) moved += store_put(accounts[i], &mine);
+        } else if (got == 1 && !same_name(s.name, l.name)) {
+            online_core_log("account: the shared account store has another gamertag for this server: that one is used");
+        }
+        memset(&l, 0, sizeof l), memset(&s, 0, sizeof s), memset(&mine, 0, sizeof mine);
+    }
+    memset(&a, 0, sizeof a);
+    put(STORE_MIGRATED_KEY, "1");
+    online_core_log("account: moved to the shared account store (%d profile(s) added)", moved);
+    return 1;
+}
+
+// The store into the settings: the migration first when it has not run. 1 when the account changed.
+static int store_pull(void) {
+    char done[8];
+    get(STORE_MIGRATED_KEY, done, sizeof done);
+    if (strcmp(done, "1") && !migrate()) return 0;
+    char accounts[ACCOUNT_SERVERS_MAX][256];
+    Saved a;
+    saved_read(&a);
+    char in_use[17] = "";
+    if (a.base[0]) slot_of(a.base, in_use);
+    int changed = 0, seen_in_use = 0;
+    int n = account_servers(accounts, ACCOUNT_SERVERS_MAX);
+    for (int i = 0; i < n; i++) {
+        char slot[17];
+        int mine = slot_of(accounts[i], slot) && in_use[0] && !strcmp(slot, in_use);
+        seen_in_use |= mine;
+        changed |= pull_origin(accounts[i], mine);
+    }
+    if (a.base[0] && !seen_in_use) changed |= pull_origin(a.base, 1);   // a profile made in another game
+    memset(&a, 0, sizeof a);
+    return changed;
+}
+
+static void tell_store_change(void) {
+    Finish f = {.quiet = 1, .reset = 1, .checked = -1, .pin_shown = -1, .pin_new = -1};
+    saved_read(&f.now);
+    memset(f.now.pin + 1, 0, sizeof f.now.pin - 1);
+    tell_servers();
+    online_core_edit(finish_apply, &f);
+    online_core_reload();
+}
+
+// The core's tick (core.h online_core_on_tick): at the start, and when the worker is idle, whether another game wrote
+// the store. Not while the game went online with the account: it stays as it is for this run.
+static void store_tick(void) {
+    if (!store_changed() || online_core_setup_locked()) return;
+    if (store_pull()) tell_store_change();
+}
+
+__attribute__((constructor)) static void store_hook(void) { online_core_on_tick(store_tick); }
 
 // ---- the actions (the worker's thread)
 static void run_register(const Request *q, Finish *f) {
@@ -337,7 +555,7 @@ static void run_register(const Request *q, Finish *f) {
         return;
     }
     // saved before anything else: the server shows this PIN once, and keeps only its hash
-    forget_slot(a.base);
+    forget_slot_ex(a.base, 0);   // the new account replaces it in the store at once (remember, below)
     int saved = adopt(a.base, q->name, pin, 1);
     shown_set(pin);
     f->reset = 1, f->checked = 1, f->pin_shown = 1, f->pin_new = 1;
@@ -361,7 +579,7 @@ static void run_sign_in(const Request *q, Finish *f, int typed) {
     Saved a;
     saved_read(&a);
     const char *name = typed ? q->name : a.name;
-    char pin[SEATAPI_PIN_LEN + 2];
+    char pin[SEATAPI_SECRET_MAX + 2];
     snprintf(pin, sizeof pin, "%s", typed ? q->pin : a.pin);
     snprintf(f->about, sizeof f->about, "%s", name);
     if (!typed && !a.has) {
@@ -379,7 +597,8 @@ static void run_sign_in(const Request *q, Finish *f, int typed) {
     SeatApiPresence p;
     SeatApiResult r = seatapi_sign_in(a.base, name, pin, &p);
     int restored = 0, new_pin = 0;
-    if (r.status == 404 && !strcmp(r.code, "PROFILE_NOT_FOUND") && online_core_running()) {
+    // (a device key never registers again: only a PIN brings a lapsed profile back)
+    if (r.status == 404 && !strcmp(r.code, "PROFILE_NOT_FOUND") && online_core_running() && !seatapi_is_device_key(pin)) {
         char got[SEATAPI_PIN_LEN + 1];
         SeatApiResult g = seatapi_register_with(a.base, name, pin, got);
         if (g.status != 201) {
@@ -426,6 +645,40 @@ static void run_sign_in(const Request *q, Finish *f, int typed) {
     memset(pin, 0, sizeof pin);
 }
 
+// A Discord sign-in's account (account_take_signin): saved first, then a sign-in for the consent the server holds.
+static void run_discord(const Request *q, Finish *f) {
+    Saved a;
+    saved_read(&a);
+    snprintf(f->about, sizeof f->about, "%s", q->name);
+    if (!seatapi_name_ok(q->name) || !seatapi_pin_ok(q->pin)) {
+        f->result = ACCOUNT_E_BAD_ANSWER;
+        return;
+    }
+    if (!a.base[0]) {
+        f->result = ACCOUNT_E_NO_SERVER;
+        return;
+    }
+    const int other = !same_name(a.name, q->name) || strcmp(a.pin, q->pin);
+    if (other) forget_slot_ex(a.base, 0);   // the store gets this one at once (adopt)
+    int saved = adopt(a.base, q->name, q->pin, 0);
+    put(DISCORD_KEY, "1");   // its PIN (a gamertag made now) is a fallback: not shown
+    char c18[8];
+    get("consent18", c18, sizeof c18);
+    remember(a.base, q->name, q->pin, !strcmp(c18, "1"));   // (the profile kept, and the store, get the flag)
+    shown_set(NULL);
+    f->reset = other, f->checked = 1, f->pin_shown = 0, f->pin_new = 0;
+    f->result = saved ? ACCOUNT_SIGNED_IN : ACCOUNT_E_NOT_SAVED;
+    online_core_log("account: signed in with Discord as %s on %s%s", q->name, a.base, saved ? "" : " (the settings could not be written)");
+    SeatApiPresence p;
+    if (online_core_running()) {
+        SeatApiResult r = seatapi_sign_in(a.base, q->name, q->pin, &p);
+        if (r.status == 200 || r.status == 201) {
+            consent_from(a.base, &p, f);
+            seatapi_presence_end(a.base, p.token);
+        }
+    }
+}
+
 static void run_delete(Finish *f) {
     Saved a;
     saved_read(&a);
@@ -464,7 +717,7 @@ static void run_sign_out(Finish *f) {
 // A server that kept its own accounts names an Identity Provider now, and nothing is kept for that one yet: the profile
 // the server kept goes with it (its registry seeded the Identity Provider: the same name and PIN hold there).
 static void carry_over(const char *server, const char *accounts) {
-    char own[300], from[17], to[17], name[64] = "", pin[16] = "", consent[8] = "", have[64] = "";
+    char own[300], from[17], to[17], name[64] = "", pin[SEATAPI_SECRET_MAX + 1] = "", consent[8] = "", have[64] = "";
     if (!seatapi_is_identity(accounts) || !seatapi_base(server, own, sizeof own) || !slot_of(own, from) || !slot_of(accounts, to))
         return;
     slot_get(to, "name", have, sizeof have);
@@ -496,13 +749,14 @@ static void run_server(const char *to, const char *identity, Finish *f) {
     if (server[0]) {
         accounts_of(server, identity, accounts, sizeof accounts);
         carry_over(server, accounts);
+        pull_origin(accounts, 0);   // an account made at that origin in another game
         slot_of(accounts, now);
     }
     put(online_core_server_key(), server);
     put(ONLINE_IDENTITY_KEY, server[0] && identity ? identity : NULL);
     f->result = ACCOUNT_SERVER_SET;
     if (!strcmp(was, now)) return;   // the same identity origin: the same server spelt another way, or one more server of it
-    char name[64] = "", pin[16] = "", consent[8] = "";
+    char name[64] = "", pin[SEATAPI_SECRET_MAX + 1] = "", consent[8] = "";
     if (now[0]) {
         slot_get(now, "name", name, sizeof name);
         slot_get(now, "pin", pin, sizeof pin);
@@ -510,6 +764,9 @@ static void run_server(const char *to, const char *identity, Finish *f) {
     }
     int kept = seatapi_name_ok(name) && seatapi_pin_ok(pin) && (!a.name[0] || same_name(a.name, name));
     if (kept && !a.name[0]) put("pin_name", name);
+    char discord[8] = "";
+    if (now[0]) slot_get(now, "discord", discord, sizeof discord);
+    put(DISCORD_KEY, kept && !strcmp(discord, "1") ? "1" : NULL);
     put("pin", kept ? pin : NULL);
     put("consent18", kept && !strcmp(consent, "1") ? "1" : "0");
     shown_set(NULL);
@@ -560,6 +817,7 @@ static void run_consent(const Request *q, Finish *f, int enforced_before) {
     if (a.has && slot_of(a.base, slot)) {
         slot_put(slot, "consent", q->accepted ? "1" : "0");
         slot_put(slot, "privacy", q->accepted && stored ? version : NULL);
+        push(a.base);
     }
     f->result = !saved ? ACCOUNT_E_NOT_SAVED
                 : !q->accepted ? ACCOUNT_CONSENT_WITHDRAWN
@@ -589,7 +847,7 @@ static void run_consent_sync(void *arg) {
     Finish f = {.quiet = 1, .checked = -1, .pin_shown = -1, .pin_new = -1};
     consent_from(a.base, &p, &f);
     seatapi_presence_end(a.base, p.token);
-    if (p.privacy_known && p.privacy_accepted) slot_put(slot, "privacy", p.privacy_version);   // no sign-in at the next start
+    if (p.privacy_known && p.privacy_accepted) slot_put(slot, "privacy", p.privacy_version), push(a.base);   // no sign-in at the next start
     else if (p.privacy_known) online_core_log("account: the privacy policy is a new one: it has to be accepted again");
     saved_read(&f.now);
     memset(f.now.pin + 1, 0, sizeof f.now.pin - 1);
@@ -617,6 +875,7 @@ static void run(void *arg) {
     case ACCOUNT_OP_SIGN_OUT: run_sign_out(&f); break;
     case ACCOUNT_OP_SERVER: run_server(q.server, q.identity, &f); break;
     case ACCOUNT_OP_CONSENT: run_consent(&q, &f, s.acct.privacy_enforced); break;
+    case ACCOUNT_OP_DISCORD: run_discord(&q, &f); break;
     default: break;
     }
     memset(&q, 0, sizeof q);
@@ -709,6 +968,15 @@ int account_use_pin(const char *name, const char *pin) {
     return queued;
 }
 
+int account_take_signin(const char *name, const char *secret) {
+    Request q = {.op = ACCOUNT_OP_DISCORD};
+    snprintf(q.name, sizeof q.name, "%s", name ? name : "");
+    snprintf(q.pin, sizeof q.pin, "%s", secret ? secret : "");
+    int queued = begin(&q, 0);
+    memset(&q, 0, sizeof q);
+    return queued;
+}
+
 int account_check(void) { return begin(&(Request){.op = ACCOUNT_OP_CHECK}, 1); }
 int account_delete(void) { return begin(&(Request){.op = ACCOUNT_OP_DELETE}, 0); }
 int account_sign_out(void) { return begin(&(Request){.op = ACCOUNT_OP_SIGN_OUT}, 0); }
@@ -737,9 +1005,9 @@ static void pin_flags(OnlineSnapshot *s, void *arg) {
 
 static void run_show_pin(void *arg) {
     (void)arg;
-    char pin[16];
+    char pin[SEATAPI_SECRET_MAX + 1];
     get("pin", pin, sizeof pin);
-    int on = seatapi_pin_ok(pin);
+    int on = seatapi_pin_ok(pin) && !seatapi_is_device_key(pin);   // a device key is no PIN to show
     shown_set(on ? pin : NULL);
     memset(pin, 0, sizeof pin);
     online_core_edit(pin_flags, &on);

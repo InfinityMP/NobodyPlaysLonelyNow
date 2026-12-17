@@ -56,7 +56,9 @@ typedef struct OnlineSnapshot {
     // the account in the mod's settings, as the game's own sign-in reads it (backend_plugin.c use_settings)
     int account_read;     // the settings were read at least once since the start
     int consent;          // consent18 = 1
-    int has_pin;          // a PIN is stored
+    int has_pin;          // a PIN is stored (or a device key)
+    int pin_is_key;       // what is stored is a device key a Discord sign-in gave (seatapi_is_device_key): no PIN to show
+    int discord_made;     // the account was made or signed in with Discord (DISCORD_KEY): its PIN, if any, is not shown
     char server[256];     // "" when none
     // The Identity Provider the server names (ONLINE_IDENTITY_KEY), "" when it keeps its own accounts; and the
     // accounts address both make (seatapi_accounts_base): where the account, friends and consent are. "" without a
@@ -67,6 +69,10 @@ typedef struct OnlineSnapshot {
     // lives. "" when the accounts are the server's own, or the name was never read: show the host then. Kept in the
     // settings (ONLINE_IDENTITY_NAME_KEY) with the provider it belongs to, so it shows offline too.
     char identity_name[64];
+    // That Identity Provider lets players sign in with Discord (its status's `discordSignIn`, read with its name this
+    // run; online/signin.h). 0 until read, and for a server's own accounts.
+    int discord_sign_in;
+    int identity_read;    // that status was read this run for the Identity Provider in accounts (discord_sign_in holds)
     char name[64];        // pin_name; "" when none
     uint32_t reloads;     // how often the settings were read since the start
     OnlineAccount acct;   // online/account.c
@@ -101,11 +107,18 @@ void online_core_snapshot(OnlineSnapshot *out);
 typedef void (*OnlineEdit)(OnlineSnapshot *s, void *arg);
 void online_core_edit(OnlineEdit edit, void *arg);
 
-// Something that follows the state (the welcome's home card, ui/page_welcome.c): fn() runs after every
+// Something that follows the state (a mod's home card, say): fn() runs after every
 // online_core_edit, on the thread that edited (the worker, a service's thread), with no lock of the core held. It must
 // be cheap and must not call online_core_edit. Kept for the process's life; the same fn twice is one. 1 kept, 0 when 4
 // are there already.
 int online_core_on_change(void (*fn)(void));
+
+// Something the worker does by itself: fn() runs on the worker right after the start's first read of the settings, and
+// then whenever the worker had nothing to do for ONLINE_CORE_TICK_MS (the shared account store looks whether another
+// game changed it). It must be cheap when there is nothing new. Kept for the process's life; the same fn twice is one.
+// 1 kept, 0 when 4 are there already.
+enum { ONLINE_CORE_TICK_MS = 5000 };
+int online_core_on_tick(void (*fn)(void));
 
 // Runs job(arg) on the worker, after the jobs queued before it. 1 queued; 0 when the core is not running or 32 wait.
 // A job dropped by a stop is never called: arg must not be something only the job frees.
@@ -113,6 +126,9 @@ typedef void (*OnlineJob)(void *arg);
 int online_core_post(OnlineJob job, void *arg);
 // Queues a fresh read of the account from the settings (a page changed them, or the player asked). 1 queued.
 int online_core_reload(void);
+// The Identity Provider in OnlineSnapshot.accounts is asked for its status again (its name, whether it has Discord
+// sign-in) while identity_read is 0: for a page that waits for that answer. At most every 5 s; any thread, no I/O. 1 queued.
+int online_core_ask_identity(void);
 
 // Online play's setup (the network, the server, the account, the consent) is fixed once the game went online in this
 // run: the game signed in with it. Before that it may change in the game too (a console has no start screen: the
@@ -132,6 +148,8 @@ const char *online_core_server_key(void);
 #define ONLINE_IDENTITY_KEY "identity"
 // The last Identity Provider name read (OnlineSnapshot.identity_name), as "<provider's base URL> <name>". The core's.
 #define ONLINE_IDENTITY_NAME_KEY "identity_name"
+// "1": the account in use was made or signed in with Discord (its PIN, a fallback, is not shown). The store keeps it too.
+#define DISCORD_KEY "pin_discord"
 // The accounts address of the settings now (the server's key and ONLINE_IDENTITY_KEY; seatapi_accounts_base): 1 and
 // out, else 0 (no server). The worker's thread, or any thread while the core runs.
 int online_core_accounts(char *out, size_t cap);

@@ -15,6 +15,14 @@
 //                                        PIN belongs to one name at one origin and comes back when the player returns
 //                                        there, or picks another server of the same Identity Provider; `privacy` is
 //                                        the policy version accepted
+//   infinity.store=1                     the profiles went to the shared account store once (below)
+//
+// The shared account store (store.h): one file of the user's that every game built on this core shares, one account per
+// origin. The settings above are this game's copy of it. A profile written here goes there at once; what another game
+// wrote there comes here at the start and while the game runs (the core's tick: the file's time, every 5 s when idle),
+// not after the game went online with the account. Signing out or deleting signs out in every game. The first start
+// with the store moves the profiles of the settings into it: an origin it has no account for gets this one; the same
+// gamertag with another PIN keeps the PIN the server takes; another gamertag there wins (that game came first).
 //
 // The account's calls (register, sign in, delete, consent) go to the accounts address (seatapi_accounts_base): the
 // Identity Provider of the chosen server, or the server. The player never picks an Identity Provider: it comes from
@@ -42,6 +50,7 @@ typedef enum AccountOp {
     ACCOUNT_OP_SIGN_OUT,
     ACCOUNT_OP_SERVER,
     ACCOUNT_OP_CONSENT,
+    ACCOUNT_OP_DISCORD,
 } AccountOp;
 
 // How an action ended (OnlineSnapshot.acct.result). Below ACCOUNT_E_FIRST it worked.
@@ -107,6 +116,10 @@ int account_register(const char *name);
 // (ACCOUNT_SIGNED_IN, or ACCOUNT_RESTORED after a purge) and when the server cannot be asked now (ACCOUNT_PIN_KEPT);
 // a wrong PIN saves nothing.
 int account_use_pin(const char *name, const char *pin);
+// A Discord sign-in ended (online/signin.h): name, and what signs it in (secret: this device's key, or the PIN of a
+// gamertag made now), are the account from now on, kept like a PIN the player typed and never shown. A sign-in with
+// them then tells what the server holds of the consent. ACCOUNT_SIGNED_IN; ACCOUNT_E_NO_SERVER without a server.
+int account_take_signin(const char *name, const char *secret);
 // Signs in with the saved name and PIN, to know they still hold and what the server has of the consent; restores a
 // purged profile. The sign-in is ended again: holding a presence is the friends service's.
 int account_check(void);
