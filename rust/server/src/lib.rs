@@ -86,7 +86,10 @@ async fn run_game(product: product::Product, game: Game) {
     let cmd = args.first().map(String::as_str);
     let arg = args.get(1).map(String::as_str);
     if matches!(cmd, Some("--version") | Some("version")) {
-        println!("server {}\n{ATTRIBUTION}\n{LICENSE_NOTICE}", env!("CARGO_PKG_VERSION"));
+        // The game's own name and release first: a program built on NobodyPlaysLonelyNow is marked as its own
+        // (ADDITIONAL-TERMS.md, section 2.1).
+        let p = product::get();
+        println!("{} server {}\nNobodyPlaysLonelyNow server {}\n{ATTRIBUTION}\n{LICENSE_NOTICE}", p.name, p.version, env!("CARGO_PKG_VERSION"));
         return;
     }
     // Every command that serves says what it is built on (ADDITIONAL-TERMS.md, section 1.3).
