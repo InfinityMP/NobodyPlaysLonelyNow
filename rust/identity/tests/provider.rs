@@ -246,9 +246,41 @@ async fn a_deleted_profile_s_token_is_not_the_next_owner_s() {
     let (_, r) = call(&app, "POST", "/identity/v1/tokens", Some(&old), Some(json!({"aud": SF}))).await;
     let token = r["token"].as_str().unwrap().to_string();
     assert_eq!(call(&app, "DELETE", "/identity/v1/profiles/Ana", None, Some(json!({"pin": pin}))).await.0, StatusCode::NO_CONTENT);
-    let (ana, bia) = (sign_up(&app, "Ana").await, sign_up(&app, "Bia").await);
-    befriend(&app, &ana, &bia, "Bia", "Ana").await;
     assert_eq!(call(&app, "GET", "/identity/v1/friends/names", Some(&token), None).await.0, StatusCode::UNAUTHORIZED);
+    // A deleted account's name is held for it (60 days), so no next owner yet; and its PIN says why.
+    let (st, r) = call(&app, "POST", "/identity/v1/profiles", None, Some(json!({"name": "Ana"}))).await;
+    assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NAME_REGISTERED")), "{r}");
+    let (st, r) = call(&app, "POST", "/identity/v1/presence", None, Some(json!({"name": "Ana", "pin": pin}))).await;
+    assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("ACCOUNT_DELETED")), "{r}");
+}
+
+/// A rename moves the account to the new name: friends follow, the old sign-in ends, the next rename waits 60 days.
+#[tokio::test]
+async fn a_rename_moves_the_account_and_waits_60_days_for_the_next() {
+    let app = app(Policy::default());
+    let (_, r) = call(&app, "POST", "/identity/v1/profiles", None, Some(json!({"name": "Ana"}))).await;
+    let pin = r["pin"].clone();
+    let (_, r) = call(&app, "POST", "/identity/v1/presence", None, Some(json!({"name": "Ana", "pin": pin}))).await;
+    let ana = r["token"].as_str().unwrap().to_string();
+    let bia = sign_up(&app, "Bia").await;
+    befriend(&app, &ana, &bia, "Bia", "Ana").await;
+    let (st, r) = call(&app, "GET", "/identity/v1/players/me", Some(&ana), None).await;
+    assert_eq!((st, &r["nextRenameAt"]), (StatusCode::OK, &Value::Null), "{r}");
+    let (st, r) = call(&app, "PUT", "/identity/v1/players/me/name", Some(&ana), Some(json!({"name": "Bia"}))).await;
+    assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("NAME_REGISTERED")), "{r}");
+    let (st, r) = call(&app, "PUT", "/identity/v1/players/me/name", Some(&ana), Some(json!({"name": "Anna"}))).await;
+    assert_eq!((st, r["name"].as_str(), r["previousName"].as_str()), (StatusCode::OK, Some("Anna"), Some("Ana")), "{r}");
+    let next = r["nextRenameAt"].as_u64().unwrap();
+    assert_eq!(next, NOW_MS / 1000 + 60 * 86_400);
+    assert_eq!(call(&app, "GET", "/identity/v1/players/me", Some(&ana), None).await.0, StatusCode::UNAUTHORIZED, "signed out");
+    let (_, r) = call(&app, "POST", "/identity/v1/presence", None, Some(json!({"name": "Anna", "pin": pin}))).await;
+    let anna = r["token"].as_str().unwrap().to_string();
+    let (_, r) = call(&app, "GET", "/identity/v1/players/me", Some(&anna), None).await;
+    assert_eq!(r["nextRenameAt"].as_u64(), Some(next));
+    let (_, r) = call(&app, "GET", "/identity/v1/players/me", Some(&bia), None).await;
+    assert_eq!(r["friends"][0]["name"].as_str(), Some("Anna"), "{r}");
+    let (st, r) = call(&app, "PUT", "/identity/v1/players/me/name", Some(&anna), Some(json!({"name": "Anita"}))).await;
+    assert_eq!((st, r["error"]["code"].as_str(), r["error"]["nextRenameAt"].as_u64()), (StatusCode::TOO_MANY_REQUESTS, Some("RENAME_TOO_SOON"), Some(next)));
 }
 
 #[tokio::test]

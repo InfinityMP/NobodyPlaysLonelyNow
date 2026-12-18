@@ -280,6 +280,26 @@ themselves; the owner's own list carries each friend's state and game). `PUT /pl
 `seatapi_friends_visibility`. A game server that forwards its account routes to the Identity Provider forwards these
 too. Leaderboards are not here: they are each game's.
 
+## Renaming and deleting accounts
+
+A gamertag can't be deleted on its own: a player renames it, or deletes the whole account.
+
+- **Rename**: `PUT /players/me/name {"name"}` (signed in as above), once every 60 days. `GET /players/me` carries
+  `nextRenameAt` (unix seconds; null: now). Answers `{"name", "previousName", "nextRenameAt"}` and ends the player's
+  sign-ins: sign in again under the new name (the PIN and device keys move with it, and so do friends and the reports
+  the account filed or that name it). 429 `RENAME_TOO_SOON` (with `nextRenameAt`), `NAME_INVALID`, `NAME_REGISTERED`,
+  `NAME_RESERVED`, `BANNED`.
+- **Delete** (`DELETE /profiles/<name>` with the PIN or a device key, or the bot's `POST /discord/delete`) puts the
+  account away: friends, requests, device keys, the Discord tie, avatar and acceptances go; the account id, its names,
+  its last Discord account, its bans and the reports by or about it stay, for moderation. Signing in to it then
+  answers 403 `ACCOUNT_DELETED`. Signing in with the same Discord account and choosing a gamertag brings the same account
+  back (its id and record; its old gamertag if still free).
+- **Names given up** by a rename or a delete stay the account's for 60 days (`NAME_REGISTERED` for anyone else), then
+  are free. Every one is kept in the account's history (`name_history`).
+- **Automatic**: an account unused past `[registry] expire_days` is put away the same way, its name free at once. A
+  gamertag untied from Discord past `[discord] delete_untied_after_hours` is put away if it was ever tied (leaving the
+  Discord server is no way out of a record) and erased only if it never was.
+
 ## Compatibility
 
 - **Local identity is the default** and behaves exactly as today: the same `/seat/v1/profiles`, `/presence`,

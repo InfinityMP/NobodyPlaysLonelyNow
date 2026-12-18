@@ -442,8 +442,11 @@ async fn owner_deletes_profile_with_pin_and_its_session_ends() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     let (_, s) = h.call("GET", "/seat/v1/status", None, None).await;
     assert_eq!(s["seated"], 0);
+    // The account is put away, not erased: its name is held for it (60 days) and its PIN says why.
     let (st, _) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": "ana"}))).await;
-    assert_eq!(st, StatusCode::CREATED, "the name is free again");
+    assert_eq!(st, StatusCode::CONFLICT, "the name is held for the deleted account");
+    let (st, r) = h.call("POST", "/seat/v1/sessions", None, Some(json!({"name": "ana", "pin": pin}))).await;
+    assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("ACCOUNT_DELETED")), "{r}");
 }
 
 #[tokio::test]

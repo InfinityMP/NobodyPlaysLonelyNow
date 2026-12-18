@@ -17,6 +17,11 @@
 //!   - 404 `PROFILE_NOT_FOUND` for a gamertag that isn't registered or is banned.
 //! - `PUT /players/me/friends-visibility {"friendsVisibility": "everyone"|"members"|"me"}`: who sees your friends list.
 //!   Answers `{"friendsVisibility"}`; 400 `VISIBILITY_INVALID`.
+//! - `PUT /players/me/name {"name"}`: rename your gamertag, once every 60 days (`GET /players/me` has `nextRenameAt`,
+//!   unix seconds, null when a rename is allowed now). Answers `{"name", "previousName", "nextRenameAt"}`, and your
+//!   sign-ins end: sign in again under the new name (device keys move with it). 429 `RENAME_TOO_SOON` (with
+//!   `nextRenameAt`), 400 `NAME_INVALID`, 409 `NAME_REGISTERED` (also a name another account gave up in the last 60
+//!   days), 403 `NAME_RESERVED`, `BANNED`. Old names stay in the account's history for moderators.
 //!
 //! 401 `PRESENCE_NOT_FOUND` (sign in again), 429 with `Retry-After` ([`limits::PLAYERS_PER_TOKEN`],
 //! [`limits::PLAYER_LOOKUPS_PER_NAME`], [`limits::SETTINGS_PER_TOKEN`]).
@@ -43,6 +48,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
     Router::new()
         .route(&p("/players/me"), get(mine))
         .route(&p("/players/me/friends-visibility"), put(set_visibility))
+        .route(&p("/players/me/name"), put(rename))
         .route(&p("/players/:name"), get(theirs))
         .with_state(accounts)
 }
@@ -161,7 +167,7 @@ fn answer(a: &Accounts, me: &Who, name: &str) -> Response {
     };
     let (online, playing) = if relation == Relation::Member { (Value::Null, Value::Null) } else { presence_of(a, &spelling, &key) };
     let avatar = r.discord_avatar_of(&spelling).map(|(id, av)| crate::discord::avatar_url(&id, av.as_deref()));
-    no_store(json!({
+    let mut body = json!({
         "name": spelling,
         "avatarUrl": avatar,
         "relation": relation.label(),
@@ -169,7 +175,41 @@ fn answer(a: &Accounts, me: &Who, name: &str) -> Response {
         "playing": playing,
         "friendsVisibility": visible,
         "friends": friends,
-    }))
+    });
+    if relation == Relation::Owner {
+        body["nextRenameAt"] = json!(r.next_rename_at(&spelling, a.now() / 1000));
+    }
+    no_store(body)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameBody {
+    name: String,
+}
+
+/// The owner renames their gamertag ([`crate::registry::Registry::rename`]). Their sign-ins under the old name end:
+/// the launcher signs in again under the new one (its device key moved with it).
+async fn rename(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<RenameBody>) -> Response {
+    let (token, who) = match member(&a, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let now = a.now();
+    if let Err(w) = a.limiter().lock().unwrap().take(&format!("pset:{token}"), limits::SETTINGS_PER_TOKEN, now) {
+        return too_many(w);
+    }
+    let new = b.name.trim().to_string();
+    match a.registry().rename(&who.name, &new, now / 1000) {
+        Ok((spelling, next)) => {
+            a.seats().drop_name(&who.name, now);
+            a.presence().lock().unwrap().end_name(&who.name);
+            a.friends_changed();
+            eprintln!("identity: {} renamed to {spelling}", who.name);
+            no_store(json!({"name": spelling, "previousName": who.name, "nextRenameAt": next}))
+        }
+        Err(e) => registry_error(e),
+    }
 }
 
 /// Whether `name` is online and what they play, as their friends see it in the friends list.

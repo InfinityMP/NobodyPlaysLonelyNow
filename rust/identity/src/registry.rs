@@ -48,6 +48,11 @@ use crate::names;
 const DAY: u64 = 86_400;
 /// last_seen is rewritten at most this often per name (fewer writes).
 const SEEN_GRANULARITY: u64 = DAY;
+/// A gamertag may be renamed once per this long.
+pub const RENAME_EVERY: u64 = 60 * DAY;
+/// A name given up by a rename or a delete stays the account's for this long: nobody else registers it, and signing in
+/// to a deleted one answers `ACCOUNT_DELETED`.
+pub const NAME_HOLD: u64 = 60 * DAY;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegistryError {
@@ -64,6 +69,10 @@ pub enum RegistryError {
     Banned,
     /// A Discord account and a gamertag that can't be tied: (code, message).
     Discord(&'static str, String),
+    /// The account was deleted (within [`NAME_HOLD`]): signing in with its Discord account brings it back.
+    AccountDeleted,
+    /// Renamed less than [`RENAME_EVERY`] ago: the next rename is allowed from then (seconds).
+    RenameTooSoon(u64),
     Io(String),
 }
 
@@ -77,6 +86,8 @@ impl std::fmt::Display for RegistryError {
             RegistryError::WrongPin => f.write_str("wrong PIN for that gamertag"),
             RegistryError::Banned => f.write_str(&ban_message()),
             RegistryError::Friend(_, m) | RegistryError::Report(_, m) | RegistryError::Discord(_, m) => f.write_str(m),
+            RegistryError::AccountDeleted => f.write_str("this account was deleted; sign in with Discord to bring it back"),
+            RegistryError::RenameTooSoon(_) => f.write_str("a gamertag can be renamed once every 60 days"),
             RegistryError::Io(m) => write!(f, "registry: {m}"),
         }
     }
@@ -102,6 +113,16 @@ fn hasher() -> Argon2<'static> {
 
 pub fn new_pin() -> String {
     format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000u32))
+}
+
+/// [`Registry::account_history`]: (account id, names given up as (name, when, why), why it is put away if it is).
+pub type AccountHistory = (String, Vec<(String, u64, String)>, Option<String>);
+
+/// A new account id: 32 lower-case hex digits, as `lower(hex(randomblob(16)))` makes them.
+fn random_uid() -> String {
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn hash_pin(pin: &str) -> String {
@@ -412,6 +433,43 @@ impl Registry {
         if !has_col("profiles", "friends_visible")? {
             conn.execute_batch("ALTER TABLE profiles ADD COLUMN friends_visible TEXT NOT NULL DEFAULT 'members';")?;
         }
+        // Renames ([`Registry::rename`]: once per [`RENAME_EVERY`]) and the Discord account a gamertag was last tied to
+        // (kept when untied), so an account that leaves the Discord server is kept like a deleted one, not erased.
+        if !has_col("profiles", "renamed_at")? {
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN renamed_at INTEGER;")?;
+        }
+        if !has_col("profiles", "discord_ever")? {
+            conn.execute_batch(
+                "ALTER TABLE profiles ADD COLUMN discord_ever TEXT;
+                 UPDATE profiles SET discord_ever = discord_id WHERE discord_id IS NOT NULL;",
+            )?;
+        }
+        // Accounts are never erased once they played (deleted, inactive, left the Discord server): what moderation needs
+        // stays (the account id, its names, its Discord account, when; bans and reports are their own tables) so a
+        // cheater can't run away, and signing in with that Discord account again brings the account back. Every name an
+        // account gave up is kept, and held from others for [`NAME_HOLD`] after a rename or a delete.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS deleted_accounts (
+                 uid        TEXT PRIMARY KEY,
+                 key        TEXT NOT NULL,      -- its last gamertag
+                 name       TEXT NOT NULL,
+                 discord_id TEXT,               -- the Discord account it was (last) tied to
+                 created    INTEGER NOT NULL,
+                 deleted    INTEGER NOT NULL,
+                 why        TEXT NOT NULL       -- deleted | inactive | untied
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS deleted_accounts_key ON deleted_accounts(key);
+             CREATE INDEX IF NOT EXISTS deleted_accounts_discord ON deleted_accounts(discord_id) WHERE discord_id IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS name_history (
+                 uid   TEXT NOT NULL,
+                 key   TEXT NOT NULL,
+                 name  TEXT NOT NULL,
+                 until INTEGER NOT NULL,        -- when the account gave it up
+                 why   TEXT NOT NULL            -- renamed | deleted | inactive | untied
+             );
+             CREATE INDEX IF NOT EXISTS name_history_key ON name_history(key);
+             CREATE INDEX IF NOT EXISTS name_history_uid ON name_history(uid);",
+        )?;
         // Device keys (Discord sign-in): each device its own, beside the PIN. Gone with the profile.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS device_keys (
@@ -512,6 +570,50 @@ impl Registry {
         self.insert(name, None, now, false, Some(discord))
     }
 
+    /// The account a Discord account had before it was deleted (or put away), the latest: (uid, created).
+    fn deleted_of_discord(db: &Connection, discord: &str) -> Option<(String, i64)> {
+        db.query_row(
+            "SELECT uid, created FROM deleted_accounts WHERE discord_id = ?1 ORDER BY deleted DESC LIMIT 1",
+            [discord],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// The account that holds `key` ([`NAME_HOLD`] after giving it up by a rename or a delete), if any.
+    fn holder(db: &Connection, key: &str, now: u64) -> Option<String> {
+        let since = now.saturating_sub(NAME_HOLD) as i64;
+        db.query_row(
+            "SELECT uid FROM name_history WHERE key = ?1 AND until > ?2 AND why IN ('renamed', 'deleted') ORDER BY until DESC LIMIT 1",
+            params![key, since],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Put an account away for good, keeping what moderation needs ([`Registry::open`]'s `deleted_accounts`): its
+    /// friendships and device keys go, the reports and bans stay. `why`: deleted | inactive | untied.
+    fn retire(db: &Connection, key: &str, now: u64, why: &str) -> Result<bool, RegistryError> {
+        let row: Option<(String, String, i64, Option<String>)> = db
+            .query_row(
+                "SELECT uid, name, created, COALESCE(discord_id, discord_ever) FROM profiles WHERE key = ?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((uid, name, created, discord)) = row else { return Ok(false) };
+        db.execute(
+            "INSERT OR REPLACE INTO deleted_accounts (uid, key, name, discord_id, created, deleted, why) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![uid, key, name, discord, created, now as i64, why],
+        )?;
+        db.execute("INSERT INTO name_history (uid, key, name, until, why) VALUES (?1, ?2, ?3, ?4, ?5)", params![uid, key, name, now as i64, why])?;
+        Ok(db.execute("DELETE FROM profiles WHERE key = ?1", [key])? > 0)
+    }
+
     fn insert(&self, name: &str, pin: Option<&str>, now: u64, admin: bool, discord: Option<&str>) -> Result<String, RegistryError> {
         names::validate(name).map_err(|e| RegistryError::Invalid(e.to_string()))?;
         if pin.is_some_and(|p| !valid_pin(p)) {
@@ -531,18 +633,34 @@ impl Registry {
         let key = names::key(name);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        // Take over an expired row: delete it first, so its friendships and
-        // requests go with it (an in-place update wouldn't cascade).
+        // Take over an expired row: put it away first (its friendships and requests go with it; an in-place update
+        // wouldn't cascade).
         if self.expire_secs > 0 && !self.is_reserved(name) {
             let cutoff = now.saturating_sub(self.expire_secs) as i64;
-            tx.execute("DELETE FROM profiles WHERE key = ?1 AND last_seen < ?2", params![key, cutoff])?;
+            let expired: bool =
+                tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1 AND last_seen < ?2", params![key, cutoff], |r| r.get::<_, i64>(0))? > 0;
+            if expired {
+                Self::retire(&tx, &key, now, "inactive")?;
+            }
         }
+        // A Discord account whose account was put away gets that account back (its id, so its record follows it).
+        let restore = discord.and_then(|d| Self::deleted_of_discord(&tx, d));
+        // A name another account gave up lately is still theirs (its own account may take it back).
+        if let Some(holder) = Self::holder(&tx, &key, now) {
+            if restore.as_ref().is_none_or(|(uid, _)| *uid != holder) && !admin {
+                return Err(RegistryError::Taken);
+            }
+        }
+        let (uid, created) = match &restore {
+            Some((uid, created)) => (uid.clone(), *created),
+            None => (random_uid(), now as i64),
+        };
         // A row that's still here is live: another registration won the race.
         let untied_since = discord.is_none().then_some(now as i64);
         let n = match tx.execute(
-            "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id, untied_since)
-             VALUES (?1, ?2, ?3, ?4, ?4, lower(hex(randomblob(16))), ?5, ?6)",
-            params![key, name, hash, now as i64, discord, untied_since],
+            "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id, discord_ever, untied_since)
+             VALUES (?1, ?2, ?3, ?4, ?7, ?8, ?5, ?5, ?6)",
+            params![key, name, hash, created, discord, untied_since, now as i64, uid],
         ) {
             Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
                 return Err(discord_has("another gamertag")); // tied by a race since the check
@@ -551,6 +669,10 @@ impl Registry {
         };
         if n == 0 {
             return Err(RegistryError::Taken);
+        }
+        if let Some((uid, _)) = &restore {
+            tx.execute("DELETE FROM deleted_accounts WHERE uid = ?1", [uid])?;
+            eprintln!("registry: {name}: an account put away came back (Discord sign-in)");
         }
         tx.commit()?;
         Ok(pin)
@@ -567,7 +689,7 @@ impl Registry {
         if self.banned_name(name) {
             return Err(RegistryError::Banned);
         }
-        let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
+        let row = self.live(name, now)?.ok_or_else(|| self.missing(name, now))?;
         let cred = self.check_secret(&row, &names::key(name), secret, now)?;
         if now.saturating_sub(row.last_seen) >= SEEN_GRANULARITY {
             let db = self.db.lock().unwrap();
@@ -620,16 +742,32 @@ impl Registry {
         .flatten()
     }
 
-    /// The owner deletes their profile (with its PIN or a device key): the name becomes free.
+    /// Why a sign-in found no profile for `name`: `AccountDeleted` while a deleted account holds it, else `NotFound`.
+    fn missing(&self, name: &str, now: u64) -> RegistryError {
+        let db = self.db.lock().unwrap();
+        let since = now.saturating_sub(NAME_HOLD) as i64;
+        let deleted: bool = db
+            .query_row(
+                "SELECT COUNT(*) FROM name_history h WHERE key = ?1 AND until > ?2 AND why = 'deleted'
+                     AND NOT EXISTS (SELECT 1 FROM profiles p WHERE p.uid = h.uid)",
+                params![names::key(name), since],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if deleted { RegistryError::AccountDeleted } else { RegistryError::NotFound }
+    }
+
+    /// The owner deletes their account (with its PIN or a device key): it is put away ([`Self::retire`]), its name
+    /// held for [`NAME_HOLD`]; signing in with its Discord account brings it back.
     pub fn delete(&self, name: &str, pin: &str, now: u64) -> Result<(), RegistryError> {
         let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
         let key = names::key(name);
         let cred = self.check_secret(&row, &key, pin, now)?;
         // Only the row whose secret was checked (not a re-registration since).
         let db = self.db.lock().unwrap();
-        let Some((created, uid)) = Self::cred_row(&db, &key, &cred) else { return Ok(()) };
-        if db.execute("DELETE FROM profiles WHERE key = ?1 AND uid = ?2", params![key, uid])? > 0 {
-            db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, created])?;
+        if Self::cred_row(&db, &key, &cred).is_some() {
+            Self::retire(&db, &key, now, "deleted")?;
         }
         Ok(())
     }
@@ -820,7 +958,7 @@ impl Registry {
         let db = self.db.lock().unwrap();
         // Only the row whose PIN was checked, and only if nobody tied it since.
         match db.execute(
-            "UPDATE profiles SET discord_id = ?3, last_seen = ?4, untied_since = NULL, discord_avatar = NULL
+            "UPDATE profiles SET discord_id = ?3, discord_ever = ?3, last_seen = ?4, untied_since = NULL, discord_avatar = NULL
              WHERE key = ?1 AND pin_hash = ?2 AND discord_id IS NULL",
             params![names::key(name), pin_hash, discord, now as i64],
         ) {
@@ -874,42 +1012,50 @@ impl Registry {
         Ok(changed)
     }
 
-    /// The gamertag tied to a Discord account, deleted at that account's request (the bot): the name becomes free and the
-    /// reports it filed go, as an owner delete does. `name` must be that gamertag (`NotFound` otherwise).
-    pub fn delete_discord(&self, discord: &str, name: &str) -> Result<String, RegistryError> {
+    /// The account tied to a Discord account, deleted at that account's request (the bot): put away as an owner delete
+    /// does. `name` must be its gamertag (`NotFound` otherwise).
+    pub fn delete_discord(&self, discord: &str, name: &str, now: u64) -> Result<String, RegistryError> {
         let db = self.db.lock().unwrap();
         let key = names::key(name);
-        let row: Option<(String, i64)> = db
-            .query_row("SELECT name, created FROM profiles WHERE key = ?1 AND discord_id = ?2", params![key, discord], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+        let spelling: Option<String> = db
+            .query_row("SELECT name FROM profiles WHERE key = ?1 AND discord_id = ?2", params![key, discord], |r| r.get(0))
             .optional()?;
-        let (spelling, created) = row.ok_or(RegistryError::NotFound)?;
-        db.execute("DELETE FROM profiles WHERE key = ?1 AND discord_id = ?2", params![key, discord])?;
-        db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, created])?;
+        let spelling = spelling.ok_or(RegistryError::NotFound)?;
+        Self::retire(&db, &key, now, "deleted")?;
         Ok(spelling)
     }
 
-    /// Delete the gamertags no Discord account has had for `after_secs` (`[discord] delete_untied_after_hours`), reserved
-    /// names kept; their names become free and the reports they filed go. Returns their spellings. A name ban stays (its
-    /// own table), so a banned name is still refused.
+    /// The gamertags no Discord account has had for `after_secs` (`[discord] delete_untied_after_hours`), reserved names
+    /// kept: one never tied is erased (its name free, the reports it filed gone); one that was tied (its player left the
+    /// Discord server or lost the role) is put away like a deleted account, so leaving is no way out of a record. Returns
+    /// their spellings. A name ban stays (its own table), so a banned name is still refused.
     pub fn sweep_untied(&self, now: u64, after_secs: u64) -> Vec<String> {
         if after_secs == 0 {
             return Vec::new();
         }
         let cutoff = now.saturating_sub(after_secs) as i64;
         let db = self.db.lock().unwrap();
-        let rows: Vec<(String, String, i64)> = db
-            .prepare("SELECT key, name, created FROM profiles WHERE discord_id IS NULL AND untied_since IS NOT NULL AND untied_since < ?1")
-            .and_then(|mut st| st.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+        let rows: Vec<(String, String, i64, bool)> = db
+            .prepare(
+                "SELECT key, name, created, discord_ever IS NOT NULL FROM profiles
+                 WHERE discord_id IS NULL AND untied_since IS NOT NULL AND untied_since < ?1",
+            )
+            .and_then(|mut st| st.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
             .unwrap_or_default();
         let mut gone = Vec::new();
-        for (key, name, created) in rows.into_iter().filter(|(k, _, _)| !self.reserved.contains(k)) {
-            let n = db
-                .execute("DELETE FROM profiles WHERE key = ?1 AND discord_id IS NULL AND untied_since < ?2", params![key, cutoff])
-                .unwrap_or(0);
-            if n > 0 {
-                let _ = db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, created]);
+        for (key, name, created, was_tied) in rows.into_iter().filter(|(k, ..)| !self.reserved.contains(k)) {
+            let done = if was_tied {
+                Self::retire(&db, &key, now, "untied").unwrap_or(false)
+            } else {
+                let n = db
+                    .execute("DELETE FROM profiles WHERE key = ?1 AND discord_id IS NULL AND untied_since < ?2", params![key, cutoff])
+                    .unwrap_or(0);
+                if n > 0 {
+                    let _ = db.execute("DELETE FROM reports WHERE reporter = ?1 AND reporter_created = ?2", params![key, created]);
+                }
+                n > 0
+            };
+            if done {
                 gone.push(name);
             }
         }
@@ -944,22 +1090,106 @@ impl Registry {
         }
     }
 
-    /// Drop expired profiles. Returns how many.
+    /// Put away the profiles unused past the expiry ([`Self::retire`], "inactive": the name free at once). Returns how
+    /// many.
     pub fn sweep(&self, now: u64) -> usize {
         if self.expire_secs == 0 {
             return 0;
         }
         let cutoff = now.saturating_sub(self.expire_secs) as i64;
         let db = self.db.lock().unwrap();
-        let mut n = 0;
         let keys: Vec<String> = db
             .prepare("SELECT key FROM profiles WHERE last_seen < ?1")
             .and_then(|mut st| st.query_map([cutoff], |r| r.get(0))?.collect())
             .unwrap_or_default();
-        for k in keys.iter().filter(|k| !self.reserved.contains(k)) {
-            n += db.execute("DELETE FROM profiles WHERE key = ?1 AND last_seen < ?2", params![k, cutoff]).unwrap_or(0);
+        keys.iter().filter(|k| !self.reserved.contains(k)).filter(|k| Self::retire(&db, k, now, "inactive").unwrap_or(false)).count()
+    }
+
+    /// The owner renames their gamertag, once per [`RENAME_EVERY`] (`RenameTooSoon` with when the next is allowed).
+    /// Everything moves with the account (friends, devices, the reports it filed or that name it); the old name stays in
+    /// its history and is held from others for [`NAME_HOLD`]. A change of case only is a rename too. Returns the new
+    /// spelling and when the next rename is allowed.
+    pub fn rename(&self, name: &str, new: &str, now: u64) -> Result<(String, u64), RegistryError> {
+        names::validate(new).map_err(|e| RegistryError::Invalid(e.to_string()))?;
+        if self.banned_name(name) || self.banned_name(new) {
+            return Err(RegistryError::Banned);
         }
-        n
+        let (old, newk) = (names::key(name), names::key(new));
+        if self.is_reserved(new) && newk != old {
+            return Err(RegistryError::Reserved);
+        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let row: Option<(String, String, i64, Option<i64>)> = tx
+            .query_row("SELECT uid, name, created, renamed_at FROM profiles WHERE key = ?1", [&old], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let (uid, spelling, created, renamed_at) = row.ok_or(RegistryError::NotFound)?;
+        if spelling == new {
+            return Err(RegistryError::Invalid("that is already your gamertag".into()));
+        }
+        if let Some(at) = renamed_at {
+            let next = at as u64 + RENAME_EVERY;
+            if now < next {
+                return Err(RegistryError::RenameTooSoon(next));
+            }
+        }
+        if newk != old {
+            // An expired profile on the new name is put away first, as a registration would.
+            if self.expire_secs > 0 {
+                let cutoff = now.saturating_sub(self.expire_secs) as i64;
+                let expired: bool =
+                    tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1 AND last_seen < ?2", params![newk, cutoff], |r| r.get::<_, i64>(0))? > 0;
+                if expired {
+                    Self::retire(&tx, &newk, now, "inactive")?;
+                }
+            }
+            let taken: bool = tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&newk], |r| r.get::<_, i64>(0))? > 0;
+            if taken || Self::holder(&tx, &newk, now).is_some_and(|h| h != uid) {
+                return Err(RegistryError::Taken);
+            }
+        }
+        // The children's keys move after the profile's, checked at the commit.
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+        tx.execute("UPDATE profiles SET key = ?2, name = ?3, renamed_at = ?4 WHERE key = ?1", params![old, newk, new, now as i64])?;
+        if newk != old {
+            tx.execute("UPDATE friendships SET requester = ?2 WHERE requester = ?1", params![old, newk])?;
+            tx.execute("UPDATE friendships SET addressee = ?2 WHERE addressee = ?1", params![old, newk])?;
+            tx.execute("UPDATE device_keys SET key = ?2 WHERE key = ?1", params![old, newk])?;
+            tx.execute("UPDATE reports SET reporter = ?2 WHERE reporter = ?1 AND reporter_created = ?3", params![old, newk, created])?;
+            tx.execute("UPDATE reports SET reported = ?2 WHERE reported = ?1 AND reported_created = ?3", params![old, newk, created])?;
+        }
+        tx.execute("INSERT INTO name_history (uid, key, name, until, why) VALUES (?1, ?2, ?3, ?4, 'renamed')", params![uid, old, spelling, now as i64])?;
+        tx.commit()?;
+        Ok((new.to_string(), now + RENAME_EVERY))
+    }
+
+    /// When `name` may next be renamed (seconds); `None`: now (or no such profile).
+    pub fn next_rename_at(&self, name: &str, now: u64) -> Option<u64> {
+        let db = self.db.lock().unwrap();
+        let at: Option<i64> =
+            db.query_row("SELECT renamed_at FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get(0)).optional().ok().flatten().flatten();
+        at.map(|a| a as u64 + RENAME_EVERY).filter(|n| *n > now)
+    }
+
+    /// Moderation: the account id behind a name (live or given up), every name it gave up, oldest first, with when and
+    /// why; and whether the account is put away now (`Some(why)`).
+    pub fn account_history(&self, name: &str) -> Option<AccountHistory> {
+        let db = self.db.lock().unwrap();
+        let key = names::key(name);
+        let uid: String = db
+            .query_row("SELECT uid FROM profiles WHERE key = ?1", [&key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .or_else(|| db.query_row("SELECT uid FROM name_history WHERE key = ?1 ORDER BY until DESC LIMIT 1", [&key], |r| r.get(0)).optional().ok().flatten())?;
+        let names: Vec<(String, u64, String)> = db
+            .prepare("SELECT name, until, why FROM name_history WHERE uid = ?1 ORDER BY until")
+            .and_then(|mut st| st.query_map([&uid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)))?.collect())
+            .unwrap_or_default();
+        let away: Option<String> = db.query_row("SELECT why FROM deleted_accounts WHERE uid = ?1", [&uid], |r| r.get(0)).optional().ok().flatten();
+        Some((uid, names, away))
     }
 
     pub fn count(&self) -> usize {
@@ -1579,7 +1809,7 @@ mod tests {
         // the owner deletes with a device key; the keys go with the profile
         r.delete("ana", &keys[2], 100).unwrap();
         assert!(!r.exists("ana", 100));
-        r.register("Ana", 200, false).unwrap();
+        r.register("Ana", 101 + NAME_HOLD, false).unwrap();
         assert!(r.devices("ana").is_empty());
         assert_eq!(r.login("ana", &keys[3], 200), Err(RegistryError::WrongPin));
     }
@@ -1592,7 +1822,9 @@ mod tests {
         assert_eq!(r.delete("ana", wrong, 1), Err(RegistryError::WrongPin));
         r.delete("ANA", &pin, 1).unwrap();
         assert!(!r.exists("ana", 1));
-        assert!(r.register("ana", 2, false).is_ok());
+        assert_eq!(r.login("ana", &pin, 2), Err(RegistryError::AccountDeleted));
+        assert_eq!(r.register("ana", 2, false), Err(RegistryError::Taken), "held for the deleted account");
+        assert!(r.register("ana", 2 + NAME_HOLD, false).is_ok());
     }
 
     #[test]
@@ -1728,16 +1960,14 @@ mod tests {
         assert_eq!(r.reports("open").unwrap().len(), 2);
         assert_eq!(r.reports("closed").unwrap()[0].outcome.as_deref(), Some("warned"));
         assert_eq!(r.reports("all").unwrap().len(), 3);
-        // Ana deletes her profile: her reports go; Cid's report about Bia stays.
+        // Ana deletes her account: her reports stay for review (a deleted account keeps its record).
         r.delete("ana", &pin, 6).unwrap();
-        let left = r.reports("all").unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].reporter, "Cid");
-        // The report outlives the reported profile, then expires.
+        assert_eq!(r.reports("all").unwrap().len(), 3);
+        // Reports outlive the reported profile, then expire.
         r.release("bia").unwrap();
-        assert_eq!(r.reports("all").unwrap().len(), 1);
+        assert_eq!(r.reports("all").unwrap().len(), 3);
         assert_eq!(r.sweep_reports(REPORT_KEEP_DAYS * DAY + 1), 0);
-        assert_eq!(r.sweep_reports(REPORT_KEEP_DAYS * DAY + 3), 1);
+        assert!(r.sweep_reports(REPORT_KEEP_DAYS * DAY + 6) > 0);
     }
 
     /// A gamertag that expired and was registered again is someone else: the
@@ -1756,11 +1986,11 @@ mod tests {
         assert!(matches!(r.withdraw_report("ana"), Err(RegistryError::Report("REPORT_NOT_FOUND", _))));
         r.file_report("ana", "bia", "other", "new owner", later + 1).unwrap();
         assert_eq!(r.open_report("ana").unwrap().unwrap().details, "new owner");
-        // The new owner deleting their profile leaves the old owner's report for review.
+        // The new owner deleting their account leaves both reports for review: each stays with its own account.
         r.delete("ana", &pin, later + 2).unwrap();
         let left = r.reports("all").unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].details, "old owner's words");
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().any(|x| x.details == "old owner's words"));
     }
 
     fn friends(r: &Registry, who: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -2033,9 +2263,86 @@ mod tests {
         assert_eq!(r.sweep_untied(9001 + h, h), vec!["Evee".to_string()]);
         assert_eq!(r.register("Evee", 9001 + h, false), Err(RegistryError::Banned));
         // Deleted by its Discord account: only the gamertag tied to it.
-        assert_eq!(r.delete_discord(DB, "Ana"), Err(RegistryError::NotFound));
-        assert_eq!(r.delete_discord(DB, "cyd").unwrap(), "Cyd");
+        assert_eq!(r.delete_discord(DB, "Ana", 9100), Err(RegistryError::NotFound));
+        assert_eq!(r.delete_discord(DB, "cyd", 9100).unwrap(), "Cyd");
         assert!(!r.exists("Cyd", 1) && r.name_of_discord(DB).is_none());
+    }
+
+    /// Deleting an account puts it away, never erases it: its reports and bans stay, its name is held, a sign-in to it
+    /// says so, and signing in with its Discord account brings the same account back.
+    #[test]
+    fn a_deleted_account_is_kept_and_comes_back_with_discord() {
+        let r = Registry::open(None, &[], 0).unwrap();
+        let pin = r.register_discord("Cyd", DB, 1000).unwrap();
+        r.register("Ana", 1000, false).unwrap();
+        r.request_friend("Cyd", "Ana", 1000).unwrap();
+        let uid = r.account_history("Cyd").unwrap().0;
+        r.delete("cyd", &pin, 2000).unwrap();
+        assert!(!r.exists("Cyd", 2000));
+        assert_eq!(r.login("Cyd", &pin, 2001), Err(RegistryError::AccountDeleted));
+        assert_eq!(r.register("Cyd", 2001, false), Err(RegistryError::Taken), "held for its account");
+        assert!(r.friend_lists("Ana").unwrap().incoming.is_empty(), "friendships go");
+        let (u, names, away) = r.account_history("cyd").unwrap();
+        assert_eq!((u.as_str(), away.as_deref()), (uid.as_str(), Some("deleted")));
+        assert_eq!(names, vec![("Cyd".to_string(), 2000, "deleted".to_string())]);
+        // Its Discord account signs in again: the same account, under its old name or a new one.
+        r.register_discord("Cyd", DB, 3000).unwrap();
+        assert_eq!(r.account_history("Cyd").unwrap().0, uid);
+        assert_eq!(r.account_history("Cyd").unwrap().2, None);
+        // After the hold, the name is anyone's and a sign-in finds nothing.
+        let pin = r.register_discord("Cyd2", DA, 3000).unwrap();
+        r.delete("Cyd2", &pin, 4000).unwrap();
+        assert_eq!(r.register("Cyd2", 4000 + NAME_HOLD - 1, false), Err(RegistryError::Taken));
+        assert_eq!(r.login("Cyd2", "000000", 4001 + NAME_HOLD), Err(RegistryError::NotFound));
+        assert!(r.register("Cyd2", 4001 + NAME_HOLD, false).is_ok());
+    }
+
+    /// Leaving the Discord server is no way out: a gamertag that was tied is put away when it has been untied for the
+    /// hours set, and the same Discord account gets it back. One never tied is erased.
+    #[test]
+    fn a_gamertag_that_was_tied_is_put_away_not_erased() {
+        let r = Registry::open(None, &[], 0).unwrap();
+        let h = 24 * 3600;
+        r.register_discord("Cyd", DB, 1000).unwrap();
+        let uid = r.account_history("Cyd").unwrap().0;
+        r.unlink_discord_id(DB, 2000).unwrap();
+        assert_eq!(r.sweep_untied(2001 + h, h), vec!["Cyd".to_string()]);
+        assert_eq!(r.account_history("Cyd").unwrap().2.as_deref(), Some("untied"));
+        r.register_discord("Cyde", DB, 3000 + h).unwrap();
+        assert_eq!(r.account_history("Cyde").unwrap().0, uid, "the same account");
+        r.register("Ana", 1000, false).unwrap();
+        assert_eq!(r.sweep_untied(1001 + h, h), vec!["Ana".to_string()]);
+        assert!(r.account_history("Ana").is_none(), "never tied: erased");
+    }
+
+    /// A rename moves everything with the account, once per 60 days; the old name is kept and held for the account.
+    #[test]
+    fn a_gamertag_is_renamed_once_every_60_days() {
+        let r = Registry::open(None, &["Admin".to_string()], 0).unwrap();
+        let t = 1_000_000;
+        let pin = r.register("Ana", t, false).unwrap();
+        r.register("Bia", t, false).unwrap();
+        r.request_friend("Ana", "Bia", t).unwrap();
+        r.accept_friend("Bia", "Ana", t).unwrap();
+        let key = r.add_device("Ana", "PC", t).unwrap();
+        let uid = r.account_history("Ana").unwrap().0;
+        assert_eq!(r.next_rename_at("Ana", t), None);
+        assert_eq!(r.rename("Ana", "Bia", t), Err(RegistryError::Taken));
+        assert_eq!(r.rename("Ana", "admin", t), Err(RegistryError::Reserved));
+        assert_eq!(r.rename("Ana", "Anna", t).unwrap(), ("Anna".to_string(), t + RENAME_EVERY));
+        assert!(!r.exists("Ana", t) && r.exists("Anna", t));
+        assert_eq!(r.login("Anna", &pin, t).unwrap(), "Anna");
+        assert_eq!(r.login("anna", &key, t).unwrap(), "Anna", "device keys move");
+        assert_eq!(r.friend_lists("Bia").unwrap().friends, vec!["Anna".to_string()]);
+        assert_eq!(r.rename("Anna", "Anita", t + RENAME_EVERY - 1), Err(RegistryError::RenameTooSoon(t + RENAME_EVERY)));
+        assert_eq!(r.next_rename_at("Anna", t + 1), Some(t + RENAME_EVERY));
+        assert_eq!(r.register("Ana", t + 1, false), Err(RegistryError::Taken), "held");
+        assert_eq!(r.login("Ana", &pin, t + 1), Err(RegistryError::NotFound), "renamed, not deleted");
+        // Back to the old name, later: it is still the account's.
+        assert_eq!(r.rename("Anna", "Ana", t + RENAME_EVERY).unwrap().0, "Ana");
+        let (u, names, _) = r.account_history("Anna").unwrap();
+        assert_eq!(u, uid);
+        assert_eq!(names.iter().map(|(n, ..)| n.as_str()).collect::<Vec<_>>(), vec!["Ana", "Anna"]);
     }
 
     /// A database from before the clock: its untied gamertags count from when the column is added (the day the new

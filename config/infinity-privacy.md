@@ -1,6 +1,6 @@
 # Infinity privacy policy
 
-This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 15 December 2026.
+This policy is for your **Infinity account** and the **official game servers** that use it ("Infinity Official"). They are run as a hobby by the maintainer of the mods that use Infinity, not by any game's publisher. A server someone else hosts is run by that person, and their own rules apply, even if it lets you play with your Infinity account. Last updated: 18 December 2026.
 
 ## Who can use it
 
@@ -18,9 +18,9 @@ The simplest way in is **Sign in with Discord** in the mod. It opens Infinity's 
 
 You can also tie your gamertag to your Discord account in the Infinity Discord server, with the bot's `/link` command and your gamertag's PIN. Only you see the command, your PIN and the answer. The bot passes your Discord account's **id**, the gamertag and the PIN to Infinity, which checks the PIN; the bot doesn't keep the PIN. Once the gamertag is tied, the bot welcomes you in the server's #welcome channel with a picture of your Discord avatar, your Discord username and the gamertag, which the server's members can see; it reads the avatar and username only to draw that picture and keeps neither.
 
-You can also make a gamertag in the Infinity Discord server, in **#my-account**: the bot passes your Discord account's **id** and the gamertag you chose to Infinity, which makes it, ties it to your Discord account and gives you its PIN, shown only to you; the bot doesn't keep the PIN. In #my-account you can also see your gamertag, get a new PIN, or delete your gamertag.
+You can also make a gamertag in the Infinity Discord server, in **#my-account**: the bot passes your Discord account's **id** and the gamertag you chose to Infinity, which makes it, ties it to your Discord account and gives you its PIN, shown only to you; the bot doesn't keep the PIN. In #my-account you can also see your gamertag, get a new PIN, or delete your account.
 
-Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. A gamertag that stays untied is deleted (see "How long it's kept"). Infinity also keeps your Discord **avatar**: a short code that points to Discord's own copy of the picture, so your friends' lists and the Infinity portal (see "Who sees what") can show it. It never gets your email address, and it contacts Discord only during a Discord sign-in.
+Infinity keeps your Discord account's **id**, tied to your gamertag: one gamertag per Discord account. When you leave the Infinity Discord server, are banned from it, or lose the role its rules give, the bot tells Infinity, which unties the gamertag; you can also untie it with `/unlink`. A gamertag that stays untied is deleted as an account is (see "How long it's kept"). Infinity also keeps your Discord **avatar**: a short code that points to Discord's own copy of the picture, so your friends' lists and the Infinity portal (see "Who sees what") can show it. It never gets your email address, and it contacts Discord only during a Discord sign-in.
 
 ## What Infinity keeps
 
@@ -30,7 +30,8 @@ In its database:
 - your **Discord account's id** and its **avatar** code, once your gamertag is tied to it;
 - for each device you signed in with Discord: a **hash of its key** (never the key itself), the device's name the mod sends (such as "Windows PC" or "Steam Deck"), and when it was made and last used. At most 8 per gamertag: a ninth replaces the one unused the longest;
 - **which version of the Discord server's rules you agreed to** on the Discord sign-in page, and when;
-- an **account number**: a random number made for your account. It stays the same until the account is deleted and is never given to anyone else;
+- an **account number**: a random number made for your account. It stays the same for the account's whole life, also after a rename or a delete, and is never given to anyone else;
+- the **gamertags your account had before**, with when and why each was given up (renamed, deleted, unused, untied). You can rename your gamertag once every **60 days**;
 - when you registered and when you last signed in;
 - **which version of this policy you accepted and when**;
 - your **friends and friend requests**;
@@ -80,8 +81,10 @@ The official servers list themselves in the Beholder, the public server director
 
 ## How long it's kept
 
-- An account you haven't signed in to for **365 days** is deleted, with its account number, friends, requests and policy acceptance.
-- A gamertag that isn't tied to a Discord account is deleted after **24 hours**, counted from when it was made or untied, in the same way. After you delete or untie a gamertag in Discord, you can make a new one 30 minutes later.
+- An account you haven't signed in to for **365 days** is deleted as described under "Your choices", and its gamertag is free for anyone at once.
+- A gamertag that isn't tied to a Discord account is deleted after **24 hours**, counted from when it was made or untied: one that was never tied is erased completely, with its account number, friends, requests, policy acceptance and the reports it filed; one that was tied before is deleted as described under "Your choices". After you delete your account or untie a gamertag in Discord, you can make a new one 30 minutes later.
+- A gamertag you gave up by a rename or a delete stays reserved for your account for **60 days**: nobody else can register it, and you can take it back. After that, anyone can. It stays in your account's list of former gamertags.
+- The **moderation record** of a deleted account (see "Your choices") is kept without an end date, so that deleting an account is no way around a ban or a report.
 - Reports are deleted **90 days** after they're filed, reviewed or not.
 - A rating (VR) on an official server stays in that server's database while the server keeps ratings, also after your account is deleted, but without a gamertag it's shown nowhere. Since its id is made from the gamertag, someone who later registers the same gamertag would get it; ask the host to remove it.
 - A banned gamertag, and its Discord account's id, stay banned until the host lifts it, even if the account is deleted. A banned IP address is deleted after **14 days**.
@@ -90,7 +93,11 @@ The official servers list themselves in the Beholder, the public server director
 
 ## Your choices
 
-Deleting your account in the mod's settings, or in #my-account in the Infinity Discord server, deletes your gamertag, PIN, device keys, account number, the tie to your Discord account, the rules you agreed to, friends and the reports you filed, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. It doesn't delete an old account from before Infinity (see above). In the mod it needs your PIN or that device's key, and in Discord your Discord account, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
+**Deleting your account**, in the mod's settings or in #my-account in the Infinity Discord server, deletes your PIN, device keys, the tie to your Discord account, your avatar, the rules you agreed to, your policy acceptance and your friends and requests, right away and for **every** game that uses Infinity. A backup copy may hold them for about 7 more days. You can't delete a gamertag and keep the account: you can rename it instead (once every 60 days).
+
+So that deleting an account is no way around a ban or a report, Infinity keeps its **moderation record**: the account number, its gamertag and former gamertags, the id of the Discord account it was tied to, when it was made and deleted, and, kept as they would be anyway, its bans and the reports filed by or about it. Nobody can sign in to a deleted account, and it shows up nowhere. Signing in with Discord again with the same Discord account brings the account back, with its record (and its gamertag, if it's still free), but not the friends, keys and acceptances that were deleted.
+
+It doesn't delete an old account from before Infinity (see above). In the mod it needs your PIN or that device's key, and in Discord your Discord account, so nobody else can do it for you. Data a game server keeps about you by itself is not deleted with it: ask that server's host.
 
 You can withdraw a report while it waits for review. You can **withdraw your acceptance of this policy** in the mod; the server may then stop giving you a seat until you accept again. Reports other players filed about you are kept until they expire, so the host can review them.
 

@@ -404,14 +404,16 @@ async fn a_member_makes_a_gamertag_in_discord_deletes_it_and_waits_for_the_next(
     let (st, r) = make(&app, &made(50), "Gus").await;
     assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "BANNED"), "{r}");
 
-    // Deleting: only the tied gamertag, typed again. The name is free and the PIN signs in no more.
+    // Deleting: only the tied gamertag, typed again. The account is put away: its PIN signs in no more (ACCOUNT_DELETED),
+    // and the same Discord account gets it back.
     let (st, r) = delete(&app, &me, "Dora").await;
     assert_eq!((st, code(&r), r["error"]["name"].as_str()), (StatusCode::CONFLICT, "GAMERTAG_MISMATCH", Some("Cora")), "{r}");
     let (st, r) = delete(&app, &me, "cora").await;
     assert_eq!((st, r["name"].as_str()), (StatusCode::OK, Some("Cora")), "{r}");
     assert_eq!(r["createAfter"].as_u64(), Some((NOW_MS + 30 * 60_000) / 1000));
     assert!(!registry.exists("Cora", NOW_MS / 1000));
-    assert_eq!(code(&sign_in(&app, "Cora", &pin).await.1), "PROFILE_NOT_FOUND");
+    let (st, r) = sign_in(&app, "Cora", &pin).await;
+    assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "ACCOUNT_DELETED"), "{r}");
     let (st, r) = delete(&app, &me, "Cora").await;
     assert_eq!((st, code(&r)), (StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND"), "{r}");
 

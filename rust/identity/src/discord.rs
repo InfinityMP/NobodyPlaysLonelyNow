@@ -442,7 +442,7 @@ async fn delete(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<DeleteBod
     if a.registry().banned_name(&tied) {
         return registry_error(RegistryError::Banned);
     }
-    match a.registry().delete_discord(&b.discord_id, &tied) {
+    match a.registry().delete_discord(&b.discord_id, &tied, now / 1000) {
         Ok(spelling) => {
             a.limiter().lock().unwrap().record(&format!("create:{}", b.discord_id), limits::CREATE_AFTER_DROP, now);
             a.pin_failures_forget(&spelling);

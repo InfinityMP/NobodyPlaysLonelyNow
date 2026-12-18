@@ -391,6 +391,7 @@ pub const PUBLIC_PATHS: &[&str] = &[
     "/devices/:id",
     "/players/me",
     "/players/me/friends-visibility",
+    "/players/me/name",
     "/players/:name",
 ];
 
@@ -513,6 +514,11 @@ pub fn registry_error(e: RegistryError) -> Response {
             (status, *code)
         }
         RegistryError::Discord(code, _) => (StatusCode::CONFLICT, *code),
+        RegistryError::AccountDeleted => (StatusCode::FORBIDDEN, "ACCOUNT_DELETED"),
+        RegistryError::RenameTooSoon(next) => {
+            let body = json!({"error": {"code": "RENAME_TOO_SOON", "message": e.to_string(), "nextRenameAt": next}});
+            return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+        }
         RegistryError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "REGISTRY_ERROR"),
     };
     error(status, code, e)
