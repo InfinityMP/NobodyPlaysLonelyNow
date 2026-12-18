@@ -13,13 +13,15 @@
 //   - the service against the fake: no account, no consent, the list (friends with their state, requests both ways),
 //     the game a friend plays, a request sent, one accepted (their request first: friends at once), declined, a friend removed, the refusals,
 //     another account in the settings, and the stop (no thread left, the presence ended);
-//   - the policy: its text and version, a server without one, a server that does not answer.
+//   - the policy: its text and version, a server without one, a server that does not answer;
+//   - players' profiles (seatapi_player): your own, a friend's and anyone's, and who sees a friends list.
 #undef NDEBUG
 #include "../src/online/core.h"
 #include "../src/online/friends.h"
 #include "../src/online/policy.h"
 #include "../src/plat.h"
 #include "../src/plat_http.h"
+#include "../src/seatapi.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -329,6 +331,52 @@ static void test_policy(void) {
     printf("policy: the text and its version, asked again, a server that does not answer\n");
 }
 
+static void test_players(void) {
+    static SeatApiPlayer P1;
+    SeatApiPresence rafa, luz;
+    assert(seatapi_sign_in(g_server, "Rafa", "222222", &rafa).status == 200);
+    assert(seatapi_sign_in(g_server, "Luz", "333333", &luz).status == 200);
+    post("/test/v1/friends", "{\"a\":\"Rafa\",\"b\":\"Luz\",\"kind\":\"friends\"}");
+    post("/test/v1/avatar", "{\"name\":\"Luz\",\"avatarUrl\":\"https://cdn.discordapp.com/avatars/5/l.png\"}");
+    post("/test/v1/activity", "{\"name\":\"Luz\",\"activity\":{\"game\":\"starfoxmp\",\"gameName\":\"Star Fox\","
+                              "\"server\":\"https://play.example.net:8001\",\"joinable\":true}}");
+
+    // A friend's: presence, what they play, their list; the friends' names never taken for theirs.
+    assert(seatapi_player(g_server, rafa.token, "luz", &P1).status == 200);
+    assert(!strcmp(P1.name, "Luz") && !strcmp(P1.relation, "friend") && P1.online == 1 && P1.playing);
+    assert(!strcmp(P1.game, "starfoxmp") && !strcmp(P1.game_name, "Star Fox"));
+    assert(!strcmp(P1.avatar_url, "https://cdn.discordapp.com/avatars/5/l.png"));
+    assert(!strcmp(P1.friends_visibility, "members") && P1.friends_shown && P1.nfriends == 1);
+    assert(!strcmp(P1.friends[0].name, "Rafa") && !P1.friends[0].state[0]);
+
+    // Your own: each friend's state and game.
+    assert(seatapi_player(g_server, rafa.token, NULL, &P1).status == 200);
+    assert(!strcmp(P1.name, "Rafa") && !strcmp(P1.relation, "owner") && !P1.playing && !P1.avatar_url[0]);
+    assert(P1.nfriends == 1 && !strcmp(P1.friends[0].name, "Luz") && !strcmp(P1.friends[0].state, "playing"));
+    assert(!strcmp(P1.friends[0].game, "starfoxmp") && !strcmp(P1.friends[0].avatar_url, "https://cdn.discordapp.com/avatars/5/l.png"));
+
+    // Only me: the friend no longer sees the list, the owner does.
+    assert(seatapi_friends_visibility(g_server, luz.token, "me").status == 200);
+    assert(seatapi_player(g_server, rafa.token, "Luz", &P1).status == 200);
+    assert(!strcmp(P1.friends_visibility, "me") && !P1.friends_shown && P1.nfriends == 0 && P1.online == 1);
+    assert(seatapi_player(g_server, luz.token, "me", &P1).status == 200 && P1.friends_shown && P1.nfriends == 1);
+    assert(seatapi_friends_visibility(g_server, luz.token, "members").status == 200);
+
+    // Refused before any call, and by the server.
+    SeatApiResult r = seatapi_friends_visibility(g_server, luz.token, "friends");
+    assert(r.status == 400 && !strcmp(r.code, "VISIBILITY_INVALID"));
+    r = seatapi_player(g_server, rafa.token, "a b", &P1);
+    assert(r.status == 400 && !strcmp(r.code, "NAME_INVALID"));
+    r = seatapi_player(g_server, rafa.token, "Nobody", &P1);
+    assert(r.status == 404 && !strcmp(r.code, "PROFILE_NOT_FOUND") && P1.online == -1 && !P1.name[0]);
+    r = seatapi_player(g_server, "not-a-token", "me", &P1);
+    assert(r.status == 401 && !strcmp(r.code, "PRESENCE_NOT_FOUND"));
+    post("/test/v1/activity", "{\"name\":\"Luz\",\"activity\":null}");
+    seatapi_presence_end(g_server, rafa.token);
+    seatapi_presence_end(g_server, luz.token);
+    printf("players: your own profile, a friend's, who sees a friends list, the refusals\n");
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return fprintf(stderr, "usage: test_friends PORTFILE\n"), 2;
     FILE *f = fopen(argv[1], "r");
@@ -339,6 +387,7 @@ int main(int argc, char **argv) {
     test_notes();
     test_service();
     test_policy();
+    test_players();
     printf("test_friends: OK\n");
     return 0;
 }

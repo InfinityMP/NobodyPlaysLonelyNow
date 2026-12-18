@@ -25,6 +25,9 @@
 //! | privacy answers    | presence   | 10 per minute  |
 //! | privacy text       | ip         | (status bucket)|
 //! | activity updates   | presence   | 30 per minute  |
+//! | player profiles    | presence   | 60 per minute  |
+//! | others' profiles   | profile    | 20 per minute (within the row above) |
+//! | profile settings   | presence   | 10 per minute  |
 //! | identity tokens    | presence   | 30 per minute  |
 //! | Discord links      | Discord id | 10 per hour    |
 //! | /link wrong PINs   | Discord id | 3 free, then waits doubling 1 min → 1 h; the 20th in 48 h bans it (guessing.rs) |
@@ -69,6 +72,12 @@ pub const REPORT_WITHDRAW_PER_NAME: Limit = Limit { max: 5, window_ms: DAY_MS };
 pub const PRIVACY_PER_TOKEN: Limit = Limit { max: 10, window_ms: 60_000 };
 pub const REPORT_GET_PER_TOKEN: Limit = Limit { max: 60, window_ms: 60_000 };
 pub const ACTIVITY_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
+/// `/players/*` reads, per presence.
+pub const PLAYERS_PER_TOKEN: Limit = Limit { max: 60, window_ms: 60_000 };
+/// Looking up someone else's profile, per profile (whichever device asks): browsing others stays slow.
+pub const PLAYER_LOOKUPS_PER_NAME: Limit = Limit { max: 20, window_ms: 60_000 };
+/// Profile settings changed (who sees the friends list), per presence.
+pub const SETTINGS_PER_TOKEN: Limit = Limit { max: 10, window_ms: 60_000 };
 pub const ID_TOKENS_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
 pub const LINK_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
 /// A Discord account's PIN resets (only the resets that happen count): one, then 30 minutes.

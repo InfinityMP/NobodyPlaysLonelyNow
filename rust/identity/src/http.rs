@@ -221,6 +221,15 @@ impl Accounts {
         &self.limiter
     }
 
+    pub(crate) fn seats(&self) -> &Arc<dyn Seats> {
+        &self.seats
+    }
+
+    /// The operator's name for a game id, if it named it (`[games]`).
+    pub(crate) fn game_name(&self, id: &str) -> Option<&String> {
+        self.games.get(id)
+    }
+
     /// Run a registry call that hashes or verifies a PIN on a blocking
     /// thread, at most HASH_SLOTS at once.
     pub async fn hashing<T: Send + 'static>(
@@ -380,6 +389,9 @@ pub const PUBLIC_PATHS: &[&str] = &[
     "/reports",
     "/devices",
     "/devices/:id",
+    "/players/me",
+    "/players/me/friends-visibility",
+    "/players/:name",
 ];
 
 /// The accounts' routes, under `prefix` (e.g. `/seat/v1`), and the policy's text at `/privacy`.
@@ -404,7 +416,8 @@ pub fn public_router(accounts: Accounts, prefix: &str) -> Router {
         .route(&p("/reports"), get(report_get).post(report_file).delete(report_withdraw))
         .route(&p("/devices"), get(devices_list))
         .route(&p("/devices/:id"), delete(device_remove))
-        .with_state(accounts)
+        .with_state(accounts.clone())
+        .merge(crate::players::router(accounts, prefix))
 }
 
 /// `server admin`'s calls (loopback and the admin token): profiles, bans, reports.

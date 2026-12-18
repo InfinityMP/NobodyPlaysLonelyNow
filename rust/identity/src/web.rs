@@ -1,13 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 //! The Infinity portal's calls (infinity.anarqz.dev): a player signed in there with Discord sees and manages their
 //! friends, and anyone sees a gamertag's public profile. The portal calls these from its own server, never a browser,
 //! with the Discord bot's link token (`Authorization: Bearer <token>`), as the bot does; none exist without `[discord]`.
 //!
-//! - `GET /identity/v1/web/profile?name=`: `{"name", "avatarUrl", "friends": [{"name", "avatarUrl"}]}`, no states.
+//! - `GET /identity/v1/web/profile?name=`: `{"name", "avatarUrl", "friendsVisibility", "friends": [{"name", "avatarUrl"}]}`,
+//!   no states.
 //!   404 `PROFILE_NOT_FOUND` for a gamertag that isn't registered or is banned.
 //! - `GET /identity/v1/web/friends?discordId=`: the friends answer the mods get (states, games, requests both ways) for
 //!   the gamertag tied to that Discord account, plus `"name"`. 404 `PROFILE_NOT_FOUND` when none is tied.
 //! - `POST /identity/v1/web/friends {"discordId", "name"}`: ask `name` (or accept, if they asked first).
 //! - `POST /identity/v1/web/friends/accept {"discordId", "name"}` and `.../friends/remove {"discordId", "name"}`.
+//! - `POST /identity/v1/web/friends-visibility {"discordId", "friendsVisibility"}`: who sees that player's friends list
+//!   (`crate::players`); `/web/profile` answers it as `"friendsVisibility"`, and the portal shows the list by it.
 //!
 //! The same limits as a mod's friends calls, per gamertag; consent to the privacy policy as for them (removing needs none).
 
@@ -26,7 +33,7 @@ use crate::presence::Who;
 use crate::registry::{RegistryError, Requested};
 
 /// The most friends a public profile lists.
-const PROFILE_FRIENDS: usize = 200;
+const PROFILE_FRIENDS: usize = crate::players::PROFILE_FRIENDS;
 
 pub fn router(accounts: Accounts, prefix: &str) -> Router {
     if accounts.discord().is_none() {
@@ -38,6 +45,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&p("/web/friends"), get(friends).post(request))
         .route(&p("/web/friends/accept"), post(accept))
         .route(&p("/web/friends/remove"), post(remove))
+        .route(&p("/web/friends-visibility"), post(visibility))
         .with_state(accounts)
 }
 
@@ -71,7 +79,8 @@ async fn profile(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<NameQu
         .map(|f| json!({"name": f, "avatarUrl": lists.discord.get(f).map(|(id, av)| avatar_url(id, av.as_deref()))}))
         .collect();
     let avatar = a.registry().discord_avatar_of(&spelling).map(|(id, av)| avatar_url(&id, av.as_deref()));
-    no_store(json!({"name": spelling, "avatarUrl": avatar, "friends": friends}))
+    let visible = a.registry().friends_visible(&spelling);
+    no_store(json!({"name": spelling, "avatarUrl": avatar, "friendsVisibility": visible, "friends": friends}))
 }
 
 #[derive(Deserialize)]
@@ -183,4 +192,22 @@ fn act(a: &Accounts, who: &Who, f: impl FnOnce(&Accounts) -> Result<(), Registry
         }
         Err(e) => registry_error(e),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VisibilityBody {
+    discord_id: String,
+    friends_visibility: String,
+}
+
+async fn visibility(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<VisibilityBody>) -> Response {
+    let who = match tied(&a, &h, &b.discord_id) {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(w) = a.limiter().lock().unwrap().take(&format!("pset:web:{}", who.key), limits::SETTINGS_PER_TOKEN, a.now()) {
+        return too_many(w);
+    }
+    crate::players::set_friends_visible(&a, &who.name, &b.friends_visibility)
 }

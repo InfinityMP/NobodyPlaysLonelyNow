@@ -16,6 +16,7 @@ pub mod limits;
 pub mod names;
 pub mod oauth;
 pub mod presence;
+pub mod players;
 pub mod privacy;
 pub mod provider;
 pub mod registry;

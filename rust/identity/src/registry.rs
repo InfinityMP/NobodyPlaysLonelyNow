@@ -170,6 +170,9 @@ struct JsonFile {
     profiles: Vec<JsonProfile>,
 }
 
+/// Who may see a profile's friends list: anyone (also signed out, on a website), any signed-in player, or only its owner.
+pub const FRIENDS_VISIBILITY: [&str; 3] = ["everyone", "members", "me"];
+
 const SCHEMA: &str = "
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
@@ -404,6 +407,10 @@ impl Registry {
         // SHA-256 of their text, and when. Gone with the profile.
         if !has_col("profiles", "rules_version")? {
             conn.execute_batch("ALTER TABLE profiles ADD COLUMN rules_version TEXT; ALTER TABLE profiles ADD COLUMN rules_at INTEGER;")?;
+        }
+        // Who sees a profile's friends list ([`FRIENDS_VISIBILITY`]): the player's own choice, "members" until they make one.
+        if !has_col("profiles", "friends_visible")? {
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN friends_visible TEXT NOT NULL DEFAULT 'members';")?;
         }
         // Device keys (Discord sign-in): each device its own, beside the PIN. Gone with the profile.
         conn.execute_batch(
@@ -731,6 +738,29 @@ impl Registry {
     pub fn discord_of(&self, name: &str) -> Option<String> {
         let db = self.db.lock().unwrap();
         db.query_row("SELECT discord_id FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get(0)).optional().ok().flatten().flatten()
+    }
+
+    /// Who sees `name`'s friends list: one of [`FRIENDS_VISIBILITY`] ("members" for no such profile).
+    pub fn friends_visible(&self, name: &str) -> String {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT friends_visible FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|v| FRIENDS_VISIBILITY.contains(&v.as_str()))
+            .unwrap_or_else(|| "members".to_string())
+    }
+
+    /// Set who sees `name`'s friends list. `Invalid` for a value not in [`FRIENDS_VISIBILITY`].
+    pub fn set_friends_visible(&self, name: &str, visible: &str) -> Result<(), RegistryError> {
+        if !FRIENDS_VISIBILITY.contains(&visible) {
+            return Err(RegistryError::Invalid(format!("friendsVisibility is one of {}", FRIENDS_VISIBILITY.join(", "))));
+        }
+        let db = self.db.lock().unwrap();
+        match db.execute("UPDATE profiles SET friends_visible = ?2 WHERE key = ?1", params![names::key(name), visible])? {
+            0 => Err(RegistryError::NotFound),
+            _ => Ok(()),
+        }
     }
 
     /// A gamertag as registered (its spelling), whatever case it is asked in. `None`: no such profile.

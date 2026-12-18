@@ -267,6 +267,19 @@ sign-in application's bot. A post that fails is logged and the tie stands. A sig
 nothing, and the bot's own `/link` and register post nothing (the bot knows those). The sign-in bot needs View Channel
 and Send Messages there.
 
+## Players' profiles (`/identity/v1/players/*`)
+
+A launcher shows a player's profile from the Identity Provider itself, signed in as for the friends API (the presence
+bearer; consent when the policy is enforced). `GET /players/me` and `GET /players/<gamertag>` answer `name`,
+`avatarUrl`, `relation` (owner, friend, member), `online` and `playing` (the owner and their friends only; null for
+anyone else, as presence is for friends), `friendsVisibility` and `friends` (null when the owner keeps them to
+themselves; the owner's own list carries each friend's state and game). `PUT /players/me/friends-visibility
+{"friendsVisibility": "everyone"|"members"|"me"}` sets who sees the list; it is the player's, kept with the profile
+(default "members"), and a website reads and sets the same choice through `/web/profile` and `POST
+/web/friends-visibility` (the bot's token, by Discord account). In the mod core: `seatapi_player` and
+`seatapi_friends_visibility`. A game server that forwards its account routes to the Identity Provider forwards these
+too. Leaderboards are not here: they are each game's.
+
 ## Compatibility
 
 - **Local identity is the default** and behaves exactly as today: the same `/seat/v1/profiles`, `/presence`,

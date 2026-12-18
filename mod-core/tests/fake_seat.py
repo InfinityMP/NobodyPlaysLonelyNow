@@ -48,7 +48,7 @@ POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a P
           "lobbyCa": "-----BEGIN CERTIFICATE-----\nMIIBC8r+AQIDBAUG\n-----END CERTIFICATE-----\n"}
 TOKENS = {}      # identity token -> (name, aud)
 CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0}   # what the tests look at
-ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invites)(/|\?|$)")
+ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invites|players)(/|\?|$)")
 ACCEPTED = {}    # name -> the policy version it accepted
 FRIENDS = set()  # frozenset({a, b}): two names that are friends
 REQUESTS = set() # (from, to): a friend request waiting
@@ -57,6 +57,7 @@ ACTIVITY = {}    # name -> what an Identity Provider's list says of a friend who
 DEVICES = {}     # device key -> name: the keys Discord sign-ins gave
 SIGNINS = {}     # poll token -> {code, device, state, link, ...}: the Discord sign-ins that run, the newest last
 LINKED = set()   # gamertags made with a PIN that Link Discord tied
+VISIBLE = {}     # name -> who sees its friends list ("members" when not set)
 CHANGES = [0]    # counts the changes of the two above: the friends list's cursor
 RESERVED = {"admin"}
 # name (lower case) -> what every profile and sign-in call about it answers: (status, code, headers)
@@ -235,6 +236,34 @@ class Handler(BaseHTTPRequestHandler):
                 if me in AVATAR:
                     answer["myAvatarUrl"] = AVATAR[me]
                 return self.send(200, answer)
+            m = re.match(r"^/seat/v1/players/([^/]+)$", p)
+            if m:   # as an Identity Provider answers: its keys in alphabetical order, the friends before the name
+                me = self.friend_caller()
+                if not me:
+                    return
+                who = me if m.group(1) == "me" else canon(m.group(1))
+                if not who:
+                    return self.error(404, "PROFILE_NOT_FOUND")
+                theirs = sorted(n for pair in FRIENDS if who in pair for n in pair if n != who)
+                rel = "owner" if who == me else "friend" if frozenset({me, who}) in FRIENDS else "member"
+                vis = VISIBLE.get(who, "members")
+                if rel != "owner" and vis == "me":
+                    friends = None
+                elif rel == "owner":
+                    friends = [{"avatarUrl": AVATAR.get(n), "game": ACTIVITY.get(n, {}).get("game"),
+                                "gameName": ACTIVITY.get(n, {}).get("gameName"), "name": n, "state": friend_entry(n)["state"]}
+                               for n in theirs]
+                else:
+                    friends = [{"avatarUrl": AVATAR.get(n), "name": n} for n in theirs]
+                online = playing = None
+                if rel != "member":
+                    online = who in PRESENCE.values() or who in ACTIVITY
+                    a = ACTIVITY.get(who)
+                    if a:
+                        playing = {"course": None, "game": a["game"], "inLobby": False, "kind": None, "kindName": None,
+                                   "state": None, "stateName": None, "title": a.get("gameName")}
+                return self.send(200, {"avatarUrl": AVATAR.get(who), "friends": friends, "friendsVisibility": vis,
+                                       "name": who, "online": online, "playing": playing, "relation": rel})
             if p == "/test/v1/state":   # the fake's own: what the tests look at
                 return self.send(200, {"profiles": sorted(PROFILES), "presences": sorted(PRESENCE.values()),
                                        "devices": sorted(DEVICES.values()),
@@ -462,6 +491,14 @@ class Handler(BaseHTTPRequestHandler):
                                                      "privacyVersion": version()}})
                 ACCEPTED[me] = b["version"]
                 return self.send(204)
+            if p == "/seat/v1/players/me/friends-visibility":
+                me = self.friend_caller()
+                if not me:
+                    return
+                if set(b) != {"friendsVisibility"} or b["friendsVisibility"] not in ("everyone", "members", "me"):
+                    return self.error(400, "VISIBILITY_INVALID")
+                VISIBLE[me] = b["friendsVisibility"]
+                return self.send(200, {"friendsVisibility": VISIBLE[me]})
             return self.error(404, "NOT_FOUND")
 
     def do_DELETE(self):

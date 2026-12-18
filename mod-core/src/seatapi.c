@@ -693,6 +693,81 @@ SeatApiResult seatapi_friends_wait(const char *base, const char *token, const ch
     return r;
 }
 
+// A span's bytes blanked: the keys inside it are no longer found by the flat readers (the answer's own keys are).
+static void blank(char *b, const char *e) {
+    memset(b, ' ', (size_t)(e - b));
+}
+
+static int visibility_ok(const char *v) {
+    return v && (!strcmp(v, "everyone") || !strcmp(v, "members") || !strcmp(v, "me"));
+}
+
+SeatApiResult seatapi_player(const char *base, const char *token, const char *name, SeatApiPlayer *p) {
+    enum { CAP = 131072 };   // 200 friends who play, avatars included
+    char path[96];
+    memset(p, 0, sizeof *p);
+    p->online = -1;
+    int mine = !name || !*name || !strcmp(name, "me");
+    if (!mine && !seatapi_name_ok(name)) {
+        SeatApiResult r = {400, 0, "NAME_INVALID", "3-16 letters, digits, - or _"};
+        return r;
+    }
+    snprintf(path, sizeof path, "/seat/v1/players/%s", mine ? "me" : name);
+    char *out = malloc(CAP);
+    if (!out) {
+        SeatApiResult r = {0, 0, "NO_MEMORY", "out of memory"};
+        return r;
+    }
+    SeatApiResult r = call("GET", base, path, token, NULL, out, CAP);
+    if (r.status != 200) {
+        free(out);
+        return r;
+    }
+    // The lists first, then blanked: their "name", "game" and "avatarUrl" are not the profile's.
+    const char *b, *e;
+    if (seatapi_json_span(out, "friends", &b, &e) && *b == '[') {
+        p->friends_shown = 1;
+        p->nfriends = read_list(b, e, "state", p->friends, SEATAPI_PLAYER_FRIENDS_MAX);
+        blank(out + (b - out), e);
+    }
+    if (seatapi_json_span(out, "playing", &b, &e) && *b == '{') {
+        char obj[512], game[SEATAPI_GAME_MAX + 2], text[256];
+        size_t len = (size_t)(e - b);
+        if (len < sizeof obj) {
+            memcpy(obj, b, len);
+            obj[len] = 0;
+            if (seatapi_json_str(obj, "game", game, sizeof game) && game_ok(game)) {
+                p->playing = 1;
+                memcpy(p->game, game, strlen(game));
+                if (seatapi_json_str(obj, "title", text, sizeof text)) plain_text(text, p->game_name, sizeof p->game_name);
+            }
+        }
+        blank(out + (b - out), e);
+    }
+    char s[SEATAPI_AVATAR_URL_MAX + 2];
+    if (seatapi_json_str(out, "name", s, sizeof s) && seatapi_name_ok(s)) memcpy(p->name, s, strlen(s));
+    if (seatapi_json_str(out, "avatarUrl", s, sizeof s) && strlen(s) <= SEATAPI_AVATAR_URL_MAX && avatar_url_ok(s))
+        memcpy(p->avatar_url, s, strlen(s));
+    if (seatapi_json_str(out, "relation", s, sizeof s) &&
+        (!strcmp(s, "owner") || !strcmp(s, "friend") || !strcmp(s, "member")))
+        memcpy(p->relation, s, strlen(s));
+    if (seatapi_json_str(out, "friendsVisibility", s, sizeof s) && visibility_ok(s)) memcpy(p->friends_visibility, s, strlen(s));
+    int online;
+    if (seatapi_json_bool(out, "online", &online)) p->online = online;
+    free(out);
+    return r;
+}
+
+SeatApiResult seatapi_friends_visibility(const char *base, const char *token, const char *visibility) {
+    char json[64], out[512];
+    if (!visibility_ok(visibility)) {
+        SeatApiResult r = {400, 0, "VISIBILITY_INVALID", "everyone, members or me"};
+        return r;
+    }
+    snprintf(json, sizeof json, "{\"friendsVisibility\":\"%s\"}", visibility);
+    return call("PUT", base, "/seat/v1/players/me/friends-visibility", token, json, out, sizeof out);
+}
+
 SeatApiResult seatapi_friend_request(const char *base, const char *token, const char *name) {
     char json[64], out[512];
     if (!seatapi_name_ok(name)) {

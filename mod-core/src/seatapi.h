@@ -230,6 +230,31 @@ SeatApiResult seatapi_friend_request(const char *base, const char *token, const 
 SeatApiResult seatapi_friend_accept(const char *base, const char *token, const char *name);
 SeatApiResult seatapi_friend_remove(const char *base, const char *token, const char *name);  // reject, cancel or end
 
+// ---- players' profiles (an Identity Provider, and a server that forwards to one: npln 2026-12-18 on)
+enum { SEATAPI_PLAYER_FRIENDS_MAX = 200, SEATAPI_RELATION_MAX = 7, SEATAPI_VISIBILITY_MAX = 8 };
+typedef struct {
+    char name[SEATAPI_NAME_MAX + 1];              // as registered
+    char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];  // Discord's CDN only, as SeatApiFriend's; "" for none
+    char relation[SEATAPI_RELATION_MAX + 1];      // "owner", "friend", "member"
+    // Presence, shown only to the owner and their friends: online -1 when not shown, else 0 or 1. playing 1 with game
+    // (an NPLN_PRODUCT_GAME) and game_name (the Identity Provider's name for it, "" if none) when they play.
+    int online, playing;
+    char game[SEATAPI_GAME_MAX + 1];
+    char game_name[SEATAPI_GAME_NAME_MAX + 1];
+    char friends_visibility[SEATAPI_VISIBILITY_MAX + 1];   // "everyone", "members", "me"
+    // friends_shown 0: the owner keeps the list from this player (friends_visibility "me"). The owner's own list has each
+    // friend's state, game and game_name; anyone else's, names and avatars only.
+    int friends_shown, nfriends;
+    SeatApiFriend friends[SEATAPI_PLAYER_FRIENDS_MAX];
+} SeatApiPlayer;
+// GET /seat/v1/players/{name} (presence bearer): name NULL or "me" for the signed-in player's own. About 50 KB: keep
+// it off small stacks. 200; 404 PROFILE_NOT_FOUND; 401 PRESENCE_NOT_FOUND; 429 RATE_LIMITED (others' profiles: 20 a
+// minute); 400 NAME_INVALID before any call.
+SeatApiResult seatapi_player(const char *base, const char *token, const char *name, SeatApiPlayer *out);
+// PUT /seat/v1/players/me/friends-visibility {friendsVisibility}: who sees the signed-in player's friends list
+// ("everyone", "members", "me"). 200; 400 VISIBILITY_INVALID (also before any call, for another value).
+SeatApiResult seatapi_friends_visibility(const char *base, const char *token, const char *visibility);
+
 // ---- sign in with Discord (an Identity Provider whose status says discordSignIn; docs/identity-provider.md)
 enum { SEATAPI_SIGNIN_CODE_MAX = 16, SEATAPI_SIGNIN_TOKEN_MAX = 80 };
 typedef struct {
