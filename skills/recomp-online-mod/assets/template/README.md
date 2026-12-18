@@ -36,4 +36,5 @@ Zig 0.15 builds the mod for Windows and Linux from one machine. The server is Ru
 - Nothing here contacts the official servers of a platform or a game studio.
 - Not affiliated with, endorsed by or connected to the game's platform holder, publisher or developer.
 
-License: GPL-3.0-or-later. `NOTICE.md` says where the code comes from.
+License: GNU AGPL, version 3 or later, with NobodyPlaysLonelyNow's additional terms (`npln/ADDITIONAL-TERMS.md`).
+Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow. `NOTICE.md` says where the code comes from.

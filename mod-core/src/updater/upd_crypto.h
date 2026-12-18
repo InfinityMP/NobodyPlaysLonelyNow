@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
+// The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
 // Adapted from MKWMP 7d3682a (native/probe/src/updater/upd_crypto.h).
 // What the mod's updater checks a release with:
 // SHA-256 of a file, and the Ed25519 signature of a release's SHA256SUMS (tools/signing.py writes both). Written here

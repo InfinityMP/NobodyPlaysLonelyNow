@@ -84,5 +84,10 @@ Identity Provider and Beholder, and testing two instances on one PC against a lo
 - Not affiliated with, endorsed by or connected to Nintendo or any game's publisher or developer. The names of games
   and services are used only to say what this software works with.
 
-License: GPL-3.0-or-later (see `LICENSE`). The mod core (`mod-core/`) is also under MIT, at your choice
-(`mod-core/LICENSE-MIT`), so a game's own program can carry it. `NOTICE.md` says where the code comes from.
+License: GNU AGPL, version 3 or later (`LICENSE`), with the additional terms in `ADDITIONAL-TERMS.md`. Anything built on
+this code, a client or a server, must show the line "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow"
+in its legal or about notices, and a server whose code you changed must offer its source to its players. The mod core
+(`mod-core/`) may be linked into a game's own program (a recompilation) without that program becoming AGPL, if the
+player can reach the credit line from the mod's or the game's menus (`ADDITIONAL-TERMS.md`, section 3). Versions up
+to 144f092 stay under their earlier licenses (GPL-3.0-or-later; the mod core also MIT). `NOTICE.md` says where the
+code comes from.

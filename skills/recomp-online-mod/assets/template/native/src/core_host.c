@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 // __NAME__'s side of the NPLN mod core (npln/mod-core): the symbols it leaves to the mod.
 //   - npln_tr(key, English): the text of "npln." + key in the mod's catalogs. The mod core fills these texts with
 //     printf, so a catalog's text is used only when its conversions are the English text's, in the same order.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 //! Seated players who no longer play: a server that trusts an Identity Provider asks it every [`EVERY`] about each
 //! session's identity token (the one the seat was taken with, or a heartbeat's fresher one), and ends the sessions of
 //! the players it says are gone: account deleted, banned there, or no longer let play otherwise (see

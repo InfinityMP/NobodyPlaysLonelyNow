@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
+// The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
 // The providers of online play: who runs the servers the game goes online on. A mod lists the ones it knows (its own
 // community servers first; another network later), the player picks one on the servers page, and the choice decides
 // what that page and the profile page show. The choice is the setting `provider` (a provider's id; empty or unknown:

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
+// The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
 // Adapted from MKWMP 7d3682a (native/probe/src/online/friendsvc.c).
 // Friends on a server of the product: see friends.h. g_life orders start and stop (held over the join, never taken by the
 // service's thread or a job); g_lock guards the view, the account in use and its token (held for copies only, never

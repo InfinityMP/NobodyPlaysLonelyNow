@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 //! The server program of a game on the NPLN protocol, as a library: a game's own binary calls [`run`] with its
 //! product identity and its rules, and is then `server` (`server.exe` on Windows). One VM can run both parts:
 //!
@@ -51,7 +55,14 @@ pub struct RoomNow<'a> {
 /// See [`NexGame::rooms`].
 pub type Look = Box<dyn Fn(&[RoomNow<'_>]) + Send + Sync>;
 
-const USAGE: &str = "usage: server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
+/// The attribution line every program built on NobodyPlaysLonelyNow keeps in the notices it shows (ADDITIONAL-TERMS.md,
+/// section 1): a server prints it at start and with `--version`.
+pub const ATTRIBUTION: &str = "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow";
+/// Its license, next to the attribution line.
+pub const LICENSE_NOTICE: &str =
+    "Free software under the GNU AGPL, version 3 or later, with additional terms (ADDITIONAL-TERMS.md); no warranty.";
+
+const USAGE: &str = "usage: server --version | server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
 
 /// Run the server program for `product`, with the game's `rules`, on the process's arguments. Returns when the
 /// command is done; exits the process on a usage error or a failure.
@@ -74,6 +85,14 @@ async fn run_game(product: product::Product, game: Game) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str);
     let arg = args.get(1).map(String::as_str);
+    if matches!(cmd, Some("--version") | Some("version")) {
+        println!("server {}\n{ATTRIBUTION}\n{LICENSE_NOTICE}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // Every command that serves says what it is built on (ADDITIONAL-TERMS.md, section 1.3).
+    if !matches!(cmd, Some("admin") | Some("keygen")) {
+        eprintln!("{ATTRIBUTION}\n{LICENSE_NOTICE}");
+    }
     let result: Result<(), Box<dyn std::error::Error>> = match cmd {
         // No arguments (e.g. double-clicked): host a server.
         None => host::run(&[], game).await,

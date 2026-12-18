@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 //! Sign in with Discord (`[discord] oauth_client_id`): a player makes or recovers their gamertag with one Discord
 //! login, typing no PIN. The gamertag still has a PIN (the server makes it): the game keeps it as its device key and
 //! signs in with it as before, so seats, lobbies, friends and voice see no difference.

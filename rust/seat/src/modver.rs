@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 //! Which mods get a seat: `[seats] min_mod_version`, and `[seats] latest_mod_url`, the project's newest release.
 //!
 //! A mod says its version when it asks for a seat (`modVersion` in `POST /seat/v1/sessions`). With a minimum set, a

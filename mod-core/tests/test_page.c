@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
+// The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
 // The Infinity Account page: src/infinity/inf_page.c, built into a recording builder (and an HTML sketch of each
 // state, for a look: OUTDIR/page-<state>.html).
 //

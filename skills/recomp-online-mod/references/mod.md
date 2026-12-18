@@ -17,7 +17,7 @@
 | `tools/dev/` | the local stack and two-instance scripts (`local-test.md`) | yes |
 | `tools/release/release.py` | zip and SHA256SUMS for CI | yes |
 | `.github/workflows/` | `release.yml`, `ci.yml` | yes |
-| `VERSION`, `CHANGELOG.md`, `README.md`, `NOTICE.md`, `LICENSE` (GPL-3.0-or-later) | | yes |
+| `VERSION`, `CHANGELOG.md`, `README.md`, `NOTICE.md`, `LICENSE` (AGPL-3.0-or-later) | | yes |
 | `research/`, `scratch/` | notes, plans, keys, logs, traces | **no** (gitignored) |
 
 ## The build (`native/build_plugin.py`)

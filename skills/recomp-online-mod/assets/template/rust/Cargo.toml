@@ -6,7 +6,7 @@ members = ["rules", "server"]
 [workspace.package]
 version = "0.1.0"   # = VERSION
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
 product = { path = "../npln/rust/product" }

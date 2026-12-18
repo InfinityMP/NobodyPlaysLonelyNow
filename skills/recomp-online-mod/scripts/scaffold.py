@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+# Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+# built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 """Make a new InfinityMP mod repo from assets/template, with the product's names filled in.
 
     python scaffold.py --out ../ExampleMP --name ExampleMP --mod-id examplemp --game-id examplemp \
         --runtime ExampleRecomp --repo InfinityMP/ExampleMP --env EXMP --server-env EXAMPLEMP --ticket exmp1
 
-Refuses to write into a folder that has files. Copies NobodyPlaysLonelyNow's LICENSE (GPL-3.0-or-later). Then:
+Refuses to write into a folder that has files. Copies NobodyPlaysLonelyNow's LICENSE (AGPL-3.0-or-later). Then:
 git init, git submodule add https://github.com/InfinityMP/NobodyPlaysLonelyNow.git npln, and the first build.
 """
 import argparse

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
+// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 //! A seat server that trusts an Identity Provider (a real one, on a loopback port): seats for identity tokens and for
 //! released launchers' names and PINs, friends in the lobby roster from the Identity Provider, account calls
 //! forwarded, this server's own bans, `identity` in the status.
