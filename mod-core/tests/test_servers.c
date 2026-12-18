@@ -7,7 +7,7 @@
 // The server list: src/online/servers.c. Never the real beholder or a real server: tests/fake_beholder.py
 // listens on 127.0.0.1.
 //
-//   test_servers PORTFILE_A PORTFILE_B TMPDIR      (A: 7 servers 60 ms apart; B: 60 servers at once)
+//   test_servers PORTFILE_A PORTFILE_B TMPDIR      (A: 7 servers 150 ms apart; B: 60 servers at once)
 //
 // Parts:
 //   - the rules, with no state (the launcher's ServerListTests: order, the window of 5, hidden, the bound of 50 measured,
@@ -428,9 +428,9 @@ static void test_module(const Ports *a) {
     WAIT(idle());
     assert(V.state == SERVERS_READY && V.total == 7 && V.nrows == 7 && V.note == SERVERS_NOTE_NONE && V.beholder_ok);
     rows_text(text, sizeof text, 7);
-    EXPECT_TEXT(text, "S1,S2,S3,S4,S5,S6,S7");   // 60 ms apart: nearest first
+    EXPECT_TEXT(text, "S1,S2,S3,S4,S5,S6,S7");   // 150 ms apart: nearest first
     for (int i = 0; i < 7; i++) assert(V.rows[i].online == 1 && V.rows[i].latency_ms >= 0);
-    assert(V.rows[0].latency_ms < V.rows[3].latency_ms && V.rows[3].latency_ms < V.rows[6].latency_ms && V.rows[6].latency_ms >= 3 * 60);
+    assert(V.rows[0].latency_ms < V.rows[3].latency_ms && V.rows[3].latency_ms < V.rows[6].latency_ms && V.rows[6].latency_ms >= 6 * 100);
     assert(V.rows[2].seated == 3 && V.rows[2].capacity == 32);   // what the server itself answered, not the listing
     assert(!strcmp(V.rows[0].region, "test") && !strcmp(V.rows[0].version, "1.4.0"));
     assert(contacted(a, ports, 80) == 7 && listings(a) == 1 && v1_listings(a) == 0);   // v2 answered: v1 not asked

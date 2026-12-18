@@ -156,9 +156,10 @@ def test_modules(zig, build):
                 args = [tmp]
                 if name == "test_bugreport":
                     args = []   # it makes its own folder under TEMP
-                if name == "test_servers":   # two fake beholders with their servers: 7 servers 60 ms apart, 60 at once
+                if name == "test_servers":   # two fake beholders with their servers: 7 servers 150 ms apart (wide enough
+                    # that a busy machine's jitter never swaps two of them), 60 at once
                     files = []
-                    for tag, n, gap in (("a", 7, 60), ("b", 60, 0)):
+                    for tag, n, gap in (("a", 7, 150), ("b", 60, 0)):
                         pf = pathlib.Path(tmp) / f"ports-{tag}"
                         fakes.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fake_beholder.py"), str(pf), str(n),
                                                        str(gap)]))
