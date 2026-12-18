@@ -64,12 +64,21 @@ int seatapi_retired(const char *setting) {
     if (!setting || !SEATAPI_RETIRED_SERVER[0]) return 0;
     const char *s = setting;
     while (*s == ' ' || *s == '\t') s++;
-    size_t n = strlen(s), m = strlen(SEATAPI_RETIRED_SERVER);
+    size_t n = strlen(s);
     while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '/')) n--;
-    if (n != m) return 0;
-    for (size_t i = 0; i < n; i++)
-        if (tolower((unsigned char)s[i]) != SEATAPI_RETIRED_SERVER[i]) return 0;
-    return 1;
+    if (!n) return 0;
+    for (const char *r = SEATAPI_RETIRED_SERVER; *r; r += *r == ',') {
+        size_t m = strcspn(r, ","), i = 0;
+        if (m == n)
+            while (i < n && tolower((unsigned char)s[i]) == r[i]) i++;
+        if (m == n && i == n) return 1;
+        r += m;
+    }
+    return 0;
+}
+
+void seatapi_retired_first(char *out, size_t cap) {
+    if (cap) snprintf(out, cap, "%.*s", (int)strcspn(SEATAPI_RETIRED_SERVER, ","), SEATAPI_RETIRED_SERVER);
 }
 
 int seatapi_base(const char *setting, char *out, size_t cap) {

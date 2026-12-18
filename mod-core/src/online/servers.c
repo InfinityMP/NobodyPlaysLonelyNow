@@ -48,6 +48,9 @@ int servers_base(const char *address, char *out, size_t cap) {
     size_t n = strlen(tmp);
     while (n && tmp[n - 1] == '/') tmp[--n] = 0;
     int w = snprintf(out, cap, "%s%s", scheme ? "" : "http://", tmp);
+    // an old address of the official server is the official server (seatapi.h): a listing that still announces one is
+    // the server in use, and choosing it keeps the address now
+    if (w > 0 && (size_t)w < cap && seatapi_retired(out)) w = snprintf(out, cap, "%s", SEATAPI_DEFAULT_SERVER);
     if (w < 0 || (size_t)w >= cap) {
         out[0] = 0;
         return 0;
@@ -1383,7 +1386,8 @@ int servers_use(const char *row_id) {
     plat_lock_shared(&g_lock);
     int at = row_id ? entry_of_row(row_id) : -1;
     if (at >= 0) {
-        snprintf(base, sizeof base, "%s", S.list[at].address);
+        // an official server listed at an old address is chosen at its new one (seatapi.h)
+        snprintf(base, sizeof base, "%s", seatapi_retired(S.list[at].address) ? SEATAPI_DEFAULT_SERVER : S.list[at].address);
         snprintf(identity, sizeof identity, "%s", S.list[at].identity);
     }
     plat_unlock_shared(&g_lock);

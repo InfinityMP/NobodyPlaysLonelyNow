@@ -38,7 +38,8 @@
 #ifndef NPLN_FORM_NETWORK
 #define NPLN_FORM_NETWORK ""
 #endif
-// The product's own seat server ("": none) and an address it once had, lowercase ("": none). seatapi.h.
+// The product's own seat server ("": none) and the addresses it once had, lowercase, separated by ',' and the oldest
+// first ("": none). seatapi.h.
 #ifndef NPLN_DEFAULT_SERVER
 #define NPLN_DEFAULT_SERVER ""
 #endif

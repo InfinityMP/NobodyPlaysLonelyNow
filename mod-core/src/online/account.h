@@ -146,7 +146,7 @@ void account_server_selected(const char *base, const char *identity);
 // in it: servers_set_used, told after every action and by account_sync). The worker's thread: it reads the settings.
 enum { ACCOUNT_SERVERS_MAX = 16 };
 int account_servers(char (*out)[256], int max);
-// Queues the one-time rewrite of the settings that name the official server's retired address (seatapi.h
+// Queues the one-time rewrite of the settings that name one of the official server's retired addresses (seatapi.h
 // SEATAPI_RETIRED_SERVER) to its address now. 1 queued. Nothing is rewritten when no setting names it.
 int account_migrate_retired(void);
 int account_sync(void);   // queues the telling; 1 queued

@@ -54,10 +54,11 @@ int account_server_key(const char *server, char out[17]) {
     char base[300];
     out[0] = 0;
     if (!server || !*server || !seatapi_base(server, base, sizeof base)) return 0;
-    // the official server keeps the key of its retired address, so the gamertags and PINs kept for it stay found
+    // the official server keeps the key of its first retired address, so the gamertags and PINs kept for it stay found
+    // (seatapi_base already reads every retired address as the official one)
     char official[300];
     if (seatapi_base(SEATAPI_DEFAULT_SERVER, official, sizeof official) && !strcmp(base, official))
-        snprintf(base, sizeof base, "%s", SEATAPI_RETIRED_SERVER);
+        seatapi_retired_first(base, sizeof base);
     uint64_t h = 1469598103934665603ull;   // FNV-1a
     for (const char *p = base; *p; p++) h = (h ^ (uint64_t)(unsigned char)tolower((unsigned char)*p)) * 1099511628211ull;
     snprintf(out, 17, "%016llx", (unsigned long long)h);
@@ -130,7 +131,7 @@ static void list_set(const char *slot, int on) {
     put("acct.list", next);
 }
 
-// The official server moved to SEATAPI_DEFAULT_SERVER: the settings that still name SEATAPI_RETIRED_SERVER (the
+// The official server moved to SEATAPI_DEFAULT_SERVER: the settings that still name one of SEATAPI_RETIRED_SERVER (the
 // player's server, and each kept profile's) are rewritten once. Their keys stay (account_server_key). The worker's.
 static void migrate_retired(void *arg) {
     (void)arg;
@@ -148,7 +149,7 @@ static void migrate_retired(void *arg) {
         if (seatapi_retired(v)) slot_put(t, "server", SEATAPI_DEFAULT_SERVER), moved++;
     }
     if (moved)
-        online_core_log("account: the official server moved: %d setting(s) changed from %s to %s", moved, SEATAPI_RETIRED_SERVER,
+        online_core_log("account: the official server moved: %d setting(s) changed from an old address to %s", moved,
                         SEATAPI_DEFAULT_SERVER);
 }
 

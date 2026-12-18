@@ -14,11 +14,14 @@
 // The product's own server, when it has one (product.h NPLN_DEFAULT_SERVER; "": none, and seatapi_base answers 0
 // without a server set).
 #define SEATAPI_DEFAULT_SERVER NPLN_DEFAULT_SERVER
-// An address that server once had and whose name no longer resolves (NPLN_RETIRED_SERVER, lowercase; "": none):
-// seatapi_base reads it as SEATAPI_DEFAULT_SERVER, and a mod may rewrite the settings that still hold it.
+// The addresses that server once had (NPLN_RETIRED_SERVER: lowercase, separated by ','; "": none): seatapi_base reads
+// each as SEATAPI_DEFAULT_SERVER, and a mod may rewrite the settings that still hold one. The first is the oldest: the
+// official server's kept profiles stay under its key (account_server_key).
 #define SEATAPI_RETIRED_SERVER NPLN_RETIRED_SERVER
-// 1 when a setting names the retired official address (trimmed, any case, with or without a trailing '/').
+// 1 when a setting names one of the retired official addresses (trimmed, any case, with or without a trailing '/').
 int seatapi_retired(const char *setting);
+// The first retired address into out ("" when there is none).
+void seatapi_retired_first(char *out, size_t cap);
 
 // SEATAPI_SECRET_MAX: the longest secret a profile signs in with where a PIN goes: a PIN, or a device key that a Discord
 // sign-in gave this device ("d.<8 hex>.<32 hex>", docs/identity-provider.md). What keeps one has room for that.
