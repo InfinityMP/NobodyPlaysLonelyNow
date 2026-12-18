@@ -35,6 +35,9 @@ pub struct ServerConfig {
     #[serde(default)]
     pub registry: RegistryCfg,
     pub lobby: Lobby,
+    /// `server nex`.
+    #[serde(default)]
+    pub nex: Option<Nex>,
     pub tls: Tls,
     #[serde(default)]
     pub privacy: PrivacyCfg,
@@ -536,6 +539,9 @@ pub struct LobbyPolicy {
 
 fn d_roster_secs() -> u64 { 15 }
 fn d_token_ttl() -> u64 { 12 * 3600 }
+fn d_nex_port() -> u16 { 44300 }
+fn d_nex_connections() -> usize { 512 }
+fn d_loopback() -> std::net::IpAddr { std::net::Ipv4Addr::LOCALHOST.into() }
 fn d_gamesync_host() -> String { "gamesync.npln.nintendo.net".into() }
 
 fn d_host() -> String { "127.0.0.1".into() }
@@ -559,6 +565,40 @@ impl Lobby {
             _ => Err(ConfigError::Invalid("lobby.relay_ports must be \"lo:hi\" with 0 < lo <= hi")),
         }
     }
+}
+
+/// `server nex`: the game server of a game that speaks NEX. Players need a seat: tickets are checked with `[ticket]
+/// public_keys`, and the seats with `[lobby] roster_url` and `roster_token_file`.
+#[derive(Debug, Deserialize)]
+pub struct Nex {
+    /// The game's access key.
+    pub access_key: String,
+    #[serde(default = "d_loopback")]
+    pub host: std::net::IpAddr,
+    #[serde(default = "d_nex_port")]
+    pub port: u16,
+    /// IPv4 and TCP port players reach this server at (0: `port`).
+    pub public_host: std::net::Ipv4Addr,
+    #[serde(default)]
+    pub public_port: u16,
+    /// The two servers of the UDP NAT check, as ip:port (empty: none here). Each also takes the next port, or 10125
+    /// beside 10025. Two public addresses tell the most; a game that is told the ports needs only one.
+    #[serde(default)]
+    pub nat_check: Vec<std::net::SocketAddrV4>,
+    /// UDP relay for players who cannot reach each other (0: off).
+    #[serde(default)]
+    pub relay_port: u16,
+    /// The game's server id, which its relayed packets carry.
+    #[serde(default)]
+    pub game_server: u32,
+    /// Tests on one computer only: the address players are told they are seen from, in place of the real one.
+    #[serde(default)]
+    pub test_public_ip: Option<std::net::Ipv4Addr>,
+    /// What friends who never played here are shown with: the common data the game would upload (hexadecimal).
+    #[serde(default)]
+    pub no_common_data: String,
+    #[serde(default = "d_nex_connections")]
+    pub max_connections: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -615,6 +655,17 @@ impl ServerConfig {
         cfg.lobby.token_secret_file = cfg.lobby.token_secret_file.map(|p| resolve(base, &p));
         cfg.lobby.ban_queue_file = cfg.lobby.ban_queue_file.map(|p| resolve(base, &p));
         cfg.lobby.relay_range()?;
+        if let Some(nex) = &mut cfg.nex {
+            if nex.access_key.is_empty() {
+                return Err(ConfigError::Invalid("nex.access_key must be set"));
+            }
+            if nex.relay_port != 0 && nex.game_server == 0 {
+                return Err(ConfigError::Invalid("nex.relay_port needs nex.game_server"));
+            }
+            if nex.public_port == 0 {
+                nex.public_port = nex.port;
+            }
+        }
         if !(60..=d_token_ttl()).contains(&cfg.lobby.token_ttl_secs) {
             return Err(ConfigError::Invalid("lobby.token_ttl_secs must be 60 to 43200"));
         }

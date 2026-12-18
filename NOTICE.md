@@ -3,6 +3,17 @@
 NobodyPlaysLonelyNow is free software under the **GNU General Public License, version 3 or later** (`LICENSE`).
 Copyright (C) 2026 Alexandre and contributors.
 
+## The mod core: GPL-3.0-or-later or MIT
+
+The mod core (`mod-core/`) is also offered under the **MIT License** (`mod-core/LICENSE-MIT`): use it under either
+license, at your choice (SPDX: `GPL-3.0-or-later OR MIT`). This lets a game's own program carry the mod core when that
+program can't be under the GPL, for example a recompilation that ships code translated from the game. The rest of this
+repository (the server crates, the contracts, the configs, the skills) stays under the GPL only.
+
+Every line of the mod core was written by its copyright holder: the MKWMP files it was adapted from (below) had no
+other author at the commits named in their first lines, and the third-party file it vendors, `qrcodegen` (Project
+Nayuki), is MIT itself.
+
 ## Code from MKWMP
 
 The server crates (`rust/`), the example configs (`config/`) and the mod core (`mod-core/`) are adapted from MKWMP
@@ -17,4 +28,5 @@ ids).
 
 | Component | Where | License |
 | --- | --- | --- |
+| NintendoClients (github.com/kinnay/NintendoClients), Copyright (c) 2017 Yannik Marchand: the NEX wire formats | `rust/nex`, written from its documentation and code | MIT |
 | Rust crates (tokio, axum, reqwest, rustls, ed25519-dalek, serde and others) | the server crates | MIT and/or Apache-2.0 (each crate's own license; `rust/Cargo.lock` lists them) |

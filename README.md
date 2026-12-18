@@ -25,7 +25,7 @@ Nothing here names a game or a product.
 | `ticket` | seat tickets (Ed25519) |
 | `identity-token` | identity tokens (Ed25519), signed and checked; no I/O, so a game server of another kind can depend on it alone |
 | `identity` | the player's identity: gamertags and PINs, consent, friends, reports, bans, the launcher's sign-ins and their rate limits; identity tokens; the Identity Provider (`server identity`, `config/identity.toml`, `docs/identity-provider.md`) |
-| `seat` | the seat server: seats and the queue, seat tickets, and the accounts of `identity` over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`) |
+| `seat` | the seat server: seats and the queue, seat tickets, and the accounts of `identity` over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`); the course a player races on and the rooms they may know of, for their own game's menu (`PUT /seat/v1/sessions/:id/game`) |
 | `lobby` | the game-facing lobby as a transport-free state machine (`Core`), and `GameRules`, what a game adds to it |
 | `gateway` | the lobby's transport: TLS, HTTP/2 and gRPC framing, TURN, the NAT probe responder, the voice and video relay |
 | `beholder` | the public directory of a product's servers |
@@ -84,4 +84,5 @@ Identity Provider and Beholder, and testing two instances on one PC against a lo
 - Not affiliated with, endorsed by or connected to Nintendo or any game's publisher or developer. The names of games
   and services are used only to say what this software works with.
 
-License: GPL-3.0-or-later (see `LICENSE`); `NOTICE.md` says where the code comes from.
+License: GPL-3.0-or-later (see `LICENSE`). The mod core (`mod-core/`) is also under MIT, at your choice
+(`mod-core/LICENSE-MIT`), so a game's own program can carry it. `NOTICE.md` says where the code comes from.

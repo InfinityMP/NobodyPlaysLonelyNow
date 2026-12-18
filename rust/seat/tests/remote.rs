@@ -426,3 +426,28 @@ async fn without_an_answer_nobody_s_seat_ends() {
     assert_eq!(Remote::new(&old, "", AUD).seats_check(AUD, &t).await, Err(SeatsCheckError::Unsupported));
     assert!(matches!(Remote::new("http://127.0.0.1:9", "", AUD).seats_check(AUD, &t).await, Err(SeatsCheckError::Failed(_))));
 }
+
+/// Friends on the server see where each other's player is only while both have the other as a friend, whatever an older
+/// list says.
+#[tokio::test]
+async fn friends_show_where_they_are() {
+    let h = H::new(Policy::default()).await;
+    let mut players = Vec::new();
+    for name in ["Ana", "Bia"] {
+        let (_, r) = h.idp("POST", "/identity/v1/profiles", None, Some(json!({"name": name}))).await;
+        let (_, r) = h.idp("POST", "/identity/v1/presence", None, Some(json!({"name": name, "pin": r["pin"]}))).await;
+        players.push(r["token"].as_str().unwrap().to_string());
+    }
+    let h = &h;
+    h.idp("POST", "/identity/v1/friends", Some(&players[0]), Some(json!({"name": "Bia"}))).await;
+    h.idp("POST", "/identity/v1/friends/Ana/accept", Some(&players[1]), None).await;
+    let ana = h.seat_with(&h.token(&players[0], AUD).await).await;
+    let bia = h.seat_with(&h.token(&players[1], AUD).await).await;
+    let show = |(sid, key): (String, String), data: &'static str| async move {
+        h.seat("PUT", &format!("/seat/v1/sessions/{sid}/presence"), Some(&key), Some(json!({"data": data})), &[]).await.1
+    };
+    show(ana.clone(), "room=5").await;
+    assert_eq!(show(bia.clone(), "").await, json!({"friends": [{"name": "Ana", "data": "room=5"}]}));
+    h.state.roster().lock().unwrap().set_friends(&ana.0, vec![], 0); // Ana removed Bia; Bia's list is older
+    assert_eq!(show(bia, "").await, json!({"friends": []}));
+}

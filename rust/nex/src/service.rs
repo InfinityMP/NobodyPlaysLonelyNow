@@ -1,0 +1,781 @@
+//! The calls this server answers.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gateway::limits::{Bucket, TURN_BYTES_PER_SEC};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::kerberos::{self, Key};
+use crate::relay::{self, Route};
+use crate::rmc::{Error, SUCCESS};
+use crate::rooms::{Event, Listed, Rooms};
+use crate::stream::{Malformed, Reader, Writer};
+use crate::types::{read_data_holder, AutoMatchmake, DateTime, Join, MatchmakeSession, StationUrl};
+
+/// The PRUDP port a game signs in on, and the one it then works on.
+pub const SIGN_IN_PORT: u8 = 1;
+pub const SECURE_PORT: u8 = 2;
+/// The secure stream's own principal id.
+const SECURE_PID: u64 = 2;
+/// The most local stations taken from a game, and the most players one probe request reaches.
+const MAX_STATIONS: usize = 16;
+/// The most players or rooms one call may ask about: a whole friends list.
+const MAX_ASKED: usize = 300;
+/// The most common data a player has, and the most players whose data is kept once they left.
+const MAX_COMMON_DATA: usize = 1024;
+const MAX_KEPT: usize = 20_000;
+
+const NAT_TRAVERSAL: u16 = 0x3;
+const SIGN_IN: u16 = 0xa;
+const SECURE: u16 = 0xb;
+const NOTIFICATION: u16 = 0xe;
+const MATCH_MAKING: u16 = 0x15;
+const MATCH_MAKING_EXT: u16 = 0x32;
+const MATCHMAKE_EXTENSION: u16 = 0x6d;
+const UTILITY: u16 = 0x6e;
+const RANKING: u16 = 0x70;
+
+/// How long a room's code is said to hold, in seconds.
+const CODE_HOLDS: u64 = 24 * 60 * 60;
+/// How many codes a player may try at once, and then per second: there are few enough to go through.
+const CODE_TRIES: f64 = 10.0;
+const CODE_TRIES_PER_SEC: f64 = 0.1;
+
+const INITIATE_PROBE: u32 = 2;
+const PROCESS_NOTIFICATION: u32 = 1;
+
+/// Who may sign in.
+pub trait Accounts: Send + Sync + 'static {
+    /// The principal id of the player who signs in as `username` with `token`, or `None` to refuse. A player keeps
+    /// its id between sign-ins, and no two players share one.
+    fn sign_in(&self, peer: IpAddr, username: &str, token: &str) -> Option<u64>;
+
+    /// Whether a player who signed in may still play. Asked again and again: their connection ends when not.
+    fn may_play(&self, pid: u64) -> bool;
+
+    /// Whether two players who are both playing here are friends.
+    fn friends(&self, _a: u64, _b: u64) -> bool {
+        false
+    }
+
+    /// Whether `pid`, who plays here, has `other` as a friend. `other` may be away; one who plays here agrees.
+    fn befriended(&self, pid: u64, other: u64) -> bool {
+        self.friends(pid, other)
+    }
+
+    /// `pid` looks for players: the room their game would make, with what it says of the player.
+    fn searching(&self, _pid: u64, _want: &MatchmakeSession) {}
+}
+
+/// A call from the server to a game, which never answers it.
+#[derive(Debug)]
+pub struct Push {
+    pub protocol: u16,
+    pub method: u32,
+    pub body: Vec<u8>,
+}
+
+/// One connection, as the calls see it.
+pub struct Client {
+    /// Tells two connections of one player apart.
+    pub link: u64,
+    pub peer: SocketAddr,
+    /// Who it is, on the secure stream.
+    pub pid: Option<u64>,
+    pub push: UnboundedSender<Push>,
+}
+
+struct Player {
+    link: u64,
+    /// The address it connects from.
+    ip: Ipv4Addr,
+    connection_id: u32,
+    /// The address it registered from, as the server told it: what it goes by on the relay, whatever its UDP port.
+    registered: SocketAddrV4,
+    /// The public station, then the private one. Games accept one or two, in this order.
+    stations: Vec<StationUrl>,
+    push: UnboundedSender<Push>,
+    /// Where its relayed packets really come from: its NAT may give the relay another port than the players.
+    relayed_from: Option<SocketAddrV4>,
+    relayed: Bucket,
+}
+
+impl Player {
+    /// Where its UDP packets come from, as far as its NAT check could tell.
+    fn udp(&self) -> Option<SocketAddrV4> {
+        Some(SocketAddrV4::new(self.ip, self.stations.get(1)?.number("port")?.try_into().ok()?))
+    }
+}
+
+#[derive(Default)]
+struct State {
+    players: HashMap<u64, Player>,
+    /// Players by the address they registered from, for the relay.
+    addresses: HashMap<SocketAddrV4, u64>,
+    rooms: Rooms,
+    last_connection: u32,
+    /// What each player's game uploaded for others to show them with, in memory only.
+    common_data: HashMap<u64, Vec<u8>>,
+    /// The codes each player may still try. Kept over a reconnection.
+    code_tries: HashMap<u64, Bucket>,
+    /// That of players who uploaded none.
+    no_common_data: Vec<u8>,
+}
+
+impl State {
+    fn keep_common_data(&mut self, pid: u64, data: &[u8]) -> Result<(), Error> {
+        if data.len() > MAX_COMMON_DATA {
+            return Err(Error::INVALID_ARGUMENT);
+        }
+        if self.common_data.len() >= MAX_KEPT && !self.common_data.contains_key(&pid) {
+            let away = self.common_data.keys().find(|p| !self.players.contains_key(p)).copied();
+            self.common_data.remove(&away.ok_or(Error::INVALID_ARGUMENT)?);
+        }
+        self.common_data.insert(pid, data.to_vec());
+        Ok(())
+    }
+
+    /// `pid` registered, or left. An address another player has stays that player's.
+    fn readdress(&mut self, pid: u64) {
+        self.addresses.retain(|_, p| *p != pid);
+        if let Some(address) = self.players.get(&pid).map(|p| p.registered) {
+            self.addresses.entry(address).or_insert(pid);
+        }
+    }
+
+    fn send(&self, events: Vec<Event>) {
+        for e in events {
+            let Some(player) = self.players.get(&e.to) else { continue };
+            let mut w = Writer::new();
+            e.notification.write(&mut w);
+            // A connection that just ended is cleaned up by its own task.
+            let _ = player.push.send(Push {
+                protocol: NOTIFICATION,
+                method: PROCESS_NOTIFICATION,
+                body: w.finish(),
+            });
+        }
+    }
+}
+
+pub struct Service {
+    accounts: Box<dyn Accounts>,
+    secret: Key,
+    station: String,
+    relay: Option<relay::Config>,
+    public_ip: Option<Ipv4Addr>,
+    state: Mutex<State>,
+}
+
+type Answer = Result<Vec<u8>, Error>;
+
+impl Service {
+    /// `address` and `port` are where games reach the secure stream. `public_ip` replaces the address players are seen
+    /// from (for tests on one computer). `no_common_data` is what friends who never uploaded any are shown with.
+    pub fn new(
+        accounts: Box<dyn Accounts>,
+        address: &str,
+        port: u16,
+        relay: Option<relay::Config>,
+        public_ip: Option<Ipv4Addr>,
+        no_common_data: Vec<u8>,
+    ) -> Self {
+        Self {
+            accounts,
+            secret: rand::random(),
+            station: format!(
+                "prudps:/address={address};port={port};CID=1;PID={SECURE_PID};sid={SECURE_PORT};stream=10;type=2"
+            ),
+            relay,
+            public_ip,
+            state: Mutex::new(State { no_common_data, ..State::default() }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Decides a connection: the sign-in stream takes anyone, the secure one whoever shows a ticket.
+    pub fn connect(&self, port: u8, request: &[u8]) -> Result<(Option<u64>, Vec<u8>), Malformed> {
+        match port {
+            SIGN_IN_PORT => Ok((None, Vec::new())),
+            SECURE_PORT => {
+                let (pid, answer) = kerberos::accept(&self.secret, request)?;
+                // A ticket outlives what let the player sign in.
+                self.accounts.may_play(pid).then_some((Some(pid), answer)).ok_or(Malformed)
+            }
+            _ => Err(Malformed),
+        }
+    }
+
+    /// Every room, oldest first.
+    pub fn rooms(&self) -> Vec<Listed> {
+        self.state().rooms.listed()
+    }
+
+    pub fn may_stay(&self, client: &Client) -> bool {
+        client.pid.is_none_or(|pid| self.accounts.may_play(pid))
+    }
+
+    /// Where a relayed packet of `len` bytes, seen coming from `seen`, goes: nowhere unless its ends share a room and
+    /// the sender is at the address it says it has.
+    pub fn relay(&self, route: Route, seen: SocketAddr, len: usize) -> Option<SocketAddrV4> {
+        let IpAddr::V4(ip) = seen.ip().to_canonical() else { return None };
+        if *route.from.ip() != self.public_ip.unwrap_or(ip) {
+            return None;
+        }
+        let mut state = self.state();
+        let (from, to) = (*state.addresses.get(&route.from)?, *state.addresses.get(&route.to)?);
+        if from == to || !state.rooms.share_a_room(from, to) {
+            return None;
+        }
+        let sender = state.players.get_mut(&from)?;
+        let seen = SocketAddrV4::new(ip, seen.port());
+        if sender.relayed_from.replace(seen).is_none() {
+            tracing::info!(from, to, "relaying");
+        }
+        if !sender.relayed.take(len as f64) {
+            return None;
+        }
+        let receiver = state.players.get(&to)?;
+        receiver.relayed_from.or_else(|| receiver.udp())
+    }
+
+    /// The connection ended.
+    pub fn disconnected(&self, client: &Client) {
+        let Some(pid) = client.pid else { return };
+        let mut state = self.state();
+        // Not the player's, when it is already back on another one.
+        if state.players.get(&pid).is_some_and(|p| p.link == client.link) {
+            state.players.remove(&pid);
+            state.readdress(pid);
+            let mut events = Vec::new();
+            state.rooms.leave_all(pid, &mut events);
+            state.send(events);
+        }
+    }
+
+    pub fn call(&self, client: &Client, protocol: u16, method: u32, body: &[u8]) -> Answer {
+        let r = &mut Reader::new(body);
+        let Some(pid) = client.pid else {
+            return match (protocol, method) {
+                (SIGN_IN, 2) => self.sign_in(client, r),
+                _ => unanswered(protocol, method, body),
+            };
+        };
+        if (protocol, method) == (SECURE, 1) || (protocol, method) == (SECURE, 4) {
+            return self.register(client, pid, r);
+        }
+        let mut state = self.state();
+        if state.players.get(&pid).is_none_or(|p| p.link != client.link) {
+            return Err(Error::PERMISSION_DENIED);
+        }
+        let mut events = Vec::new();
+        let answer = match (protocol, method) {
+            (NAT_TRAVERSAL, 6) => Ok(self.relay_settings()),
+            _ => call(self.accounts.as_ref(), &mut state, &mut events, pid, protocol, method, body),
+        };
+        state.send(events);
+        answer
+    }
+
+    /// GetRelaySignatureKey.
+    fn relay_settings(&self) -> Vec<u8> {
+        let relay = self.relay.as_ref();
+        let mut w = Writer::new();
+        w.u32(relay.is_some().into()); // is there one
+        w.u64(DateTime::now().0);
+        w.string(&relay.map(|r| r.address.to_string()).unwrap_or_default());
+        w.u16(relay.map_or(0, |r| r.port));
+        w.u32(0); // the address is a number (1: a name)
+        w.u32(relay.map_or(0, |r| r.game_server));
+        w.finish()
+    }
+
+    /// ValidateAndRequestTicketWithCustomData.
+    fn sign_in(&self, client: &Client, r: &mut Reader<'_>) -> Answer {
+        let username = r.string()?;
+        let (name, mut data) = read_data_holder(r)?;
+        if name != "AuthenticationInfo" {
+            return Err(Error::VALIDATION_FAILED);
+        }
+        data.structure()?; // its base, `Data`, is empty
+        let token = data.structure()?.1.string()?;
+        let pid = self.accounts.sign_in(client.peer.ip().to_canonical(), &username, &token).ok_or(Error::VALIDATION_FAILED)?;
+
+        let source_key: Key = rand::random();
+        let mut w = Writer::new();
+        w.u32(SUCCESS);
+        w.u64(pid);
+        w.buffer(&kerberos::issue(&self.secret, &source_key, pid, SECURE_PID));
+        w.structure(1, |w| {
+            w.string(&self.station);
+            w.u32(0); // special protocols
+            w.string("prudp:/");
+            w.u64(DateTime::now().0);
+        });
+        w.string("npln");
+        w.string(&source_key.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        Ok(w.finish())
+    }
+
+    /// Register and RegisterEx: the player says where it is, and learns how it is seen.
+    fn register(&self, client: &Client, pid: u64, r: &mut Reader<'_>) -> Answer {
+        let stations = r.list(|r| r.string())?;
+        let mut stations = stations.iter().take(MAX_STATIONS).filter_map(|s| StationUrl::parse(s).ok());
+        // The private one (its type lacks the public bit); what the game says is public, this server sees for itself.
+        let mut local =
+            stations.find(|s| s.number("type").unwrap_or(0) & 2 == 0).ok_or(Error::INVALID_ARGUMENT)?;
+        let IpAddr::V4(ip) = client.peer.ip().to_canonical() else {
+            return Err(Error::INVALID_ARGUMENT); // stations are IPv4
+        };
+        let address = self.public_ip.unwrap_or(ip);
+
+        let mut state = self.state();
+        let mut events = Vec::new();
+        state.rooms.leave_all(pid, &mut events); // an older connection's
+        state.last_connection = state.last_connection.wrapping_add(1).max(1);
+        let connection_id = state.last_connection;
+        local.set("PID", pid);
+        local.set("RVCID", connection_id);
+        let mut public = local.clone();
+        public.set("natm", 0); // not known yet
+        public.set("natf", 0);
+        public.set("address", address);
+        public.set("port", client.peer.port());
+        public.set("type", 3); // public, behind a NAT
+
+        let mut w = Writer::new();
+        w.u32(SUCCESS);
+        w.u32(connection_id);
+        w.string(&public.to_string());
+        state.players.insert(
+            pid,
+            Player {
+                link: client.link,
+                ip,
+                connection_id,
+                registered: SocketAddrV4::new(address, client.peer.port()),
+                stations: vec![public, local],
+                push: client.push.clone(),
+                relayed_from: None,
+                relayed: Bucket::new(TURN_BYTES_PER_SEC, TURN_BYTES_PER_SEC),
+            },
+        );
+        state.readdress(pid);
+        state.send(events);
+        tracing::info!(pid, connection_id, "player registered");
+        Ok(w.finish())
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn unanswered(protocol: u16, method: u32, body: &[u8]) -> Answer {
+    tracing::warn!(protocol, method, "a call this server does not answer");
+    tracing::debug!(protocol, method, body = ?&body[..body.len().min(256)], "its arguments");
+    Err(Error::NOT_IMPLEMENTED)
+}
+
+/// The calls of a registered player.
+fn call(
+    accounts: &dyn Accounts,
+    state: &mut State,
+    events: &mut Vec<Event>,
+    pid: u64,
+    protocol: u16,
+    method: u32,
+    body: &[u8],
+) -> Answer {
+    let r = &mut Reader::new(body);
+    let mut w = Writer::new();
+    let friend = |other| accounts.friends(pid, other);
+    match (protocol, method) {
+        // ---- secure connection ------------------------------------------------------------------
+        (SECURE, 7) => replace_url(state, pid, r)?,
+        (SECURE, 5 | 8) => {} // TestConnectivity, SendReport
+
+        // ---- NAT traversal ----------------------------------------------------------------------
+        (NAT_TRAVERSAL, 3) => request_probes(state, pid, r)?,
+        (NAT_TRAVERSAL, 4 | 7) => {
+            let (connection, ok) = (r.u32()?, r.bool()?);
+            tracing::info!(pid, connection, ok, "NAT traversal result");
+        }
+        (NAT_TRAVERSAL, 5) => {
+            let (mapping, filtering) = (r.u32()?, r.u32()?);
+            for s in state.players.get_mut(&pid).into_iter().flat_map(|p| &mut p.stations) {
+                s.set("natm", mapping);
+                s.set("natf", filtering);
+            }
+            tracing::info!(pid, mapping, filtering, "NAT properties");
+        }
+
+
+        // ---- matchmaking ------------------------------------------------------------------------
+        (MATCH_MAKING, 2) => {
+            state.rooms.close(r.u32()?, pid, events)?;
+            w.bool(true);
+        }
+        (MATCH_MAKING, 27) => {
+            state.rooms.take_host(r.u32()?, pid, Some(false), events)?; // UpdateSessionURL
+            w.bool(true);
+        }
+        (MATCH_MAKING, 40) => state.rooms.take_host(r.u32()?, pid, None, events)?,
+        (MATCH_MAKING, 42) => state.rooms.take_host(r.u32()?, pid, Some(r.bool()?), events)?,
+        (MATCH_MAKING, 41) => {
+            let host = state.rooms.host(r.u32()?, pid)?;
+            let stations = state.players.get(&host).map_or(&[][..], |p| &p.stations);
+            w.list(stations, |w, s| w.string(&s.to_string()));
+        }
+        (MATCH_MAKING_EXT, 1) => {
+            let (room, message) = (r.u32()?, r.string()?);
+            state.rooms.leave(room, pid, &message, events)?;
+            w.bool(true);
+        }
+        (MATCHMAKE_EXTENSION, 1 | 2) => state.rooms.owned(r.u32()?, pid)?.open_participation = method == 2,
+        (MATCHMAKE_EXTENSION, 8) => {
+            let (room, index, value) = (r.u32()?, r.u32()?, r.u32()?);
+            let attribs = &mut state.rooms.owned(room, pid)?.attribs;
+            *attribs.get_mut(index as usize).ok_or(Error::INVALID_INDEX)? = value;
+        }
+        (MATCHMAKE_EXTENSION, 11) => {
+            let (room, data) = (r.u32()?, r.buffer()?);
+            state.rooms.owned(room, pid)?.application_data = data.to_vec();
+        }
+        (MATCHMAKE_EXTENSION, 12) => {
+            let (room, attribs) = (r.u32()?, r.list(|r| r.u32())?);
+            let session = state.rooms.owned(room, pid)?;
+            if attribs.len() != session.attribs.len() {
+                return Err(Error::INVALID_ARGUMENT);
+            }
+            session.attribs = attribs;
+        }
+        (MATCHMAKE_EXTENSION, 34) => {
+            let (room, score) = (r.u32()?, r.u8()?);
+            state.rooms.progress(room, pid, score, unix_ms())?;
+        }
+        (MATCHMAKE_EXTENSION, 38) => state.rooms.create(pid, AutoMatchmake::read_create(r)?, events)?.write(&mut w),
+        (MATCHMAKE_EXTENSION, 39) => state.rooms.join(pid, &Join::read(r)?, friend, events)?.write(&mut w),
+        (MATCHMAKE_EXTENSION, 40) => {
+            let want = AutoMatchmake::read(r)?;
+            accounts.searching(pid, &want.session);
+            state.rooms.matchmake(pid, want, events)?.write(&mut w);
+        }
+
+        // ---- rooms one knows of: by their ids, and those of friends ------------------------------
+        (MATCHMAKE_EXTENSION, 41 | 49) => state.rooms.seen(r.u32()?, pid, friend)?.write(&mut w),
+        (MATCHMAKE_EXTENSION, 48) => {
+            let ids = r.list(|r| r.u32())?;
+            let seen = ids.into_iter().take(MAX_ASKED).filter_map(|id| state.rooms.seen(id, pid, friend).ok());
+            w.list(&seen.collect::<Vec<_>>(), |w, s| s.write(w));
+        }
+        (MATCHMAKE_EXTENSION, 31 | 60) => {
+            // GetSimplePlayingSession, and the game's own CustomGetSimplePlayingSession
+            let mut asked = r.list(|r| r.u64())?;
+            asked.retain(|p| *p != pid);
+            if r.bool()? {
+                asked.push(pid);
+            }
+            w.list(&rooms_of(state, accounts, pid, asked), |w, (who, s)| {
+                w.structure(0, |w| {
+                    w.u64(*who);
+                    w.u32(s.id);
+                    w.u32(s.game_mode);
+                    w.u32(s.attribs.first().copied().unwrap_or(0));
+                });
+            });
+        }
+        (MATCHMAKE_EXTENSION, 50) => {
+            let owner = r.u64()?; // then which of its rooms: there is at most one
+            let mut rooms = rooms_of(state, accounts, pid, vec![owner]);
+            rooms.retain(|(_, s)| s.owner == owner);
+            w.list(&rooms, |w, (_, s)| s.write(w));
+        }
+        (MATCHMAKE_EXTENSION, 51) => {
+            let asked = r.structure()?.1.list(|r| r.u64())?;
+            w.list(&rooms_of(state, accounts, pid, asked), |w, (who, s)| {
+                w.structure(0, |w| {
+                    w.u64(*who);
+                    s.write(w);
+                });
+            });
+        }
+
+        // ---- what a game only asks in passing ---------------------------------------------------
+        (UTILITY, 7 | 8) => w.u32(0), // GetIntegerSettings, GetStringSettings: none
+        (RANKING, 18) => w.u32(0),    // GetCompetitionInfo: none
+        (MATCHMAKE_EXTENSION, 65) => w.u32(0), // GetFavoriteCompetition: none
+
+        // ---- a code that names a room: asked by a player in it, and told back by whoever was given it ----
+        (MATCHMAKE_EXTENSION, 68) => {
+            let code = state.rooms.code(r.u32()?, pid)?;
+            w.structure(0, |w| {
+                w.string(&code);
+                // A date whose meaning is not known; perhaps until when the code holds. It holds while the room lives.
+                w.u64(DateTime::from_unix(DateTime::unix_now() + CODE_HOLDS).0);
+            });
+        }
+        (MATCHMAKE_EXTENSION, 69) => {
+            let code = r.structure()?.1.string()?;
+            if state.code_tries.len() >= MAX_KEPT {
+                state.code_tries.clear();
+            }
+            let tries = state.code_tries.entry(pid).or_insert_with(|| Bucket::new(CODE_TRIES_PER_SEC, CODE_TRIES));
+            if !tries.take(1.0) {
+                tracing::info!(pid, "too many room codes tried");
+                return Err(Error::PERMISSION_DENIED);
+            }
+            w.u32(state.rooms.coded(&code)?);
+        }
+
+        // ---- what players are shown with --------------------------------------------------------
+        (RANKING, 4) => state.keep_common_data(pid, r.buffer()?)?,
+        (RANKING, 22) => {
+            // GetCommonDataByPidList: one for each player asked about, in that order, empty for strangers. A game may
+            // hide a friend without any, and not ask again.
+            let mut asked = r.list(|r| r.u64())?;
+            asked.truncate(MAX_ASKED);
+            w.structure(0, |w| {
+                w.list(&asked, |w, who| {
+                    let known = *who == pid || accounts.befriended(pid, *who) || state.rooms.share_a_room(pid, *who);
+                    let data = if known { state.common_data.get(who).unwrap_or(&state.no_common_data) } else { &vec![] };
+                    w.u16(data.len() as u16);
+                    w.bytes(data);
+                });
+            });
+        }
+        _ => return unanswered(protocol, method, body),
+    }
+    Ok(w.finish())
+}
+
+/// Where those of `asked` who are friends of `pid` (or `pid`) play: nobody can look strangers up.
+fn rooms_of(state: &State, accounts: &dyn Accounts, pid: u64, asked: Vec<u64>) -> Vec<(u64, MatchmakeSession)> {
+    let friend = |other| accounts.friends(pid, other);
+    asked
+        .into_iter()
+        .take(MAX_ASKED)
+        .filter(|who| *who == pid || friend(*who))
+        .filter_map(|who| Some((who, state.rooms.seen(state.rooms.of(who)?.id, pid, friend).ok()?)))
+        .collect()
+}
+
+/// ReplaceURL: after its NAT check a game sends its private station again, now with the port its players use and what
+/// its NAT does. Its public station keeps the port it registered from: others know it on the relay by that one, and
+/// learn the one it plays on when it asks them to probe it.
+fn replace_url(state: &mut State, pid: u64, r: &mut Reader<'_>) -> Result<(), Error> {
+    r.string()?; // the station it replaces
+    let mut new = StationUrl::parse(&r.string()?)?;
+    let player = state.players.get_mut(&pid).ok_or(Error::PERMISSION_DENIED)?;
+    for key in ["natm", "natf"] {
+        if let Some(v) = new.number(key) {
+            player.stations[0].set(key, v);
+        }
+    }
+    new.set("PID", pid);
+    new.set("RVCID", player.connection_id);
+    player.stations.truncate(1);
+    player.stations.push(new);
+    tracing::debug!(pid, public = %player.stations[0], "stations replaced");
+    Ok(())
+}
+
+/// RequestProbeInitiationExt: the players behind `targets` are asked to probe the caller's station. Only players who
+/// share a room with the caller are: nobody can have strangers send packets anywhere.
+fn request_probes(state: &State, pid: u64, r: &mut Reader<'_>) -> Result<(), Error> {
+    let targets = r.list(|r| r.string())?;
+    let station = r.string()?;
+    for target in targets.iter().take(MAX_STATIONS) {
+        let Ok(url) = StationUrl::parse(target) else { continue };
+        let connection = url.number("RVCID");
+        let found = state
+            .players
+            .iter()
+            .find(|(_, p)| connection == Some(p.connection_id.into()))
+            .or_else(|| state.players.get_key_value(&url.number("PID")?));
+        let Some((target, player)) = found.filter(|(target, _)| state.rooms.share_a_room(pid, **target)) else {
+            tracing::debug!(pid, "probe asked of nobody in the room");
+            continue;
+        };
+        let mut w = Writer::new();
+        w.string(&station);
+        tracing::debug!(pid, target, station, "probe asked");
+        let _ = player.push.send(Push { protocol: NAT_TRAVERSAL, method: INITIATE_PROBE, body: w.finish() });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::MatchmakeSession;
+
+    struct Anyone;
+
+    impl Accounts for Anyone {
+        fn sign_in(&self, _: IpAddr, _: &str, _: &str) -> Option<u64> {
+            None
+        }
+        fn may_play(&self, _: u64) -> bool {
+            true
+        }
+    }
+
+    /// 1 and 2 are friends.
+    struct Friends;
+
+    impl Accounts for Friends {
+        fn sign_in(&self, _: IpAddr, _: &str, _: &str) -> Option<u64> {
+            None
+        }
+        fn may_play(&self, _: u64) -> bool {
+            true
+        }
+        fn friends(&self, a: u64, b: u64) -> bool {
+            a + b == 3
+        }
+    }
+
+    #[test]
+    fn only_friends_are_found() {
+        let mut state = State::default();
+        let mut out = Vec::new();
+        let session = MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() };
+        let want = AutoMatchmake { session, ..Default::default() };
+        let id = state.rooms.create(1, want, &mut out).unwrap().id;
+        let mut w = Writer::new();
+        w.list(&[1, 2, 3, 1], |w, p| w.u64(*p));
+        w.bool(false);
+        let body = w.finish();
+        let mut ask = |pid| {
+            let answer = call(&Friends, &mut state, &mut Vec::new(), pid, MATCHMAKE_EXTENSION, 31, &body);
+            let answer = answer.unwrap();
+            let mut r = Reader::new(&answer);
+            r.list(|r| {
+                let (_, mut r) = r.structure()?;
+                Ok((r.u64()?, r.u32()?))
+            })
+            .unwrap()
+        };
+        assert_eq!(ask(2), [(1, id), (1, id)]);
+        assert_eq!(ask(3), []);
+    }
+
+    #[test]
+    fn a_code_leads_to_its_room() {
+        let mut state = State::default();
+        let want = AutoMatchmake {
+            session: MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() },
+            ..Default::default()
+        };
+        let id = state.rooms.create(1, want, &mut Vec::new()).unwrap().id;
+        let mut ask = |pid, method, body: &[u8]| {
+            call(&Friends, &mut state, &mut Vec::new(), pid, MATCHMAKE_EXTENSION, method, body)
+        };
+        let answer = ask(1, 68, &id.to_le_bytes()).unwrap();
+        let mut r = Reader::new(&answer);
+        let (version, mut fields) = r.structure().unwrap();
+        let (code, date) = (fields.string().unwrap(), fields.u64().unwrap());
+        assert_eq!((version, code.len()), (0, 5));
+        assert!(date > DateTime::now().0);
+        assert_eq!(answer.len(), 1 + 4 + 2 + 6 + 8, "nothing more");
+        // It is asked about with the very structure it came in.
+        assert_eq!(ask(2, 69, &answer).unwrap(), id.to_le_bytes());
+        assert_eq!(ask(2, 68, &id.to_le_bytes()), Err(Error::NOT_PARTICIPATED));
+    }
+
+    #[test]
+    fn codes_cannot_be_gone_through() {
+        let mut state = State::default();
+        let mut w = Writer::new();
+        w.structure(0, |w| {
+            w.string("00000");
+            w.u64(0);
+        });
+        let body = w.finish();
+        let mut ask = |pid| call(&Friends, &mut state, &mut Vec::new(), pid, MATCHMAKE_EXTENSION, 69, &body);
+        for _ in 0..CODE_TRIES as usize {
+            assert_ne!(ask(1), Err(Error::PERMISSION_DENIED), "no such room");
+        }
+        assert_eq!(ask(1), Err(Error::PERMISSION_DENIED));
+        assert_ne!(ask(2), Err(Error::PERMISSION_DENIED), "another player");
+    }
+
+    #[test]
+    fn friends_are_shown_with_what_their_game_uploaded() {
+        let mut state = State { no_common_data: vec![9], ..State::default() };
+        let mut upload = |pid, data: &[u8]| {
+            let mut w = Writer::new();
+            w.buffer(data);
+            w.u64(0);
+            call(&Friends, &mut state, &mut Vec::new(), pid, RANKING, 4, &w.finish())
+        };
+        assert_eq!(upload(1, &[0; MAX_COMMON_DATA + 1]), Err(Error::INVALID_ARGUMENT));
+        upload(1, &[1, 1]).unwrap();
+        upload(3, &[3]).unwrap();
+        let mut ask = |pid| {
+            let mut w = Writer::new();
+            w.list(&[3, 1, 2], |w, p| w.u64(*p));
+            let answer = call(&Friends, &mut state, &mut Vec::new(), pid, RANKING, 22, &w.finish()).unwrap();
+            let (_, mut r) = Reader::new(&answer).structure().unwrap();
+            let one = |r: &mut Reader<'_>| {
+                let n = r.u16()?;
+                Ok(r.bytes(n.into())?.to_vec())
+            };
+            r.list(one).unwrap()
+        };
+        // In the order asked: a stranger, the friend, and the asker, who uploaded nothing.
+        assert_eq!(ask(2), [vec![], vec![1, 1], vec![9]]);
+        assert_eq!(ask(1), [vec![], vec![1, 1], vec![9]], "a friend whose game uploaded nothing");
+    }
+
+    /// As the game does it: it registers over TCP, says its UDP port later, and still goes by the first on the relay.
+    #[test]
+    fn the_relay_knows_players_by_where_they_registered() {
+        let service = Service::new(Box::new(Anyone), "192.0.2.1", 443, None, None, Vec::new());
+        let at = |s: &str| s.parse::<SocketAddrV4>().unwrap();
+        let join = |pid: u64, tcp: &str, udp: u16| {
+            let (push, _) = tokio::sync::mpsc::unbounded_channel();
+            let client = Client { link: pid, peer: SocketAddr::V4(at(tcp)), pid: Some(pid), push };
+            let station = |port: u16| format!("prudp:/address=10.0.0.2;port={port};natm=1;natf=1;type=0");
+            let mut w = Writer::new();
+            w.list(&[station(1)], |w, s| w.string(s));
+            service.call(&client, SECURE, 1, &w.finish()).unwrap();
+            let mut w = Writer::new();
+            w.string(&station(1));
+            w.string(&station(udp));
+            service.call(&client, SECURE, 7, &w.finish()).unwrap();
+            let session = MatchmakeSession { max_participants: 2, open_participation: true, ..Default::default() };
+            let want = AutoMatchmake { session, ..Default::default() };
+            service.state().rooms.matchmake(pid, want, &mut Vec::new()).unwrap();
+        };
+        join(1, "198.51.100.1:57656", 54187);
+        join(2, "198.51.100.2:57659", 57067);
+        let (one, two) = (at("198.51.100.1:57656"), at("198.51.100.2:57659"));
+        // What others are told is the address it goes by, or their games do not match the two.
+        let told = |pid: u64| {
+            let state = service.state();
+            let public = &state.players[&pid].stations[0];
+            at(&format!("{}:{}", public.get("address").unwrap(), public.get("port").unwrap()))
+        };
+        assert_eq!((told(1), told(2)), (one, two));
+        let relay = |from, to, seen: &str| service.relay(Route { from, to }, seen.parse().unwrap(), 128);
+
+        assert_eq!(relay(one, two, "198.51.100.1:54187"), Some(at("198.51.100.2:57067")));
+        // Its NAT gave the relay another port: answers go there.
+        assert_eq!(relay(two, one, "198.51.100.2:40000"), Some(at("198.51.100.1:54187")));
+        assert_eq!(relay(one, two, "198.51.100.1:54187"), Some(at("198.51.100.2:40000")));
+        // A stranger, and a UDP port in place of the registered one.
+        assert_eq!(relay(one, two, "203.0.113.9:54187"), None);
+        assert_eq!(relay(at("198.51.100.1:54187"), two, "198.51.100.1:54187"), None);
+        // Another room.
+        join(3, "198.51.100.3:50000", 50001);
+        assert_eq!(relay(at("198.51.100.3:50000"), one, "198.51.100.3:50001"), None);
+    }
+}

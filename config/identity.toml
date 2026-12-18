@@ -29,6 +29,7 @@ expire_days = 365                     # unused gamertags (and their friends) are
 starfoxmp = "SpaceAnimalsMP"
 mkwmp = "MKW"
 mtfrecompmp = "MTFRecompMP"
+deluxekartmp = "DeluxeKartMP"
 
 [game_aliases]
 # Other ids of those games: a game that changed its id stays one game, whichever id a player's mod sends.

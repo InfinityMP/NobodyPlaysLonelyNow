@@ -146,6 +146,8 @@ pub fn router(state: AppState) -> Router {
         .route(&p("/sessions"), post(create))
         .route(&p("/sessions/:id"), get(poll).delete(leave))
         .route(&p("/sessions/:id/identity"), axum::routing::put(session_identity))
+        .route(&p("/sessions/:id/presence"), axum::routing::put(session_presence))
+        .route(&p("/sessions/:id/game"), axum::routing::put(session_game))
         .route(&p("/lobbies"), get(lobbies))
         .route(&p("/lobby/roster"), post(lobby_roster).layer(DefaultBodyLimit::max(MAX_ROSTER_BODY)))
         .route(&p("/lobby/bans"), post(lobby_bans))
@@ -400,6 +402,75 @@ async fn session_identity(State(s): State<AppState>, Path(id): Path<String>, h: 
         }
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct PresenceBody {
+    data: String,
+}
+
+/// The most a game may show its player's friends.
+const MAX_SHOWN: usize = 1024;
+
+/// `PUT /seat/v1/sessions/:id/presence {"data"}` (bearer: the session key): what the game shows its player's friends of
+/// where they are (a room to join, say), in the game's own text. It answers what the friends seated here show:
+/// `{"friends": [{"name", "data"}]}`. Both must have the other as a friend, and nothing is kept once a seat ends.
+async fn session_presence(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap, Json(b): Json<PresenceBody>) -> Response {
+    let now = s.now();
+    if let Err(w) = s.limiter().lock().unwrap().take(&format!("shown:{id}"), limits::POLL_PER_SESSION, now) {
+        return too_many(w);
+    }
+    if b.data.len() > MAX_SHOWN || !b.data.bytes().all(|c| c.is_ascii_graphic()) {
+        return error(StatusCode::BAD_REQUEST, "DATA_INVALID", format!("data: at most {MAX_SHOWN} printable characters"));
+    }
+    let name = {
+        let mut r = s.roster.lock().unwrap();
+        if let Err(e) = r.touch(&id, bearer(&h).unwrap_or(""), now) {
+            return e.into_response();
+        }
+        if !r.show(&id, b.data) {
+            return no_store(json!({"friends": []})); // still in line
+        }
+        crate::names::key(r.name_of(&id).unwrap_or(""))
+    };
+    let local = match &s.remote {
+        Some(_) => None,
+        None => match s.registry().friends_among(std::slice::from_ref(&name)) {
+            Ok(pairs) => Some(pairs),
+            Err(e) => return registry_error(e),
+        },
+    };
+    let r = s.roster.lock().unwrap();
+    let mutual = local.is_some();
+    let friends: Vec<_> = local
+        .unwrap_or_else(|| r.friend_pairs(std::slice::from_ref(&id)))
+        .into_iter()
+        .filter(|(key, _)| *key == name)
+        .filter_map(|(_, friend)| r.seated(&friend))
+        .filter(|(sid, _)| mutual || r.friend_pairs(std::slice::from_ref(sid)).iter().any(|(_, f)| crate::names::key(f) == name))
+        .map(|(sid, friend)| json!({"name": friend, "data": r.shown(&sid)}))
+        .collect();
+    no_store(json!({"friends": friends}))
+}
+
+#[derive(Deserialize)]
+struct GameBody {
+    course: Option<u32>,
+}
+
+/// `PUT /seat/v1/sessions/:id/game {"course"}` (bearer: the session key): the course the player races on, null outside a
+/// race. It answers the rooms the player may know of, for the game's own menu ([`crate::roster::RoomsView`]).
+async fn session_game(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap, Json(b): Json<GameBody>) -> Response {
+    let now = s.now();
+    if let Err(w) = s.limiter().lock().unwrap().take(&format!("game:{id}"), limits::POLL_PER_SESSION, now) {
+        return too_many(w);
+    }
+    let mut r = s.roster.lock().unwrap();
+    if let Err(e) = r.touch(&id, bearer(&h).unwrap_or(""), now) {
+        return e.into_response();
+    }
+    r.play(&id, b.course);
+    no_store(r.rooms_for(&id, now))
 }
 
 async fn leave(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> StatusCode {

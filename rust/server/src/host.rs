@@ -10,7 +10,8 @@
 use std::io::{IsTerminal, Write as _};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+
+use crate::{Game, NexGame};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -352,11 +353,17 @@ fn ensure_keys(data: &Path, server_name: &str) -> Res<String> {
     Ok(format!("{}:{}", issuer.kid(), issuer.public_key_b64()))
 }
 
+/// `server nex`'s ports: the game server (TCP, and UDP for the NAT check, which also takes the next one), the second
+/// server of the NAT check, and the relay.
+const NEX_PORT: u16 = 44300;
+const NEX_CHECK_PORT: u16 = 44302;
+const NEX_RELAY_PORT: u16 = 12525;
+
 const SERVER_TOML_HEADER: &str = "## Written by `server host` on every start, from host.toml (edit that, or pass flags) and
 ## server.local.toml (settings of your own): not this file. Paths are relative to this file.
 ";
 
-fn server_toml(h: &Host, ip: Ipv4Addr, public_key: &str) -> String {
+fn server_toml(h: &Host, ip: Ipv4Addr, public_key: &str, nex: Option<&NexGame>) -> String {
     let mut toml = format!(
         r#"{SERVER_TOML_HEADER}[server]
 name = "{name}"
@@ -365,7 +372,7 @@ bind = "0.0.0.0:8905"
 [seats]
 capacity = {capacity}
 bind = "{seat_bind}"
-lobby_endpoint = "{ip}:8905"
+lobby_endpoint = "{ip}:{game_port}"
 lobby_tokens_file = "keys/lobby-tokens.txt"
 
 [registry]
@@ -400,9 +407,25 @@ key = "keys/lobby-key.pem"
         capacity = h.capacity,
         seat_bind = h.seat_bind,
         turn_port = h.turn_port,
+        game_port = if nex.is_some() { NEX_PORT } else { 8905 },
         // The lobby asks the seat server over loopback.
         roster = format!("127.0.0.1:{}", h.port()),
     );
+    if let Some(game) = nex {
+        toml += &format!(
+            r#"
+[nex]
+access_key = "{}"
+host = "0.0.0.0"
+port = {NEX_PORT}
+public_host = "{ip}"
+nat_check = ["{ip}:{NEX_PORT}", "{ip}:{NEX_CHECK_PORT}"]
+relay_port = {NEX_RELAY_PORT}
+game_server = {}
+"#,
+            game.access_key, game.game_server
+        );
+    }
     if !h.privacy.is_empty() {
         toml += &format!("\n[privacy]\nfile = \"{}\"\n", h.privacy);
     }
@@ -449,6 +472,10 @@ fn with_local(generated: String, local: &Path) -> Res<String> {
 
 /// Prepare the data folder; returns the config path and the settings.
 fn prepare(opts: &mut Opts) -> Res<PathBuf> {
+    prepare_game(opts, None)
+}
+
+fn prepare_game(opts: &mut Opts, nex: Option<&NexGame>) -> Res<PathBuf> {
     if opts.host.public_ip.is_none() {
         opts.host.public_ip = Some(ask_public_ip()?);
     }
@@ -458,15 +485,18 @@ fn prepare(opts: &mut Opts) -> Res<PathBuf> {
     opts.host.save(&opts.data.join("host.toml"))?;
     let public_key = ensure_keys(&opts.data, &opts.host.name)?;
     let cfg = opts.data.join("server.toml");
-    let toml = with_local(server_toml(&opts.host, opts.host.public_ip.unwrap(), &public_key), &opts.data.join("server.local.toml"))?;
+    let toml = with_local(server_toml(&opts.host, opts.host.public_ip.unwrap(), &public_key, nex), &opts.data.join("server.local.toml"))?;
     write_secret(&cfg, toml.as_bytes())?;
     config::ServerConfig::load(&cfg).map_err(|e| format!("{}: {e}", cfg.display()))?;
     Ok(cfg)
 }
 
-pub async fn run(args: &[String], rules: Arc<dyn lobby::GameRules>) -> Res<()> {
+pub(crate) async fn run(args: &[String], game: Game) -> Res<()> {
     let mut opts = parse(args)?;
-    let cfg_path = prepare(&mut opts)?;
+    let cfg_path = match &game {
+        Game::Npln(_) => prepare(&mut opts)?,
+        Game::Nex(nex) => prepare_game(&mut opts, Some(nex))?,
+    };
     let h = &opts.host;
     let ip = h.public_ip.unwrap();
     let port = h.port();
@@ -478,19 +508,26 @@ pub async fn run(args: &[String], rules: Arc<dyn lobby::GameRules>) -> Res<()> {
     if !h.beholder.is_empty() {
         println!("listed in the server list of {}", h.beholder);
     }
-    println!(
-        "open (and on a home router, forward to this machine): TCP {port}, 8905, 8906; UDP {}, 8907, 10025, 49152-49407",
-        h.turn_port
-    );
+    let game_ports = match &game {
+        Game::Npln(_) => format!("8905, 8906; UDP {}, 8907, 10025, 49152-49407", h.turn_port),
+        Game::Nex(_) => format!("{NEX_PORT}; UDP {NEX_PORT}-{}, {NEX_RELAY_PORT}", NEX_CHECK_PORT + 1),
+    };
+    println!("open (and on a home router, forward to this machine): TCP {port}, {game_ports}");
     if opts.init_only {
         return Ok(());
     }
     println!("running; stop with Ctrl-C or by closing this window (players' seats are freed, gamertags are kept)");
     let cfg = config::ServerConfig::load(&cfg_path)?;
     crate::logging();
+    let serve_game = async {
+        match game {
+            Game::Npln(rules) => crate::lobby::serve(&cfg, rules).await,
+            Game::Nex(nex) => crate::nex::serve(&cfg, nex).await,
+        }
+    };
     tokio::select! {
         r = seat::serve(&cfg) => r,
-        r = crate::lobby::serve(&cfg, rules) => r,
+        r = serve_game => r,
     }
 }
 
@@ -505,7 +542,7 @@ mod tests {
         let h = Host { public_ip: Some("203.0.113.7".parse().unwrap()), name: "LAN party".into(), capacity: 8, turn_port: 3479, seat_bind: "127.0.0.1:7100".into(), endpoint: "https://play.example.net".into(), identity: "https://id.example.net".into(), beholder: "https://beholder.example.net".into(), region: "eu-west".into(), privacy: "privacy.md".into() };
         h.save(&dir.join("host.toml")).unwrap();
         assert_eq!(Host::load(&dir.join("host.toml")).unwrap(), h);
-        let toml = server_toml(&h, "203.0.113.7".parse().unwrap(), "k1:abc");
+        let toml = server_toml(&h, "203.0.113.7".parse().unwrap(), "k1:abc", None);
         assert!(toml.contains("roster_url = \"http://127.0.0.1:7100\""));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -564,6 +601,22 @@ mod tests {
         let cert = std::fs::read(dir.join("keys/lobby-cert.pem")).unwrap();
         prepare(&mut o).unwrap();
         assert_eq!(std::fs::read(dir.join("keys/lobby-cert.pem")).unwrap(), cert, "a restart keeps the certificate");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_nex_game_gets_its_own_server() {
+        let dir = std::env::temp_dir().join(format!("npln-host-nex-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        let host = Host { public_ip: Some("198.51.100.4".parse().unwrap()), identity: "https://id.example.net".into(), ..Host::default() };
+        let mut o = Opts { host, data: dir.clone(), init_only: true };
+        let game = NexGame { access_key: "0123abcd", game_server: 0x1234_5678, watch: None, kind: |_| "race", rooms: None };
+        let cfg = config::ServerConfig::load(prepare_game(&mut o, Some(&game)).unwrap()).unwrap();
+        assert_eq!(cfg.seats.lobby_endpoint, "198.51.100.4:44300");
+        let nex = cfg.nex.unwrap();
+        assert_eq!((nex.access_key.as_str(), nex.game_server, nex.public_port), ("0123abcd", 0x1234_5678, 44300));
+        assert_eq!(nex.nat_check.len(), 2);
+        assert_eq!(cfg.announce.endpoint, "http://198.51.100.4:7000");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

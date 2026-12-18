@@ -1,0 +1,28 @@
+[package]
+name = "nex"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# A NEX 4 game server for games that speak NEX instead of NPLN: PRUDP Lite over a TLS WebSocket, sign-in tickets,
+# matchmaking rooms, NAT traversal, the NAT check and the relay. Players then talk to each other directly (Pia), or
+# through the relay when their NATs do not let them.
+
+[dependencies]
+gateway = { path = "../gateway" }
+ticket = { path = "../ticket" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+hmac = "0.12"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }

@@ -715,6 +715,39 @@ async fn bans_survive_a_restart() {
 fn rand_suffix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64
 }
+
+/// A game shows its player's friends on the server where they are, and nobody else.
+#[tokio::test]
+async fn games_show_friends_where_their_player_is() {
+    let h = Harness::new(3);
+    let (ana, bia) = (h.presence("Ana").await, h.presence("Bia").await);
+    h.call("POST", "/seat/v1/friends", Some(&ana), Some(json!({"name": "Bia"}))).await;
+    let mut seats = Vec::new();
+    for name in ["Ana", "Bia", "Cai", "Dio"] {
+        let (_, v) = h.join(name, &[]).await;
+        let text = |k: &str| v[k].as_str().unwrap().to_owned();
+        seats.push((text("sessionId"), text("sessionKey")));
+    }
+    let h = &h;
+    let show = |who: usize, data: &str| {
+        let ((sid, key), body) = (seats[who].clone(), json!({"data": data}));
+        async move { h.call("PUT", &format!("/seat/v1/sessions/{sid}/presence"), Some(&key), Some(body)).await }
+    };
+    let nobody = (StatusCode::OK, json!({"friends": []}));
+    assert_eq!(show(0, "room=5").await, nobody);
+    assert_eq!(show(1, "").await, nobody, "only asked so far");
+    assert_eq!(h.call("POST", "/seat/v1/friends/Ana/accept", Some(&bia), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(show(1, "").await.1, json!({"friends": [{"name": "Ana", "data": "room=5"}]}));
+    assert_eq!(show(2, "room=5").await, nobody, "a stranger");
+    assert_eq!(show(3, "room=9").await, nobody, "in line");
+    assert_eq!(show(0, &"x".repeat(1025)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(show(0, "two words").await.0, StatusCode::BAD_REQUEST);
+    let path = format!("/seat/v1/sessions/{}/presence", seats[0].0);
+    assert_eq!(h.call("PUT", &path, Some("wrong"), Some(json!({"data": ""}))).await.0, StatusCode::NOT_FOUND);
+    h.call("DELETE", &format!("/seat/v1/sessions/{}", seats[0].0), Some(&seats[0].1), None).await;
+    assert_eq!(show(1, "").await, nobody, "gone with the seat");
+}
+
 const LOBBIES: &str = "/seat/v1/lobbies";
 
 /// The lobby's report, the page's answer: gamertags and counts, and nothing that names a lobby or a session.
@@ -781,6 +814,60 @@ async fn the_live_lobbies_for_a_status_page() {
     h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(json!({"sessionIds": []}))).await;
     let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
     assert_eq!((&v["at"], &v["lobbies"], &v["idle"]), (&Value::Null, &json!([]), &json!([])));
+}
+
+/// A player's launcher says what course is raced, and reads the rooms its player may know of.
+#[tokio::test]
+async fn a_players_game_reports_its_course_and_reads_the_rooms() {
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let roster = Roster::new(Rules { capacity: 5, ..Rules::default() }, Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
+    let h = Harness::with(roster, "127.0.0.1:5000", clock.clone(), clock);
+    let mut seats = vec![];
+    for name in ["Ana", "Bia", "Cid", "Dora"] {
+        seats.push(sid_key(&h.join(name, &[]).await.1));
+    }
+    let play = |i: usize, course: Value| {
+        let (h, (sid, key)) = (&h, seats[i].clone());
+        async move { h.call("PUT", &format!("/seat/v1/sessions/{sid}/game"), Some(&key), Some(json!({"course": course}))).await }
+    };
+    let (st, v) = play(0, Value::Null).await;
+    assert_eq!((st, v), (StatusCode::OK, json!({"known": false, "online": 4, "rooms": []})));
+
+    let sid = |i: usize| seats[i].0.clone();
+    let report = json!({"sessionIds": [], "lobbyList": {"lobbies": [
+        {"code": "11111", "kind": "race", "state": "open", "capacity": 12, "members": [[sid(0), 2], [sid(1), 1], [sid(2), 1]]},
+        {"code": "22222", "kind": "friend", "state": "open", "capacity": 8, "members": [[sid(3), 1]]}]}});
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(report)).await;
+    play(0, json!(27)).await;
+    play(1, json!(27)).await;
+    play(2, json!(99)).await;
+    let race = |code: Option<&str>, state: &str, course: Value| {
+        let mut v = json!({"yours": code.is_some(), "kind": "race", "state": state, "players": 4, "capacity": 12, "course": course});
+        if let Some(code) = code {
+            v["code"] = json!(code);
+        }
+        v
+    };
+    // A room for friends is told only to who is in it, and no one else's room by its code.
+    let (_, v) = play(1, json!(27)).await;
+    assert_eq!(v, json!({"known": true, "online": 5, "rooms": [race(Some("11111"), "racing", json!(27))]}));
+    let (_, v) = play(3, Value::Null).await;
+    let own = json!({"code": "22222", "yours": true, "kind": "friend", "state": "waiting", "players": 1, "capacity": 8, "course": null});
+    assert_eq!(v["rooms"], json!([race(None, "racing", json!(27)), own]));
+    // The status page has the course, and still no code.
+    let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    assert_eq!((&v["lobbies"][0]["state"], &v["lobbies"][0]["course"]), (&json!("racing"), &json!(27)));
+    assert!(v["lobbies"][0].get("code").is_none() && !v.to_string().contains("11111"));
+
+    for i in 0..3 {
+        play(i, Value::Null).await;
+    }
+    let (_, v) = play(3, Value::Null).await;
+    assert_eq!(v["rooms"][0], race(None, "waiting", Value::Null));
+
+    let path = format!("/seat/v1/sessions/{}/game", sid(0));
+    let (st, v) = h.call("PUT", &path, Some("wrong"), Some(json!({"course": 1}))).await;
+    assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("SESSION_NOT_FOUND")));
 }
 
 #[tokio::test]

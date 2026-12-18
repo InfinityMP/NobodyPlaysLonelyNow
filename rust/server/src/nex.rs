@@ -1,0 +1,282 @@
+//! `server nex`: the game server of a game that speaks NEX, beside the seat server that seats its players.
+
+use std::error::Error;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use nex::rooms::Listed;
+use nex::seats::Seats;
+use serde_json::{json, Value};
+
+use crate::lobby::Seen;
+use crate::{MatchmakeSession, NexGame, RoomNow};
+
+pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<dyn Error>> {
+    let n = cfg.nex.as_ref().ok_or("the config has no [nex]")?;
+    if cfg.ticket.public_keys.is_empty() {
+        return Err("server nex needs [ticket] public_keys".into());
+    }
+    let (Some(url), Some(token_file)) = (&cfg.lobby.roster_url, &cfg.lobby.roster_token_file) else {
+        return Err("server nex needs [lobby] roster_url and roster_token_file: they say who still plays".into());
+    };
+    let token = std::fs::read_to_string(token_file)
+        .map_err(|e| format!("lobby.roster_token_file {}: {e}", token_file.display()))?;
+    let token = token.lines().next().unwrap_or("").trim().to_owned();
+
+    let seats = Seats::watched(&cfg.ticket.public_keys, game.watch)?;
+    let server = nex::Server::bind(
+        &nex::Config {
+            access_key: n.access_key.clone(),
+            listen: SocketAddr::new(n.host, n.port),
+            certificate: cfg.tls.cert.clone(),
+            key: cfg.tls.key.clone(),
+            address: n.public_host.to_string(),
+            port: n.public_port,
+            nat_check: n.nat_check.clone(),
+            relay: (n.relay_port != 0).then(|| nex::relay::Config {
+                listen: SocketAddr::new(n.host, n.relay_port),
+                address: n.public_host,
+                port: n.relay_port,
+                game_server: n.game_server,
+            }),
+            public_ip: n.test_public_ip,
+            no_common_data: hex(&n.no_common_data).ok_or("nex.no_common_data is not hexadecimal")?,
+            max_connections: n.max_connections,
+        },
+        seats.clone(),
+    )
+    .await?;
+    tracing::info!("nex on {}", server.local_addr()?);
+    let (joined, service) = (seats.clone(), server.service());
+    let mut sync = Sync::new(seats.clone(), url, token);
+    let every = Duration::from_secs(cfg.lobby.roster_secs.max(1));
+    tokio::select! {
+        () = server.run() => {}
+        () = async {
+            loop {
+                let rooms = service.rooms();
+                if let Some(look) = &game.rooms {
+                    look(&shown(&rooms, &seats));
+                }
+                sync.round(list(&rooms, &seats, game.kind)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(every) => {}
+                    () = joined.joined() => {}
+                }
+            }
+        } => {}
+    }
+    Ok(())
+}
+
+fn hex(text: &str) -> Option<Vec<u8>> {
+    let digits: Option<Vec<u8>> = text.chars().map(|c| Some(c.to_digit(16)? as u8)).collect();
+    let digits = digits.filter(|d| d.len() % 2 == 0)?;
+    Some(digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())
+}
+
+/// The rooms as a game's rules are shown them ([`NexGame::rooms`]): the players with a seat, by gamertag, once each.
+fn shown<'a>(rooms: &'a [Listed], seats: &Seats) -> Vec<RoomNow<'a>> {
+    rooms
+        .iter()
+        .map(|r| {
+            let mut players: Vec<String> = r.players.iter().filter_map(|(pid, _)| Some(seats.who(*pid)?.1)).collect();
+            players.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            RoomNow { session: &r.session, made: r.made, players }
+        })
+        .collect()
+}
+
+/// The rooms as the seat server takes them (`seat::roster::LobbyList`). Who searches is in a room already, alone.
+fn list(rooms: &[Listed], seats: &Seats, kind: fn(&MatchmakeSession) -> &'static str) -> Value {
+    let room = |r: &Listed| {
+        let here = r.players.iter().filter_map(|(pid, n)| seats.who(*pid).map(|(seat, name)| ((seat, *n), name)));
+        let (members, names): (Vec<_>, Vec<_>) = here.unzip();
+        let state = match (r.started, r.ended) {
+            (Some(_), _) => "in_event",
+            (None, Some(_)) => "intermission",
+            (None, None) => "open",
+        };
+        json!({"code": r.code, "kind": if r.made { "friend" } else { kind(&r.session) }, "state": state,
+               "capacity": r.session.max_participants, "members": members, "names": names,
+               "startedAt": r.started, "endedAt": r.ended})
+    };
+    json!({"lobbies": rooms.iter().map(room).collect::<Vec<_>>()})
+}
+
+/// Keeps the players in step with the seat server.
+struct Sync {
+    seats: Seats,
+    http: reqwest::Client,
+    url: String,
+    token: String,
+    seen: Seen,
+    /// The refused list this server has.
+    rev: String,
+    failing: bool,
+}
+
+impl Sync {
+    fn new(seats: Seats, url: &str, token: String) -> Self {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().expect("http client");
+        let url = url.trim_end_matches('/').to_owned();
+        Self { seats, http, url, token, seen: Seen::default(), rev: String::new(), failing: false }
+    }
+
+    /// A seat server that does not answer ends nobody's game.
+    async fn round(&mut self, list: Value) {
+        let result = self.try_round(list).await;
+        if let (Err(e), false) = (&result, self.failing) {
+            tracing::warn!("seat server: {e}");
+        }
+        self.failing = result.is_err();
+    }
+
+    /// `list` is what [`list`] makes of the rooms.
+    async fn try_round(&mut self, list: Value) -> Result<(), reqwest::Error> {
+        let refused = self.ask("bans", &json!({"rev": self.rev, "bans": []})).await?;
+        if let (Some(names), Some(ips)) = (refused["names"].as_array(), refused["ips"].as_array()) {
+            self.seats.refuse(
+                names.iter().filter_map(|n| n.as_str().map(str::to_owned)),
+                ips.iter().filter_map(|i| i["ip"].as_str()?.parse().ok()),
+            );
+        }
+        self.rev = refused["rev"].as_str().unwrap_or("").to_owned();
+
+        let live = self.seats.live();
+        // The seat server takes at most 256 ids per call. The rooms ride on the first, also when nobody plays.
+        let chunks: Vec<&[String]> = if live.is_empty() { vec![&[]] } else { live.chunks(256).collect() };
+        let mut list = Some(list);
+        for seats in chunks {
+            let answer = self.ask("roster", &json!({"sessionIds": seats, "lobbyList": list.take()})).await?;
+            for seat in self.seen.entries(&answer) {
+                self.seats.befriend(&seat.session_id, seat.friends.iter().map(String::as_str));
+            }
+            for seat in self.seen.over() {
+                self.seats.ended(&seat);
+            }
+        }
+        self.seen.keep(&live);
+        Ok(())
+    }
+
+    async fn ask(&self, what: &str, body: &Value) -> Result<Value, reqwest::Error> {
+        let url = format!("{}/seat/v1/lobby/{what}", self.url);
+        self.http.post(url).bearer_auth(&self.token).json(body).send().await?.error_for_status()?.json().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nex::Accounts;
+
+    /// What the game server says of its rooms is what a status page reads from the seat server.
+    #[tokio::test]
+    async fn a_status_page_sees_the_rooms() {
+        let issuer = || ticket::Issuer::from_seed_b64("k1", &"A".repeat(43)).unwrap();
+        let roster = seat::roster::Roster::new(seat::roster::Rules::default(), issuer());
+        let registry = seat::registry::Registry::open(None, &[], 30).unwrap();
+        let state = seat::http::AppState::new(roster, registry, vec!["tok".into()], None, seat::http::system_clock());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = seat::http::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let seats = Seats::new(&[format!("k1:{}", issuer().public_key_b64())]).unwrap();
+        let mut sync = Sync::new(seats.clone(), &format!("http://{address}"), "tok".into());
+        let sit = |name: &str| {
+            let view = state.roster().lock().unwrap().join(name, state.now()).unwrap().view;
+            seats.sign_in([203, 0, 113, 2].into(), name, &view.ticket.unwrap().token).unwrap()
+        };
+        let (ana, bia, cid) = (sit("Ana"), sit("Bia"), sit("Cid"));
+        sit("Dora");
+        let room = |players: &[(u64, usize)], made, started, ended| Listed {
+            session: MatchmakeSession { max_participants: 12, ..Default::default() },
+            players: players.to_vec(),
+            made,
+            code: None,
+            started,
+            ended,
+        };
+        let rooms = [
+            room(&[(ana, 2), (bia, 1), (7, 1)], false, Some(20), Some(10)),
+            room(&[(cid, 1)], true, None, Some(10)),
+        ];
+        sync.try_round(list(&rooms, &seats, |_| "race")).await.unwrap();
+        // the game's rules see the same rooms, by gamertag, without players who have no seat here
+        let seen: Vec<(bool, Vec<String>)> = shown(&rooms, &seats).into_iter().map(|r| (r.made, r.players)).collect();
+        assert_eq!(seen, [(false, vec!["Ana".to_owned(), "Bia".to_owned()]), (true, vec!["Cid".to_owned()])]);
+
+        let view = state.roster().lock().unwrap().lobbies(state.now());
+        let view = serde_json::to_value(view).unwrap();
+        assert_eq!(view["lobbies"], json!([
+            {"kind": "race", "state": "racing", "capacity": 12,
+             "players": [{"name": "Ana", "players": 2}, {"name": "Bia", "players": 1}],
+             "raceStartedAt": 20, "raceEndedAt": 10, "course": null},
+            {"kind": "friend", "state": "choosing", "capacity": 12, "players": [{"name": "Cid", "players": 1}],
+             "raceStartedAt": null, "raceEndedAt": 10, "course": null},
+        ]));
+        assert_eq!(view["idle"], json!([{"name": "Dora", "players": 1, "searching": false}]));
+        assert_eq!(view["players"], json!({"online": 5, "inLobbies": 4, "searching": 0}));
+    }
+
+    /// Against a real seat server: who leaves its seat, or is refused, plays no longer; a seat server that is away or
+    /// starts again ends nobody's game.
+    #[tokio::test]
+    async fn players_follow_the_seat_server() {
+        let issuer = || ticket::Issuer::from_seed_b64("k1", &"A".repeat(43)).unwrap();
+        let state = || {
+            let roster = seat::roster::Roster::new(seat::roster::Rules::default(), issuer());
+            let registry = seat::registry::Registry::open(None, &[], 30).unwrap();
+            seat::http::AppState::new(roster, registry, vec!["tok".into()], None, seat::http::system_clock())
+        };
+        let serve = |listener, state| {
+            tokio::spawn(async move {
+                let app = seat::http::router(state).into_make_service_with_connect_info::<SocketAddr>();
+                axum::serve(listener, app).await.unwrap();
+            })
+        };
+        let first = state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let running = serve(listener, first.clone());
+
+        let seats = Seats::new(&[format!("k1:{}", issuer().public_key_b64())]).unwrap();
+        let mut sync = Sync::new(seats.clone(), &format!("http://{address}/"), "tok".into());
+        let sit = |name: &str| {
+            let created = first.roster().lock().unwrap().join(name, first.now()).unwrap();
+            let ticket = created.view.ticket.unwrap().token;
+            let pid = seats.sign_in([203, 0, 113, 2].into(), name, &ticket).unwrap();
+            (pid, ticket, created.view.session_id, created.session_key)
+        };
+        let (ana, ana_ticket, ana_seat, ana_key) = sit("Ana");
+        let (bia, bia_ticket, ..) = sit("Bia");
+        sync.try_round(Value::Null).await.unwrap();
+        assert!(seats.may_play(ana) && seats.may_play(bia));
+
+        first.roster().lock().unwrap().leave(&ana_seat, &ana_key, first.now());
+        sync.try_round(Value::Null).await.unwrap();
+        assert!(!seats.may_play(ana) && seats.may_play(bia));
+        assert!(seats.sign_in([203, 0, 113, 2].into(), "Ana", &ana_ticket).is_none());
+
+        sync.ask("bans", &json!({"bans": [{"name": "Bia"}]})).await.unwrap();
+        sync.try_round(Value::Null).await.unwrap();
+        assert!(!seats.may_play(bia));
+        first.registry().unban("Bia").unwrap();
+        sync.try_round(Value::Null).await.unwrap();
+        assert!(seats.sign_in([203, 0, 113, 2].into(), "Bia", &bia_ticket).is_none(), "the ban ended that seat");
+        let (bia, ..) = sit("Bia");
+        sync.try_round(Value::Null).await.unwrap();
+
+        running.abort();
+        let _ = running.await;
+        sync.round(Value::Null).await;
+        assert!(seats.may_play(bia), "away");
+        // The connection kept alive is gone with its task; the address is free again.
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        serve(listener, state());
+        sync.try_round(Value::Null).await.unwrap();
+        assert!(seats.may_play(bia), "started again: it knows no seat");
+    }
+}

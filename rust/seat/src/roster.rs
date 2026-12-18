@@ -107,6 +107,10 @@ struct Session {
     ip: Option<String>,
     /// The player's friends as the Identity Provider last said, and when (remote identity only).
     friends: Option<(Vec<String>, u64)>,
+    /// What the game says of where its player is, for their friends' games ([`Roster::show`]).
+    shown: String,
+    /// The course its player races on, as the game says ([`Roster::play`]).
+    course: Option<u32>,
     /// The identity token the player took the seat with, or a heartbeat's fresher one (remote identity only): what
     /// the server shows the Identity Provider to ask whether they still play ([`crate::recheck`]).
     identity: Option<String>,
@@ -124,6 +128,8 @@ pub struct LobbyList {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LobbyReport {
+    /// What lets others join it; told only to who is in it ([`Roster::rooms_for`]).
+    pub code: Option<String>,
     pub kind: String,
     /// `gathering`, `open`, `in_event` or `intermission`.
     pub state: String,
@@ -178,6 +184,8 @@ pub struct PlayersView {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LobbyView {
+    #[serde(skip)]
+    code: Option<String>,
     pub kind: String,
     /// `waiting` (no match yet), `racing`, or `choosing` (the last match is over, the next not begun).
     pub state: &'static str,
@@ -204,6 +212,29 @@ pub struct IdlePlayer {
     /// Local players on that console; known only while it searches, else 1.
     pub players: usize,
     pub searching: bool,
+}
+
+/// What a seated player's launcher reads of the rooms ([`Roster::rooms_for`]).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RoomsView {
+    /// False when the lobby has not reported: there may be rooms all the same.
+    pub known: bool,
+    /// Everyone with a seat.
+    pub online: usize,
+    pub rooms: Vec<OpenRoom>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct OpenRoom {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub yours: bool,
+    pub kind: String,
+    /// As in [`LobbyView`].
+    pub state: &'static str,
+    pub players: usize,
+    pub capacity: usize,
+    pub course: Option<u32>,
 }
 
 /// Players outside the lobbies the list shows.
@@ -447,7 +478,7 @@ impl Roster {
         let key = random_hex(32);
         self.sessions.insert(
             sid.clone(),
-            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, identity: None },
+            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, shown: String::new(), course: None, identity: None },
         );
         self.by_name.insert(names::key(name), sid.clone());
         self.queue.push_back(sid.clone());
@@ -464,7 +495,7 @@ impl Roster {
         let sid = random_hex(16);
         let key = random_hex(32);
         let seated = prev.seat.is_some();
-        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, identity: None });
+        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, shown: String::new(), course: None, identity: None });
         self.by_name.insert(names::key(name), sid.clone());
         if seated {
             let seat = self.sign(&sid, now); // the ticket names the new session
@@ -622,6 +653,55 @@ impl Roster {
                 s.friends.iter().flat_map(|(l, _)| l.iter()).map(move |f| (key.clone(), f.clone()))
             })
             .collect()
+    }
+
+    /// What the game of a seated session shows its player's friends: only that game knows what it means. False when
+    /// the session has no seat.
+    pub fn show(&mut self, sid: &str, data: String) -> bool {
+        match self.sessions.get_mut(sid) {
+            Some(s) if s.seat.is_some() => {
+                s.shown = data;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What a seated session shows.
+    pub fn shown(&self, sid: &str) -> Option<&str> {
+        self.sessions.get(sid).filter(|s| s.seat.is_some()).map(|s| s.shown.as_str())
+    }
+
+    /// The course a seated session's player races on, as that player's own game says: shown, never trusted. None:
+    /// no race. False when the session has no seat.
+    pub fn play(&mut self, sid: &str, course: Option<u32>) -> bool {
+        match self.sessions.get_mut(sid) {
+            Some(s) if s.seat.is_some() => {
+                s.course = course;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The rooms a seated player may know of: those anyone may come into, and their own. Nobody is named, and only
+    /// their own room has its code.
+    pub fn rooms_for(&mut self, sid: &str, now: u64) -> RoomsView {
+        let view = self.lobbies(now);
+        let name = self.name_of(sid).unwrap_or("").to_owned();
+        let rooms = view.lobbies.into_iter().filter_map(|l| {
+            let yours = l.players.iter().any(|p| p.name == name);
+            (yours || l.kind != "friend").then(|| OpenRoom {
+                code: l.code.filter(|_| yours),
+                yours,
+                kind: l.kind,
+                state: l.state,
+                players: l.players.iter().map(|p| p.players).sum(),
+                capacity: l.capacity,
+                course: l.course,
+            })
+        });
+        RoomsView { known: view.at.is_some(), online: view.players.online, rooms: rooms.collect() }
     }
 
     /// Note the address a session was created from.
@@ -826,14 +906,22 @@ impl Roster {
                 "intermission" => "choosing",
                 _ => "waiting",
             };
+            // What the members' games say: the course most of them race on, so one that is wrong changes nothing.
+            let mut courses: BTreeMap<u32, usize> = BTreeMap::new();
+            for course in members.iter().filter_map(|(s, _)| s.course) {
+                *courses.entry(course).or_default() += 1;
+            }
+            let raced = courses.into_iter().max_by_key(|(_, n)| *n).map(|(course, _)| course);
+            let state = if raced.is_some() { "racing" } else { state };
             lobbies.push(LobbyView {
+                code: l.code.clone(),
                 kind: if is_word(&l.kind) { l.kind.clone() } else { "match".to_string() },
                 state,
                 capacity: l.capacity,
                 players: members.iter().map(|(s, n)| LobbyPlayer { name: s.name.clone(), players: *n }).collect(),
                 race_started_at: l.started_at.filter(|_| state == "racing"),
                 race_ended_at: l.ended_at,
-                course: l.course.filter(|_| state == "racing"),
+                course: l.course.or(raced).filter(|_| state == "racing"),
             });
         }
         let in_lobbies: usize = inside.values().sum();

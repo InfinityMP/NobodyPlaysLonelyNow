@@ -93,6 +93,10 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    server), and again when the mod brings a fresh token (`PUT /seat/v1/sessions/:id/identity`). Which of those friends are seated here is the
    server's own knowledge, as today.
    Besides `friends` (names), the answer has `friendAccounts`: `[{"name", "uid"}]`.
+   A game server without an NPLN lobby has its launcher carry them instead: `PUT /seat/v1/sessions/:id/presence
+   {"data"}` (bearer: the session key) leaves what the game shows of where its player is, at most 1024 printable
+   characters only that game understands, and answers `{"friends": [{"name", "data"}]}` for the friends seated here.
+   Both must have the other as a friend; nothing outlives the seat.
    **Invitations** name their game: `POST invites {"to", "data", "game": "starfoxmp"}`, taken with
    `GET invites?game=starfoxmp`. A game only takes its own; a client that names none only takes those sent without one.
    A game that changed its id has the new one in the Identity Provider's `[game_aliases]` (`spaceanimalsmp =

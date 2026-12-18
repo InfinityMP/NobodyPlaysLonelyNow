@@ -435,7 +435,7 @@ async fn ban_sync(core: lobby::Core, url: String, token: String, every: u64, que
 /// must not end running games. Nor must a launcher that took another seat
 /// meanwhile: its player is first asked about by name, at once.
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     alive_in: std::collections::HashMap<String, (String, String)>, // sid -> (bootId, name)
     /// Sessions the last answers knew nothing of, or said are gone: ask for their players by name.
     unknown: Vec<String>,
@@ -444,8 +444,20 @@ struct Seen {
 }
 
 impl Seen {
+    /// Forgets the seats that are not in `sids`.
+    pub(crate) fn keep(&mut self, sids: &[String]) {
+        self.alive_in.retain(|sid, _| sids.contains(sid));
+    }
+
+    /// The seats that ended since the last call, for a game server whose players keep the seat they signed in with:
+    /// nobody is asked about by name.
+    pub(crate) fn over(&mut self) -> Vec<String> {
+        self.unknown.clear();
+        self.ended(&[]).into_iter().map(|e| e.session_id).collect()
+    }
+
     /// The live seats of one answer. A confirmed one that is gone waits in `ending`.
-    fn entries(&mut self, v: &serde_json::Value) -> Vec<lobby::RosterEntry> {
+    pub(crate) fn entries(&mut self, v: &serde_json::Value) -> Vec<lobby::RosterEntry> {
         let boot = v["bootId"].as_str().unwrap_or("").to_string();
         // Another boot knows nothing of the seats that ended before it.
         self.ending.retain(|_, (b, ..)| *b == boot);
