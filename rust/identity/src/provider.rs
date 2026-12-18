@@ -84,6 +84,11 @@ pub fn router(provider: Provider) -> Router {
     crate::http::log_requests(all, "identity")
 }
 
+/// The request's Host header: which of its names it was reached by.
+fn host(h: &HeaderMap) -> Option<&str> {
+    h.get(header::HOST).and_then(|v| v.to_str().ok())
+}
+
 /// Public and read-only, so any page may read it.
 async fn status(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
     let a = &s.accounts;
@@ -94,7 +99,7 @@ async fn status(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<Socket
     let mut r = no_store(json!({
         "kind": "identity",
         "name": s.name.as_str(),
-        "issuer": s.issuer.iss(),
+        "issuer": s.issuer.name_for_host(host(&h)),
         "version": product::get().version,
         "tokenTtlSecs": s.issuer.ttl_secs(),
         "privacy": {"version": privacy.version, "enforced": privacy.enforce},
@@ -105,10 +110,12 @@ async fn status(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<Socket
     r
 }
 
-async fn keys(State(s): State<Provider>) -> Response {
+async fn keys(State(s): State<Provider>, h: HeaderMap) -> Response {
     let i = &s.issuer;
-    let mut r = Json(json!({"issuer": i.iss(), "keys": [{"kid": i.kid(), "publicKey": i.public_key_b64()}]})).into_response();
+    let iss = i.name_for_host(host(&h));
+    let mut r = Json(json!({"issuer": iss, "keys": [{"kid": i.kid(), "publicKey": i.public_key_b64()}]})).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, "public, max-age=300".parse().unwrap());
+    r.headers_mut().insert(header::VARY, "Host".parse().unwrap());
     r
 }
 
@@ -146,7 +153,8 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
     let Some(uid) = a.registry().uid_signed_in(&who.name, &who.pin_hash) else {
         return error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"); // deleted since `member`
     };
-    let token = s.issuer.sign(&who.key, &uid, &who.name, &b.aud, now / 1000);
+    // Signed as the name it was asked by: a launcher or server that knows only the old name keeps seeing that one.
+    let token = s.issuer.sign_as(s.issuer.name_for_host(host(&h)), &who.key, &uid, &who.name, &b.aud, now / 1000);
     no_store(json!({"token": token, "name": who.name, "aud": b.aud, "expiresAt": now / 1000 + s.issuer.ttl_secs()}))
 }
 

@@ -135,11 +135,28 @@ impl Issuer {
         B64.encode(self.key.verifying_key().as_bytes())
     }
 
+    /// Which of its names a request reached it by: the one of its URLs (`iss`, then its others) whose host is `host`
+    /// (the request's Host header, port and case aside); `iss` when none is. An Identity Provider that moved answers
+    /// on its old name as before (the issuer in its keys, its status and the tokens it signs there), so a server or a
+    /// launcher that knows only the old name never sees the new one; on the new name it is the new one.
+    pub fn name_for_host(&self, host: Option<&str>) -> &str {
+        let bare = |h: &str| h.trim().trim_end_matches('.').rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(h.trim(), |(h, _)| h).to_ascii_lowercase();
+        let Some(host) = host.map(bare).filter(|h| !h.is_empty()) else { return &self.iss };
+        let of = |url: &str| bare(url.split_once("://").map_or(url, |(_, r)| r));
+        std::iter::once(&self.iss).chain(&self.also).find(|u| of(u) == host).unwrap_or(&self.iss)
+    }
+
     /// A token for the profile `name` (its key `sub`, its account id `uid`), addressed to the server `aud`. `now` in seconds.
     pub fn sign(&self, sub: &str, uid: &str, name: &str, aud: &str, now: u64) -> String {
+        self.sign_as(&self.iss.clone(), sub, uid, name, aud, now)
+    }
+
+    /// The same, naming `iss` as its issuer: one of its own names (`name_for_host`).
+    pub fn sign_as(&self, iss: &str, sub: &str, uid: &str, name: &str, aud: &str, now: u64) -> String {
+        let iss = if iss == self.iss || self.also.iter().any(|a| a == iss) { iss } else { &self.iss };
         let claims = Claims {
             v: 1,
-            iss: self.iss.clone(),
+            iss: iss.to_string(),
             kid: self.kid.clone(),
             sub: sub.into(),
             uid: Some(uid.into()),
@@ -301,6 +318,16 @@ mod tests {
             assert!(v.verify(&before, Some(AUD), 1000).is_ok() && v.verify(&after, Some(AUD), 1000).is_ok());
             assert!(v.is_issuer(ISS) && v.is_issuer(NEW) && !v.is_issuer("https://id.example.com"));
         }
+        // It answers as the name it was reached by: the old host gets the old name, port and case aside.
+        assert_eq!(idp.name_for_host(Some("id.example.net")), ISS);
+        assert_eq!(idp.name_for_host(Some("ID.Example.NET:443")), ISS);
+        assert_eq!(idp.name_for_host(Some("id.example.org")), NEW);
+        for other in [None, Some(""), Some("127.0.0.1:7999"), Some("id.example.com")] {
+            assert_eq!(idp.name_for_host(other), NEW, "{other:?}");
+        }
+        assert_eq!(idp.sign_as(ISS, "ana", "u1", "Ana", AUD, 1000), before);
+        // Never under a name that isn't its own.
+        assert_eq!(idp.sign_as("https://id.example.com", "ana", "u1", "Ana", AUD, 1000), after);
         // Another name with the same key is still another Identity Provider.
         let elsewhere = Issuer::new("https://id.example.com", "id1", key(), 600).sign("ana", "u1", "Ana", AUD, 1000);
         assert_eq!(moved.verifier().also_issuers(&[ISS.into()]).verify(&elsewhere, Some(AUD), 1000), Err(TokenError::WrongIssuer));

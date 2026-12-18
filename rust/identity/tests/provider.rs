@@ -393,3 +393,37 @@ async fn a_server_learns_which_of_its_seated_players_no_longer_play() {
     let (st, r) = call(&app, "POST", "/identity/v1/seats/check", None, Some(json!({"aud": MKW, "tokens": many}))).await;
     assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("TOO_MANY_TOKENS")));
 }
+
+/// An Identity Provider that moved (public_url the new name, also_issuer the old one) answers as the name it was
+/// reached by: a server or launcher that knows only the old name sees only it, in the keys, the status and its tokens.
+#[tokio::test]
+async fn a_moved_identity_provider_answers_as_the_name_it_was_reached_by() {
+    const NEW: &str = "https://id.example.org";
+    let registry = Registry::open(None, &[], 30).unwrap();
+    let accounts = Accounts::new(registry, None, Arc::new(|| NOW_MS), Arc::new(NoSeats));
+    let issuer = Issuer::new(NEW, "id1", SigningKey::from_bytes(&[7; 32]), 600).also_issuers(&[ISS.into()]);
+    let app = router(Provider::new(accounts, issuer, "Infinity Official")).layer(MockConnectInfo("198.51.100.7:4000".parse::<SocketAddr>().unwrap()));
+    let ana = sign_up(&app, "Ana").await;
+    let at = |host: &'static str, method: &'static str, uri: &'static str, body: Option<Value>| {
+        let (app, ana) = (app.clone(), ana.clone());
+        async move {
+            let mut r = Request::builder().method(method).uri(uri).header("content-type", "application/json").header("host", host);
+            r = r.header("authorization", format!("Bearer {ana}"));
+            let res = app.oneshot(r.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap()).await.unwrap();
+            serde_json::from_slice::<Value>(&res.into_body().collect().await.unwrap().to_bytes()).unwrap()
+        }
+    };
+    for (host, name) in [("id.example.net", ISS), ("id.example.org", NEW), ("127.0.0.1:7999", NEW)] {
+        assert_eq!(at(host, "GET", "/identity/v1/keys", None).await["issuer"], name, "{host}");
+        assert_eq!(at(host, "GET", "/identity/v1/status", None).await["issuer"], name, "{host}");
+        let t = at(host, "POST", "/identity/v1/tokens", Some(json!({"aud": SF}))).await;
+        // A server on that one name reads it; the Identity Provider reads both (its friends lookup).
+        let mut only = Verifier::new(name);
+        let k = at(host, "GET", "/identity/v1/keys", None).await;
+        only.add("id1", k["keys"][0]["publicKey"].as_str().unwrap()).unwrap();
+        let tok = t["token"].as_str().unwrap();
+        assert_eq!(only.verify(tok, Some(SF), NOW_MS / 1000).unwrap().iss, name, "{host}");
+        let (st, _) = call(&app, "GET", "/identity/v1/friends/names", Some(tok), None).await;
+        assert_eq!(st, StatusCode::OK, "{host}");
+    }
+}
