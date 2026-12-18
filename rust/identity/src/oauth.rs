@@ -208,6 +208,10 @@ pub struct OAuth {
     pub redirect_uri: String,
     /// `{public_url}/link`: what the game shows as the QR code.
     pub link_url: String,
+    /// The other names the Identity Provider answers as (`[identity] also_issuer`): a sign-in begun on one of them
+    /// stays on it (its link page, and Discord's callback there), as a mod takes only a page on the address it called
+    /// and Discord only a callback registered for the app.
+    pub also_names: Vec<String>,
     /// Where a player joins (needed for the join; `None`: no join).
     pub guild_id: Option<String>,
     /// Roles a player gets with the join (the server's Member role, say).
@@ -233,6 +237,7 @@ impl OAuth {
             client_id: client_id.into(),
             redirect_uri: format!("{base}/discord/callback"),
             link_url: format!("{base}/link"),
+            also_names: Vec::new(),
             guild_id,
             join_roles,
             rules_version: (!agreement.is_empty()).then(|| {
@@ -245,6 +250,32 @@ impl OAuth {
             api,
             flows: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The Identity Provider's other names (`[identity] also_issuer`): a sign-in begun on one stays on it.
+    pub fn also_names(mut self, names: &[String]) -> Self {
+        self.also_names = names.iter().map(|n| n.trim_end_matches('/').to_string()).collect();
+        self
+    }
+
+    /// The other name a request reached (its Host header, port and case aside), if it reached one.
+    fn other_name(&self, host: Option<&str>) -> Option<&str> {
+        let bare = |h: &str| h.trim().split(':').next().unwrap_or("").to_ascii_lowercase();
+        let want = bare(host?);
+        self.also_names
+            .iter()
+            .find(|n| !want.is_empty() && bare(n.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("")) == want)
+            .map(String::as_str)
+    }
+
+    /// The link page on the name a request reached, else on the public name.
+    pub fn link_url_for(&self, host: Option<&str>) -> String {
+        self.other_name(host).map_or_else(|| self.link_url.clone(), |n| format!("{n}/link"))
+    }
+
+    /// Discord's callback on the name a request reached, else on the public name.
+    pub fn redirect_uri_for(&self, host: Option<&str>) -> String {
+        self.other_name(host).map_or_else(|| self.redirect_uri.clone(), |n| format!("{n}/discord/callback"))
     }
 
     pub fn from_config(cfg: &config::DiscordCfg, public_url: &str) -> Result<Option<Self>, String> {
@@ -308,14 +339,14 @@ impl OAuth {
     }
 
     /// Discord's authorize page for a sign-in.
-    fn authorize_url(&self, state: &str) -> String {
+    fn authorize_url(&self, state: &str, redirect_uri: &str) -> String {
         let mut u = reqwest::Url::parse("https://discord.com/oauth2/authorize").unwrap();
         let scope = if self.guild_id.is_some() { "identify guilds.join" } else { "identify" };
         u.query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", &self.client_id)
             .append_pair("scope", scope)
-            .append_pair("redirect_uri", &self.redirect_uri)
+            .append_pair("redirect_uri", redirect_uri)
             .append_pair("state", state);
         u.into()
     }
@@ -351,6 +382,8 @@ struct Flow {
     link: Option<LinkOf>,
     /// Set when the browser went to Discord: what Discord gives back, once.
     state: Option<String>,
+    /// The callback Discord was sent with (the name the link page was reached on): the code is exchanged with it.
+    redirect_uri: String,
     created_ms: u64,
     stage: Stage,
 }
@@ -509,7 +542,7 @@ async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketA
         if m.len() >= MAX_FLOWS {
             return true;
         }
-        m.insert(poll.clone(), Flow { code: code.clone(), device: device.clone(), link, state: None, created_ms: now, stage: Stage::Waiting });
+        m.insert(poll.clone(), Flow { code: code.clone(), device: device.clone(), link, state: None, redirect_uri: String::new(), created_ms: now, stage: Stage::Waiting });
         false
     });
     if full {
@@ -518,7 +551,7 @@ async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketA
     no_store(json!({
         "code": code,
         "shownCode": shown_code(&code),
-        "url": format!("{}?code={code}", o.link_url),
+        "url": format!("{}?code={code}", o.link_url_for(h.get(header::HOST).and_then(|v| v.to_str().ok()))),
         "pollToken": poll,
         "expiresIn": FLOW_MS / 1000,
         "interval": 2,
@@ -678,17 +711,19 @@ async fn link_page(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Soc
     }
     let o = oauth(&a);
     let state = random_hex(24);
+    let redirect = o.redirect_uri_for(h.get(header::HOST).and_then(|v| v.to_str().ok()));
     let found = o.with_flows(now, |m| {
         let fl = m.values_mut().find(|f| f.code == code)?;
         if !matches!(fl.stage, Stage::Waiting) {
             return None; // used already
         }
         fl.state = Some(state.clone());
+        fl.redirect_uri = redirect.clone();
         Some(())
     });
     match found {
         Some(()) => {
-            let mut r = (StatusCode::FOUND, [(header::LOCATION, o.authorize_url(&state))]).into_response();
+            let mut r = (StatusCode::FOUND, [(header::LOCATION, o.authorize_url(&state, &redirect))]).into_response();
             secure(&mut r);
             r
         }
@@ -722,9 +757,9 @@ async fn callback(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Sock
     let found = o.with_flows(now, |m| {
         let (poll, fl) = m.iter_mut().find(|(_, f)| f.state.as_deref() == Some(state.as_str()))?;
         fl.state = None;
-        Some((poll.clone(), fl.code.clone(), fl.link.as_ref().map(|l| l.name.clone())))
+        Some((poll.clone(), fl.code.clone(), fl.link.as_ref().map(|l| l.name.clone()), fl.redirect_uri.clone()))
     });
-    let Some((poll, code, linking)) = found else { return expired_page() };
+    let Some((poll, code, linking, redirect)) = found else { return expired_page() };
     let fail_with = |code_: &'static str, message: &str, gamertag: Option<String>| {
         o.with_flows(now, |m| {
             if let Some(fl) = m.get_mut(&poll) {
@@ -737,7 +772,7 @@ async fn callback(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Sock
         fail("CANCELLED", "the Discord login was cancelled");
         return page(StatusCode::OK, "Cancelled", "<p>Nothing changed. You can close this page and start again in the game.</p>");
     }
-    let access = match o.api.exchange(q.code.as_deref().unwrap_or(""), &o.redirect_uri).await {
+    let access = match o.api.exchange(q.code.as_deref().unwrap_or(""), &redirect).await {
         Ok(t) => t,
         Err(e) => {
             eprintln!("identity: Discord sign-in: {e}");

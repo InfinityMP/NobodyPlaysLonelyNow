@@ -35,7 +35,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         None => None,
     };
     let oauth = match &cfg.discord {
-        Some(d) => crate::oauth::OAuth::from_config(d, &cfg.identity.public_url)?.map(Arc::new),
+        Some(d) => crate::oauth::OAuth::from_config(d, &cfg.identity.public_url)?.map(|o| Arc::new(o.also_names(&cfg.identity.also_issuer))),
         None => None,
     };
     let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats))

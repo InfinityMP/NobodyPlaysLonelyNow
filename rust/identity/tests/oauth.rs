@@ -94,6 +94,9 @@ struct Idp {
     clock: Arc<AtomicU64>,
 }
 
+/// The Identity Provider's name before it moved (`[identity] also_issuer`).
+const OLD_NAME: &str = "https://id.old.example.org";
+
 fn idp(agreement: Vec<String>) -> Idp {
     let clock = Arc::new(AtomicU64::new(NOW_MS));
     let c = clock.clone();
@@ -108,7 +111,8 @@ fn idp(agreement: Vec<String>) -> Idp {
     let discord = Arc::new(FakeDiscord::default());
     let oauth = OAuth::new("1561214669320880001", ISS, Some(GUILD.into()), vec![MEMBER.into()], agreement, Arc::new(Fake(discord.clone())))
         .with_rules_page(RulesPage { intro: Some("Read the rules.".into()), rules: vec!["No piracy & no keys.".into()], url: Some("https://discord.com/channels/1/2".into()) })
-        .with_events_channel(Some(EVENTS.into()));
+        .with_events_channel(Some(EVENTS.into()))
+        .also_names(&[OLD_NAME.into()]);
     let accounts = Accounts::new(Registry::open(None, &["admin".into()], 365).unwrap(), None, Arc::new(move || c.load(Ordering::SeqCst)), Arc::new(NoSeats))
         .with_discord(Some(Arc::new(links)))
         .with_oauth(Some(Arc::new(oauth)));
@@ -464,4 +468,34 @@ async fn link_discord_refuses_a_discord_account_that_has_a_gamertag() {
     assert!(v["message"].as_str().unwrap().contains("Anarqz"));
     assert_eq!(t.registry.name_of_discord(OLD).as_deref(), Some("Anarqz"));
     assert!(t.registry.discord_of("Teste").is_none());
+}
+/// A mod takes only a link page on the address it called: a sign-in begun on the Identity Provider's old name shows
+/// the page there (the flow is the same: the page then goes on to Discord with the registered callback).
+#[tokio::test]
+async fn a_sign_in_begun_on_the_old_name_shows_the_page_on_the_old_name() {
+    let t = idp(vec![]);
+    let begin = |host: Option<&'static str>| {
+        let app = t.app.clone();
+        async move {
+            let mut r = Request::builder().method("POST").uri("/identity/v1/discord/oauth/begin").header("content-type", "application/json");
+            if let Some(h) = host {
+                r = r.header("host", h);
+            }
+            let res = app.oneshot(r.body(Body::from(json!({"device": "Deck"}).to_string())).unwrap()).await.unwrap();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let v = begin(Some("id.old.example.org")).await;
+    assert_eq!(v["url"], format!("{OLD_NAME}/link?code={}", v["code"].as_str().unwrap()));
+    // Its page sends the browser to Discord with the callback on the old name too (the one registered for the app).
+    let r = Request::builder().uri(format!("/link?code={}", v["code"].as_str().unwrap())).header("host", "id.old.example.org").body(Body::empty()).unwrap();
+    let to = t.app.clone().oneshot(r).await.unwrap().headers()["location"].to_str().unwrap().to_string();
+    assert_eq!(param(&to, "redirect_uri"), "https%3A%2F%2Fid.old.example.org%2Fdiscord%2Fcallback", "{to}");
+    let v = begin(Some("ID.OLD.EXAMPLE.ORG:443")).await;
+    assert!(v["url"].as_str().unwrap().starts_with(&format!("{OLD_NAME}/link?code=")), "{v}");
+    for host in [Some("id.example.net"), Some("elsewhere.example.com"), None] {
+        let v = begin(host).await;
+        assert_eq!(v["url"], format!("{ISS}/link?code={}", v["code"].as_str().unwrap()), "{host:?}");
+    }
 }
