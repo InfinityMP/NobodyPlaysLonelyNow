@@ -97,11 +97,13 @@ pub struct Issuer {
     kid: String,
     key: SigningKey,
     ttl_secs: u64,
+    /// Its earlier public URLs: tokens it signed under them still read as its own (`[identity] also_issuer`).
+    also: Vec<String>,
 }
 
 impl Issuer {
     pub fn new(iss: impl Into<String>, kid: impl Into<String>, key: SigningKey, ttl_secs: u64) -> Self {
-        Self { iss: iss.into(), kid: kid.into(), key, ttl_secs }
+        Self { iss: iss.into(), kid: kid.into(), key, ttl_secs, also: Vec::new() }
     }
 
     /// From the 32-byte seed encoded as base64url (`server keygen`).
@@ -112,6 +114,13 @@ impl Issuer {
 
     pub fn iss(&self) -> &str {
         &self.iss
+    }
+
+    /// Read tokens it signed under these earlier public URLs as its own too: after it moved, a seated player's token
+    /// still names the old one. It signs only as `iss`.
+    pub fn also_issuers(mut self, also: &[String]) -> Self {
+        self.also = also.iter().filter(|a| **a != self.iss).cloned().collect();
+        self
     }
 
     pub fn kid(&self) -> &str {
@@ -147,7 +156,7 @@ impl Issuer {
 
     /// A verifier that knows this issuer's key.
     pub fn verifier(&self) -> Verifier {
-        let mut v = Verifier::new(&self.iss);
+        let mut v = Verifier::new(&self.iss).also_issuers(&self.also);
         v.keys.push((self.kid.clone(), self.key.verifying_key()));
         v
     }
@@ -157,16 +166,30 @@ impl Issuer {
 #[derive(Clone, Debug)]
 pub struct Verifier {
     iss: String,
+    /// The same Identity Provider's other public URLs: tokens naming one of them are its own too.
+    also: Vec<String>,
     keys: Vec<(String, VerifyingKey)>,
 }
 
 impl Verifier {
     pub fn new(iss: impl Into<String>) -> Self {
-        Self { iss: iss.into(), keys: vec![] }
+        Self { iss: iss.into(), also: vec![], keys: vec![] }
+    }
+
+    /// Take tokens naming these other URLs of the same Identity Provider (the one it had before it moved, or the one
+    /// it moves to) as their issuer too. The keys are the same: only the name differs.
+    pub fn also_issuers(mut self, also: &[String]) -> Self {
+        self.also = also.iter().filter(|a| **a != self.iss).cloned().collect();
+        self
     }
 
     pub fn iss(&self) -> &str {
         &self.iss
+    }
+
+    /// Whether `iss` names this Identity Provider: its URL or one of its others.
+    pub fn is_issuer(&self, iss: &str) -> bool {
+        iss == self.iss || self.also.iter().any(|a| a == iss)
     }
 
     /// Trust `key_b64` (base64url Ed25519 public key) under `kid`.
@@ -214,7 +237,7 @@ impl Verifier {
         let sig: [u8; 64] = B64.decode(sig).ok().and_then(|b| b.try_into().ok()).ok_or(TokenError::Malformed)?;
         key.verify(format!("{prefix}.{payload}").as_bytes(), &Signature::from_bytes(&sig))
             .map_err(|_| TokenError::BadSignature)?;
-        if claims.iss != self.iss {
+        if !self.is_issuer(&claims.iss) {
             return Err(TokenError::WrongIssuer);
         }
         if aud.is_some_and(|a| a != claims.aud) {
@@ -258,6 +281,29 @@ mod tests {
         assert_eq!(v.verify_signed(&old, Some(AUD)).unwrap().uid.as_deref(), Some("u1"));
         assert_eq!(v.verify_signed(&old, Some("https://play.example.net:8001")), Err(TokenError::WrongAudience));
         assert_eq!(v.verify_signed(&other.sign("ana", "u1", "Ana", AUD, 1000), Some(AUD)), Err(TokenError::BadSignature));
+    }
+
+    #[test]
+    fn an_identity_provider_that_moved_still_reads_its_old_name() {
+        const NEW: &str = "https://id.example.org";
+        let key = || SigningKey::from_bytes(&[1; 32]);
+        let (old, moved) = (Issuer::new(ISS, "id1", key(), 600), Issuer::new(NEW, "id1", key(), 600));
+        let (before, after) = (old.sign("ana", "u1", "Ana", AUD, 1000), moved.sign("ana", "u1", "Ana", AUD, 1000));
+        // A server that knows only one name takes only that one.
+        assert_eq!(moved.verifier().verify(&before, Some(AUD), 1000), Err(TokenError::WrongIssuer));
+        // The Identity Provider after the move, with its old name: both read, and it signs only as the new one.
+        let idp = Issuer::new(NEW, "id1", key(), 600).also_issuers(&[ISS.into(), NEW.into()]);
+        assert_eq!(idp.verifier().verify_signed(&before, Some(AUD)).unwrap().iss, ISS);
+        assert_eq!(idp.verifier().verify(&after, Some(AUD), 1000).unwrap().iss, NEW);
+        assert_eq!(idp.sign("ana", "u1", "Ana", AUD, 1000), after);
+        // A server on either name with the other one too: both read, before and after the move.
+        for v in [moved.verifier().also_issuers(&[ISS.into()]), old.verifier().also_issuers(&[NEW.into()])] {
+            assert!(v.verify(&before, Some(AUD), 1000).is_ok() && v.verify(&after, Some(AUD), 1000).is_ok());
+            assert!(v.is_issuer(ISS) && v.is_issuer(NEW) && !v.is_issuer("https://id.example.com"));
+        }
+        // Another name with the same key is still another Identity Provider.
+        let elsewhere = Issuer::new("https://id.example.com", "id1", key(), 600).sign("ana", "u1", "Ana", AUD, 1000);
+        assert_eq!(moved.verifier().also_issuers(&[ISS.into()]).verify(&elsewhere, Some(AUD), 1000), Err(TokenError::WrongIssuer));
     }
 
     #[test]

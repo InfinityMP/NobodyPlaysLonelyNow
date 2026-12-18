@@ -105,8 +105,11 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
         .with_mod_gate(mods);
     let id = &cfg.identity;
     if id.is_remote() {
-        let remote = Remote::new(&id.url, &id.internal_url, cfg.announce.endpoint.trim().trim_end_matches('/')).also_accept(&id.also_accept);
+        let remote = Remote::new(&id.url, &id.internal_url, cfg.announce.endpoint.trim().trim_end_matches('/')).also_accept(&id.also_accept).also_issuer(&id.also_issuer);
         let remote = Arc::new(remote);
+        if !remote.also_issuers().is_empty() {
+            println!("identity: tokens signed as {} are taken too ([identity] also_issuer)", remote.also_issuers().join(", "));
+        }
         if !remote.also_accepted().is_empty() {
             println!("identity: tokens for {} are taken too ([identity] also_accept)", remote.also_accepted().join(", "));
         }

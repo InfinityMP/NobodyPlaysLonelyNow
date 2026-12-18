@@ -55,6 +55,8 @@ pub struct Remote {
     aud: String,
     /// Its other addresses, whose tokens it takes too (`[identity] also_accept`).
     also: Vec<String>,
+    /// The Identity Provider's other public URLs, whose tokens it takes too (`[identity] also_issuer`).
+    also_iss: Vec<String>,
     http: reqwest::Client,
     known: Mutex<Known>,
 }
@@ -91,6 +93,7 @@ impl Remote {
             base: base.to_string(),
             aud: aud.to_string(),
             also: Vec::new(),
+            also_iss: Vec::new(),
             http,
             known: Mutex::new(Known { verifier: Verifier::new(url), privacy: None, fetched_at: None }),
         }
@@ -100,6 +103,19 @@ impl Remote {
     pub fn also_accept(mut self, also: &[String]) -> Self {
         self.also = also.iter().filter(|a| **a != self.aud).cloned().collect();
         self
+    }
+
+    /// Take tokens whose issuer is one of these other URLs of the same Identity Provider: the one it had before it moved,
+    /// or the one it moves to. Either way the Identity Provider may sign as `url` or as one of these.
+    pub fn also_issuer(mut self, also: &[String]) -> Self {
+        self.also_iss = also.iter().filter(|a| **a != self.url).cloned().collect();
+        self.known.lock().unwrap().verifier = Verifier::new(&self.url).also_issuers(&self.also_iss);
+        self
+    }
+
+    /// The Identity Provider's other public URLs whose tokens it takes.
+    pub fn also_issuers(&self) -> &[String] {
+        &self.also_iss
     }
 
     /// The Identity Provider's public URL (what `/seat/v1/status` and the announcement name).
@@ -147,10 +163,11 @@ impl Remote {
     pub async fn refresh(&self, now: u64) -> Result<(), String> {
         self.known.lock().unwrap().fetched_at = Some(now);
         let keys: Value = self.get_json(&format!("{}{ID_PREFIX}/keys", self.base)).await?;
-        if keys["issuer"].as_str() != Some(self.url.as_str()) {
+        let signs_as = keys["issuer"].as_str().unwrap_or_default();
+        if signs_as != self.url && !self.also_iss.iter().any(|a| a == signs_as) {
             return Err(format!("the Identity Provider at {} signs as {}, not {}", self.base, keys["issuer"], self.url));
         }
-        let mut v = Verifier::new(&self.url);
+        let mut v = Verifier::new(&self.url).also_issuers(&self.also_iss);
         for k in keys["keys"].as_array().into_iter().flatten() {
             let (Some(kid), Some(pk)) = (k["kid"].as_str(), k["publicKey"].as_str()) else { continue };
             v.add(kid, pk).map_err(|e| format!("key {kid}: {e}"))?;

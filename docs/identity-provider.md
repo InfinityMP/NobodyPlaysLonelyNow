@@ -323,6 +323,14 @@ and Send Messages there.
      address lists the old one here while players still have it in their settings; it announces only its endpoint. List
      only addresses that are this server's: a token for an address someone else runs could be replayed here. An
      Identity Provider with `[token] audiences` needs both.
+   - `[identity] also_issuer`: the Identity Provider's other public URLs, whose tokens the server takes too (same keys,
+     another issuer name). To move an Identity Provider to a new URL: (1) every server gets `url` = the new one and
+     `also_issuer` = the old one (it takes either; its status and announcement name the new one, which mods follow;
+     mods from npln a566c7b on keep their saved accounts, `store.c` kSameIdp); (2) the Identity Provider gets
+     `public_url` = the new one and its own `[identity] also_issuer` = the old one, so the tokens of players seated
+     before the move still pass the seat check. (1) comes first: a server that knows only the old name refuses the
+     Identity Provider once it signs as the new one. Keep both names served while
+     older mods ask the old one.
    - `POST /seat/v1/sessions {"identityToken"}`; this server's bans still apply. A server with local identity answers
      400 `IDENTITY_LOCAL`.
    - Either body may carry `"modVersion"` (the mod's release, `seatapi_set_mod_version`). With a minimum (`[seats]

@@ -455,3 +455,24 @@ async fn friends_show_where_they_are() {
     h.state.roster().lock().unwrap().set_friends(&ana.0, vec![], 0); // Ana removed Bia; Bia's list is older
     assert_eq!(show(bia, "").await, json!({"friends": []}));
 }
+
+/// The Identity Provider moves to another public URL: a seat server already on the new name, while the Identity
+/// Provider still signs as the old one, takes its tokens only with the old name in `also_issuer`; it reads them the same.
+#[tokio::test]
+async fn a_server_on_the_identity_providers_new_name_takes_its_old_one_too() {
+    let h = H::new(Policy::default()).await;
+    let signed_in = h.sign_up("Ana").await;
+    let token = h.token(&signed_in, AUD).await;
+    const NEW: &str = "https://id.example.org";
+    let only_new = Remote::new(NEW, &h.idp, AUD);
+    let err = only_new.refresh(now_ms()).await.unwrap_err();
+    assert!(err.contains("signs as"), "{err}");
+    let both = Remote::new(NEW, &h.idp, AUD).also_issuer(&[h.idp.clone(), NEW.into()]);
+    assert_eq!((both.url(), both.also_issuers()), (NEW, &[h.idp.clone()][..]));
+    both.refresh(now_ms()).await.unwrap();
+    let c = both.check(&token, now_ms()).await.unwrap();
+    assert_eq!((c.iss.as_str(), c.name.as_str(), c.aud.as_str()), (h.idp.as_str(), "Ana", AUD));
+    // Its seated players are still checked with the Identity Provider (which reads its own tokens).
+    let check = both.seats_check(AUD, &[token]).await.unwrap();
+    assert!(check.gone.is_empty() && check.unread.is_empty(), "{check:?}");
+}

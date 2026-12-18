@@ -108,6 +108,9 @@ beholder_url = ""
 # internal_url = "http://127.0.0.1:7999"   # same machine: call it here (it then sees each player's address)
 # also_accept = ["http://203.0.113.5:7000"]  # this server's other addresses, whose tokens it takes too: the one it
                                            # had before [announce] endpoint changed, still in players' settings
+# also_issuer = ["https://id.example.org"]  # the Identity Provider's other public URLs, whose tokens it takes too:
+                                           # the one it had before it moved (or, before it moves, the new one). Same
+                                           # keys; only the issuer named in the tokens differs
 
 [tls]
 # Shared by both endpoints. Paths relative to this file.

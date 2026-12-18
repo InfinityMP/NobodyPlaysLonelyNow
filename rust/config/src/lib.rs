@@ -68,6 +68,10 @@ pub struct RemoteIdentity {
     /// before it moved, which players still have in their settings (each http(s)://host[:port], no path).
     #[serde(default)]
     pub also_accept: Vec<String>,
+    /// The Identity Provider's other public URLs whose tokens it takes too, besides `url`: the one it had before it
+    /// moved (or, before the move, the one it moves to). Same keys, another name in the tokens' issuer.
+    #[serde(default)]
+    pub also_issuer: Vec<String>,
 }
 
 impl RemoteIdentity {
@@ -246,6 +250,10 @@ pub struct Identity {
     /// The public URL players and game servers reach this Identity Provider at (http(s)://host[:port], no path).
     /// Every token names it as its issuer; game servers trust that URL.
     pub public_url: String,
+    /// Its earlier public URLs (after a move): tokens it signed under them still read as its own, e.g. when a server
+    /// asks whether its seated players still play. It signs only as `public_url`.
+    #[serde(default)]
+    pub also_issuer: Vec<String>,
     /// File with the token of `GET /identity/v1/admin/stats` (loopback only): how many are registered, online and in
     /// which game, no names. It opens nothing else, so a status page needs no admin token. Absent: only the admin token reads it.
     #[serde(default)]
@@ -309,6 +317,12 @@ impl IdentityConfig {
         }
         if !base_url(&cfg.identity.public_url) {
             return Err(ConfigError::Invalid("identity.public_url must be http(s)://host[:port], no path"));
+        }
+        for a in &mut cfg.identity.also_issuer {
+            *a = a.trim().trim_end_matches('/').to_string();
+        }
+        if !cfg.identity.also_issuer.iter().all(|a| base_url(a)) {
+            return Err(ConfigError::Invalid("identity.also_issuer: each one http(s)://host[:port], no path"));
         }
         if cfg.token.kid.is_empty() {
             return Err(ConfigError::Invalid("token.kid must be set"));
@@ -637,6 +651,12 @@ impl ServerConfig {
         if !id.also_accept.iter().all(|a| base_url(a)) {
             return Err(ConfigError::Invalid("identity.also_accept: each one http(s)://host[:port], no path, as players have it"));
         }
+        for a in &mut id.also_issuer {
+            *a = a.trim().trim_end_matches('/').to_string();
+        }
+        if !id.also_issuer.iter().all(|a| base_url(a)) {
+            return Err(ConfigError::Invalid("identity.also_issuer: each one http(s)://host[:port], no path"));
+        }
         if id.is_remote() {
             if !base_url(&id.url) || !(id.internal_url.is_empty() || base_url(&id.internal_url)) {
                 return Err(ConfigError::Invalid("identity.url and internal_url must be http(s)://host[:port], no path"));
@@ -648,6 +668,8 @@ impl ServerConfig {
             return Err(ConfigError::Invalid("identity.internal_url needs identity.url"));
         } else if !id.also_accept.is_empty() {
             return Err(ConfigError::Invalid("identity.also_accept needs identity.url"));
+        } else if !id.also_issuer.is_empty() {
+            return Err(ConfigError::Invalid("identity.also_issuer needs identity.url"));
         }
         if cfg.seats.capacity == 0 {
             return Err(ConfigError::Invalid("seats.capacity must be > 0"));
@@ -825,6 +847,14 @@ mod tests {
             assert!(matches!(also(bad), Err(ConfigError::Invalid(_))), "{bad}");
         }
         assert!(matches!(load("[identity]\nalso_accept=[\"http://203.0.113.5:7000\"]\n"), Err(ConfigError::Invalid(_))));
+        // The Identity Provider's other names: whole URLs, and only with an Identity Provider.
+        assert!(cfg.identity.also_issuer.is_empty());
+        let iss = |list: &str| load(&format!("[identity]\nurl=\"https://id.example.net\"\nalso_issuer=[{list}]\n[announce]\nendpoint=\"https://play.example.net\"\n"));
+        assert_eq!(iss("\"https://id.example.org/\"").unwrap().identity.also_issuer, ["https://id.example.org"]);
+        for bad in ["\"id.example.org\"", "\"https://id.example.org/v1\"", "\"\""] {
+            assert!(matches!(iss(bad), Err(ConfigError::Invalid(_))), "{bad}");
+        }
+        assert!(matches!(load("[identity]\nalso_issuer=[\"https://id.example.org\"]\n"), Err(ConfigError::Invalid(_))));
     }
 
     #[test]

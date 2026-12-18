@@ -18,7 +18,8 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     let seed = std::fs::read_to_string(&t.private_key_file)
         .map_err(|e| format!("reading {}: {e} (create one with `server keygen`)", t.private_key_file.display()))?;
     let issuer = Issuer::from_seed_b64(&cfg.identity.public_url, &t.kid, &seed, t.ttl_secs)
-        .map_err(|e| format!("{}: {e}", t.private_key_file.display()))?;
+        .map_err(|e| format!("{}: {e}", t.private_key_file.display()))?
+        .also_issuers(&cfg.identity.also_issuer);
     let reg = &cfg.registry;
     let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days.unwrap_or(config::IDENTITY_EXPIRE_DAYS)).map_err(|e| e.to_string())?;
     let (profiles, db) = (registry.count(), registry.path().map(|p| p.display().to_string()));
@@ -87,6 +88,9 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
 
     let listener = tokio::net::TcpListener::bind(&cfg.identity.bind).await?;
     println!("Identity Provider '{}' on http://{}, issuer {}", cfg.identity.name, cfg.identity.bind, cfg.identity.public_url);
+    if !cfg.identity.also_issuer.is_empty() {
+        println!("identity: tokens it signed as {} still read as its own ([identity] also_issuer)", cfg.identity.also_issuer.join(", "));
+    }
     println!("token key {key}; tokens last {} s", cfg.token.ttl_secs);
     match cfg.token.audiences.as_slice() {
         [] => println!("tokens for any server"),
