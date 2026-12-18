@@ -2344,7 +2344,7 @@ impl GameRules for Grouped {
         Box::new(Rounds)
     }
     fn call(&self, path: &str, user: &str, _name: Option<&str>, _body: &[u8], _now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
-        (path == lobby::leaderboard::GET_SEASON).then(|| Ok(user.as_bytes().to_vec()))
+        matches!(path, lobby::leaderboard::GET_SEASON | lobby::leaderboard::ISSUE_UPLOAD).then(|| Ok(user.as_bytes().to_vec()))
     }
 }
 #[derive(Debug)]
@@ -2401,4 +2401,8 @@ fn searches_that_want_the_same_meet_and_the_others_time_out() {
     let season = w.unary(a.conn, lobby::leaderboard::GET_SEASON, Some(&a.token), &[]).unwrap();
     assert_eq!(season, a.uid.as_bytes(), "asked with the caller's id");
     assert!(w.unary(a.conn, lobby::leaderboard::GET_HOLDER, Some(&a.token), &[]).is_err(), "what the rules leave stays unimplemented");
+    // a ghost upload goes to the rules too; a download they leave stays unimplemented
+    let upload = w.unary(a.conn, lobby::leaderboard::ISSUE_UPLOAD, Some(&a.token), &[]).unwrap();
+    assert_eq!(upload, a.uid.as_bytes());
+    assert!(w.unary(a.conn, lobby::leaderboard::ISSUE_ATTACHMENT, Some(&a.token), &[]).is_err());
 }

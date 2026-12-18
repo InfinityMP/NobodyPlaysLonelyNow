@@ -62,6 +62,12 @@ pub const GET_STORED: &str = "/nn.npln.ugcstore.v1.Ugcstore/GetDocument";
 /// Writes of stored documents, likewise.
 pub const COMMIT_STORED: &str = "/nn.npln.ugcstore.v1.Ugcstore/CommitDocuments";
 pub const BULK_GET: &str = "/nn.npln.ugcstore.v1.Ugcstore/BulkGetDocuments";
+/// Where to upload a document's attachment (a time-trial ghost, for one): the game's rules answer it, or nothing
+/// does (UNIMPLEMENTED, see [`EMPTY_OK`]).
+pub const ISSUE_UPLOAD: &str = "/nn.npln.ugcstore.v1.Ugcstore/IssueUploadUri";
+/// Where to download an attachment, one or several at once: likewise.
+pub const ISSUE_ATTACHMENT: &str = "/nn.npln.ugcstore.v1.Ugcstore/IssueAttachmentUri";
+pub const BULK_ISSUE_ATTACHMENT: &str = "/nn.npln.ugcstore.v1.Ugcstore/BulkIssueAttachmentUri";
 pub const PRESENCE_KEEPALIVE: &str = "/nn.npln.friends.v1.PresenceService/KeepAlive";
 pub const SUBSCRIBE_PRESENCES: &str = "/nn.npln.friends.v1.PresenceService/SubscribePresences";
 pub const SUBSCRIBE_FRIEND_USERS: &str = "/nn.npln.friends.v1.Friends/SubscribeFriendUsers";
@@ -187,6 +193,8 @@ fn unary_rule(path: &str) -> Rule {
         SESSION_JOIN => Rule::Join,
         GS_WRITE_DOCUMENTS => Rule::Write,
         GS_GET_DOCUMENT | GS_LIST_DOCUMENTS | BULK_GET => Rule::Read,
+        ISSUE_UPLOAD => Rule::Upload,
+        ISSUE_ATTACHMENT | BULK_ISSUE_ATTACHMENT => Rule::Download,
         _ => Rule::Other,
     }
 }
@@ -1056,7 +1064,11 @@ impl State {
         }
         let mut after = Sends::new(); // what follows the answer
         let mut game_answer = match self.caller(key) {
-            Some(user) if path.contains(".leaderboard.") || path.contains(".appconfig.") || matches!(path, GET_STORED | COMMIT_STORED) => {
+            Some(user)
+                if path.contains(".leaderboard.")
+                    || path.contains(".appconfig.")
+                    || matches!(path, GET_STORED | COMMIT_STORED | ISSUE_UPLOAD | ISSUE_ATTACHMENT | BULK_ISSUE_ATTACHMENT) =>
+            {
                 self.rules.call(path, users::tail(&user), self.users.name(&user), body, now)
             }
             _ => None,

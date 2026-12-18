@@ -50,6 +50,10 @@ pub enum Rule {
     Presence,
     /// Opening a subscription stream (friends, presence, maintenance), per user.
     Subscribe,
+    /// Ugcstore IssueUploadUri (one per upload, a time-trial ghost for one), per user.
+    Upload,
+    /// Ugcstore IssueAttachmentUri / BulkIssueAttachmentUri (one per download), per user.
+    Download,
     /// Any other RPC, per user.
     Other,
 }
@@ -69,6 +73,8 @@ impl Rule {
             Rule::SessionFrame => rate(300.0, 60.0),
             Rule::Presence => rate(200.0, 20.0), // the game sends a burst of ~30+ on match assignment
             Rule::Subscribe => rate(60.0, 1.0),
+            Rule::Upload => rate(10.0, 0.1),    // 10, then 6/min
+            Rule::Download => rate(30.0, 0.5),  // 30, then 30/min
             Rule::Other => rate(100.0, 20.0),
         }
     }
