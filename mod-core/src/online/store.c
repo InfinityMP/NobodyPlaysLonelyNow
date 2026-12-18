@@ -41,14 +41,28 @@ static int file_in(const char *name, char *out, size_t cap) {
 
 int store_path(char *out, size_t cap) { return file_in("accounts.dat", out, cap); }
 
+// Other names of one Identity Provider, and the name its accounts were first kept under: an account saved under one
+// is the same account under the other, so a server that names the new one finds what the old one saved.
+static const char *const kSameIdp[][2] = {
+    {"https://id.infinitymp.dev", "https://id.anarqz.dev"},
+};
+
+static int same_ci(const char *a, const char *b) {
+    for (; *a && tolower((unsigned char)*a) == tolower((unsigned char)*b); a++, b++) {}
+    return tolower((unsigned char)*a) == tolower((unsigned char)*b);
+}
+
 int store_key(const char *accounts, char out[17]) {
     char untagged[300], base[300];
     out[0] = 0;
     if (!accounts || !*accounts) return 0;
     seatapi_untag(accounts, untagged, sizeof untagged);
     if (!seatapi_base(untagged, base, sizeof base)) return 0;
+    const char *named = base;
+    for (size_t i = 0; i < sizeof kSameIdp / sizeof kSameIdp[0]; i++)
+        if (same_ci(base, kSameIdp[i][0])) named = kSameIdp[i][1];
     uint64_t h = 14695981039346656037ull;   // FNV-1a
-    for (const char *p = base; *p; p++) h = (h ^ (uint64_t)(unsigned char)tolower((unsigned char)*p)) * 1099511628211ull;
+    for (const char *p = named; *p; p++) h = (h ^ (uint64_t)(unsigned char)tolower((unsigned char)*p)) * 1099511628211ull;
     snprintf(out, 17, "%016llx", (unsigned long long)h);
     return 1;
 }

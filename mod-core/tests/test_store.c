@@ -75,6 +75,10 @@ static void test_key(void) {
     assert(!strcmp(a, want));
     assert(store_key(OWN, b) && strcmp(a, b));
     assert(!store_key("", a) && !store_key(NULL, a) && !a[0]);
+    // Infinity's Identity Provider under its new name keeps the accounts saved under its first one
+    assert(store_key("https://id.anarqz.dev", a) && store_key("https://id.infinitymp.dev", b) && !strcmp(a, b));
+    assert(store_key("ID.InfinityMP.dev/", c) && !strcmp(a, c));
+    assert(store_key("https://id.infinitymp.dev:8443", d) && strcmp(a, d));   // another port is another server
 }
 
 static void test_accounts(void) {
