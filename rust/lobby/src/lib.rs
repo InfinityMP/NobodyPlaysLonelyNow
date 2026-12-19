@@ -70,7 +70,7 @@ pub struct CoreConfig {
     /// config (`[lobby] ban_enforce`) defaults to false; the library to true.
     pub ban_enforce: bool,
     /// With `ban_enforce` off: a game that claims another name than its ticket's is kicked at once (true: its
-    /// seats leave, its connections end, it may sign in again) or only logged (false). Both log the ticket's
+    /// seats leave, its connections end, it may sign in again; a split-screen seat is only logged) or only logged (false). Both log the ticket's
     /// gamertag and the name claimed.
     pub spoof_kick: bool,
 }
@@ -110,7 +110,7 @@ pub fn ban_message() -> String {
 }
 /// What a kicked game hears: it sent a name that is not its account's.
 pub fn kick_message() -> String {
-    format!("Kicked from {} servers: the game sent a name that is not this account's gamertag.", product::get().name)
+    format!("Kicked from {} servers: the game sent a name that is not this account's gamertag. Restart the game and sign in again.", product::get().name)
 }
 /// An address ban ends this long after it was made; a name ban never ends.
 pub const IP_BAN_SECS: f64 = 14.0 * 86_400.0;

@@ -1643,10 +1643,12 @@ impl State {
                 // Every caller here is signed in: `registered` is the gamertag of its ticket (the account), `claimed`
                 // what the game sent. Both go in the log, so the account behind a claimed name is known (Alex
                 // 2026-12-19). With spoof_kick the player is kicked at once, not banned; otherwise the write goes
-                // on below with the ticket's name in place of the claimed one.
+                // on below with the ticket's name in place of the claimed one. A split-screen seat (2+ players) is
+                // only logged: what its second local player writes is not proven yet (would-ban lines with
+                // players=2 claimed names longer than any gamertag), so a kick there could hit honest players.
                 let players = self.mm.lobby_of(uid).and_then(|l| self.mm.lobbies.get(&l)).and_then(|l| l.seat(uid)).map_or(0, |s| s.players);
                 let shown: String = claimed.chars().take(64).collect();
-                if self.cfg.spoof_kick {
+                if self.cfg.spoof_kick && players < 2 {
                     warn!(user = %uid, ussid = writer_number, gamertag = %registered, claimed = ?shown, players, "name spoofing: kicked");
                     self.expel_as(uid, "kicked", &kick_message(), now, sends);
                     return Err(Out::status(code::PERMISSION_DENIED, kick_message()));

@@ -1648,6 +1648,34 @@ fn a_split_screen_seat_writes_its_one_name_for_both_local_players() {
     assert_eq!(get(&w, &ana, &ps).unwrap().get("name").and_then(Value::as_str), Some("Ana"));
 }
 
+/// A split-screen seat that writes another name is only logged, never kicked (what its second local player
+/// writes is not proven yet).
+#[test]
+fn with_bans_off_a_split_screen_seat_claiming_another_name_is_not_kicked() {
+    let mut policy = Policy::default();
+    policy.min_start = 1;
+    policy.gather_secs = 0.0;
+    let w = World::with_rules(CoreConfig { ban_enforce: false, ..CoreConfig::default() }, policy, Arc::new(Example));
+    let mut ana = sign_in(&w, &dev_ticket("Ana"));
+    let player = Msg::new().bytes(1, "tenants/current/users/current").bytes(2, "attrs");
+    let body = Msg::new()
+        .msg(2, &Msg::new().bytes(2, "tenants/current/matchmakingConfigs/versus").msg(4, &player).msg(4, &player))
+        .into_bytes();
+    let reply = w.unary(ana.conn, CREATE, Some(&ana.token), &body).unwrap();
+    let name = wire::str_field(&reply, 1).unwrap().unwrap();
+    ana.ticket = format!("tenants/current/matchmakingTickets/{}", name.rsplit('/').next().unwrap());
+    let (_, rx) = w.call(ana.conn, TRACK, Some(&ana.token), Some(&Msg::new().bytes(1, &ana.ticket).into_bytes()), true);
+    ana.track = Some(rx);
+    w.advance(1.0);
+    assignment(&mut ana).expect("assigned");
+    let ussid = ussid_of(&join_session(&w, &mut ana));
+    let ps = format!("docs/Profile/{ussid}");
+    try_write(&w, &ana, &ps, name_field("Player 2 Guest")).expect("not kicked");
+    assert!(w.core.pending_bans().is_empty());
+    assert_eq!(w.core.counts()["versus"].players, 2, "still seated");
+    assert_eq!(get(&w, &ana, &ps).unwrap().get("name").and_then(Value::as_str), Some("Ana"), "the ticket's name is kept");
+}
+
 #[test]
 fn a_spoofer_on_this_machine_loses_the_name_not_the_address() {
     let w = world(Policy::default());
