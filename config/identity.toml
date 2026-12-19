@@ -33,6 +33,7 @@ starfoxmp = "SpaceAnimalsMP"
 mkwmp = "MKW"
 mtfrecompmp = "MTFRecompMP"
 deluxekartmp = "DeluxeKartMP"
+overbright = "Overbright"
 
 [game_aliases]
 # Other ids of those games: a game that changed its id stays one game, whichever id a player's mod sends.
