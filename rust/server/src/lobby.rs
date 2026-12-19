@@ -169,6 +169,7 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
             ticket_keys: cfg.ticket.public_keys.clone(),
             require_ticket: l.require_ticket,
             ban_enforce: l.ban_enforce,
+            spoof_kick: l.spoof_kick,
         },
         policy(&l.policy, &*rules),
         rules,

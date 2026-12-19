@@ -573,6 +573,10 @@ pub struct Lobby {
     /// "name spoofing (would ban)", so the rule can be watched on real races first.
     #[serde(default)]
     pub ban_enforce: bool,
+    /// With bans off: kick a game that claims another name than its seat ticket's, at once
+    /// (its seats leave, its connections end; it may sign in again). On unless set false.
+    #[serde(default = "d_true")]
+    pub spoof_kick: bool,
     /// Matchmaking policy overrides; unset = the lobby's tested defaults.
     #[serde(default)]
     pub policy: LobbyPolicy,

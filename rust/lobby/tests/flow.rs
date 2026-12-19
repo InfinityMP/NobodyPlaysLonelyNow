@@ -1461,7 +1461,7 @@ fn matched(w: &World, a: &mut Player, b: &mut Player) -> (i64, i64) {
 
 #[test]
 fn with_bans_off_a_claimed_name_is_only_logged_and_replaced() {
-    let w = World::with_rules(CoreConfig { ban_enforce: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let w = World::with_rules(CoreConfig { ban_enforce: false, spoof_kick: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
     let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
     let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
     let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
@@ -1478,8 +1478,25 @@ fn with_bans_off_a_claimed_name_is_only_logged_and_replaced() {
 }
 
 #[test]
-fn with_bans_off_a_deferred_claimed_name_is_replaced_too() {
+fn with_bans_off_a_claimed_name_kicks_the_player_at_once_without_a_ban() {
     let w = World::with_rules(CoreConfig { ban_enforce: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
+    let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
+    let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
+    let ps = format!("docs/Profile/{ussid_b}");
+    pushes(&mut ana);
+    try_write(&w, &bia, &ps, name_field("Bia")).expect("its own name is fine");
+    assert_eq!(try_write(&w, &bia, &ps, name_field("Ana")), Err(BANNED), "another name: refused");
+    let c = changes(&pushes(&mut ana));
+    assert!(c.iter().any(|c| c.1 == ChangeKind::Removed as u64 && c.2 == format!("docs/__us/{ussid_b}")), "kicked out of the match: {c:?}");
+    assert_eq!(w.core.counts()["versus"].players, 1);
+    assert!(w.core.pending_bans().is_empty(), "a kick, not a ban: nothing for the seat server");
+    assert!(sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).is_ok(), "name and address sign in again");
+}
+
+#[test]
+fn with_bans_off_a_deferred_claimed_name_is_replaced_too() {
+    let w = World::with_rules(CoreConfig { ban_enforce: false, spoof_kick: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
     let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
     let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
     let (_, ussid_b) = matched(&w, &mut ana, &mut bia);

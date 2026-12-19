@@ -21,7 +21,7 @@ use crate::rules::{GameRules, GroupWrite, NoRules};
 use crate::limits::{self, caps, Limiter, Rule};
 use crate::users::{self, Audience, Directory, Tokens, Verified, TOKEN_TTL_SECS};
 use crate::value::{Document, Fields, Value};
-use crate::{ban_message, code, BanReport, Call, ConnId, CoreConfig, Out, RosterEntry, StreamId, IP_BAN_SECS};
+use crate::{ban_message, code, kick_message, BanReport, Call, ConnId, CoreConfig, Out, RosterEntry, StreamId, IP_BAN_SECS};
 
 pub const AUTH_SIGN_IN: &str = "/nn.npln.auth.v1.Auth/IssuePrearrangedUserToken";
 /// A signed-in game asks for a new token with its account ticket; an empty answer makes it abort.
@@ -1640,11 +1640,18 @@ impl State {
                     self.ban_spoofer(key, uid, registered, claimed, now, sends);
                     return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
                 }
-                // Watching the rule first: nothing happens to the player; the write goes on below with the
-                // ticket's name in place of the claimed one, as before. Lengths, not names, for the review.
+                // Every caller here is signed in: `registered` is the gamertag of its ticket (the account), `claimed`
+                // what the game sent. Both go in the log, so the account behind a claimed name is known (Alex
+                // 2026-12-19). With spoof_kick the player is kicked at once, not banned; otherwise the write goes
+                // on below with the ticket's name in place of the claimed one.
                 let players = self.mm.lobby_of(uid).and_then(|l| self.mm.lobbies.get(&l)).and_then(|l| l.seat(uid)).map_or(0, |s| s.players);
-                warn!(user = %uid, ussid = writer_number, registered_len = registered.chars().count(), claimed_len = claimed.chars().count(),
-                      claimed_local = claimed.eq_ignore_ascii_case("Local"), players, "name spoofing (would ban)");
+                let shown: String = claimed.chars().take(64).collect();
+                if self.cfg.spoof_kick {
+                    warn!(user = %uid, ussid = writer_number, gamertag = %registered, claimed = ?shown, players, "name spoofing: kicked");
+                    self.expel_as(uid, "kicked", &kick_message(), now, sends);
+                    return Err(Out::status(code::PERMISSION_DENIED, kick_message()));
+                }
+                warn!(user = %uid, ussid = writer_number, gamertag = %registered, claimed = ?shown, players, "name spoofing (logged only)");
             } else if !claims.is_empty() {
                 info!(user = %uid, ussid = writer_number, name = %registered, writes = claims.len(), "name written (the ticket's)");
             }
@@ -2773,10 +2780,15 @@ impl State {
     /// grace, its search and group end, friends see it offline, every stream of its connections
     /// ends and those connections get no further answer.
     fn expel(&mut self, uid: &str, now: f64, sends: &mut Sends) {
+        self.expel_as(uid, "banned", &ban_message(), now, sends);
+    }
+
+    /// [`Self::expel`] with its own reason (the lobby log's) and the message every stream ends with: a kick.
+    fn expel_as(&mut self, uid: &str, reason: &'static str, message: &str, now: f64, sends: &mut Sends) {
         self.release_companions(uid, now, sends);
         let seated: Vec<LobbyId> = self.mm.lobbies.values().filter(|l| l.seat(uid).is_some()).map(|l| l.id).collect();
         for lobby in seated {
-            self.leave(lobby, uid, "banned", now, sends);
+            self.leave(lobby, uid, reason, now, sends);
         }
         while let Some(t) = self.mm.ticket_of(uid).map(|t| t.id) {
             self.refuse_trackers(t, code::PERMISSION_DENIED, sends);
@@ -2796,8 +2808,8 @@ impl State {
         let mut keys: Vec<StreamKey> = self.streams.keys().filter(|k| conns.contains(&k.0)).copied().collect();
         keys.sort_unstable();
         for k in keys {
-            self.stream_ended(k, "banned", now);
-            sends.push((k, Out::status(code::PERMISSION_DENIED, ban_message())));
+            self.stream_ended(k, reason, now);
+            sends.push((k, Out::status(code::PERMISSION_DENIED, message.to_owned())));
         }
         if self.social.presences.get(uid).is_some_and(|p| p.online) {
             let user = self.social.presences[uid].user.clone();

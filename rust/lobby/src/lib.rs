@@ -69,6 +69,10 @@ pub struct CoreConfig {
     /// "name spoofing (would ban)" while the rule is watched on real matches (false). The server's
     /// config (`[lobby] ban_enforce`) defaults to false; the library to true.
     pub ban_enforce: bool,
+    /// With `ban_enforce` off: a game that claims another name than its ticket's is kicked at once (true: its
+    /// seats leave, its connections end, it may sign in again) or only logged (false). Both log the ticket's
+    /// gamertag and the name claimed.
+    pub spoof_kick: bool,
 }
 
 impl Default for CoreConfig {
@@ -83,6 +87,7 @@ impl Default for CoreConfig {
             ticket_keys: Vec::new(),
             require_ticket: false,
             ban_enforce: true,
+            spoof_kick: true,
             token_ttl_secs: users::TOKEN_TTL_SECS,
         }
     }
@@ -102,6 +107,10 @@ pub struct RosterEntry {
 /// What a banned player's game is told (the seat server tells its launcher the same).
 pub fn ban_message() -> String {
     format!("This profile is banned from {} servers.", product::get().name)
+}
+/// What a kicked game hears: it sent a name that is not its account's.
+pub fn kick_message() -> String {
+    format!("Kicked from {} servers: the game sent a name that is not this account's gamertag.", product::get().name)
 }
 /// An address ban ends this long after it was made; a name ban never ends.
 pub const IP_BAN_SECS: f64 = 14.0 * 86_400.0;
