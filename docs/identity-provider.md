@@ -300,6 +300,23 @@ A gamertag can't be deleted on its own: a player renames it, or deletes the whol
   gamertag untied from Discord past `[discord] delete_untied_after_hours` is put away if it was ever tied (leaving the
   Discord server is no way out of a record) and erased only if it never was.
 
+## Stats snapshots (`[snapshots]`)
+
+A network with several game servers keeps their stats (ratings, best times) in one place: every 10 minutes each of
+its own servers uploads a snapshot of what its game keeps, and the Identity Provider holds the latest one per game per
+server. What it then shows (boards, records, profile stats) is read from those files.
+
+- **Who may upload:** only the servers listed under `[[snapshots.server]]`, each with its own token (32+ characters)
+  and the games it may send. Any other token is `401`; a game not listed for that server is `403 GAME_NOT_ALLOWED`. A
+  community server that uses this Identity Provider for accounts gets no token: its stats stay on an Identity Provider
+  of its own. Put the route behind your proxy for your servers' addresses too.
+- **The call:** `PUT /identity/v1/snapshots/<game>`, `Authorization: Bearer <token>`, a JSON object as the body,
+  `Content-Encoding: gzip` allowed. `201 {"server", "game", "bytes"}`. Which server sent it comes from the token alone.
+- **Limits:** one upload per game per server per `min_interval_secs` (default 570, so a 10-minute job running a little
+  early is still taken; sooner is `429` with `Retry-After`, and a restart keeps the gap from the kept file's time);
+  `max_bytes` (default 5 MiB) after gzip is undone (`413`). A refused upload spends no gap.
+- **Kept:** `<dir>/<game>/<server>.json`, replaced whole (written beside, then renamed). Servers' files are never mixed.
+- What a snapshot holds is each game's own format; the Identity Provider checks only that it is a JSON object.
 ## Compatibility
 
 - **Local identity is the default** and behaves exactly as today: the same `/seat/v1/profiles`, `/presence`,

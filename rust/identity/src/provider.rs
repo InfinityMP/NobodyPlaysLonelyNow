@@ -16,6 +16,7 @@
 //!   (`discordSignIn`: the routes of [`crate::oauth`] are on).
 //! - `POST /identity/v1/seats/check {"aud", "tokens"}`: a game server asks which of its seated players no longer play
 //!   (see [`seats_check`]), every 30 s, and ends their seats.
+//! - `PUT /identity/v1/snapshots/<game>`: the network's own game servers upload their stats ([`crate::snapshots`]).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,17 +45,29 @@ pub struct Provider {
     name: Arc<String>,
     /// The only servers tokens are signed for (empty: any).
     audiences: Arc<Vec<String>>,
+    /// The network's game servers' stats snapshots (`crate::snapshots`); None: nobody uploads.
+    snapshots: Option<Arc<crate::snapshots::Snapshots>>,
 }
 
 impl Provider {
     pub fn new(accounts: Accounts, issuer: Issuer, name: impl Into<String>) -> Self {
-        Self { accounts, issuer: Arc::new(issuer), name: Arc::new(name.into()), audiences: Arc::new(Vec::new()) }
+        Self { accounts, issuer: Arc::new(issuer), name: Arc::new(name.into()), audiences: Arc::new(Vec::new()), snapshots: None }
     }
 
     /// Sign tokens only for these servers' public seat endpoints (`[token] audiences`); empty keeps any server.
     pub fn with_audiences(mut self, audiences: Vec<String>) -> Self {
         self.audiences = Arc::new(audiences);
         self
+    }
+
+    /// Take stats snapshots from these servers (`[snapshots]`).
+    pub fn with_snapshots(mut self, snapshots: Option<crate::snapshots::Snapshots>) -> Self {
+        self.snapshots = snapshots.map(Arc::new);
+        self
+    }
+
+    pub fn snapshots(&self) -> Option<&crate::snapshots::Snapshots> {
+        self.snapshots.as_deref()
     }
 
     pub fn accounts(&self) -> &Accounts {
@@ -81,7 +94,9 @@ pub fn router(provider: Provider) -> Router {
         .merge(crate::discord::router(provider.accounts.clone(), PREFIX))
         .merge(crate::oauth::router(provider.accounts.clone(), PREFIX))
         .merge(crate::web::router(provider.accounts.clone(), PREFIX))
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024));
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        // after the 16 KiB limit: snapshots have their own (`[snapshots] max_bytes`)
+        .merge(crate::snapshots::router(provider.snapshots.clone(), PREFIX));
     crate::http::log_requests(all, "identity")
 }
 

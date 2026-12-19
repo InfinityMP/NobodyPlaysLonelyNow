@@ -46,7 +46,15 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         .with_discord(discord)
         .with_oauth(oauth);
     let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
-    let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone()).with_audiences(cfg.token.audiences.clone());
+    let snapshots = match &cfg.snapshots {
+        Some(s) => crate::snapshots::Snapshots::from_config(s, system_clock())?,
+        None => None,
+    };
+    match &snapshots {
+        Some(s) => println!("snapshots: from {} into {} (at most {} bytes, one per game per server every {} s)", s.server_ids().join(", "), cfg.snapshots.as_ref().unwrap().dir.display(), s.max_bytes(), cfg.snapshots.as_ref().unwrap().min_interval_secs),
+        None => println!("snapshots: off (no [[snapshots.server]])"),
+    }
+    let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone()).with_audiences(cfg.token.audiences.clone()).with_snapshots(snapshots);
 
     // Sweep lapsed sign-ins, rate limits and unused profiles even when no request arrives; and once a minute, while
     // Discord links are required, the gamertags left untied too long.

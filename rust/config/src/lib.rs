@@ -162,7 +162,44 @@ pub struct IdentityConfig {
     /// are enough, as before.
     #[serde(default)]
     pub discord: Option<DiscordCfg>,
+    /// Game servers' stats snapshots (identity::snapshots): the network's own servers upload what their games keep
+    /// (ratings, records) and this Identity Provider keeps the latest of each. Absent, or no `[[snapshots.server]]`:
+    /// nobody may upload.
+    #[serde(default)]
+    pub snapshots: Option<SnapshotsCfg>,
 }
+
+/// `[snapshots]`: where uploads go and who may send them.
+#[derive(Debug, Deserialize)]
+pub struct SnapshotsCfg {
+    /// The folder they are kept in: `<dir>/<game>/<server>.json`, the latest one only.
+    pub dir: PathBuf,
+    /// The largest upload, in bytes, after any gzip is undone (default 5 MiB).
+    #[serde(default = "d_snapshot_max")]
+    pub max_bytes: usize,
+    /// The least time between two uploads of one game from one server (default 570 s: a 10-minute job that runs a
+    /// little early is still taken; one sooner is refused with 429).
+    #[serde(default = "d_snapshot_gap")]
+    pub min_interval_secs: u64,
+    /// The servers that may upload, each with its own token. Only the network's own: a server not listed (a community
+    /// one) is refused, and keeps its stats on its own Identity Provider.
+    #[serde(default)]
+    pub server: Vec<SnapshotServer>,
+}
+
+/// `[[snapshots.server]]`
+#[derive(Debug, Deserialize)]
+pub struct SnapshotServer {
+    /// Its name in file names and logs, e.g. `mkwmp-sao-1` (1-32 of a-z 0-9 -).
+    pub id: String,
+    /// File with the token it sends (`Authorization: Bearer`), at least 32 characters.
+    pub token_file: PathBuf,
+    /// The game ids it may upload for.
+    pub games: Vec<String>,
+}
+
+fn d_snapshot_max() -> usize { 5 * 1024 * 1024 }
+fn d_snapshot_gap() -> u64 { 570 }
 
 /// `[discord]` (docs/identity-provider.md, "Discord links"). The network's Discord bot calls the Identity Provider
 /// (`/identity/v1/discord/*`, bearer = the link token) to tie and untie gamertags. With `oauth_client_id`, players also
@@ -289,6 +326,27 @@ impl IdentityConfig {
         cfg.registry.file = cfg.registry.file.map(|p| resolve(base, &p));
         cfg.registry.admin_token_file = cfg.registry.admin_token_file.map(|p| resolve(base, &p));
         cfg.privacy.file = cfg.privacy.file.map(|p| resolve(base, &p));
+        if let Some(s) = cfg.snapshots.as_mut() {
+            s.dir = resolve(base, &s.dir);
+            let server_ok = |id: &str| (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            let game_ok = |id: &str| (1..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !(1024..=64 * 1024 * 1024).contains(&s.max_bytes) {
+                return Err(ConfigError::Invalid("snapshots.max_bytes must be 1024..67108864"));
+            }
+            if !(60..=86_400).contains(&s.min_interval_secs) {
+                return Err(ConfigError::Invalid("snapshots.min_interval_secs must be 60..86400"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for srv in &mut s.server {
+                srv.token_file = resolve(base, &srv.token_file);
+                if !server_ok(&srv.id) || !seen.insert(srv.id.clone()) {
+                    return Err(ConfigError::Invalid("snapshots.server: each id 1-32 of a-z 0-9 -, no two alike"));
+                }
+                if srv.games.is_empty() || !srv.games.iter().all(|g| game_ok(g)) {
+                    return Err(ConfigError::Invalid("snapshots.server: games = [ids of 1-24 of a-z 0-9 -], at least one"));
+                }
+            }
+        }
         if let Some(d) = cfg.discord.as_mut() {
             d.link_token_file = resolve(base, &d.link_token_file);
             d.oauth_client_secret_file = d.oauth_client_secret_file.take().map(|p| resolve(base, &p));
@@ -780,6 +838,30 @@ mod tests {
         let d = load(&format!("{ok}invite_url=\"https://discord.gg/x\"\nrequired=true\nmin_account_age_days=30\n")).unwrap().discord.unwrap();
         assert_eq!((d.min_account_age_days, d.required), (30, true));
         for bad in [format!("{ok}invite_url=\"http://discord.gg/x\"\n"), format!("{ok}min_account_age_days=4000\n"), "required=true\n".to_string()] {
+            assert!(load(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn snapshots_section_is_checked_and_its_files_resolve() {
+        let load = |snap: &str| {
+            let p = std::env::temp_dir().join("npln_identity_snapshots.toml");
+            let base = "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net\"\n[token]\nkid=\"k\"\nprivate_key_file=\"k\"\n";
+            std::fs::write(&p, format!("{base}{snap}")).unwrap();
+            IdentityConfig::load(&p)
+        };
+        assert!(load("").unwrap().snapshots.is_none());
+        let server = "[[snapshots.server]]\nid=\"mkwmp-sao-1\"\ntoken_file=\"t.txt\"\ngames=[\"mkwmp\"]\n";
+        let s = load(&format!("[snapshots]\ndir=\"snaps\"\n{server}")).unwrap().snapshots.unwrap();
+        assert_eq!((s.max_bytes, s.min_interval_secs), (5 * 1024 * 1024, 570));
+        assert!(s.dir.is_absolute() && s.server[0].token_file.is_absolute());
+        for bad in [
+            format!("[snapshots]\ndir=\"s\"\nmin_interval_secs=10\n{server}"),
+            format!("[snapshots]\ndir=\"s\"\nmax_bytes=10\n{server}"),
+            format!("[snapshots]\ndir=\"s\"\n{server}{server}"),
+            "[snapshots]\ndir=\"s\"\n[[snapshots.server]]\nid=\"Bad Id\"\ntoken_file=\"t\"\ngames=[\"mkwmp\"]\n".to_string(),
+            "[snapshots]\ndir=\"s\"\n[[snapshots.server]]\nid=\"a\"\ntoken_file=\"t\"\ngames=[]\n".to_string(),
+        ] {
             assert!(load(&bad).is_err(), "{bad}");
         }
     }

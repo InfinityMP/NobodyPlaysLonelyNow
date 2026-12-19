@@ -18,6 +18,8 @@ tokio = { workspace = true, features = ["sync", "time", "net", "signal"] }
 axum = "0.7"
 # Sign in with Discord: the login's code exchange, users/@me and the join (identity::oauth)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# game servers may gzip their stats snapshots (identity::snapshots)
+flate2 = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

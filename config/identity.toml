@@ -63,3 +63,13 @@ spaceanimalsmp = "starfoxmp"
 # file = "privacy.md"                 # absent: the built-in policy
 enforce = false                       # true: friends, reports and tokens need consent to the current version; false: nobody is
                                       # refused, and a player who accepted any version is not asked again when the text changes
+# [snapshots]
+# Stats snapshots from YOUR OWN game servers (docs/identity-provider.md, "Stats snapshots"). Absent or no server: off.
+# Each server uploads PUT /identity/v1/snapshots/<game> with its own token; one kept per game per server.
+# dir = "../scratch/snapshots"         # <dir>/<game>/<server>.json
+# max_bytes = 5242880                  # after any gzip is undone
+# min_interval_secs = 570              # one upload per game per server per ~10 minutes; sooner = 429
+# [[snapshots.server]]
+# id = "mkwmp-sao-1"
+# token_file = "../scratch/keys/snapshot-mkwmp-sao-1.txt"   # 32+ random characters; the server has the same
+# games = ["mkwmp"]
