@@ -18,6 +18,8 @@ const CONNECT: u16 = 1;
 const DATA: u16 = 2;
 const DISCONNECT: u16 = 3;
 const PING: u16 = 4;
+/// The keep-alive some games send over a stream in place of PING, answered the same way.
+const STREAM_PING: u16 = 8;
 
 const ACK: u16 = 0x1;
 const RELIABLE: u16 = 0x2;
@@ -238,7 +240,7 @@ impl Connection {
                 self.out.push(self.connect_ack.clone());
             }
             (CONNECT, State::Connected) => self.out.push(self.connect_ack.clone()),
-            (DATA | DISCONNECT | PING, State::Connected) => {
+            (DATA | DISCONNECT | PING | STREAM_PING, State::Connected) => {
                 if p.flags & NEED_ACK != 0 {
                     let ack = self.answer(&p).encode();
                     // Nobody answers the acknowledgement of a goodbye: games expect it three times.
@@ -266,6 +268,10 @@ impl Connection {
                     }
                     _ => {}
                 }
+            }
+            // A stream carries whole packets: one of a kind not known here is left unanswered, not taken for garbage.
+            (kind, State::Connected) if !matches!(kind, SYN | CONNECT) => {
+                tracing::debug!(kind, flags = p.flags, "a packet of a kind not known here");
             }
             _ => return Err(Malformed),
         }
@@ -384,6 +390,20 @@ mod tests {
         }
         assert_eq!(got, [b"hi".to_vec()]);
         assert_eq!(c.take_outgoing().len(), 1);
+    }
+
+    #[test]
+    fn a_stream_s_keep_alive_is_answered_and_unknown_kinds_are_left() {
+        let mut c = connected();
+        assert!(receive(&mut c, &from_game(STREAM_PING, NEED_ACK, 7)).unwrap().is_empty());
+        let acks: Vec<_> = c.take_outgoing().iter().map(|p| decode(p)).map(|p| (p.kind, p.flags, p.id)).collect();
+        assert_eq!(acks, [(STREAM_PING, ACK, 7)]);
+        assert!(receive(&mut c, &from_game(STREAM_PING, 0, 8)).unwrap().is_empty());
+        assert!(receive(&mut c, &from_game(9, NEED_ACK, 1)).unwrap().is_empty());
+        assert!(c.take_outgoing().is_empty(), "no acknowledgement asked, and a kind not known");
+        assert_eq!(receive(&mut c, &data(2, 0, b"still")).unwrap(), [b"still".to_vec()]);
+        let mut before = Connection::new("key");
+        assert!(receive(&mut before, &from_game(STREAM_PING, NEED_ACK, 1)).is_err(), "not before it connected");
     }
 
     #[test]
