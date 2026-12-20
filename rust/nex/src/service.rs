@@ -17,7 +17,7 @@ use crate::relay::{self, Route};
 use crate::rmc::{Error, SUCCESS};
 use crate::rooms::{Event, Listed, Rooms};
 use crate::stream::{Malformed, Reader, Writer};
-use crate::types::{read_data_holder, AutoMatchmake, DateTime, Join, MatchmakeSession, StationUrl};
+use crate::types::{read_data_holder, AutoMatchmake, DateTime, Join, MatchmakeSession, SearchCriteria, StationUrl};
 
 /// The PRUDP port a game signs in on, and the one it then works on.
 pub const SIGN_IN_PORT: u8 = 1;
@@ -253,6 +253,12 @@ impl Service {
         self
     }
 
+    /// Room codes are made of `alphabet` ([`crate::rooms::code_alphabet_ok`]); empty: numbers.
+    pub fn with_code_alphabet(mut self, alphabet: &str) -> Self {
+        self.state.get_mut().unwrap_or_else(PoisonError::into_inner).rooms.set_code_alphabet(alphabet);
+        self
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -346,6 +352,7 @@ impl Service {
         let Some(pid) = client.pid else {
             return Some(match (protocol, method) {
                 (SIGN_IN, 2) => self.sign_in(client, r),
+                (SIGN_IN, 6) => self.sign_in_with_param(client, r),
                 _ => unanswered(protocol, method, body),
             });
         };
@@ -396,19 +403,14 @@ impl Service {
     /// ValidateAndRequestTicketWithCustomData.
     fn sign_in(&self, client: &Client, r: &mut Reader<'_>) -> Answer {
         let username = r.string()?;
-        let (name, mut data) = read_data_holder(r)?;
-        if name != "AuthenticationInfo" {
-            return Err(Error::VALIDATION_FAILED);
-        }
-        data.structure()?; // its base, `Data`, is empty
-        let token = data.structure()?.1.string()?;
+        let token = authentication_token(r)?;
         let pid = self.signed_in(client, &username, &token).ok_or(Error::VALIDATION_FAILED)?;
 
-        let source_key: Key = rand::random();
+        let (ticket, source_key) = self.ticket(pid);
         let mut w = Writer::new();
         w.u32(SUCCESS);
         w.u64(pid);
-        w.buffer(&kerberos::issue(&self.secret, &source_key, pid, SECURE_PID));
+        w.buffer(&ticket);
         w.structure(1, |w| {
             w.string(&self.station);
             w.u32(0); // special protocols
@@ -416,8 +418,37 @@ impl Service {
             w.u64(DateTime::now().0);
         });
         w.string("npln");
-        w.string(&source_key.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        w.string(&source_key);
         Ok(w.finish())
+    }
+
+    /// ValidateAndRequestTicketWithParam: the same, its arguments in one structure and its answer in another.
+    fn sign_in_with_param(&self, client: &Client, r: &mut Reader<'_>) -> Answer {
+        let (_, mut param) = r.structure()?;
+        param.u32()?; // the platform
+        let username = param.string()?;
+        let token = authentication_token(&mut param)?;
+        // Then whether to skip the version check, and the NEX and game versions: no version is refused here.
+        let pid = self.signed_in(client, &username, &token).ok_or(Error::VALIDATION_FAILED)?;
+
+        let (ticket, source_key) = self.ticket(pid);
+        let mut w = Writer::new();
+        w.structure(0, |w| {
+            w.u64(pid);
+            w.buffer(&ticket);
+            w.string(&self.station);
+            w.u64(DateTime::now().0);
+            w.string("npln");
+            w.string(&source_key);
+        });
+        Ok(w.finish())
+    }
+
+    /// A ticket for the secure stream, and the key it is sealed with for the game (in hexadecimal).
+    fn ticket(&self, pid: u64) -> (Vec<u8>, String) {
+        let source_key: Key = rand::random();
+        let ticket = kerberos::issue(&self.secret, &source_key, pid, SECURE_PID);
+        (ticket, source_key.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Who signs in on `client`: the player the host program said, or whoever the game's token names.
@@ -478,6 +509,16 @@ impl Service {
         tracing::info!(pid, connection_id, "player registered");
         Ok(w.finish())
     }
+}
+
+/// The token in a sign-in's `AuthenticationInfo`.
+fn authentication_token(r: &mut Reader<'_>) -> Result<String, Error> {
+    let (name, mut data) = read_data_holder(r)?;
+    if name != "AuthenticationInfo" {
+        return Err(Error::VALIDATION_FAILED);
+    }
+    data.structure()?; // its base, `Data`, is empty
+    Ok(data.structure()?.1.string()?)
 }
 
 fn unix_ms() -> u64 {
@@ -585,6 +626,8 @@ fn call(
             let seen = ids.into_iter().take(MAX_ASKED).filter_map(|id| state.rooms.seen(id, pid, friend).ok());
             w.list(&seen.collect::<Vec<_>>(), |w, s| s.write(w));
         }
+        // BrowseMatchmakeSessionNoHolderNoResultRange: rooms to pick from, the range in the search
+        (MATCHMAKE_EXTENSION, 52) => w.list(&state.rooms.browse(pid, &SearchCriteria::read(r)?), |w, s| s.write(w)),
         (MATCHMAKE_EXTENSION, 31 | 60) => {
             // GetSimplePlayingSession, and the game's own CustomGetSimplePlayingSession
             let mut asked = r.list(|r| r.u64())?;
@@ -623,7 +666,8 @@ fn call(
         (MATCHMAKE_EXTENSION, 65) => w.u32(0), // GetFavoriteCompetition: none
 
         // ---- a code that names a room: asked by a player in it, and told back by whoever was given it ----
-        (MATCHMAKE_EXTENSION, 68) => {
+        // Games number these two calls 68 and 69, or 55 and 56; one asking with a code may add 8 bytes to it.
+        (MATCHMAKE_EXTENSION, 55 | 68) => {
             let code = state.rooms.code(r.u32()?, pid)?;
             w.structure(0, |w| {
                 w.string(&code);
@@ -631,7 +675,7 @@ fn call(
                 w.u64(DateTime::from_unix(DateTime::unix_now() + CODE_HOLDS).0);
             });
         }
-        (MATCHMAKE_EXTENSION, 69) => {
+        (MATCHMAKE_EXTENSION, 56 | 69) => {
             let code = r.structure()?.1.string()?;
             if state.code_tries.len() >= MAX_KEPT {
                 state.code_tries.clear();
@@ -1017,6 +1061,103 @@ mod tests {
         service.disconnected(&ana);
         assert!(!service.may_talk(7, 8), "gone");
         assert_eq!(service.pid_at("10.99.0.2:50000".parse().unwrap()), None);
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// ValidateAndRequestTicketWithParam as a game sent it, its name and token masked with as many `*`.
+    const SIGN_IN_WITH_PARAM: &str = concat!(
+        "007a0000000300000014002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a00130041757468656e7469636174696f6e496e666f00",
+        "3e0000003a0000000000000000003000000025002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+        "2a2a2a2a00040000000200000000009b9e000028000000",
+    );
+
+    #[test]
+    fn a_game_signs_in_with_one_structure_too() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        let client = |who| {
+            let (push, _) = tokio::sync::mpsc::unbounded_channel();
+            Client { link: 1, peer: "10.99.0.2:50000".parse().unwrap(), pid: None, push, admitted: who }
+        };
+        let ana = client(admitted("ana", b""));
+        let answer = service.call(&ana, SIGN_IN, 6, &unhex(SIGN_IN_WITH_PARAM)).unwrap().unwrap();
+        let (version, mut r) = Reader::new(&answer).structure().unwrap();
+        assert_eq!((version, r.u64().unwrap()), (0, 7));
+        let ticket = r.buffer().unwrap().to_vec();
+        assert_eq!(r.string().unwrap(), service.station);
+        assert!(r.u64().unwrap() > DateTime::from_unix(DateTime::unix_now() - 60).0);
+        assert_eq!(r.string().unwrap(), "npln");
+        let key = unhex(&r.string().unwrap());
+        assert!(r.is_empty(), "nothing more");
+        let request = kerberos::tests::connect(&ticket, &key, 7, 1);
+        assert_eq!(service.connect(&ana, SECURE_PORT, &request).unwrap().0, Some(7), "the ticket opens the stream");
+        let nobody = client(None);
+        let refused = service.call(&nobody, SIGN_IN, 6, &unhex(SIGN_IN_WITH_PARAM));
+        assert_eq!(refused, Some(Err(Error::VALIDATION_FAILED)), "nobody vouched, and the token names nobody");
+    }
+
+    /// The arenas a game lists: game mode 7, matchmaking system 1, rooms with a place and open to join, not those with
+    /// a password the server made, at most 50.
+    const ARENAS: &str = concat!(
+        "004f00000006000000020030000100000100000100000200310002003100020037000100000100000200310001010100000000",
+        "010000040000000000000000010000000001000000080000000000000032000000",
+    );
+
+    #[test]
+    fn a_game_lists_rooms_locked_ones_too() {
+        let c = SearchCriteria::read(&mut Reader::new(&unhex(ARENAS))).unwrap();
+        assert_eq!((c.game_mode.as_str(), c.matchmake_system.as_str(), c.vacant_participants), ("7", "1", 1));
+        assert_eq!(c.attribs, ["0", "", "", "", "1", "1"]);
+        assert!(c.vacant_only && c.exclude_locked && !c.exclude_user_password && c.exclude_system_password);
+        assert_eq!(c.result_range, Some((0, 50)));
+
+        let mut state = State::default();
+        let arena = |game_mode, password: &str| AutoMatchmake {
+            session: MatchmakeSession {
+                game_mode,
+                matchmake_system: 1,
+                attribs: vec![0, 1, 3, 2, 1, 1],
+                max_participants: 6,
+                open_participation: true,
+                user_password: password.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let open = state.rooms.create(1, arena(7, ""), &mut Vec::new()).unwrap().id;
+        let locked = state.rooms.create(2, arena(7, "123"), &mut Vec::new()).unwrap().id;
+        state.rooms.create(3, arena(4, ""), &mut Vec::new()).unwrap();
+        let answer = call(&Friends, &mut state, &mut Vec::new(), 4, MATCHMAKE_EXTENSION, 52, &unhex(ARENAS)).unwrap();
+        let listed = Reader::new(&answer).list(MatchmakeSession::read).unwrap();
+        assert_eq!(listed.iter().map(|s| s.id).collect::<Vec<_>>(), [open, locked]);
+        assert!(listed[1].user_password_enabled && listed[1].user_password.is_empty(), "locked, its password untold");
+        assert!(listed.iter().all(|s| s.session_key.is_empty()));
+    }
+
+    #[test]
+    fn some_games_number_the_code_calls_otherwise() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new())
+            .with_code_alphabet("0123456789ABCDEFGHJKLMNPQRSTUVWXY");
+        let ana = registered(&service, 7, "10.99.0.2:50000", admitted("ana", b""));
+        let bia = registered(&service, 8, "10.99.0.3:50000", admitted("bia", b""));
+        let want = AutoMatchmake {
+            session: MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() },
+            ..Default::default()
+        };
+        let id = service.state().rooms.create(7, want, &mut Vec::new()).unwrap().id;
+        let answer = service.call(&ana, MATCHMAKE_EXTENSION, 55, &id.to_le_bytes()).unwrap().unwrap();
+        let (_, mut fields) = Reader::new(&answer).structure().unwrap();
+        let code = fields.string().unwrap();
+        assert!(code.len() == 5 && code.bytes().all(|b| b"0123456789ABCDEFGHJKLMNPQRSTUVWXY".contains(&b)));
+        // Asked with the code and 8 more bytes, in whatever case the player typed it.
+        let mut w = Writer::new();
+        w.structure(0, |w| {
+            w.string(&code.to_lowercase());
+            w.u64(0);
+        });
+        assert_eq!(service.call(&bia, MATCHMAKE_EXTENSION, 56, &w.finish()), Some(Ok(id.to_le_bytes().to_vec())));
     }
 
     #[test]

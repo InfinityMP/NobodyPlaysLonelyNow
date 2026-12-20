@@ -43,9 +43,14 @@ const MAX_PARTICIPANTS: u16 = 32;
 const MAX_AT_CONSOLE: u16 = 4;
 /// The most bytes of a message said on joining or leaving.
 const MAX_MESSAGE: usize = 256;
-/// Codes are numbers of five digits: a game's keyboard may take exactly that many characters. There are far more of
-/// them than rooms a server holds.
+/// Codes are five characters: a game's keyboard may take exactly that many. Numbers, unless the game's codes are made
+/// of other characters ([`Rooms::set_code_alphabet`]). There are far more of them than rooms a server holds.
 const CODES: std::ops::Range<u32> = 10_000..100_000;
+const CODE_LENGTH: usize = 5;
+/// The fewest characters codes may be made of.
+const MIN_ALPHABET: usize = 10;
+/// The most rooms one search lists.
+const MAX_LISTED: usize = 100;
 /// The `participation_policy` of rooms only the owner's friends may join.
 const FRIENDS_ONLY: u32 = 98;
 /// The `progress_score` a room is opened with. Its owner's game sends another call before each match, again and again
@@ -127,6 +132,26 @@ impl Room {
         }
     }
 
+    /// Whether a search that lists rooms shows this one. Locked ones too (joining asks for the password), unless the
+    /// search leaves them out; never those for friends only, which friends find through each other.
+    fn listed_by(&self, c: &SearchCriteria) -> bool {
+        let s = &self.session;
+        let vacant = u32::from(s.max_participants).saturating_sub(self.taken());
+        (!c.vacant_only || vacant >= u32::from(c.vacant_participants.max(1)))
+            && s.participation_policy != FRIENDS_ONLY
+            && (s.open_participation || !c.exclude_locked)
+            && !(c.exclude_user_password && s.user_password_enabled)
+            && !(c.exclude_system_password && s.system_password_enabled)
+            && (c.attribs.is_empty() || c.attribs.len() == s.attribs.len())
+            && s.codeword == c.codeword
+            && s.refer_gid == c.refer_gid
+            && matches(&c.game_mode, s.game_mode)
+            && matches(&c.matchmake_system, s.matchmake_system)
+            && matches(&c.min_participants, s.min_participants.into())
+            && matches(&c.max_participants, s.max_participants.into())
+            && c.attribs.iter().enumerate().all(|(i, a)| matches(a, s.attribs.get(i).copied().unwrap_or(0)))
+    }
+
     fn fits(&self, want: &MatchmakeSession, c: &SearchCriteria, places: u16) -> bool {
         let s = &self.session;
         let vacant = u32::from(s.max_participants).saturating_sub(self.taken());
@@ -170,11 +195,39 @@ pub struct Rooms {
     last_id: u32,
     /// The partition of each player who has one other than the empty one ([`crate::service::Admitted::partition`]).
     partitions: HashMap<u64, Vec<u8>>,
+    /// What codes are made of; empty: numbers.
+    alphabet: Vec<u8>,
 }
 
 type Outcome<T> = Result<T, Error>;
 
+/// Whether codes may be made of `alphabet`: empty (numbers), or at least ten different digits and capital letters. A
+/// code is found whatever the case it is asked in.
+pub fn code_alphabet_ok(alphabet: &str) -> bool {
+    let mut seen = alphabet.as_bytes().to_vec();
+    seen.sort_unstable();
+    seen.dedup();
+    alphabet.is_empty()
+        || (seen.len() == alphabet.len()
+            && seen.len() >= MIN_ALPHABET
+            && seen.iter().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()))
+}
+
 impl Rooms {
+    /// Codes are made of `alphabet` from now on ([`code_alphabet_ok`]); empty: numbers. Those already given stay.
+    pub fn set_code_alphabet(&mut self, alphabet: &str) {
+        assert!(code_alphabet_ok(alphabet), "codes cannot be made of {alphabet:?}");
+        self.alphabet = alphabet.as_bytes().to_vec();
+    }
+
+    fn new_code(&self) -> String {
+        let mut rng = rand::thread_rng();
+        if self.alphabet.is_empty() {
+            return rng.gen_range(CODES).to_string();
+        }
+        (0..CODE_LENGTH).map(|_| char::from(self.alphabet[rng.gen_range(0..self.alphabet.len())])).collect()
+    }
+
     /// `player`'s partition from now on; empty: the one of everybody without.
     pub fn place(&mut self, player: u64, partition: &[u8]) {
         if partition.is_empty() {
@@ -319,8 +372,8 @@ impl Rooms {
             return Ok(code.clone());
         }
         let code = loop {
-            let code = rand::thread_rng().gen_range(CODES).to_string();
-            if !self.rooms.values().any(|r| r.code.as_deref() == Some(code.as_str())) {
+            let code = self.new_code();
+            if !self.rooms.values().any(|r| r.code.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&code))) {
                 break code;
             }
         };
@@ -328,10 +381,30 @@ impl Rooms {
         Ok(code)
     }
 
-    /// The id of the room a code names, for `player`. Joining it still takes what it takes by id.
+    /// The id of the room a code names, for `player`, whatever the case it is asked in. Joining it still takes what it
+    /// takes by id.
     pub fn coded(&self, code: &str, player: u64) -> Outcome<u32> {
-        let named = |r: &Room| r.code.as_deref() == Some(code) && self.meets(r, player);
+        let named = |r: &Room| r.code.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(code)) && self.meets(r, player);
         self.rooms.iter().find(|(_, r)| named(r)).map(|(id, _)| *id).ok_or(Error::SESSION_VOID)
+    }
+
+    /// The rooms a search lists for `player`, oldest first, as it may see them: of its partition, and without the key
+    /// their players talk with unless it is in one. At most [`MAX_LISTED`], from where the search says.
+    pub fn browse(&self, player: u64, c: &SearchCriteria) -> Vec<MatchmakeSession> {
+        let (from, most) = c.result_range.unwrap_or((0, MAX_LISTED as u32));
+        self.rooms
+            .values()
+            .filter(|r| self.meets(r, player) && r.listed_by(c))
+            .skip(from as usize)
+            .take((most as usize).min(MAX_LISTED))
+            .map(|r| {
+                let mut session = r.session.clone();
+                if !r.players.contains(&player) {
+                    session.session_key.clear();
+                }
+                session
+            })
+            .collect()
     }
 
     /// The room `player` is in.
@@ -622,6 +695,70 @@ mod tests {
         assert_eq!((rooms.code(99, 1), rooms.coded("", 2)), (Err(Error::SESSION_VOID), Err(Error::SESSION_VOID)));
         rooms.leave_all(1, &mut out);
         assert_eq!(rooms.coded(&code, 2), Err(Error::SESSION_VOID));
+    }
+
+    #[test]
+    fn a_list_shows_what_may_be_joined() {
+        let mut rooms = Rooms::default();
+        let open = |game_mode: u32, password: &str, policy: u32| AutoMatchmake {
+            session: MatchmakeSession {
+                game_mode,
+                attribs: vec![0, 5],
+                max_participants: 2,
+                open_participation: true,
+                participation_policy: policy,
+                user_password: password.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let free = rooms.create(1, open(7, "", 0), &mut out).unwrap().id;
+        let locked = rooms.create(2, open(7, "secret", 0), &mut out).unwrap().id;
+        let full = rooms.create(3, open(7, "", 0), &mut out).unwrap().id;
+        rooms.join(4, &Join { room: full, players: 1, ..Default::default() }, |_| false, &mut out).unwrap();
+        let closed = rooms.create(5, open(7, "", 0), &mut out).unwrap().id;
+        rooms.owned(closed, 5).unwrap().open_participation = false;
+        rooms.create(6, open(7, "", FRIENDS_ONLY), &mut out).unwrap();
+        rooms.create(7, open(4, "", 0), &mut out).unwrap();
+        rooms.place(8, b"v2");
+        rooms.create(8, open(7, "", 0), &mut out).unwrap();
+
+        let ids = |c: &SearchCriteria| rooms.browse(9, c).iter().map(|s| s.id).collect::<Vec<_>>();
+        let mut c = SearchCriteria {
+            game_mode: "7".into(),
+            attribs: vec![String::new(), "5".into()],
+            vacant_only: true,
+            vacant_participants: 1,
+            exclude_locked: true,
+            ..Default::default()
+        };
+        assert_eq!(ids(&c), [free, locked]);
+        let listed = rooms.browse(9, &c);
+        assert!(listed[1].user_password_enabled && listed[1].user_password.is_empty() && listed[1].session_key.is_empty());
+        c.exclude_user_password = true;
+        assert_eq!(ids(&c), [free]);
+        (c.exclude_user_password, c.vacant_only, c.exclude_locked) = (false, false, false);
+        assert_eq!(ids(&c), [free, locked, full, closed]);
+        c.result_range = Some((1, 2));
+        assert_eq!(ids(&c), [locked, full]);
+        c.attribs[1] = "6".into();
+        assert!(ids(&c).is_empty(), "every attribute is asked, the rating's too");
+        assert_eq!(rooms.browse(8, &SearchCriteria { game_mode: "7".into(), ..Default::default() }).len(), 1, "v2");
+    }
+
+    #[test]
+    fn codes_may_be_made_of_letters() {
+        assert!(code_alphabet_ok("") && code_alphabet_ok("0123456789") && code_alphabet_ok("ABCDEFGHJK"));
+        assert!(!code_alphabet_ok("012345678"), "too few");
+        assert!(!code_alphabet_ok("0123456789a"), "lower case: codes are found whatever the case");
+        assert!(!code_alphabet_ok("00123456789"), "twice");
+        let mut rooms = Rooms::default();
+        rooms.set_code_alphabet("ABCDEFGHJK");
+        let id = rooms.create(1, search(), &mut Vec::new()).unwrap().id;
+        let code = rooms.code(id, 1).unwrap();
+        assert!(code.len() == CODE_LENGTH && code.bytes().all(|b| b"ABCDEFGHJK".contains(&b)), "{code}");
+        assert_eq!(rooms.coded(&code.to_lowercase(), 2), Ok(id));
     }
 
     #[test]

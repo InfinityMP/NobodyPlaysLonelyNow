@@ -61,6 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_ip: Some(Ipv4Addr::new(127, 0, 0, 3)),
         max_connections: 64,
         no_common_data: Vec::new(),
+        code_alphabet: String::new(),
     };
     let server = Server::bind(&config, &listen, Anyone).await?;
     tracing::info!("ready on {}", server.local_addr()?);

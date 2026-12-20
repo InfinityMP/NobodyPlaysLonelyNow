@@ -244,12 +244,18 @@ pub struct SearchCriteria {
     pub vacant_only: bool,
     pub exclude_locked: bool,
     pub vacant_participants: u16,
+    /// Leave out rooms with a password their owner chose, or one the server made. A search that matches players
+    /// leaves both out whatever it says; one that lists rooms leaves them out only when it says so.
+    pub exclude_user_password: bool,
+    pub exclude_system_password: bool,
     pub refer_gid: u32,
     pub codeword: String,
+    /// Of the rooms found, from which one and how many, when the search says.
+    pub result_range: Option<(u32, u32)>,
 }
 
 impl SearchCriteria {
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
+    pub fn read(r: &mut Reader<'_>) -> Result<Self> {
         let (_, mut r) = r.structure()?;
         let mut c = Self {
             attribs: r.list(|r| r.string())?,
@@ -265,10 +271,14 @@ impl SearchCriteria {
         r.u32()?; // selection_method: the closest rating is always taken
         c.vacant_participants = r.u16()?;
         read_params(&mut r)?;
-        r.bool()?; // exclude_user_password, exclude_system_password: rooms with one are never searched
-        r.bool()?;
+        c.exclude_user_password = r.bool()?;
+        c.exclude_system_password = r.bool()?;
         c.refer_gid = r.u32()?;
         c.codeword = r.string()?;
+        if !r.is_empty() {
+            let (_, mut range) = r.structure()?;
+            c.result_range = Some((range.u32()?, range.u32()?));
+        }
         Ok(c)
     }
 }

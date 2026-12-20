@@ -53,6 +53,9 @@ pub struct Config {
     pub max_connections: usize,
     /// What friends who never played here are shown with, as the game would upload it. Empty: games may hide them.
     pub no_common_data: Vec<u8>,
+    /// What room codes are made of: at least ten different digits and capital letters, as the game's keyboard takes
+    /// them. Empty: numbers.
+    pub code_alphabet: String,
 }
 
 /// Where [`Server`] takes connections itself: TLS WebSockets.
@@ -96,8 +99,13 @@ impl Hosted {
     /// The NAT check and the relay, if `config` has them, listen at once. Calls this crate does not answer go to
     /// `extension`, if any.
     pub async fn new(config: &Config, accounts: impl Accounts, extension: Option<Box<dyn Extension>>) -> Result<Self> {
+        if !crate::rooms::code_alphabet_ok(&config.code_alphabet) {
+            let e = format!("room codes cannot be made of {:?}: at least ten different digits and capital letters", config.code_alphabet);
+            return Err(Error::new(ErrorKind::InvalidInput, e));
+        }
         let relay = config.relay.clone();
-        let mut service = Service::new(Box::new(accounts), &config.address, config.port, relay, config.public_ip, config.no_common_data.clone());
+        let mut service = Service::new(Box::new(accounts), &config.address, config.port, relay, config.public_ip, config.no_common_data.clone())
+            .with_code_alphabet(&config.code_alphabet);
         if let Some(extension) = extension {
             service = service.with_extension(extension);
         }
@@ -389,6 +397,7 @@ mod tests {
             public_ip: None,
             max_connections,
             no_common_data: Vec::new(),
+            code_alphabet: String::new(),
         }
     }
 
