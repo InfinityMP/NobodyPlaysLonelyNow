@@ -28,6 +28,7 @@ mod nex;
 
 pub use ::nex::seats::Watch;
 pub use ::nex::types::MatchmakeSession;
+pub use nex::Follow;
 
 /// A game that speaks NEX: `server nex` serves it, and `server host` runs that in place of the lobby.
 pub struct NexGame {

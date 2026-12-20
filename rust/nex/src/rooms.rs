@@ -6,7 +6,7 @@
 //!
 //! Nothing here sends anything: each change answers the notifications it causes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rand::Rng;
 
@@ -76,6 +76,8 @@ struct Room {
     /// When its match started, while one is played, and when the last one was over (ms since 1970).
     started: Option<u64>,
     ended: Option<u64>,
+    /// Its opener's partition: only players of the same one find it, see it or join it.
+    partition: Vec<u8>,
 }
 
 /// A room as a status page may show it.
@@ -166,11 +168,36 @@ fn matches(asked: &str, value: u32) -> bool {
 pub struct Rooms {
     rooms: BTreeMap<u32, Room>,
     last_id: u32,
+    /// The partition of each player who has one other than the empty one ([`crate::service::Admitted::partition`]).
+    partitions: HashMap<u64, Vec<u8>>,
 }
 
 type Outcome<T> = Result<T, Error>;
 
 impl Rooms {
+    /// `player`'s partition from now on; empty: the one of everybody without.
+    pub fn place(&mut self, player: u64, partition: &[u8]) {
+        if partition.is_empty() {
+            self.partitions.remove(&player);
+        } else {
+            self.partitions.insert(player, partition.to_vec());
+        }
+    }
+
+    fn partition(&self, player: u64) -> &[u8] {
+        self.partitions.get(&player).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `player` may know of `room` at all.
+    fn meets(&self, room: &Room, player: u64) -> bool {
+        room.partition == self.partition(player)
+    }
+
+    /// The players in room `id`.
+    pub fn players(&self, id: u32) -> Vec<u64> {
+        self.rooms.get(&id).map(|r| r.players.clone()).unwrap_or_default()
+    }
+
     /// Puts `player` in the fitting room whose rating is closest to its own (the oldest of equals), or in a new one.
     pub fn matchmake(
         &mut self,
@@ -197,7 +224,7 @@ impl Rooms {
         let found = self
             .rooms
             .iter()
-            .filter(|(_, r)| criteria.iter().any(|c| r.fits(&session, c, places)))
+            .filter(|(_, r)| self.meets(r, player) && criteria.iter().any(|c| r.fits(&session, c, places)))
             .min_by_key(|(id, r)| (rating(&r.session).abs_diff(rating(&session)), **id))
             .map(|(id, _)| *id);
         let id = found.unwrap_or_else(|| self.open(player, session, false));
@@ -251,7 +278,7 @@ impl Rooms {
         if want.again {
             return Ok(self.room(want.room, player)?.session.clone());
         }
-        let room = self.rooms.get(&want.room).ok_or(Error::SESSION_VOID)?;
+        let room = self.rooms.get(&want.room).filter(|r| self.meets(r, player)).ok_or(Error::SESSION_VOID)?;
         let places = want.players.clamp(1, MAX_AT_CONSOLE);
         let s = &room.session;
         if room.players.contains(&player) {
@@ -275,7 +302,7 @@ impl Rooms {
     /// The room `id` as `player` may see it: with the key its players talk with only when in it, and not at all when
     /// it is for friends and they have none there.
     pub fn seen(&self, id: u32, player: u64, friend: impl Fn(u64) -> bool) -> Outcome<MatchmakeSession> {
-        let room = self.rooms.get(&id).ok_or(Error::SESSION_VOID)?;
+        let room = self.rooms.get(&id).filter(|r| self.meets(r, player)).ok_or(Error::SESSION_VOID)?;
         let mut session = room.session.clone();
         if !room.players.contains(&player) {
             if session.participation_policy == FRIENDS_ONLY && !room.players.iter().any(|p| friend(*p)) {
@@ -293,7 +320,7 @@ impl Rooms {
         }
         let code = loop {
             let code = rand::thread_rng().gen_range(CODES).to_string();
-            if self.coded(&code).is_err() {
+            if !self.rooms.values().any(|r| r.code.as_deref() == Some(code.as_str())) {
                 break code;
             }
         };
@@ -301,9 +328,9 @@ impl Rooms {
         Ok(code)
     }
 
-    /// The id of the room a code names. Joining it still takes what it takes by id.
-    pub fn coded(&self, code: &str) -> Outcome<u32> {
-        let named = |r: &Room| r.code.as_deref() == Some(code);
+    /// The id of the room a code names, for `player`. Joining it still takes what it takes by id.
+    pub fn coded(&self, code: &str, player: u64) -> Outcome<u32> {
+        let named = |r: &Room| r.code.as_deref() == Some(code) && self.meets(r, player);
         self.rooms.iter().find(|(_, r)| named(r)).map(|(id, _)| *id).ok_or(Error::SESSION_VOID)
     }
 
@@ -330,8 +357,8 @@ impl Rooms {
         session.params.retain(|(k, _)| k != "@SR" && k != "@GIR");
         session.params.push(("@SR".into(), Variant::Bool(true)));
         session.params.push(("@GIR".into(), Variant::Int(3)));
-        let (players, guests) = (Vec::new(), Vec::new());
-        let room = Room { session, players, guests, password, code: None, made, started: None, ended: None };
+        let (players, guests, partition) = (Vec::new(), Vec::new(), self.partition(owner).to_vec());
+        let room = Room { session, players, guests, password, code: None, made, started: None, ended: None, partition };
         self.rooms.insert(room.session.id, room);
         self.last_id
     }
@@ -590,11 +617,35 @@ mod tests {
         let id = rooms.create(1, search(), &mut out).unwrap().id;
         let code = rooms.code(id, 1).unwrap();
         assert!(code.len() == 5 && code.bytes().all(|b| b.is_ascii_digit()));
-        assert_eq!((rooms.code(id, 1), rooms.coded(&code)), (Ok(code.clone()), Ok(id)));
+        assert_eq!((rooms.code(id, 1), rooms.coded(&code, 2)), (Ok(code.clone()), Ok(id)));
         assert_eq!(rooms.code(id, 2), Err(Error::NOT_PARTICIPATED));
-        assert_eq!((rooms.code(99, 1), rooms.coded("")), (Err(Error::SESSION_VOID), Err(Error::SESSION_VOID)));
+        assert_eq!((rooms.code(99, 1), rooms.coded("", 2)), (Err(Error::SESSION_VOID), Err(Error::SESSION_VOID)));
         rooms.leave_all(1, &mut out);
-        assert_eq!(rooms.coded(&code), Err(Error::SESSION_VOID));
+        assert_eq!(rooms.coded(&code, 2), Err(Error::SESSION_VOID));
+    }
+
+    #[test]
+    fn players_of_another_partition_never_meet() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        rooms.place(1, b"v1");
+        rooms.place(2, b"v2");
+        rooms.place(3, b"v1");
+        let id = rooms.matchmake(1, search(), &mut out).unwrap().id;
+        let code = rooms.code(id, 1).unwrap();
+        let join = Join { room: id, players: 1, ..Default::default() };
+        // Player 2 is told of no such room, however it asks; player 4 has no partition, which is one more.
+        for other in [2, 4] {
+            assert_ne!(rooms.matchmake(other, search(), &mut out).unwrap().id, id);
+            rooms.leave_all(other, &mut out);
+            assert_eq!(rooms.seen(id, other, |_| true), Err(Error::SESSION_VOID));
+            assert_eq!(rooms.coded(&code, other), Err(Error::SESSION_VOID));
+            assert_eq!(rooms.join(other, &join, |_| true, &mut out), Err(Error::SESSION_VOID));
+        }
+        assert_eq!(rooms.matchmake(3, search(), &mut out).unwrap().id, id, "the same partition");
+        assert_eq!(rooms.players(id), [1, 3]);
+        rooms.place(2, b"");
+        rooms.leave_all(3, &mut out);
+        assert_eq!(rooms.seen(id, 2, |_| true), Err(Error::SESSION_VOID), "the empty one is a partition too");
     }
 
     #[test]

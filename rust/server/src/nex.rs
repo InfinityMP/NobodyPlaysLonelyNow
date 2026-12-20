@@ -31,9 +31,6 @@ pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<
     let server = nex::Server::bind(
         &nex::Config {
             access_key: n.access_key.clone(),
-            listen: SocketAddr::new(n.host, n.port),
-            certificate: cfg.tls.cert.clone(),
-            key: cfg.tls.key.clone(),
             address: n.public_host.to_string(),
             port: n.public_port,
             nat_check: n.nat_check.clone(),
@@ -47,30 +44,61 @@ pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<
             no_common_data: hex(&n.no_common_data).ok_or("nex.no_common_data is not hexadecimal")?,
             max_connections: n.max_connections,
         },
+        &nex::Listen { listen: SocketAddr::new(n.host, n.port), certificate: cfg.tls.cert.clone(), key: cfg.tls.key.clone() },
         seats.clone(),
     )
     .await?;
     tracing::info!("nex on {}", server.local_addr()?);
-    let (joined, service) = (seats.clone(), server.service());
-    let mut sync = Sync::new(seats.clone(), url, token);
-    let every = Duration::from_secs(cfg.lobby.roster_secs.max(1));
+    let follow = Follow {
+        seats,
+        service: server.service(),
+        seat_url: url.clone(),
+        lobby_token: token,
+        every: Duration::from_secs(cfg.lobby.roster_secs.max(1)),
+        kind: game.kind,
+        rooms: game.rooms,
+    };
     tokio::select! {
         () = server.run() => {}
-        () = async {
-            loop {
-                let rooms = service.rooms();
-                if let Some(look) = &game.rooms {
-                    look(&shown(&rooms, &seats));
-                }
-                sync.round(list(&rooms, &seats, game.kind)).await;
-                tokio::select! {
-                    () = tokio::time::sleep(every) => {}
-                    () = joined.joined() => {}
-                }
-            }
-        } => {}
+        () = follow.run() => {}
     }
     Ok(())
+}
+
+/// Keeps a NEX game server's players in step with its seat server: who still has a seat, who is refused, who their
+/// friends are; and shows the seat server the rooms, for status pages. `server nex` runs it; so does a host program
+/// that serves its connections itself ([`nex::Hosted`]), with players it vouches for ([`nex::Accounts::admit`]).
+pub struct Follow {
+    pub seats: Seats,
+    pub service: std::sync::Arc<nex::service::Service>,
+    /// The seat server, as `[lobby] roster_url` names it, and one of its lobby tokens.
+    pub seat_url: String,
+    pub lobby_token: String,
+    /// How often, at most: also whenever somebody signs in.
+    pub every: Duration,
+    /// What a status page calls a room a search opened ([`NexGame::kind`]).
+    pub kind: fn(&MatchmakeSession) -> &'static str,
+    /// Shown every room each time ([`NexGame::rooms`]).
+    pub rooms: Option<crate::Look>,
+}
+
+impl Follow {
+    /// Runs until dropped. A seat server that does not answer ends nobody's game.
+    pub async fn run(self) {
+        let Follow { seats, service, seat_url, lobby_token, every, kind, rooms: look } = self;
+        let mut sync = Sync::new(seats.clone(), &seat_url, lobby_token);
+        loop {
+            let rooms = service.rooms();
+            if let Some(look) = &look {
+                look(&shown(&rooms, &seats));
+            }
+            sync.round(list(&rooms, &seats, kind)).await;
+            tokio::select! {
+                () = tokio::time::sleep(every) => {}
+                () = seats.joined() => {}
+            }
+        }
+    }
 }
 
 fn hex(text: &str) -> Option<Vec<u8>> {
@@ -147,12 +175,28 @@ impl Sync {
         }
         self.rev = refused["rev"].as_str().unwrap_or("").to_owned();
 
-        let live = self.seats.live();
-        // The seat server takes at most 256 ids per call. The rooms ride on the first, also when nobody plays.
-        let chunks: Vec<&[String]> = if live.is_empty() { vec![&[]] } else { live.chunks(256).collect() };
+        // Players by their seat, and those vouched for whose seat is not known yet by their account.
+        let (live, unseated) = (self.seats.live(), self.seats.unseated());
+        // The seat server takes at most 256 ids and accounts per call. The rooms ride on the first, also when nobody
+        // plays.
+        let none: &[String] = &[];
+        let mut calls: Vec<(&[String], &[String])> = live.chunks(256).map(|c| (c, none)).collect();
+        calls.extend(unseated.chunks(256).map(|c| (none, c)));
+        if calls.is_empty() {
+            calls.push((none, none));
+        }
         let mut list = Some(list);
-        for seats in chunks {
-            let answer = self.ask("roster", &json!({"sessionIds": seats, "lobbyList": list.take()})).await?;
+        let mut found = std::collections::HashSet::new();
+        for (seats, accounts) in calls {
+            let ask = json!({"sessionIds": seats, "accounts": accounts, "lobbyList": list.take()});
+            let answer = self.ask("roster", &ask).await?;
+            for s in answer["sessions"].as_array().into_iter().flatten() {
+                let (Some(account), Some(seat)) = (s["account"].as_str(), s["sessionId"].as_str()) else { continue };
+                if s["alive"].as_bool() == Some(true) && accounts.iter().any(|a| a == account) {
+                    self.seats.seated_as(account, seat);
+                    found.insert(account.to_owned());
+                }
+            }
             for seat in self.seen.entries(&answer) {
                 self.seats.befriend(&seat.session_id, seat.friends.iter().map(String::as_str));
             }
@@ -160,7 +204,10 @@ impl Sync {
                 self.seats.ended(&seat);
             }
         }
-        self.seen.keep(&live);
+        for account in unseated.iter().filter(|a| !found.contains(*a)) {
+            self.seats.not_seated(account);
+        }
+        self.seen.keep(&self.seats.live());
         Ok(())
     }
 
@@ -174,6 +221,53 @@ impl Sync {
 mod tests {
     use super::*;
     use nex::Accounts;
+
+    /// Players a host program vouches for by account: followed by account until the seat server gives their seat, then
+    /// by seat. One it has no seat for plays no longer.
+    #[tokio::test]
+    async fn players_vouched_for_by_account_follow_the_seat_server() {
+        let issuer = ticket::Issuer::from_seed_b64("k1", &"A".repeat(43)).unwrap();
+        let roster = seat::roster::Roster::new(seat::roster::Rules::default(), issuer);
+        let registry = seat::registry::Registry::open(None, &[], 30).unwrap();
+        let state = seat::http::AppState::new(roster, registry, vec!["tok".into()], None, seat::http::system_clock());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = seat::http::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let seats = Seats::new::<&str>(&[]).unwrap();
+        let mut sync = Sync::new(seats.clone(), &format!("http://{address}"), "tok".into());
+        let peer: std::net::IpAddr = [10, 99, 0, 2].into();
+        let vouch = |account: &str, name: &str| {
+            let who = nex::Admitted { account: account.into(), name: name.into(), partition: Vec::new() };
+            seats.admit(peer, &who).unwrap()
+        };
+        let created = state.roster().lock().unwrap().join_as("Ana", Some("acc-ana"), state.now()).unwrap();
+        let (ana_seat, ana_key) = (created.view.session_id, created.session_key);
+        let (ana, bia) = (vouch("acc-ana", "Ana"), vouch("acc-bia", "Bia"));
+        assert!(seats.may_play(ana) && seats.may_play(bia));
+        assert_eq!(seats.who(ana), None, "its seat is not known yet");
+        assert!(seats.sign_in(peer, "Ana", "a token").is_none(), "no ticket of npln's is taken");
+
+        sync.try_round(Value::Null).await.unwrap();
+        assert_eq!(seats.who(ana), Some((ana_seat.clone(), "Ana".to_owned())));
+        assert_eq!(seats.live(), [ana_seat.as_str()]);
+        assert!(!seats.may_play(bia), "Bia has no seat");
+        assert!(seats.ended_at("acc-bia").is_some() && seats.ended_at("acc-ana").is_none());
+
+        sync.try_round(Value::Null).await.unwrap();
+        assert!(seats.may_play(ana), "followed by its seat now");
+        state.roster().lock().unwrap().leave(&ana_seat, &ana_key, state.now());
+        sync.try_round(Value::Null).await.unwrap();
+        assert!(!seats.may_play(ana));
+        assert!(seats.ended_at("acc-ana").is_some());
+
+        // Refused names stay refused, vouched for or not.
+        sync.ask("bans", &json!({"bans": [{"name": "Cid"}]})).await.unwrap();
+        sync.try_round(Value::Null).await.unwrap();
+        let who = nex::Admitted { account: "acc-cid".into(), name: "Cid".into(), partition: Vec::new() };
+        assert_eq!(seats.admit(peer, &who), None);
+    }
 
     /// What the game server says of its rooms is what a status page reads from the seat server.
     #[tokio::test]

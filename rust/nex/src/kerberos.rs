@@ -125,13 +125,13 @@ pub fn accept(secret: &Key, request: &[u8]) -> Result<(u64, Vec<u8>)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const SECRET: Key = [7; 16];
 
     /// What a game does with the ticket.
-    fn connect(ticket: &[u8], source_key: &[u8], pid: u64, check: u32) -> Vec<u8> {
+    pub(crate) fn connect(ticket: &[u8], source_key: &[u8], pid: u64, check: u32) -> Vec<u8> {
         let plain = open(source_key, ticket).unwrap();
         let mut r = Reader::new(&plain);
         let session_key = r.bytes(SESSION_KEY).unwrap();

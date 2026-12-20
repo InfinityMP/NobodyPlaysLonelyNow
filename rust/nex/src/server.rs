@@ -2,7 +2,7 @@
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
 // built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
-//! The server, listening.
+//! The server: listening itself ([`Server`]), or served the connections a host program accepted ([`Hosted`]).
 
 use std::io::{Error, ErrorKind, Result};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -14,8 +14,8 @@ use std::time::Duration;
 use gateway::limits::Connections;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{interval_at, sleep_until, timeout, Instant};
@@ -23,7 +23,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::prudp::Connection;
 use crate::rmc::Call;
-use crate::service::{Accounts, Client, Service};
+use crate::service::{Accounts, Admitted, Client, Extension, Service};
 use crate::ws::WebSocket;
 
 /// How long a game may take to connect, and one write to it.
@@ -33,16 +33,15 @@ const PING: Duration = Duration::from_secs(5);
 const NUDGE: Duration = Duration::from_millis(50);
 /// A game that says nothing this long (not even to a ping) is gone.
 const SILENCE: Duration = Duration::from_secs(60);
+/// The most bytes one read of a raw stream takes.
+const READ: usize = 16 * 1024;
 
+/// The game's server, wherever its connections come from.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The game's NEX access key.
     pub access_key: String,
-    pub listen: SocketAddr,
-    /// The certificate games are shown, and its key (PEM).
-    pub certificate: PathBuf,
-    pub key: PathBuf,
-    /// Where games reach this server.
+    /// Where games reach this server: the secure stream the sign-in ticket names.
     pub address: String,
     pub port: u16,
     /// One or two addresses of this computer for the NAT check; none: no NAT check here.
@@ -56,14 +55,105 @@ pub struct Config {
     pub no_common_data: Vec<u8>,
 }
 
-pub struct Server {
-    listener: TcpListener,
-    tls: TlsAcceptor,
+/// Where [`Server`] takes connections itself: TLS WebSockets.
+#[derive(Debug, Clone)]
+pub struct Listen {
+    pub listen: SocketAddr,
+    /// The certificate games are shown, and its key (PEM).
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+}
+
+/// How a connection a host program hands over ([`Hosted::serve`]) carries PRUDP Lite. Neither is encrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// The packets one after the other, as they are.
+    Lite,
+    /// In a WebSocket, as over TLS but without it.
+    WebSocket,
+}
+
+/// A connection a host program accepted itself, and what it knows of it.
+#[derive(Debug, Clone)]
+pub struct Handed {
+    /// Where the game is seen from. Its stations and the relay know it by this, whatever socket carries it.
+    pub peer: SocketAddr,
+    pub framing: Framing,
+    /// Who the player is, when the host already knows: its game's token is then not looked at.
+    pub admitted: Option<Admitted>,
+}
+
+/// The game's server with no listener of its own: it serves the connections a host program hands it.
+pub struct Hosted {
     service: Arc<Service>,
     access_key: String,
     slots: Arc<Semaphore>,
-    per_ip: Arc<Connections>,
+    links: AtomicU64,
     _udp: JoinSet<()>,
+}
+
+impl Hosted {
+    /// The NAT check and the relay, if `config` has them, listen at once. Calls this crate does not answer go to
+    /// `extension`, if any.
+    pub async fn new(config: &Config, accounts: impl Accounts, extension: Option<Box<dyn Extension>>) -> Result<Self> {
+        let relay = config.relay.clone();
+        let mut service = Service::new(Box::new(accounts), &config.address, config.port, relay, config.public_ip, config.no_common_data.clone());
+        if let Some(extension) = extension {
+            service = service.with_extension(extension);
+        }
+        let service = Arc::new(service);
+        let mut udp = crate::natcheck::serve(&config.nat_check, config.public_ip).await?;
+        if let Some(relay) = &config.relay {
+            let socket = crate::relay::bind(relay).await?;
+            udp.spawn(crate::relay::run(socket, service.clone(), relay.game_server));
+        }
+        Ok(Self {
+            service,
+            access_key: config.access_key.clone(),
+            slots: Arc::new(Semaphore::new(config.max_connections)),
+            links: AtomicU64::new(0),
+            _udp: udp,
+        })
+    }
+
+    /// What answers the calls. It knows the rooms and the players, also while connections are served.
+    pub fn service(&self) -> Arc<Service> {
+        self.service.clone()
+    }
+
+    /// Serves one connection until it ends. Refused at once when as many as the config allows are served already.
+    pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S, handed: Handed) -> Result<()> {
+        let Ok(_slot) = self.slots.clone().try_acquire_owned() else {
+            return Err(Error::other("too many connections"));
+        };
+        match handed.framing {
+            Framing::Lite => self.converse(Raw::new(stream), handed.peer, handed.admitted).await,
+            Framing::WebSocket => {
+                let ws = timeout(PATIENCE, WebSocket::accept(stream)).await??;
+                self.converse(ws, handed.peer, handed.admitted).await
+            }
+        }
+    }
+
+    async fn converse<L: Link>(&self, mut link: L, peer: SocketAddr, admitted: Option<Admitted>) -> Result<()> {
+        let id = self.links.fetch_add(1, Ordering::Relaxed);
+        let (push, mut pushed) = mpsc::unbounded_channel();
+        let mut client = Client { link: id, peer, pid: None, push, admitted };
+        let outcome = converse(&mut link, &mut client, &mut pushed, &self.service, &self.access_key).await;
+        self.service.disconnected(&client);
+        if let Err(e) = &outcome {
+            tracing::debug!(link = id, "connection ended: {e}");
+        }
+        outcome
+    }
+}
+
+/// The game's server listening itself, for TLS WebSockets.
+pub struct Server {
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    hosted: Arc<Hosted>,
+    per_ip: Arc<Connections>,
 }
 
 fn tls(certificate: &Path, key: &Path) -> Result<TlsAcceptor> {
@@ -85,29 +175,19 @@ fn tls(certificate: &Path, key: &Path) -> Result<TlsAcceptor> {
 }
 
 impl Server {
-    pub async fn bind(config: &Config, accounts: impl Accounts) -> Result<Self> {
-        let relay = config.relay.clone();
-        let service = Service::new(Box::new(accounts), &config.address, config.port, relay, config.public_ip, config.no_common_data.clone());
-        let service = Arc::new(service);
-        let mut udp = crate::natcheck::serve(&config.nat_check, config.public_ip).await?;
-        if let Some(relay) = &config.relay {
-            let socket = crate::relay::bind(relay).await?;
-            udp.spawn(crate::relay::run(socket, service.clone(), relay.game_server));
-        }
+    pub async fn bind(config: &Config, listen: &Listen, accounts: impl Accounts) -> Result<Self> {
+        let tls = tls(&listen.certificate, &listen.key)?;
         Ok(Self {
-            tls: tls(&config.certificate, &config.key)?,
-            listener: TcpListener::bind(config.listen).await?,
-            service,
-            access_key: config.access_key.clone(),
-            slots: Arc::new(Semaphore::new(config.max_connections)),
+            listener: TcpListener::bind(listen.listen).await?,
+            tls,
+            hosted: Arc::new(Hosted::new(config, accounts, None).await?),
             per_ip: Arc::default(),
-            _udp: udp,
         })
     }
 
     /// What answers the calls. It knows the rooms, also while the server runs.
     pub fn service(&self) -> Arc<Service> {
-        self.service.clone()
+        self.hosted.service()
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -117,7 +197,6 @@ impl Server {
     /// Serves until the future is dropped, and every connection with it.
     pub async fn run(self) {
         let mut connections = JoinSet::new();
-        let links = AtomicU64::new(0);
         loop {
             while connections.try_join_next().is_some() {}
             let (socket, peer) = match self.listener.accept().await {
@@ -128,7 +207,8 @@ impl Server {
                     continue;
                 }
             };
-            let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            // Refused before anything is spent on it.
+            let Ok(slot) = self.hosted.slots.clone().try_acquire_owned() else {
                 tracing::warn!("too many connections");
                 continue;
             };
@@ -139,11 +219,17 @@ impl Server {
                     continue;
                 }
             };
-            let link = links.fetch_add(1, Ordering::Relaxed);
-            let (tls, service, access_key) = (self.tls.clone(), self.service.clone(), self.access_key.clone());
+            let (tls, hosted) = (self.tls.clone(), self.hosted.clone());
             connections.spawn(async move {
-                if let Err(e) = connection(socket, peer, link, &tls, &service, &access_key).await {
-                    tracing::debug!(link, "connection ended: {e}");
+                let opened = async {
+                    socket.set_nodelay(true)?;
+                    timeout(PATIENCE, async { WebSocket::accept(tls.accept(socket).await?).await }).await?
+                };
+                match opened.await {
+                    Ok(ws) => {
+                        let _ = hosted.converse(ws, peer, None).await;
+                    }
+                    Err(e) => tracing::debug!(%peer, "connection not opened: {e}"),
                 }
                 drop((slot, guard));
             });
@@ -151,25 +237,53 @@ impl Server {
     }
 }
 
-async fn connection(
-    socket: TcpStream,
-    peer: SocketAddr,
-    link: u64,
-    tls: &TlsAcceptor,
-    service: &Service,
-    access_key: &str,
-) -> Result<()> {
-    socket.set_nodelay(true)?;
-    let mut ws = timeout(PATIENCE, async { WebSocket::accept(tls.accept(socket).await?).await }).await??;
-    let (push, mut pushed) = mpsc::unbounded_channel();
-    let mut client = Client { link, peer, pid: None, push };
-    let outcome = converse(&mut ws, &mut client, &mut pushed, service, access_key).await;
-    service.disconnected(&client);
-    outcome
+/// What PRUDP Lite comes over: whole packets or pieces of them, in order.
+trait Link {
+    /// What came next; `None` once the other side is done. Nothing is lost when the future is dropped before.
+    async fn receive(&mut self) -> Result<Option<Vec<u8>>>;
+    async fn send(&mut self, data: &[u8]) -> Result<()>;
 }
 
-async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
-    ws: &mut WebSocket<S>,
+impl<S: AsyncRead + AsyncWrite + Unpin> Link for WebSocket<S> {
+    async fn receive(&mut self) -> Result<Option<Vec<u8>>> {
+        WebSocket::receive(self).await
+    }
+
+    async fn send(&mut self, data: &[u8]) -> Result<()> {
+        WebSocket::send(self, data).await
+    }
+}
+
+/// A stream with the packets as they are: they say their own size, which [`Connection`] reads.
+struct Raw<S> {
+    stream: S,
+    buffer: Vec<u8>,
+}
+
+impl<S> Raw<S> {
+    fn new(stream: S) -> Self {
+        Self { stream, buffer: Vec::new() }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Link for Raw<S> {
+    async fn receive(&mut self) -> Result<Option<Vec<u8>>> {
+        self.buffer.reserve(READ);
+        // `read_buf` takes nothing when dropped before it is done.
+        if self.stream.read_buf(&mut self.buffer).await? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(std::mem::take(&mut self.buffer)))
+    }
+
+    async fn send(&mut self, data: &[u8]) -> Result<()> {
+        self.stream.write_all(data).await?;
+        self.stream.flush().await
+    }
+}
+
+async fn converse<L: Link>(
+    link: &mut L,
     client: &mut Client,
     pushed: &mut mpsc::UnboundedReceiver<crate::service::Push>,
     service: &Service,
@@ -183,13 +297,13 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
     let mut call_id = 0u32;
     loop {
         tokio::select! {
-            data = ws.receive() => {
+            data = link.receive() => {
                 let Some(data) = data? else { return Ok(()) };
                 heard = Instant::now();
                 let mut pid = client.pid;
                 let messages = connection
                     .receive(&data, &mut |port, request| {
-                        let (who, answer) = service.connect(port, request)?;
+                        let (who, answer) = service.connect(client, port, request)?;
                         pid = who;
                         Ok(answer)
                     })
@@ -205,11 +319,14 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
                         pid = client.pid,
                         protocol = call.protocol,
                         method = call.method,
-                        error = answer.as_ref().err().map(|e| format!("{:#x}", e.0)),
+                        error = answer.as_ref().and_then(|a| a.as_ref().err()).map(|e| format!("{:#x}", e.0)),
+                        silent = answer.is_none(),
                         "call"
                     );
-                    connection.send(&call.answer(&answer));
-                    nudge = Some(Instant::now() + NUDGE);
+                    if let Some(answer) = answer {
+                        connection.send(&call.answer(&answer));
+                        nudge = Some(Instant::now() + NUDGE);
+                    }
                 }
             }
             // Never `None`: `client` holds a sender.
@@ -237,10 +354,111 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         for packet in connection.take_outgoing() {
-            timeout(PATIENCE, ws.send(&packet)).await??;
+            timeout(PATIENCE, link.send(&packet)).await??;
         }
         if connection.is_closed() {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::*;
+
+    struct Anyone;
+
+    impl Accounts for Anyone {
+        fn sign_in(&self, _: IpAddr, _: &str, _: &str) -> Option<u64> {
+            None
+        }
+        fn may_play(&self, _: u64) -> bool {
+            true
+        }
+    }
+
+    fn config(max_connections: usize) -> Config {
+        Config {
+            access_key: "key".into(),
+            address: "192.0.2.1".into(),
+            port: 60001,
+            nat_check: Vec::new(),
+            relay: None,
+            public_ip: None,
+            max_connections,
+            no_common_data: Vec::new(),
+        }
+    }
+
+    /// A game's first packet: SYN, to the sign-in stream (port 1), from its port 31, with minor version 5.
+    const SYN: [u8; 18] = [0x80, 6, 0, 0, 0xaa, 31, 1, 0, 0x40, 0, 0, 0, 0, 4, 5, 0, 0, 0];
+
+    fn handed(framing: Framing) -> Handed {
+        Handed { peer: "10.99.0.2:50000".parse().unwrap(), framing, admitted: None }
+    }
+
+    #[tokio::test]
+    async fn a_host_hands_over_a_raw_stream() {
+        let hosted = Arc::new(Hosted::new(&config(1), Anyone, None).await.unwrap());
+        let (mut game, server) = tokio::io::duplex(4096);
+        let serving = tokio::spawn({
+            let hosted = hosted.clone();
+            async move { hosted.serve(server, handed(Framing::Lite)).await }
+        });
+        // In two pieces: a stream need not keep packets whole.
+        game.write_all(&SYN[..5]).await.unwrap();
+        game.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        game.write_all(&SYN[5..]).await.unwrap();
+        let mut answer = [0u8; 12];
+        game.read_exact(&mut answer).await.unwrap();
+        // SYN acknowledged, from the stream asked for to the game's port, with the options after it.
+        assert_eq!((answer[0], answer[5], answer[6], answer[8]), (0x80, 1, 31, 0x10));
+        let mut options = vec![0u8; answer[1].into()];
+        game.read_exact(&mut options).await.unwrap();
+
+        // One connection at most: another is refused while it lasts.
+        let (_other, server) = tokio::io::duplex(64);
+        assert!(hosted.serve(server, handed(Framing::Lite)).await.is_err());
+        drop(game);
+        serving.await.unwrap().unwrap();
+        let (mut game, server) = tokio::io::duplex(64);
+        let serving = tokio::spawn(async move { hosted.serve(server, handed(Framing::Lite)).await });
+        game.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        assert!(serving.await.unwrap().is_err(), "not PRUDP");
+    }
+
+    #[tokio::test]
+    async fn or_a_websocket_without_tls() {
+        let hosted = Hosted::new(&config(4), Anyone, None).await.unwrap();
+        let (game, server) = tokio::io::duplex(4096);
+        let (mut read, mut write) = tokio::io::split(game);
+        let game = async move {
+            write.write_all(b"GET / HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: a\r\n\r\n").await.unwrap();
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                read.read_exact(&mut byte).await.unwrap();
+                got.push(byte[0]);
+            }
+            // The SYN in one masked binary frame.
+            let mut frame = vec![0x82, 0x80 | SYN.len() as u8, 0, 0, 0, 0];
+            frame.extend_from_slice(&SYN);
+            write.write_all(&frame).await.unwrap();
+            let mut head = [0u8; 2];
+            read.read_exact(&mut head).await.unwrap();
+            let mut answer = vec![0u8; usize::from(head[1])];
+            read.read_exact(&mut answer).await.unwrap();
+            write.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap(); // goodbye
+            // The server says goodbye back: there must be somebody to hear it.
+            let mut goodbye = [0u8; 2];
+            read.read_exact(&mut goodbye).await.unwrap();
+            (head[0], answer[5], answer[6], answer[8], goodbye)
+        };
+        let (served, told) = tokio::join!(hosted.serve(server, handed(Framing::WebSocket)), game);
+        served.unwrap();
+        assert_eq!(told, (0x82, 1, 31, 0x10, [0x88, 0]));
     }
 }

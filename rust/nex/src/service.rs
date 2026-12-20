@@ -72,6 +72,50 @@ pub trait Accounts: Send + Sync + 'static {
 
     /// `pid` looks for players: the room their game would make, with what it says of the player.
     fn searching(&self, _pid: u64, _want: &MatchmakeSession) {}
+
+    /// The principal id of a player the host program already knows on this connection ([`Admitted`]), or `None` to
+    /// refuse. Asked in place of [`Accounts::sign_in`] when the connection came with one, and again when its secure
+    /// stream opens, which must give the id its ticket names. The same rules as `sign_in` hold for the id.
+    fn admit(&self, _peer: IpAddr, _who: &Admitted) -> Option<u64> {
+        None
+    }
+}
+
+/// A player the host program knows on a connection before the game says anything: its own lobby checked who it is.
+/// The game's sign-in token is then not looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admitted {
+    /// The player's account, as the host knows it.
+    pub account: String,
+    /// The name it is shown with.
+    pub name: String,
+    /// Players meet only those with the same one: in searches, rooms found by id, owner, participant or code, and
+    /// joins. What sets them apart (a build, a set of mods, a lobby code) is the host's to say. Empty is one like any.
+    pub partition: Vec<u8>,
+}
+
+/// What the game's [`Extension`] makes of a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Reply(Vec<u8>),
+    Error(Error),
+    /// No answer at all: some calls must get none.
+    Silent,
+}
+
+/// What an [`Extension`] is told of who calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Context {
+    pub pid: u64,
+    /// The room the player is in, and every player in it (the caller too).
+    pub room: Option<(u32, Vec<u64>)>,
+}
+
+/// The calls a game answers itself: those of protocols this crate does not speak (DataStore, say), and those it leaves
+/// to the game. Only a registered player's calls come here, and only those this crate does not answer.
+pub trait Extension: Send + Sync + 'static {
+    /// `None`: not the game's either; the call is refused as not implemented.
+    fn call(&self, cx: &Context, protocol: u16, method: u32, body: &[u8]) -> Option<Outcome>;
 }
 
 /// A call from the server to a game, which never answers it.
@@ -90,6 +134,8 @@ pub struct Client {
     /// Who it is, on the secure stream.
     pub pid: Option<u64>,
     pub push: UnboundedSender<Push>,
+    /// Who the host program said it is, if it did.
+    pub admitted: Option<Admitted>,
 }
 
 struct Player {
@@ -167,6 +213,7 @@ impl State {
 
 pub struct Service {
     accounts: Box<dyn Accounts>,
+    extension: Option<Box<dyn Extension>>,
     secret: Key,
     station: String,
     relay: Option<relay::Config>,
@@ -189,6 +236,7 @@ impl Service {
     ) -> Self {
         Self {
             accounts,
+            extension: None,
             secret: rand::random(),
             station: format!(
                 "prudps:/address={address};port={port};CID=1;PID={SECURE_PID};sid={SECURE_PORT};stream=10;type=2"
@@ -199,21 +247,49 @@ impl Service {
         }
     }
 
+    /// The calls this crate does not answer go to `extension` first.
+    pub fn with_extension(mut self, extension: Box<dyn Extension>) -> Self {
+        self.extension = Some(extension);
+        self
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Decides a connection: the sign-in stream takes anyone, the secure one whoever shows a ticket.
-    pub fn connect(&self, port: u8, request: &[u8]) -> Result<(Option<u64>, Vec<u8>), Malformed> {
+    /// Decides a connection: the sign-in stream takes anyone, the secure one whoever shows a ticket. On a connection
+    /// the host program vouched for, the ticket must name the player it said.
+    pub fn connect(&self, client: &Client, port: u8, request: &[u8]) -> Result<(Option<u64>, Vec<u8>), Malformed> {
         match port {
             SIGN_IN_PORT => Ok((None, Vec::new())),
             SECURE_PORT => {
                 let (pid, answer) = kerberos::accept(&self.secret, request)?;
+                if let Some(who) = &client.admitted {
+                    if self.accounts.admit(client.peer.ip().to_canonical(), who) != Some(pid) {
+                        tracing::info!(pid, account = who.account, "a ticket of another player");
+                        return Err(Malformed);
+                    }
+                }
                 // A ticket outlives what let the player sign in.
                 self.accounts.may_play(pid).then_some((Some(pid), answer)).ok_or(Malformed)
             }
             _ => Err(Malformed),
         }
+    }
+
+    /// The player who registered from `address`, as this server told it its address, while it plays here.
+    pub fn pid_at(&self, address: SocketAddrV4) -> Option<u64> {
+        self.state().addresses.get(&address).copied()
+    }
+
+    /// Whether `a` and `b` may send each other the game's own traffic: two players who both play here, may still play,
+    /// and share a room.
+    pub fn may_talk(&self, a: u64, b: u64) -> bool {
+        let together = {
+            let state = self.state();
+            a != b && state.players.contains_key(&a) && state.players.contains_key(&b) && state.rooms.share_a_room(a, b)
+        };
+        together && self.accounts.may_play(a) && self.accounts.may_play(b)
     }
 
     /// Every room, oldest first.
@@ -259,24 +335,26 @@ impl Service {
             state.readdress(pid);
             let mut events = Vec::new();
             state.rooms.leave_all(pid, &mut events);
+            state.rooms.place(pid, &[]);
             state.send(events);
         }
     }
 
-    pub fn call(&self, client: &Client, protocol: u16, method: u32, body: &[u8]) -> Answer {
+    /// The answer to a call; `None`: it gets none.
+    pub fn call(&self, client: &Client, protocol: u16, method: u32, body: &[u8]) -> Option<Answer> {
         let r = &mut Reader::new(body);
         let Some(pid) = client.pid else {
-            return match (protocol, method) {
+            return Some(match (protocol, method) {
                 (SIGN_IN, 2) => self.sign_in(client, r),
                 _ => unanswered(protocol, method, body),
-            };
+            });
         };
         if (protocol, method) == (SECURE, 1) || (protocol, method) == (SECURE, 4) {
-            return self.register(client, pid, r);
+            return Some(self.register(client, pid, r));
         }
         let mut state = self.state();
         if state.players.get(&pid).is_none_or(|p| p.link != client.link) {
-            return Err(Error::PERMISSION_DENIED);
+            return Some(Err(Error::PERMISSION_DENIED));
         }
         let mut events = Vec::new();
         let answer = match (protocol, method) {
@@ -284,7 +362,22 @@ impl Service {
             _ => call(self.accounts.as_ref(), &mut state, &mut events, pid, protocol, method, body),
         };
         state.send(events);
-        answer
+        if answer != Err(NOT_OURS) {
+            return Some(answer);
+        }
+        let Some(extension) = &self.extension else {
+            return Some(unanswered(protocol, method, body));
+        };
+        let room = state.rooms.of(pid).map(|s| s.id);
+        let cx = Context { pid, room: room.map(|id| (id, state.rooms.players(id))) };
+        // The game's code runs without the lock: it may ask this service what it needs.
+        drop(state);
+        match extension.call(&cx, protocol, method, body) {
+            Some(Outcome::Reply(answer)) => Some(Ok(answer)),
+            Some(Outcome::Error(e)) => Some(Err(e)),
+            Some(Outcome::Silent) => None,
+            None => Some(unanswered(protocol, method, body)),
+        }
     }
 
     /// GetRelaySignatureKey.
@@ -309,7 +402,7 @@ impl Service {
         }
         data.structure()?; // its base, `Data`, is empty
         let token = data.structure()?.1.string()?;
-        let pid = self.accounts.sign_in(client.peer.ip().to_canonical(), &username, &token).ok_or(Error::VALIDATION_FAILED)?;
+        let pid = self.signed_in(client, &username, &token).ok_or(Error::VALIDATION_FAILED)?;
 
         let source_key: Key = rand::random();
         let mut w = Writer::new();
@@ -327,6 +420,15 @@ impl Service {
         Ok(w.finish())
     }
 
+    /// Who signs in on `client`: the player the host program said, or whoever the game's token names.
+    fn signed_in(&self, client: &Client, username: &str, token: &str) -> Option<u64> {
+        let peer = client.peer.ip().to_canonical();
+        match &client.admitted {
+            Some(who) => self.accounts.admit(peer, who),
+            None => self.accounts.sign_in(peer, username, token),
+        }
+    }
+
     /// Register and RegisterEx: the player says where it is, and learns how it is seen.
     fn register(&self, client: &Client, pid: u64, r: &mut Reader<'_>) -> Answer {
         let stations = r.list(|r| r.string())?;
@@ -342,6 +444,7 @@ impl Service {
         let mut state = self.state();
         let mut events = Vec::new();
         state.rooms.leave_all(pid, &mut events); // an older connection's
+        state.rooms.place(pid, client.admitted.as_ref().map_or(&[][..], |a| &a.partition));
         state.last_connection = state.last_connection.wrapping_add(1).max(1);
         let connection_id = state.last_connection;
         local.set("PID", pid);
@@ -380,6 +483,9 @@ impl Service {
 fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
+
+/// What [`call`] says of a call it does not know, for the game's [`Extension`] to have. Nothing it knows answers so.
+const NOT_OURS: Error = Error::NOT_IMPLEMENTED;
 
 fn unanswered(protocol: u16, method: u32, body: &[u8]) -> Answer {
     tracing::warn!(protocol, method, "a call this server does not answer");
@@ -535,7 +641,7 @@ fn call(
                 tracing::info!(pid, "too many room codes tried");
                 return Err(Error::PERMISSION_DENIED);
             }
-            w.u32(state.rooms.coded(&code)?);
+            w.u32(state.rooms.coded(&code, pid)?);
         }
 
         // ---- what players are shown with --------------------------------------------------------
@@ -554,7 +660,7 @@ fn call(
                 });
             });
         }
-        _ => return unanswered(protocol, method, body),
+        _ => return Err(NOT_OURS),
     }
     Ok(w.finish())
 }
@@ -746,15 +852,15 @@ mod tests {
         let at = |s: &str| s.parse::<SocketAddrV4>().unwrap();
         let join = |pid: u64, tcp: &str, udp: u16| {
             let (push, _) = tokio::sync::mpsc::unbounded_channel();
-            let client = Client { link: pid, peer: SocketAddr::V4(at(tcp)), pid: Some(pid), push };
+            let client = Client { link: pid, peer: SocketAddr::V4(at(tcp)), pid: Some(pid), push, admitted: None };
             let station = |port: u16| format!("prudp:/address=10.0.0.2;port={port};natm=1;natf=1;type=0");
             let mut w = Writer::new();
             w.list(&[station(1)], |w, s| w.string(s));
-            service.call(&client, SECURE, 1, &w.finish()).unwrap();
+            service.call(&client, SECURE, 1, &w.finish()).unwrap().unwrap();
             let mut w = Writer::new();
             w.string(&station(1));
             w.string(&station(udp));
-            service.call(&client, SECURE, 7, &w.finish()).unwrap();
+            service.call(&client, SECURE, 7, &w.finish()).unwrap().unwrap();
             let session = MatchmakeSession { max_participants: 2, open_participation: true, ..Default::default() };
             let want = AutoMatchmake { session, ..Default::default() };
             service.state().rooms.matchmake(pid, want, &mut Vec::new()).unwrap();
@@ -781,5 +887,149 @@ mod tests {
         // Another room.
         join(3, "198.51.100.3:50000", 50001);
         assert_eq!(relay(at("198.51.100.3:50000"), one, "198.51.100.3:50001"), None);
+    }
+
+    /// The host vouches for players 7 ("ana") and 8 ("bia"), refuses anyone else, and never looks at tokens.
+    struct Vouched;
+
+    impl Accounts for Vouched {
+        fn sign_in(&self, _: IpAddr, _: &str, _: &str) -> Option<u64> {
+            None
+        }
+        fn may_play(&self, pid: u64) -> bool {
+            pid != 9
+        }
+        fn admit(&self, _: IpAddr, who: &Admitted) -> Option<u64> {
+            match who.account.as_str() {
+                "ana" => Some(7),
+                "bia" => Some(8),
+                "cid" => Some(9),
+                _ => None,
+            }
+        }
+    }
+
+    /// Answers protocol 115 (DataStore) itself: method 1 with who asks and their room, method 2 with nothing at all.
+    struct Store;
+
+    impl Extension for Store {
+        fn call(&self, cx: &Context, protocol: u16, method: u32, _: &[u8]) -> Option<Outcome> {
+            match (protocol, method) {
+                (115, 1) => {
+                    let mut w = Writer::new();
+                    w.u64(cx.pid);
+                    w.u32(cx.room.as_ref().map_or(0, |(id, players)| id + players.len() as u32 * 1000));
+                    Some(Outcome::Reply(w.finish()))
+                }
+                (115, 2) => Some(Outcome::Silent),
+                (115, 3) => Some(Outcome::Error(Error::PERMISSION_DENIED)),
+                _ => None,
+            }
+        }
+    }
+
+    fn admitted(account: &str, partition: &[u8]) -> Option<Admitted> {
+        Some(Admitted { account: account.into(), name: account.into(), partition: partition.to_vec() })
+    }
+
+    /// A client of `service`, signed in as `pid`, registered from `peer`, in `partition`.
+    fn registered(service: &Service, pid: u64, peer: &str, who: Option<Admitted>) -> Client {
+        let (push, _) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client { link: pid, peer: peer.parse().unwrap(), pid: Some(pid), push, admitted: who };
+        let mut w = Writer::new();
+        w.list(&["prudp:/address=10.0.0.2;port=1;type=0"], |w, s| w.string(s));
+        service.call(&client, SECURE, 1, &w.finish()).unwrap().unwrap();
+        client
+    }
+
+    #[test]
+    fn a_vouched_for_player_signs_in_and_its_ticket_must_be_its_own() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        let (push, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = Client { link: 1, peer: "10.99.0.2:50000".parse().unwrap(), pid: None, push, admitted: None };
+        assert_eq!(service.signed_in(&client, "x", "any token"), None, "the token is the game's only word");
+        client.admitted = admitted("ana", b"");
+        assert_eq!(service.signed_in(&client, "x", "any token"), Some(7));
+        client.admitted = admitted("nobody", b"");
+        assert_eq!(service.signed_in(&client, "x", "any token"), None);
+
+        let ticket = kerberos::issue(&service.secret, b"source", 7, SECURE_PID);
+        let request = kerberos::tests::connect(&ticket, b"source", 7, 1);
+        client.admitted = admitted("bia", b"");
+        assert!(service.connect(&client, SECURE_PORT, &request).is_err(), "Ana's ticket on Bia's connection");
+        client.admitted = admitted("ana", b"");
+        assert_eq!(service.connect(&client, SECURE_PORT, &request).unwrap().0, Some(7));
+        client.admitted = None;
+        assert_eq!(service.connect(&client, SECURE_PORT, &request).unwrap().0, Some(7), "nobody vouched: the ticket");
+    }
+
+    #[test]
+    fn the_game_answers_what_this_crate_does_not() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        let ana = registered(&service, 7, "10.99.0.2:50000", admitted("ana", b""));
+        assert_eq!(service.call(&ana, 115, 1, &[]), Some(Err(Error::NOT_IMPLEMENTED)), "no extension");
+
+        let service = service.with_extension(Box::new(Store));
+        let ana = registered(&service, 7, "10.99.0.2:50000", admitted("ana", b""));
+        let mut answer = Writer::new();
+        answer.u64(7);
+        answer.u32(0);
+        assert_eq!(service.call(&ana, 115, 1, &[]), Some(Ok(answer.finish())));
+        let want = AutoMatchmake {
+            session: MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() },
+            ..Default::default()
+        };
+        let room = service.state().rooms.matchmake(7, want, &mut Vec::new()).unwrap().id;
+        let mut answer = Writer::new();
+        answer.u64(7);
+        answer.u32(room + 1000);
+        assert_eq!(service.call(&ana, 115, 1, &[]), Some(Ok(answer.finish())), "with its room");
+        assert_eq!(service.call(&ana, 115, 2, &[]), None, "no answer at all");
+        assert_eq!(service.call(&ana, 115, 3, &[]), Some(Err(Error::PERMISSION_DENIED)));
+        assert_eq!(service.call(&ana, 115, 4, &[]), Some(Err(Error::NOT_IMPLEMENTED)), "not the game's either");
+        // What this crate answers never reaches the game.
+        assert_eq!(service.call(&ana, UTILITY, 7, &[]), Some(Ok(vec![0, 0, 0, 0])));
+        // Nor does a connection that is not the player's.
+        let (push, _) = tokio::sync::mpsc::unbounded_channel();
+        let stale = Client { link: 99, peer: ana.peer, pid: Some(7), push, admitted: None };
+        assert_eq!(service.call(&stale, 115, 1, &[]), Some(Err(Error::PERMISSION_DENIED)));
+    }
+
+    #[test]
+    fn the_host_s_relay_asks_who_may_talk() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        let ana = registered(&service, 7, "10.99.0.2:50000", admitted("ana", b"v1"));
+        registered(&service, 8, "10.99.0.3:50000", admitted("bia", b"v1"));
+        registered(&service, 9, "10.99.0.4:50000", admitted("cid", b"v1"));
+        assert_eq!(service.pid_at("10.99.0.3:50000".parse().unwrap()), Some(8));
+        assert_eq!(service.pid_at("10.99.0.3:50001".parse().unwrap()), None);
+        let want = || AutoMatchmake {
+            session: MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(!service.may_talk(7, 8), "no room yet");
+        for pid in [7, 8, 9] {
+            service.state().rooms.matchmake(pid, want(), &mut Vec::new()).unwrap();
+        }
+        assert!(service.may_talk(7, 8) && service.may_talk(8, 7));
+        assert!(!service.may_talk(7, 9), "Cid may no longer play");
+        assert!(!service.may_talk(7, 7));
+        service.disconnected(&ana);
+        assert!(!service.may_talk(7, 8), "gone");
+        assert_eq!(service.pid_at("10.99.0.2:50000".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn players_of_another_partition_are_not_found() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        registered(&service, 7, "10.99.0.2:50000", admitted("ana", b"v1"));
+        registered(&service, 8, "10.99.0.3:50000", admitted("bia", b"v2"));
+        let want = || AutoMatchmake {
+            session: MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() },
+            ..Default::default()
+        };
+        let one = service.state().rooms.matchmake(7, want(), &mut Vec::new()).unwrap().id;
+        let two = service.state().rooms.matchmake(8, want(), &mut Vec::new()).unwrap().id;
+        assert_ne!(one, two);
     }
 }

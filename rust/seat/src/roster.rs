@@ -81,6 +81,8 @@ pub enum RosterError {
     NameTaken,
     QueueFull,
     NotFound,
+    /// The game's tickets name the player's account, and the sign-in gave none.
+    NoAccount,
 }
 
 impl std::fmt::Display for RosterError {
@@ -90,9 +92,27 @@ impl std::fmt::Display for RosterError {
             RosterError::NameTaken => f.write_str("that gamertag is in use on this server"),
             RosterError::QueueFull => f.write_str("the queue is full, try again later"),
             RosterError::NotFound => f.write_str("session not found or expired"),
+            RosterError::NoAccount => f.write_str("this server needs your account from the Identity Provider: sign in again"),
         }
     }
 }
+
+/// What a game's own ticket is made from ([`TicketFormat`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seated<'a> {
+    pub session: &'a str,
+    /// The player's account id at the Identity Provider (`uid`): the same for the account's whole life, never
+    /// another's, whatever its name.
+    pub account: &'a str,
+    pub name: &'a str,
+    /// When it is signed, and until when it holds (unix seconds).
+    pub iat: u64,
+    pub exp: u64,
+}
+
+/// Makes a seat's ticket in the game's own format, in place of this server's signed one: for a game whose lobby
+/// reads another. It is made again, like this server's, once past half its life (`[ticket] ttl_secs`).
+pub type TicketFormat = std::sync::Arc<dyn Fn(&Seated<'_>) -> String + Send + Sync>;
 
 impl From<NameError> for RosterError {
     fn from(e: NameError) -> Self {
@@ -118,6 +138,26 @@ struct Session {
     /// The identity token the player took the seat with, or a heartbeat's fresher one (remote identity only): what
     /// the server shows the Identity Provider to ask whether they still play ([`crate::recheck`]).
     identity: Option<String>,
+    /// The player's account id, when its sign-in gave one ([`Seated::account`]).
+    account: Option<String>,
+}
+
+impl Session {
+    fn new(key: String, name: &str, account: Option<&str>, now: u64) -> Self {
+        Session {
+            key,
+            name: name.to_string(),
+            seat: None,
+            last_seen: now,
+            room: None,
+            ip: None,
+            friends: None,
+            shown: String::new(),
+            course: None,
+            identity: None,
+            account: account.map(str::to_string),
+        }
+    }
 }
 
 /// The live lobbies, as the lobby sends them with its roster call.
@@ -310,6 +350,9 @@ pub struct RosterEntry {
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The player's account id, when its sign-in gave one ([`Seated::account`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub alive: bool,
     pub friends: Vec<RosterFriend>,
 }
@@ -366,6 +409,8 @@ pub struct Roster {
     boot_id: String,
     rules: Rules,
     issuer: Issuer,
+    /// The game's own tickets, if it has them.
+    format: Option<TicketFormat>,
     sessions: HashMap<String, Session>,
     by_name: HashMap<String, String>, // name key -> sid
     queue: VecDeque<String>,
@@ -429,6 +474,7 @@ impl Roster {
             boot_id: random_hex(8),
             rules,
             issuer,
+            format: None,
             sessions: HashMap::new(),
             by_name: HashMap::new(),
             queue: VecDeque::new(),
@@ -441,6 +487,17 @@ impl Roster {
             ended: HashMap::new(),
             ended_rev: 0,
         }
+    }
+
+    /// Seats get tickets of the game's own `format`, and only players whose sign-in gives their account get one.
+    pub fn with_ticket_format(mut self, format: TicketFormat) -> Self {
+        self.format = Some(format);
+        self
+    }
+
+    /// Whether a seat takes the player's account ([`Roster::with_ticket_format`]).
+    pub fn needs_account(&self) -> bool {
+        self.format.is_some()
     }
 
     pub fn boot_id(&self) -> &str {
@@ -461,6 +518,14 @@ impl Roster {
     /// is taken over: the new session keeps its seat or place in line. A live
     /// one (another launcher heartbeating) is `NameTaken`.
     pub fn join(&mut self, name: &str, now: u64) -> Result<Created, RosterError> {
+        self.join_as(name, None, now)
+    }
+
+    /// [`Roster::join`] for the player of `account` ([`Seated::account`]), when the sign-in says it.
+    pub fn join_as(&mut self, name: &str, account: Option<&str>, now: u64) -> Result<Created, RosterError> {
+        if self.needs_account() && account.is_none_or(str::is_empty) {
+            return Err(RosterError::NoAccount);
+        }
         self.sweep(now);
         names::validate(name)?;
         // A seat again (the Identity Provider gave a token for it): no longer refused at the lobby.
@@ -473,17 +538,14 @@ impl Roster {
             if now.saturating_sub(s.last_seen) <= poll + STALE_GRACE_MS {
                 return Err(RosterError::NameTaken);
             }
-            return Ok(self.take_over(&old, name, now));
+            return Ok(self.take_over(&old, name, account, now));
         }
         if self.queue.len() >= self.rules.max_queue && self.seated >= self.rules.capacity {
             return Err(RosterError::QueueFull);
         }
         let sid = random_hex(16);
         let key = random_hex(32);
-        self.sessions.insert(
-            sid.clone(),
-            Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, shown: String::new(), course: None, identity: None },
-        );
+        self.sessions.insert(sid.clone(), Session::new(key.clone(), name, account, now));
         self.by_name.insert(names::key(name), sid.clone());
         self.queue.push_back(sid.clone());
         self.changes += 1;
@@ -493,13 +555,13 @@ impl Roster {
 
     /// Replace the stale session `old` with a new one (new id and key) in the
     /// same seat or place in line.
-    fn take_over(&mut self, old: &str, name: &str, now: u64) -> Created {
+    fn take_over(&mut self, old: &str, name: &str, account: Option<&str>, now: u64) -> Created {
         let prev = self.sessions.remove(old).expect("by_name points at a session");
         log_end(&prev, now, "taken over by a new session of the same player");
         let sid = random_hex(16);
         let key = random_hex(32);
         let seated = prev.seat.is_some();
-        self.sessions.insert(sid.clone(), Session { key: key.clone(), name: name.to_string(), seat: None, last_seen: now, room: None, ip: None, friends: None, shown: String::new(), course: None, identity: None });
+        self.sessions.insert(sid.clone(), Session::new(key.clone(), name, account, now));
         self.by_name.insert(names::key(name), sid.clone());
         if seated {
             let seat = self.sign(&sid, now); // the ticket names the new session
@@ -544,15 +606,19 @@ impl Roster {
         let s = &self.sessions[sid];
         let iat = now / 1000;
         let exp = iat + self.rules.ticket_ttl_secs;
-        let ticket = self.issuer.sign(Claims {
-            v: 1,
-            iss: self.rules.server_name.clone(),
-            kid: String::new(),
-            sid: sid.to_string(),
-            name: s.name.clone(),
-            iat,
-            exp,
-        });
+        // A seat of the game's own format always has an account (`join_as`).
+        let ticket = match (&self.format, &s.account) {
+            (Some(format), Some(account)) => format(&Seated { session: sid, account, name: &s.name, iat, exp }),
+            _ => self.issuer.sign(Claims {
+                v: 1,
+                iss: self.rules.server_name.clone(),
+                kid: String::new(),
+                sid: sid.to_string(),
+                name: s.name.clone(),
+                iat,
+                exp,
+            }),
+        };
         Seat { ticket, expires_at: exp }
     }
 
@@ -631,6 +697,11 @@ impl Roster {
 
     pub fn name_of(&self, sid: &str) -> Option<&str> {
         self.sessions.get(sid).map(|s| s.name.as_str())
+    }
+
+    /// The account of the player of session `sid`, if its sign-in gave one.
+    pub fn account_of(&self, sid: &str) -> Option<String> {
+        self.sessions.get(sid)?.account.clone()
     }
 
     /// Keep a session's friends, as its player's Identity Provider gave them.
@@ -842,12 +913,25 @@ impl Roster {
                 Some(s) => RosterEntry {
                     session_id: sid.clone(),
                     name: Some(s.name.clone()),
+                    account: s.account.clone(),
                     alive: true,
                     friends: vec![],
                 },
-                None => RosterEntry { session_id: sid.clone(), name: None, alive: false, friends: vec![] },
+                None => RosterEntry { session_id: sid.clone(), name: None, account: None, alive: false, friends: vec![] },
             })
             .collect()
+    }
+
+    /// The seated session of the player of `account` ([`Seated::account`]), if seated.
+    pub fn seated_by_account(&self, account: &str) -> Option<String> {
+        let mine = |s: &Session| s.seat.is_some() && s.account.as_deref() == Some(account);
+        self.sessions.iter().find(|(_, s)| mine(s)).map(|(sid, _)| sid.clone())
+    }
+
+    /// The account of the session `sid`, when its first sign-in gave none and a fresher one does.
+    pub fn set_account(&mut self, sid: &str, account: Option<&str>) {
+        let (Some(s), Some(account)) = (self.sessions.get_mut(sid), account.filter(|a| !a.is_empty())) else { return };
+        s.account.get_or_insert_with(|| account.to_string());
     }
 
     pub fn status(&mut self, now: u64) -> Status {
@@ -1030,6 +1114,30 @@ mod tests {
         let c = v.verify(&t.token, 1_700_000_001).unwrap();
         assert_eq!((c.sid.as_str(), c.name.as_str()), (a.view.session_id.as_str(), "Ana"));
         assert_eq!(c.exp, 1_700_000_000 + 12 * 3600);
+    }
+
+    #[test]
+    fn a_game_s_own_ticket_takes_an_account() {
+        let format: TicketFormat = std::sync::Arc::new(|s: &Seated<'_>| format!("{}|{}|{}|{}|{}", s.account, s.name, s.exp, s.iat, s.session));
+        let mut r = roster(2).with_ticket_format(format);
+        assert!(r.needs_account());
+        assert_eq!(r.join("Ana", 0).err(), Some(RosterError::NoAccount));
+        assert_eq!(r.join_as("Ana", Some(""), 0).err(), Some(RosterError::NoAccount));
+        let a = r.join_as("Ana", Some("0123abcd"), 1_700_000_000_000).unwrap();
+        let sid = &a.view.session_id;
+        let expected = format!("0123abcd|Ana|{}|1700000000|{sid}", 1_700_000_000 + 12 * 3600);
+        assert_eq!(a.view.ticket.unwrap().token, expected);
+        assert_eq!(r.seated_by_account("0123abcd").as_ref(), Some(sid));
+        assert_eq!((r.seated_by_account("other"), r.account_of(sid).as_deref()), (None, Some("0123abcd")));
+        let entry = &r.roster(std::slice::from_ref(sid), 1_700_000_000_000)[0];
+        assert_eq!((entry.alive, entry.account.as_deref()), (true, Some("0123abcd")));
+        // A seat without the format keeps no account it was not given, and fills one in only once.
+        let mut plain = roster(2);
+        let b = plain.join("Bia", 0).unwrap();
+        assert_eq!(plain.account_of(&b.view.session_id), None);
+        plain.set_account(&b.view.session_id, Some("feed"));
+        plain.set_account(&b.view.session_id, Some("beef"));
+        assert_eq!(plain.account_of(&b.view.session_id).as_deref(), Some("feed"));
     }
 
     #[test]

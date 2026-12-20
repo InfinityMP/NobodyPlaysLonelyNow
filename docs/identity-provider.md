@@ -88,6 +88,12 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
 
 1. **Taking a seat:** `POST /seat/v1/sessions {"identityToken": "..."}` instead of `{name, pin}`. The server checks
    the token, then its own bans, then seats the player as today. The seat ticket for the lobby doesn't change.
+   A game whose lobby reads tickets of its own gives the seat server their format (`seat::Options::ticket_format`,
+   with `seat::serve_with`): each seat's ticket is then made from the player's account (`uid`), gamertag and times,
+   renewed past half its life like the server's own. Such a server needs an Identity Provider, and seats no token
+   without a `uid` (403 `ACCOUNT_REQUIRED`). Its lobby, which knows players by account, asks the roster call about
+   them with `"accounts": [...]`; each seated one comes back with its session and `"account"`. `server::Follow`
+   keeps a NEX game's players in step that way (`nex::Accounts::admit`, `nex::seats::Seats`).
 2. **Friends in the lobby:** the lobby roster gives the game each player's friends. The server reads the friend names
    once per seat with the player's token (`GET /identity/v1/friends/names`, bearer = the token, whose `aud` is this
    server), and again when the mod brings a fresh token (`PUT /seat/v1/sessions/:id/identity`). Which of those friends are seated here is the

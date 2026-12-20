@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::http::{router, system_clock, AppState};
 use crate::registry::Registry;
 use crate::remote::Remote;
-use crate::roster::{Roster, Rules};
+use crate::roster::{Roster, Rules, TicketFormat};
 use ticket::Issuer;
 
 /// Print a new Ed25519 signing key: the private seed and the public entry.
@@ -23,8 +23,24 @@ pub fn keygen(kid: &str) {
     println!("{kid}:{}", issuer.public_key_b64());
 }
 
+/// What a game's own program changes in the seat server, beyond its config.
+#[derive(Default, Clone)]
+pub struct Options {
+    /// Seats get tickets of the game's own format, for a lobby that reads another than this server's. Only players
+    /// whose Identity Provider gives their account get a seat: the server must take its accounts from one.
+    pub ticket_format: Option<TicketFormat>,
+}
+
 /// Serve the seat API until Ctrl-C.
 pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    serve_with(cfg, Options::default()).await
+}
+
+/// [`serve`], with the game's own [`Options`].
+pub async fn serve_with(cfg: &config::ServerConfig, options: Options) -> Result<(), Box<dyn std::error::Error>> {
+    if options.ticket_format.is_some() && !cfg.identity.is_remote() {
+        return Err("this game's tickets name the player's account: the server needs an Identity Provider ([identity] url)".into());
+    }
     let key_file = cfg
         .ticket
         .private_key_file
@@ -65,7 +81,11 @@ pub async fn serve(cfg: &config::ServerConfig) -> Result<(), Box<dyn std::error:
         lobby_ca: std::fs::read_to_string(&cfg.tls.cert).ok().and_then(|p| crate::roster::lobby_ca_from_pem(&p)),
     };
     let public = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
-    let roster = Roster::new(rules, issuer);
+    let mut roster = Roster::new(rules, issuer);
+    if let Some(format) = options.ticket_format {
+        println!("tickets: the game's own format, naming each player's account ({} s)", cfg.ticket.ttl_secs);
+        roster = roster.with_ticket_format(format);
+    }
     let boot = roster.boot_id().to_string();
     let reg = &cfg.registry;
     let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days.unwrap_or(config::SERVER_EXPIRE_DAYS)).map_err(|e| e.to_string())?;

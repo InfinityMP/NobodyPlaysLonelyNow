@@ -22,7 +22,7 @@ use seat::http::{router, AppState};
 use seat::registry::Registry;
 use seat::recheck;
 use seat::remote::{Remote, SeatsCheckError};
-use seat::roster::{Roster, Rules};
+use seat::roster::{Roster, Rules, Seated, TicketFormat};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -55,6 +55,11 @@ impl H {
 
     /// The same, with other addresses whose tokens the seat server takes.
     async fn accepting(policy: Policy, also: &[String]) -> Self {
+        Self::build(policy, also, None).await
+    }
+
+    /// The same, and seats get tickets of the game's own `format`, if any.
+    async fn build(policy: Policy, also: &[String], format: Option<TicketFormat>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let idp = format!("http://{}", listener.local_addr().unwrap());
         let accounts = Accounts::new(Registry::open(None, &[], 30).unwrap(), None, system_clock(), Arc::new(NoSeats)).with_privacy(policy);
@@ -68,8 +73,14 @@ impl H {
         let clock = Arc::new(AtomicU64::new(now_ms()));
         let remote = Arc::new(Remote::new(&idp, "", AUD).also_accept(also));
         remote.refresh(now_ms()).await.unwrap();
-        let rules = Rules { capacity: 5, lobby_endpoint: "203.0.113.5:8905".into(), ..Rules::default() };
-        let roster = Roster::new(rules, ticket::Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
+        let mut rules = Rules { capacity: 5, lobby_endpoint: "203.0.113.5:8905".into(), ..Rules::default() };
+        if format.is_some() {
+            rules.ticket_ttl_secs = 600; // as such a game's lobby wants them: minutes
+        }
+        let mut roster = Roster::new(rules, ticket::Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
+        if let Some(format) = format {
+            roster = roster.with_ticket_format(format);
+        }
         let c = clock.clone();
         let state = AppState::new(roster, Registry::open(None, &[], 30).unwrap(), vec![LOBBY.into()], None, Arc::new(move || c.load(Ordering::SeqCst)))
             .with_remote(remote.clone());
@@ -142,6 +153,53 @@ impl H {
             .map(|e| e["friends"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap().to_string(), f["seated"].as_bool().unwrap())).collect())
             .collect()
     }
+}
+
+/// A game whose lobby reads tickets of its own: they name the account, renew like this server's, and the lobby finds
+/// the seat by that account.
+#[tokio::test]
+async fn a_game_s_own_ticket_names_the_player_s_account() {
+    let format: TicketFormat = Arc::new(|s: &Seated<'_>| format!("{}|{}|{}|{}.signed", s.account, s.name, s.exp, s.iat));
+    let h = H::build(Policy::default(), &[], Some(format)).await;
+    let ana = h.sign_up("Ana").await;
+    let (st, v) = h.seat("POST", "/seat/v1/sessions", None, Some(json!({"identityToken": h.token(&ana, AUD).await})), &[]).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let (sid, key) = (v["sessionId"].as_str().unwrap().to_string(), v["sessionKey"].as_str().unwrap().to_string());
+    let ticket = v["ticket"]["token"].as_str().unwrap().to_string();
+    let parts: Vec<&str> = ticket.split('|').collect();
+    let account = parts[0].to_string();
+    assert!(account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit()), "{ticket}");
+    assert_eq!(parts[1], "Ana");
+    let exp: u64 = parts[2].parse().unwrap();
+    assert_eq!(v["ticket"]["expiresAt"], exp);
+    assert_eq!(v["ticket"]["lobby"], "203.0.113.5:8905");
+
+    // The lobby knows only the account: the answer gives the session, and the account again.
+    let ask = |accounts: Vec<String>| h.seat("POST", "/seat/v1/lobby/roster", Some(LOBBY), Some(json!({"sessionIds": [], "accounts": accounts})), &[]);
+    let (st, r) = ask(vec![account.clone(), "0".repeat(32)]).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let sessions = r["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{r}");
+    assert_eq!((&sessions[0]["sessionId"], &sessions[0]["name"], &sessions[0]["account"]), (&json!(sid), &json!("Ana"), &json!(account)));
+    assert_eq!(sessions[0]["alive"], true);
+
+    // Past half its life, a poll brings a fresh one; until then the same.
+    let session = format!("/seat/v1/sessions/{sid}");
+    let mut seen = Vec::new();
+    for _ in 0..7 {
+        h.clock.fetch_add(50_000, Ordering::SeqCst);
+        let (st, v) = h.seat("GET", &session, Some(&key), None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        seen.push(v["ticket"]["token"].as_str().unwrap().to_string());
+    }
+    assert_eq!(seen[..5], vec![ticket.clone(); 5][..], "under half its life");
+    assert!(seen[6].starts_with(&format!("{account}|Ana|")) && seen[6] != ticket, "{seen:?}");
+
+    // Gone from its seat, it is found no more.
+    let (st, _) = h.seat("DELETE", &format!("/seat/v1/sessions/{sid}"), Some(&key), None, &[]).await;
+    assert!(st.is_success());
+    let (_, r) = ask(vec![account]).await;
+    assert_eq!(r["sessions"], json!([]));
 }
 
 #[tokio::test]

@@ -17,4 +17,4 @@ pub mod serve;
 // The accounts are the identity crate's; a seat server with its own accounts embeds them.
 pub use identity::{limits, names, presence, privacy, registry};
 
-pub use serve::{keygen, serve};
+pub use serve::{keygen, serve, serve_with, Options};

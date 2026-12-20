@@ -3,7 +3,11 @@
 // Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
 // built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
 //! Players with a seat: they sign in with the ticket the game's seat server signed for them, and play while that
-//! server says so ([`Seats::seen`], [`Seats::refuse`]).
+//! server says so ([`Seats::ended`], [`Seats::refuse`]).
+//!
+//! A game whose lobby reads tickets of its own has its host program vouch for the player instead, by account
+//! ([`Accounts::admit`]). The seat server is then asked about that account ([`Seats::unseated`]) until it gives the
+//! player's seat ([`Seats::seated_as`]); one it has no seat for plays no longer ([`Seats::not_seated`]).
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -13,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use ticket::{TicketError, TicketVerifier};
 
-use crate::service::Accounts;
+use crate::service::{Accounts, Admitted};
 use crate::types::MatchmakeSession;
 
 /// Told of every player who looks for others: their gamertag, their id and the room their game asks for.
@@ -42,17 +46,27 @@ struct Held {
     players: HashMap<u64, Player>,
     /// Seats that ended, until their ticket would have too.
     ended: HashMap<String, u64>,
+    /// When the last seat of each account ended here (unix seconds), for a day.
+    ended_accounts: HashMap<String, u64>,
     refused: HashSet<String>,
     refused_ips: HashSet<IpAddr>,
 }
 
+/// How long [`Seats::ended_at`] remembers: longer than any ticket a lobby takes.
+const ENDED_KEPT: u64 = 24 * 3600;
+
 struct Player {
     name: String,
+    /// Empty while the seat server has not said it yet (a player vouched for by account).
     seat: String,
+    /// The account the host program vouched for it by, if it did.
+    account: Option<String>,
     /// When the ticket expires (unix seconds): no sign-in after that, though a game it opened goes on.
     expires: u64,
     /// Their friends, as the seat server last said.
     friends: HashSet<u64>,
+    /// Asked about by account in a roster call that has not been answered yet.
+    asked: bool,
 }
 
 fn now() -> u64 {
@@ -81,12 +95,54 @@ impl Seats {
 
     /// The seats to ask the seat server about.
     pub fn live(&self) -> Vec<String> {
-        self.held().players.values().map(|p| p.seat.clone()).collect()
+        self.held().players.values().filter(|p| !p.seat.is_empty()).map(|p| p.seat.clone()).collect()
     }
 
-    /// The seat and the gamertag of a player here.
+    /// The accounts of players whose seat is not known yet, to ask the seat server about now: the answer goes to
+    /// [`Seats::seated_as`] and [`Seats::not_seated`].
+    pub fn unseated(&self) -> Vec<String> {
+        let mut held = self.held();
+        let unseated = held.players.values_mut().filter(|p| p.seat.is_empty());
+        unseated.filter_map(|p| {
+            p.asked = true;
+            p.account.clone()
+        })
+        .collect()
+    }
+
+    /// The seat server says the player of `account` has `seat`.
+    pub fn seated_as(&self, account: &str, seat: &str) {
+        let mut held = self.held();
+        if let Some(p) = held.players.values_mut().find(|p| p.account.as_deref() == Some(account)) {
+            (p.seat, p.asked) = (seat.to_owned(), false);
+        }
+    }
+
+    /// The seat server, asked about `account` ([`Seats::unseated`]), has no seat for it: its player, if it was asked
+    /// about, plays no longer. One vouched for since is asked about next time.
+    pub fn not_seated(&self, account: &str) {
+        let mut held = self.held();
+        let asked = |p: &Player| p.asked && p.seat.is_empty() && p.account.as_deref() == Some(account);
+        let Some((&pid, player)) = held.players.iter().find(|(_, p)| asked(p)) else { return };
+        tracing::info!(pid, name = player.name, "no seat");
+        held.players.remove(&pid);
+        Self::account_ended(&mut held, account);
+    }
+
+    /// When the last seat of `account` ended here (unix seconds), for a day: a lobby takes no ticket of it signed before.
+    pub fn ended_at(&self, account: &str) -> Option<u64> {
+        self.held().ended_accounts.get(account).copied()
+    }
+
+    fn account_ended(held: &mut Held, account: &str) {
+        let now = now();
+        held.ended_accounts.retain(|_, at| now.saturating_sub(*at) < ENDED_KEPT);
+        held.ended_accounts.insert(account.to_owned(), now);
+    }
+
+    /// The seat and the gamertag of a player here, once its seat is known.
     pub fn who(&self, pid: u64) -> Option<(String, String)> {
-        self.held().players.get(&pid).map(|p| (p.seat.clone(), p.name.clone()))
+        self.held().players.get(&pid).filter(|p| !p.seat.is_empty()).map(|p| (p.seat.clone(), p.name.clone()))
     }
 
     /// The friends of the player in this seat, all of them.
@@ -102,11 +158,20 @@ impl Seats {
         let mut held = self.held();
         let Some((&pid, player)) = held.players.iter().find(|(_, p)| p.seat == seat) else { return };
         tracing::info!(pid, name = player.name, "seat ended");
-        let expires = player.expires;
+        let (expires, account) = (player.expires, player.account.clone());
         held.players.remove(&pid);
         let now = now();
         held.ended.retain(|_, expires| *expires > now);
         held.ended.insert(seat.to_owned(), expires);
+        if let Some(account) = account {
+            Self::account_ended(&mut held, &account);
+        }
+    }
+
+    /// Whether the seat server refuses players from `ip`: for a host program whose connections come from somewhere
+    /// else than its players (a tunnel, a relay), which checks their own addresses itself.
+    pub fn refuses_ip(&self, ip: IpAddr) -> bool {
+        self.held().refused_ips.contains(&ip.to_canonical())
     }
 
     /// Every gamertag and address the seat server refuses now. It replaces the last list.
@@ -136,7 +201,32 @@ impl Accounts for Seats {
         let pid = pid(&key);
         tracing::info!(pid, name = claims.name, "signed in");
         let friends = held.players.remove(&pid).map(|p| p.friends).unwrap_or_default();
-        held.players.insert(pid, Player { name: claims.name, seat: claims.sid, expires: claims.exp, friends });
+        let player = Player { name: claims.name, seat: claims.sid, account: None, expires: claims.exp, friends, asked: false };
+        held.players.insert(pid, player);
+        self.0.joined.notify_one();
+        Some(pid)
+    }
+
+    /// The host program checked the player's own ticket, which names its account and gamertag. Refused names and
+    /// addresses still are; a ticket signed before the account's last seat ended ([`Seats::ended_at`]) is the host's to
+    /// refuse. Its seat is asked about at the next roster call.
+    fn admit(&self, peer: IpAddr, who: &Admitted) -> Option<u64> {
+        let key = who.name.to_ascii_lowercase();
+        let mut held = self.held();
+        if who.account.is_empty() || held.refused.contains(&key) || held.refused_ips.contains(&peer.to_canonical()) {
+            tracing::info!(%peer, name = who.name, "refused");
+            return None;
+        }
+        let pid = pid(&key);
+        let old = held.players.remove(&pid);
+        // The same account keeps its seat, if known, and its friends; another one with this name starts over.
+        let (seat, friends) = match old.filter(|p| p.account.as_deref() == Some(who.account.as_str())) {
+            Some(p) => (p.seat, p.friends),
+            None => (String::new(), HashSet::new()),
+        };
+        tracing::info!(pid, name = who.name, "vouched for");
+        let account = Some(who.account.clone());
+        held.players.insert(pid, Player { name: who.name.clone(), seat, account, expires: u64::MAX, friends, asked: false });
         self.0.joined.notify_one();
         Some(pid)
     }

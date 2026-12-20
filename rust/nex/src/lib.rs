@@ -14,9 +14,10 @@
 //! - [`natcheck`]: the UDP servers a game asks what its NAT does;
 //! - [`relay`]: the way between players whose NATs do not let them meet;
 //! - [`seats`]: players with a seat at the game's seat server;
-//! - [`server`]: all of it listening.
+//! - [`server`]: all of it listening ([`Server`]), or serving the connections a host program accepted ([`Hosted`]).
 //!
-//! Who may sign in is the caller's decision ([`Accounts`]); the crate has no default that lets everyone in.
+//! Who may sign in is the caller's decision ([`Accounts`]); the crate has no default that lets everyone in. A game
+//! answers the calls this crate does not with an [`Extension`].
 //!
 //! The wire formats follow the ones documented by NintendoClients (MIT, see `NOTICE.md`).
 
@@ -33,5 +34,5 @@ pub mod types;
 pub mod seats;
 pub mod ws;
 
-pub use server::{Config, Server};
-pub use service::Accounts;
+pub use server::{Config, Framing, Handed, Hosted, Listen, Server};
+pub use service::{Accounts, Admitted, Context, Extension, Outcome};

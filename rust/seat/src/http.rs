@@ -178,6 +178,7 @@ impl IntoResponse for RosterError {
             RosterError::NameTaken => (StatusCode::CONFLICT, "NAME_TAKEN"),
             RosterError::QueueFull => (StatusCode::SERVICE_UNAVAILABLE, "QUEUE_FULL"),
             RosterError::NotFound => (StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"),
+            RosterError::NoAccount => (StatusCode::FORBIDDEN, "ACCOUNT_REQUIRED"),
         };
         let mut r = error(status, code, &self);
         if matches!(self, RosterError::QueueFull) {
@@ -288,7 +289,7 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, now
     if let Err(r) = s.accounts.ban_gate(ip, &claims.name) {
         return r;
     }
-    let created = s.roster.lock().unwrap().join(&claims.name, now);
+    let created = s.roster.lock().unwrap().join_as(&claims.name, claims.uid.as_deref(), now);
     let c = match created {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -386,19 +387,27 @@ async fn session_identity(State(s): State<AppState>, Path(id): Path<String>, h: 
     if let Err(w) = s.limiter().lock().unwrap().take(&format!("poll:{id}"), limits::POLL_PER_SESSION, now) {
         return too_many(w);
     }
-    let (name, due) = {
+    let (name, account, due) = {
         let mut r = s.roster.lock().unwrap();
         if let Err(e) = r.touch(&id, bearer(&h).unwrap_or(""), now) {
             return e.into_response();
         }
-        (r.name_of(&id).map(crate::names::key), r.friends_due(&id, now, FRIENDS_REFRESH_MS))
+        (r.name_of(&id).map(crate::names::key), r.account_of(&id), r.friends_due(&id, now, FRIENDS_REFRESH_MS))
+    };
+    // The same name, and the same account when both say one: a name freed and taken again is another player.
+    let same = |c: &identity::token::Claims| {
+        name.as_deref() == Some(c.sub.as_str()) && (account.is_none() || c.uid.is_none() || account == c.uid)
     };
     let claims = match remote.check(&b.identity_token, now).await {
-        Ok(c) if name.as_deref() == Some(c.sub.as_str()) => c,
+        Ok(c) if same(&c) => c,
         Ok(_) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", "identity token of another player"),
         Err(e) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", e),
     };
-    s.roster.lock().unwrap().set_identity(&id, &b.identity_token);
+    {
+        let mut r = s.roster.lock().unwrap();
+        r.set_identity(&id, &b.identity_token);
+        r.set_account(&id, claims.uid.as_deref());
+    }
     if due {
         match remote.friend_names(&b.identity_token).await {
             Ok(friends) => s.roster.lock().unwrap().set_friends(&id, friends, now),
@@ -491,6 +500,10 @@ struct RosterBody {
     /// and says nothing of the others. Optional (older lobbies send none).
     #[serde(default)]
     names: Vec<String>,
+    /// The same, by account id ([`crate::roster::Seated::account`]): for a lobby whose tickets name the account, not the
+    /// session. Optional.
+    #[serde(default)]
+    accounts: Vec<String>,
     /// Live lobbies per mode, e.g. {"race": 3}. Optional.
     #[serde(default)]
     lobbies: Option<std::collections::BTreeMap<String, usize>>,
@@ -589,8 +602,8 @@ async fn lobby_roster(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Ros
     if let Err(r) = lobby_auth(&s, &h, "roster") {
         return r;
     }
-    if b.session_ids.len() + b.names.len() > MAX_ROSTER_IDS {
-        return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_ROSTER_IDS} ids and names"));
+    if b.session_ids.len() + b.names.len() + b.accounts.len() > MAX_ROSTER_IDS {
+        return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_ROSTER_IDS} ids, names and accounts"));
     }
     let now = s.now();
     let mut ids = b.session_ids;
@@ -608,6 +621,11 @@ async fn lobby_roster(State(s): State<AppState>, h: HeaderMap, Json(b): Json<Ros
         r.sweep(now);
         for name in &b.names {
             if let Some((sid, _)) = r.seated(name).filter(|(sid, _)| !ids.contains(sid)) {
+                ids.push(sid);
+            }
+        }
+        for account in &b.accounts {
+            if let Some(sid) = r.seated_by_account(account).filter(|sid| !ids.contains(sid)) {
                 ids.push(sid);
             }
         }

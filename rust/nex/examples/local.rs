@@ -11,7 +11,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use nex::{Accounts, Config, Server};
+use nex::{Accounts, Config, Listen, Server};
 
 struct Anyone;
 
@@ -46,11 +46,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         Err(_) => None,
     };
-    let config = Config {
-        access_key: access_key.clone(),
+    let listen = Listen {
         listen: SocketAddr::from((Ipv4Addr::LOCALHOST, port(0, 44300)?)),
         certificate: certificate.into(),
         key: key.into(),
+    };
+    let config = Config {
+        access_key: access_key.clone(),
         address: "127.0.0.1".into(),
         port: port(1, 443)?,
         nat_check: nat_check.split(',').map(str::parse).collect::<Result<_, _>>()?,
@@ -60,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_connections: 64,
         no_common_data: Vec::new(),
     };
-    let server = Server::bind(&config, Anyone).await?;
+    let server = Server::bind(&config, &listen, Anyone).await?;
     tracing::info!("ready on {}", server.local_addr()?);
     tokio::select! {
         () = server.run() => {}
