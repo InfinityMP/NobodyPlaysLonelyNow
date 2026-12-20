@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gateway::limits::{Bucket, TURN_BYTES_PER_SEC};
@@ -116,6 +116,12 @@ pub struct Context {
 pub trait Extension: Send + Sync + 'static {
     /// `None`: not the game's either; the call is refused as not implemented.
     fn call(&self, cx: &Context, protocol: u16, method: u32, body: &[u8]) -> Option<Outcome>;
+
+    /// A room as a player not in it is shown it, in lists and when found by id, owner or participant, once this crate
+    /// took out its password and the key its players talk with: a game may hide more, such as what its players' games
+    /// wrote in its application data. Its players are shown it whole, and its id stays. By default nothing more is
+    /// hidden. Called with the service's lock held: it must not call the service.
+    fn shown(&self, _room: &mut MatchmakeSession) {}
 }
 
 /// A call from the server to a game, which never answers it.
@@ -213,7 +219,7 @@ impl State {
 
 pub struct Service {
     accounts: Box<dyn Accounts>,
-    extension: Option<Box<dyn Extension>>,
+    extension: Option<Arc<dyn Extension>>,
     secret: Key,
     station: String,
     relay: Option<relay::Config>,
@@ -247,8 +253,13 @@ impl Service {
         }
     }
 
-    /// The calls this crate does not answer go to `extension` first.
+    /// The calls this crate does not answer go to `extension` first, and rooms are shown to players not in them as it
+    /// says ([`Extension::shown`]).
     pub fn with_extension(mut self, extension: Box<dyn Extension>) -> Self {
+        let extension: Arc<dyn Extension> = Arc::from(extension);
+        let shows = extension.clone();
+        let rooms = &mut self.state.get_mut().unwrap_or_else(PoisonError::into_inner).rooms;
+        rooms.set_shown(Arc::new(move |room: &mut MatchmakeSession| shows.shown(room)));
         self.extension = Some(extension);
         self
     }
@@ -970,6 +981,14 @@ mod tests {
                 _ => None,
             }
         }
+
+        /// Blanks the first byte of a room's application data, and would rename it if it could.
+        fn shown(&self, room: &mut MatchmakeSession) {
+            if let Some(b) = room.application_data.first_mut() {
+                *b = 0;
+            }
+            room.id = 0;
+        }
     }
 
     fn admitted(account: &str, partition: &[u8]) -> Option<Admitted> {
@@ -1137,9 +1156,50 @@ mod tests {
     }
 
     #[test]
+    fn players_not_in_a_room_see_what_the_game_leaves() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new())
+            .with_extension(Box::new(Store));
+        let ana = registered(&service, 7, "10.99.0.2:50000", admitted("ana", b""));
+        let bia = registered(&service, 8, "10.99.0.3:50000", admitted("bia", b""));
+        let mut want = AutoMatchmake {
+            session: MatchmakeSession {
+                game_mode: 7,
+                matchmake_system: 1,
+                attribs: vec![0, 1, 3, 2, 1, 1],
+                max_participants: 6,
+                open_participation: true,
+                application_data: vec![9, 9],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let made = service.state().rooms.create(7, want.clone(), &mut Vec::new()).unwrap();
+        assert_eq!(made.application_data, [9, 9], "who opened it");
+        let room = made.id;
+        let one = |client: &Client, method| {
+            let answer = service.call(client, MATCHMAKE_EXTENSION, method, &room.to_le_bytes()).unwrap().unwrap();
+            MatchmakeSession::read(&mut Reader::new(&answer)).unwrap()
+        };
+        let (theirs, mine) = (one(&bia, 49), one(&ana, 49));
+        assert_eq!((theirs.id, theirs.application_data), (room, vec![0, 9]));
+        assert_eq!((mine.id, mine.application_data), (room, vec![9, 9]), "a player in it sees it whole");
+        let listed = service.call(&bia, MATCHMAKE_EXTENSION, 52, &unhex(ARENAS)).unwrap().unwrap();
+        let listed = Reader::new(&listed).list(MatchmakeSession::read).unwrap();
+        assert_eq!(listed.iter().map(|s| (s.id, s.application_data.clone())).collect::<Vec<_>>(), [(room, vec![0, 9])]);
+        // Without an extension, nothing more is hidden.
+        let plain = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        registered(&plain, 7, "10.99.0.2:50000", admitted("ana", b""));
+        let bia = registered(&plain, 8, "10.99.0.3:50000", admitted("bia", b""));
+        want.session.application_data = vec![9, 9];
+        let room = plain.state().rooms.create(7, want, &mut Vec::new()).unwrap().id;
+        let answer = plain.call(&bia, MATCHMAKE_EXTENSION, 49, &room.to_le_bytes()).unwrap().unwrap();
+        assert_eq!(MatchmakeSession::read(&mut Reader::new(&answer)).unwrap().application_data, [9, 9]);
+    }
+
+    #[test]
     fn some_games_number_the_code_calls_otherwise() {
         let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new())
-            .with_code_alphabet("0123456789ABCDEFGHJKLMNPQRSTUVWXY");
+            .with_code_alphabet("23456789ABCDEFGHJKLMNPQRSTUVWXY");
         let ana = registered(&service, 7, "10.99.0.2:50000", admitted("ana", b""));
         let bia = registered(&service, 8, "10.99.0.3:50000", admitted("bia", b""));
         let want = AutoMatchmake {
@@ -1150,7 +1210,7 @@ mod tests {
         let answer = service.call(&ana, MATCHMAKE_EXTENSION, 55, &id.to_le_bytes()).unwrap().unwrap();
         let (_, mut fields) = Reader::new(&answer).structure().unwrap();
         let code = fields.string().unwrap();
-        assert!(code.len() == 5 && code.bytes().all(|b| b"0123456789ABCDEFGHJKLMNPQRSTUVWXY".contains(&b)));
+        assert!(code.len() == 5 && code.bytes().all(|b| b"23456789ABCDEFGHJKLMNPQRSTUVWXY".contains(&b)));
         // Asked with the code and 8 more bytes, in whatever case the player typed it.
         let mut w = Writer::new();
         w.structure(0, |w| {

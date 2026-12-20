@@ -7,6 +7,7 @@
 //! Nothing here sends anything: each change answers the notifications it causes.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use rand::Rng;
 
@@ -197,9 +198,13 @@ pub struct Rooms {
     partitions: HashMap<u64, Vec<u8>>,
     /// What codes are made of; empty: numbers.
     alphabet: Vec<u8>,
+    shown: Option<Shown>,
 }
 
 type Outcome<T> = Result<T, Error>;
+
+/// What more a game hides of a room from players not in it ([`crate::service::Extension::shown`]).
+pub type Shown = Arc<dyn Fn(&mut MatchmakeSession) + Send + Sync>;
 
 /// Whether codes may be made of `alphabet`: empty (numbers), or at least ten different digits and capital letters. A
 /// code is found whatever the case it is asked in.
@@ -218,6 +223,22 @@ impl Rooms {
     pub fn set_code_alphabet(&mut self, alphabet: &str) {
         assert!(code_alphabet_ok(alphabet), "codes cannot be made of {alphabet:?}");
         self.alphabet = alphabet.as_bytes().to_vec();
+    }
+
+    /// Rooms are shown to players not in them through `shown` too, from now on.
+    pub fn set_shown(&mut self, shown: Shown) {
+        self.shown = Some(shown);
+    }
+
+    /// `session` as a player not in its room is shown it: without the key its players talk with, and with what the
+    /// game hides.
+    fn to_outsider(&self, session: &mut MatchmakeSession) {
+        let id = session.id;
+        session.session_key.clear();
+        if let Some(shown) = &self.shown {
+            shown(session);
+            session.id = id; // what names it, whatever the game did
+        }
     }
 
     fn new_code(&self) -> String {
@@ -352,8 +373,8 @@ impl Rooms {
         Ok(self.enter(want.room, player, places, &want.message, false, out))
     }
 
-    /// The room `id` as `player` may see it: with the key its players talk with only when in it, and not at all when
-    /// it is for friends and they have none there.
+    /// The room `id` as `player` may see it: whole only when in it, and not at all when it is for friends and they
+    /// have none there.
     pub fn seen(&self, id: u32, player: u64, friend: impl Fn(u64) -> bool) -> Outcome<MatchmakeSession> {
         let room = self.rooms.get(&id).filter(|r| self.meets(r, player)).ok_or(Error::SESSION_VOID)?;
         let mut session = room.session.clone();
@@ -361,7 +382,7 @@ impl Rooms {
             if session.participation_policy == FRIENDS_ONLY && !room.players.iter().any(|p| friend(*p)) {
                 return Err(Error::SESSION_VOID);
             }
-            session.session_key.clear();
+            self.to_outsider(&mut session);
         }
         Ok(session)
     }
@@ -400,7 +421,7 @@ impl Rooms {
             .map(|r| {
                 let mut session = r.session.clone();
                 if !r.players.contains(&player) {
-                    session.session_key.clear();
+                    self.to_outsider(&mut session);
                 }
                 session
             })
