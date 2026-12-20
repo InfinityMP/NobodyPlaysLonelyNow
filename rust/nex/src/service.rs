@@ -299,6 +299,20 @@ impl Service {
         self.state().addresses.get(&address).copied()
     }
 
+    /// `pid`'s game plays on UDP `port` now, as the host program saw its socket: for games that never say it
+    /// themselves (ReplaceURL). The stations others are given from now on (GetSessionURLs and any other answer with
+    /// them) carry it, the public one and the private one. What it goes by on the relay and in [`Service::pid_at`]
+    /// stays the address it registered from. A player not registered is not kept waiting for: say it again once its
+    /// game registered.
+    pub fn plays_on(&self, pid: u64, port: u16) {
+        let mut state = self.state();
+        let Some(player) = state.players.get_mut(&pid) else { return };
+        for station in &mut player.stations {
+            station.set("port", port);
+        }
+        tracing::debug!(pid, port, "plays on");
+    }
+
     /// Whether `a` and `b` may send each other the game's own traffic: two players who both play here, may still play,
     /// and share a room.
     pub fn may_talk(&self, a: u64, b: u64) -> bool {
@@ -1194,6 +1208,35 @@ mod tests {
         let room = plain.state().rooms.create(7, want, &mut Vec::new()).unwrap().id;
         let answer = plain.call(&bia, MATCHMAKE_EXTENSION, 49, &room.to_le_bytes()).unwrap().unwrap();
         assert_eq!(MatchmakeSession::read(&mut Reader::new(&answer)).unwrap().application_data, [9, 9]);
+    }
+
+    /// As Smash does it: its stations name its stream's ports, it never sends ReplaceURL, and the host sees the UDP
+    /// socket it plays on, another one for each match.
+    #[test]
+    fn the_host_says_where_a_player_plays() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        let ana = registered(&service, 7, "10.99.0.2:50000", admitted("ana", b""));
+        let bia = registered(&service, 8, "10.99.0.3:50000", admitted("bia", b""));
+        let want = AutoMatchmake {
+            session: MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() },
+            ..Default::default()
+        };
+        let room = service.state().rooms.create(7, want, &mut Vec::new()).unwrap().id;
+        service.state().rooms.join(8, &Join { room, players: 1, ..Default::default() }, |_| false, &mut Vec::new()).unwrap();
+        let ports = || {
+            let answer = service.call(&bia, MATCH_MAKING, 41, &room.to_le_bytes()).unwrap().unwrap();
+            let stations = Reader::new(&answer).list(|r| r.string()).unwrap();
+            stations.iter().map(|s| StationUrl::parse(s).unwrap().number("port").unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(ports(), [50000, 1], "what it registered with");
+        service.plays_on(7, 55170);
+        assert_eq!(ports(), [55170, 55170]);
+        service.plays_on(7, 49850);
+        assert_eq!(ports(), [49850, 49850], "the next match's");
+        assert_eq!(service.pid_at("10.99.0.2:50000".parse().unwrap()), Some(7), "still known where it registered");
+        service.plays_on(99, 1234); // nobody
+        service.disconnected(&ana);
+        service.plays_on(7, 1234);
     }
 
     #[test]
