@@ -58,6 +58,9 @@ gamesync_host = "gamesync.npln.nintendo.net"  # advertised; the patch redirects 
 # token_ttl_secs = 43200  # how long a game's token lasts (default 12 h); short only to test the refresh
 # ban_queue_file = "../scratch/lobby-bans-pending.json"     # bans the seat server has not confirmed yet survive a restart
 # ban_enforce = true    # ban a game that claims another name (default false: only logs "name spoofing (would ban)")
+# flood = "enforce"     # a player whose calls stay over 10/s (after a burst of 300) for 30 s: refused, kicked and timed
+                        # out 10 min, then 1 h, then 24 h. Default "watch": only logs "flooding (watch only): would kick"
+                        # and "flooding ended" with the numbers; "off" tracks nothing
 
 [lobby.policy]
 # Unset = the defaults: the game's own lobby sizes (else 24 players), start at 2, gather 10 s.

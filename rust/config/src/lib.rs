@@ -577,9 +577,25 @@ pub struct Lobby {
     /// (its seats leave, its connections end; it may sign in again). On unless set false.
     #[serde(default = "d_true")]
     pub spoof_kick: bool,
+    /// Flooding: a player whose calls (every method, all its connections) stay over 10/s, after a burst of 300, for
+    /// 30 s. "watch" (the default): only logged, "flooding (watch only): would kick" and "flooding ended" with the
+    /// numbers; "enforce": calls over the budget refused, the player kicked and timed out (10 minutes, then 1 hour,
+    /// then 24 hours for staff to review); "off".
+    #[serde(default)]
+    pub flood: FloodSetting,
     /// Matchmaking policy overrides; unset = the lobby's tested defaults.
     #[serde(default)]
     pub policy: LobbyPolicy,
+}
+
+/// `[lobby] flood`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FloodSetting {
+    Off,
+    #[default]
+    Watch,
+    Enforce,
 }
 
 #[derive(Debug, Default, Deserialize)]

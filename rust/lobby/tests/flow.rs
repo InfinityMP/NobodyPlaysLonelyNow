@@ -1494,6 +1494,52 @@ fn with_bans_off_a_claimed_name_kicks_the_player_at_once_without_a_ban() {
     assert!(sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).is_ok(), "name and address sign in again");
 }
 
+// ---- flooding (Alex 2026-12-21) ---------------------------------------------------------------------
+
+/// Bia writes 40 times a second for `secs` (a flood like 2026-12-20's): every answer, in order.
+fn flood_writes(w: &World, bia: &Player, doc: &str, secs: f64) -> Vec<Result<Vec<u8>, u32>> {
+    (0..(secs * 40.0) as usize)
+        .map(|_| {
+            w.advance(0.025);
+            try_write(w, bia, doc, name_field("Bia"))
+        })
+        .collect()
+}
+
+#[test]
+fn watching_floods_refuses_nothing() {
+    let w = World::with_rules(CoreConfig { ban_enforce: false, flood: lobby::Flood::Watch, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
+    let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
+    let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
+    let answers = flood_writes(&w, &bia, &format!("docs/Profile/{ussid_b}"), 60.0);
+    assert!(answers.iter().all(Result::is_ok), "watch only: every call answered");
+    assert_eq!(w.core.counts()["versus"].players, 2);
+}
+
+#[test]
+fn an_enforced_flood_is_slowed_then_kicked_and_timed_out() {
+    let w = World::with_rules(CoreConfig { ban_enforce: false, flood: lobby::Flood::Enforce, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
+    let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
+    let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
+    pushes(&mut ana);
+    let answers = flood_writes(&w, &bia, &format!("docs/Profile/{ussid_b}"), 60.0);
+    let first_refused = answers.iter().position(|a| *a == Err(8)).expect("over the budget: RESOURCE_EXHAUSTED");
+    assert!((300..600).contains(&first_refused), "the first ~10 s pass (burst 300): refused from call {first_refused}");
+    let kicked = answers.iter().position(|a| *a == Err(BANNED)).expect("kept up: kicked");
+    assert!((1_400..2_000).contains(&kicked), "kicked ~30 s after the bucket ran dry: call {kicked}");
+    assert!(answers[kicked..].iter().all(|a| *a == Err(BANNED)), "its connection gets nothing more");
+    let c = changes(&pushes(&mut ana));
+    assert!(c.iter().any(|c| c.1 == ChangeKind::Removed as u64 && c.2 == format!("docs/__us/{ussid_b}")), "out of the match: {c:?}");
+    assert_eq!(w.core.counts()["versus"].players, 1);
+    assert!(w.core.pending_bans().is_empty(), "a timeout, not a ban");
+    assert!(sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).is_err(), "timed out: 10 minutes");
+    w.advance(601.0);
+    assert!(sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).is_ok(), "back after the timeout");
+    assert!(sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).is_ok(), "others never affected");
+}
+
 #[test]
 fn with_bans_off_a_deferred_claimed_name_is_replaced_too() {
     let w = World::with_rules(CoreConfig { ban_enforce: false, spoof_kick: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));

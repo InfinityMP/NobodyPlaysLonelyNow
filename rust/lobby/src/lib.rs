@@ -73,6 +73,22 @@ pub struct CoreConfig {
     /// seats leave, its connections end, it may sign in again; a split-screen seat is only logged) or only logged (false). Both log the ticket's
     /// gamertag and the name claimed.
     pub spoof_kick: bool,
+    /// A player whose calls stay over [`limits::FLOOD`] (every method, all its connections) for
+    /// [`limits::FLOOD_SUSTAIN_SECS`]: only logged, or slowed, kicked and timed out. See [`Flood`].
+    pub flood: Flood,
+}
+
+/// What the lobby does about flooding (Alex 2026-12-21: watch first, then enforce).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Flood {
+    /// Not tracked.
+    Off,
+    /// Logged only: "flooding (watch only): would kick", and "flooding ended" with its numbers.
+    #[default]
+    Watch,
+    /// Calls over the budget are refused (RESOURCE_EXHAUSTED); a flooding player is kicked (seats leave, connections
+    /// end) and timed out: 10 minutes, then 1 hour, then 24 hours for staff to review (strikes within a day).
+    Enforce,
 }
 
 impl Default for CoreConfig {
@@ -88,6 +104,7 @@ impl Default for CoreConfig {
             require_ticket: false,
             ban_enforce: true,
             spoof_kick: true,
+            flood: Flood::Watch,
             token_ttl_secs: users::TOKEN_TTL_SECS,
         }
     }
@@ -112,6 +129,14 @@ pub fn ban_message() -> String {
 pub fn kick_message() -> String {
     format!("Kicked from {} servers: the game sent a name that is not this account's gamertag. Restart the game and sign in again.", product::get().name)
 }
+/// What a game kicked for flooding hears, and hears again on every call until its timeout ends.
+pub fn flood_message(secs_left: f64) -> String {
+    let mins = (secs_left / 60.0).ceil().max(1.0) as u64;
+    let wait = if mins >= 120 { format!("{} hours", mins.div_ceil(60)) } else if mins == 1 { "1 minute".into() } else { format!("{mins} minutes") };
+    let review = if secs_left > limits::FLOOD_TIMEOUTS[1] { " Staff will review it." } else { "" };
+    format!("Kicked from {} servers for flooding them with requests. You can play online again in {wait}.{review}", product::get().name)
+}
+
 /// An address ban ends this long after it was made; a name ban never ends.
 pub const IP_BAN_SECS: f64 = 14.0 * 86_400.0;
 

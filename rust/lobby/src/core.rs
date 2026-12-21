@@ -18,10 +18,10 @@ use crate::lobbies::{Assignment, ListedLobby, ListedMember, Listing, Lobby, Lobb
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
 use crate::rules::{GameRules, GroupWrite, NoRules};
-use crate::limits::{self, caps, Limiter, Rule};
+use crate::limits::{self, caps, FloodWatch, Flooding, Limiter, Rule};
 use crate::users::{self, Audience, Directory, Tokens, Verified, TOKEN_TTL_SECS};
 use crate::value::{Document, Fields, Value};
-use crate::{ban_message, code, kick_message, BanReport, Call, ConnId, CoreConfig, Out, RosterEntry, StreamId, IP_BAN_SECS};
+use crate::{ban_message, code, flood_message, kick_message, BanReport, Call, ConnId, CoreConfig, Flood, Out, RosterEntry, StreamId, IP_BAN_SECS};
 
 pub const AUTH_SIGN_IN: &str = "/nn.npln.auth.v1.Auth/IssuePrearrangedUserToken";
 /// A signed-in game asks for a new token with its account ticket; an empty answer makes it abort.
@@ -255,8 +255,11 @@ struct State {
     banned: HashSet<String>,
     /// Banned addresses and when each ban ends (seconds): no sign-in from them until then.
     banned_ips: HashMap<std::net::IpAddr, f64>,
-    /// Connections of a player banned while connected: nothing more is answered on them.
-    banned_conns: HashSet<ConnId>,
+    /// Connections of a player banned or kicked while connected: nothing more is answered on them, only what they are
+    /// told (the ban's or the kick's message).
+    banned_conns: HashMap<ConnId, String>,
+    /// Flooding: every call's bucket per subject, strikes and timeouts ([`CoreConfig::flood`]).
+    flood: FloodWatch,
     /// Bans made here that the seat server has not confirmed yet.
     ban_outbox: Vec<BanReport>,
     /// Wakes whoever delivers `ban_outbox`.
@@ -359,7 +362,8 @@ impl Core {
             presence_rate: HashMap::new(),
             banned: HashSet::new(),
             banned_ips: HashMap::new(),
-            banned_conns: HashSet::new(),
+            banned_conns: HashMap::new(),
+            flood: FloodWatch::default(),
             ban_outbox: Vec::new(),
             ban_signal: Arc::new(tokio::sync::Notify::new()),
             roster_signal: Arc::new(tokio::sync::Notify::new()),
@@ -385,15 +389,23 @@ impl Core {
             debug!(conn = call.conn, stream = call.stream, path = call.path, peer = %call.peer, user = ?user, "open");
             // A banned profile's tokens stay valid for hours: refused here, on every call.
             let ip_banned = s.banned_ips.get(&call.peer.ip().to_canonical()).is_some_and(|until| now < *until);
-            if ip_banned || s.banned_conns.contains(&call.conn) || user.as_deref().is_some_and(|u| s.is_banned(users::tail(u))) {
+            if let Some(told) = s.banned_conns.get(&call.conn) {
+                debug!(peer = %call.peer, path = call.path, "refused (banned or kicked connection)");
+                let _ = out.send(Out::status(code::PERMISSION_DENIED, told.clone()));
+                return;
+            }
+            if ip_banned || user.as_deref().is_some_and(|u| s.is_banned(users::tail(u))) {
                 debug!(peer = %call.peer, path = call.path, "refused (banned)");
                 let _ = out.send(Out::status(code::PERMISSION_DENIED, ban_message()));
+                return;
+            }
+            let subject = user.as_deref().map_or_else(|| format!("ip:{}", call.peer.ip()), |u| users::tail(u).to_owned());
+            if s.cfg.flood != Flood::Off && s.flooding(call, &subject, &out, now) {
                 return;
             }
             s.conn_ip.insert(call.conn, call.peer.ip().to_canonical());
             let kind = kind_of(call.path);
             let open_here =s.streams.keys().filter(|k| k.0 == call.conn).count();
-            let subject = user.as_deref().map_or_else(|| format!("ip:{}", call.peer.ip()), |u| users::tail(u).to_owned());
             let refused = if open_here >= limits::caps::STREAMS_PER_CONNECTION {
                 Some("too many open streams on this connection")
             } else if matches!(kind, Kind::Subscription | Kind::Presences | Kind::FriendUsers)
@@ -1274,6 +1286,11 @@ impl State {
                 return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
             }
             return Err(Out::status(code::PERMISSION_DENIED, "the account token is another user's"));
+        }
+        // A player kicked for flooding signs in again only when its timeout ends (its address was the sign-in's subject).
+        if let Some(left) = self.flood.timed_out(&uid, now) {
+            warn!(user = %uid, name = ?name, mins_left = (left / 60.0).ceil() as u64, "sign-in refused (timed out for flooding)");
+            return Err(Out::status(8, flood_message(left)));
         }
         if let Some(sid) = sid {
             self.seat_sessions.insert(uid.clone(), sid);
@@ -2772,9 +2789,60 @@ impl State {
             self.ban_outbox.push(ban);
             self.ban_signal.notify_one();
         }
-        self.banned_conns.insert(key.0);
+        self.banned_conns.insert(key.0, ban_message());
         self.expel(me, now, sends);
         sends.push((key, Out::status(code::PERMISSION_DENIED, ban_message())));
+    }
+
+    /// [`CoreConfig::flood`]: one call counted in its subject's flood bucket (every method, all its connections). True:
+    /// the call is refused and already answered. Watch only logs; Enforce refuses calls over the budget, kicks a player
+    /// who keeps it up (seats leave, connections end) and refuses it until its timeout ends.
+    fn flooding(&mut self, call: &Call<'_>, subject: &str, out: &UnboundedSender<Out>, now: f64) -> bool {
+        let enforce = self.cfg.flood == Flood::Enforce;
+        if let Some(left) = self.flood.timed_out(subject, now) {
+            let _ = out.send(Out::status(8, flood_message(left)));
+            return true;
+        }
+        let verdict = self.flood.call(subject, call.path, now);
+        if verdict == Flooding::No {
+            return false;
+        }
+        let user = (!subject.starts_with("ip:")).then_some(subject);
+        let name = user.and_then(|u| self.users.name(u)).map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let lobby = user.and_then(|u| self.mm.lobby_of(u)).map_or_else(|| "-".to_owned(), |l| l.to_string());
+        match verdict {
+            Flooding::No => false,
+            Flooding::Over => {
+                if enforce {
+                    let _ = out.send(exhausted("too many calls"));
+                }
+                enforce
+            }
+            Flooding::Sustained(e) if !enforce => {
+                warn!(subject, name = %name, peer = %call.peer, lobby = %lobby, secs = %format!("{:.0}", e.secs), calls = e.calls,
+                      per_sec = %format!("{:.1}", e.per_sec()), top = %e.shown_top(), "flooding (watch only): would kick");
+                false
+            }
+            Flooding::Sustained(e) => {
+                let (strike, secs) = self.flood.kick(subject, now);
+                let told = flood_message(secs);
+                warn!(subject, name = %name, peer = %call.peer, lobby = %lobby, strike, timeout_mins = (secs / 60.0) as u64,
+                      secs = %format!("{:.0}", e.secs), calls = e.calls, per_sec = %format!("{:.1}", e.per_sec()), top = %e.shown_top(),
+                      "flooding: kicked");
+                if let Some(uid) = user.map(str::to_owned) {
+                    let mut sends = Sends::new();
+                    self.expel_as(&uid, "flooding", &told, now, &mut sends);
+                    self.flush(sends);
+                }
+                let _ = out.send(Out::status(code::PERMISSION_DENIED, told));
+                true
+            }
+            Flooding::Ended(e) => {
+                info!(subject, name = %name, secs = %format!("{:.0}", e.secs), calls = e.calls, per_sec = %format!("{:.1}", e.per_sec()),
+                      top = %e.shown_top(), "flooding ended");
+                false
+            }
+        }
     }
 
     /// Drop a banned player now: its seats leave the normal way (every other member gets its
@@ -2820,7 +2888,7 @@ impl State {
         }
         self.conn_user.retain(|_, u| users::tail(u) != uid);
         self.session_user.retain(|_, u| u != uid);
-        self.banned_conns.extend(conns);
+        self.banned_conns.extend(conns.into_iter().map(|c| (c, message.to_owned())));
         self.pending_social = true;
     }
 
@@ -2868,6 +2936,7 @@ impl State {
         if now - self.swept >= 60.0 {
             self.swept = now;
             self.limiter.sweep(now);
+            self.flood.sweep(now);
         }
         // A roster that never names the caller (seat of an earlier boot): answer with what is known.
         let late: Vec<StreamKey> = self.friend_wait.iter().filter(|(_, at)| now >= **at).map(|(k, _)| *k).collect();

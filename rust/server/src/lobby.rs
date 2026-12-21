@@ -170,6 +170,11 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
             require_ticket: l.require_ticket,
             ban_enforce: l.ban_enforce,
             spoof_kick: l.spoof_kick,
+            flood: match l.flood {
+                config::FloodSetting::Off => lobby::Flood::Off,
+                config::FloodSetting::Watch => lobby::Flood::Watch,
+                config::FloodSetting::Enforce => lobby::Flood::Enforce,
+            },
         },
         policy(&l.policy, &*rules),
         rules,
