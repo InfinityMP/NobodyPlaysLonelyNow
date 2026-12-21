@@ -516,7 +516,11 @@ impl Service {
         let now = now_secs();
         if now - state.flood_swept >= 60.0 {
             state.flood_swept = now;
-            state.flood.sweep(now);
+            // Floods that stopped with no call since, such as a player who quit while flooding.
+            for (pid, e) in state.flood.sweep(now) {
+                tracing::info!(pid, secs = %format!("{:.0}", e.secs), calls = e.calls, per_sec = %format!("{:.1}", e.per_sec()),
+                               top = %e.shown_top(), "flooding ended");
+            }
         }
         if state.flood.timed_out(pid, now).is_some() {
             return Some(Err(Error::PERMISSION_DENIED));

@@ -234,11 +234,23 @@ impl FloodWatch {
         self.timeouts.get(subject).map(|until| until - now).filter(|left| *left > 0.0)
     }
 
-    /// Forget refilled buckets, old strikes and finished timeouts.
-    pub fn sweep(&mut self, now: f64) {
-        self.subjects.retain(|_, t| t.dry_since.is_some() || t.tokens + (now - t.at) * FLOOD.per_sec < FLOOD.burst);
+    /// Forget refilled buckets, old strikes and finished timeouts. An episode whose bucket refilled with no call since (the
+    /// player stopped, or quit) ends here: the sustained ones are returned, for their "flooding ended".
+    pub fn sweep(&mut self, now: f64) -> Vec<(String, Episode)> {
+        let mut ended = Vec::new();
+        self.subjects.retain(|subject, t| {
+            let tokens = t.tokens + (now - t.at).max(0.0) * FLOOD.per_sec;
+            if t.dry_since.is_some() && tokens >= FLOOD_RECOVERED {
+                if t.sustained {
+                    ended.push((subject.clone(), t.episode(t.at)));
+                }
+                return false;
+            }
+            t.dry_since.is_some() || tokens < FLOOD.burst
+        });
         self.strikes.retain(|_, s| s.iter().any(|at| now - at < FLOOD_STRIKES_SECS));
         self.timeouts.retain(|_, until| *until > now);
+        ended
     }
 }
 
@@ -352,6 +364,17 @@ mod tests {
         // Quiet for 20 s: the bucket is back above half, and the next call closes the episode.
         assert!(matches!(w.call("a", "/x", t + 140.0), Flooding::Ended(e) if e.calls > 1000));
         assert_eq!(w.call("a", "/x", t + 141.0), Flooding::No);
+    }
+
+    #[test]
+    fn a_flooder_who_quits_is_ended_by_the_sweep() {
+        let mut w = FloodWatch::default();
+        let Some((t, Flooding::Sustained(_))) = flood(&mut w, "a", 40.0, 0.0, 60.0) else { panic!("40/s floods") };
+        assert!(flood(&mut w, "b", 40.0, 0.0, 20.0).is_none(), "b went dry, for less than 30 s");
+        assert!(w.sweep(t + 5.0).is_empty(), "too soon: not refilled");
+        let ended = w.sweep(t + 60.0);
+        assert!(matches!(&ended[..], [(s, e)] if s == "a" && e.calls > 1000 && e.secs >= 30.0), "{ended:?}");
+        assert!(w.subjects.is_empty(), "both forgotten, b without a line");
     }
 
     #[test]

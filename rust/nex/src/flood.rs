@@ -147,10 +147,23 @@ impl Watch {
         self.timeouts.get(&pid).map(|until| until - now).filter(|left| *left > 0.0)
     }
 
-    pub fn sweep(&mut self, now: f64) {
-        self.players.retain(|_, t| t.dry_since.is_some() || t.tokens + (now - t.at) * PER_SEC < BURST);
+    /// Forgets refilled buckets, old strikes and finished timeouts. An episode whose bucket refilled with no call since
+    /// (the player stopped, or quit) ends here: the sustained ones are returned, for their "flooding ended".
+    pub fn sweep(&mut self, now: f64) -> Vec<(u64, Episode)> {
+        let mut ended = Vec::new();
+        self.players.retain(|pid, t| {
+            let tokens = t.tokens + (now - t.at).max(0.0) * PER_SEC;
+            if t.dry_since.is_some() && tokens >= RECOVERED {
+                if t.sustained {
+                    ended.push((*pid, t.episode(t.at)));
+                }
+                return false;
+            }
+            t.dry_since.is_some() || tokens < BURST
+        });
         self.strikes.retain(|_, s| s.iter().any(|at| now - at < STRIKES_SECS));
         self.timeouts.retain(|_, until| *until > now);
+        ended
     }
 }
 
@@ -174,6 +187,16 @@ mod tests {
         assert!((35.0..50.0).contains(&t), "caught at {t}");
         assert!(matches!(v, Flooding::Sustained(e) if e.top[0].0 == (109, 57) && e.per_sec() > 30.0));
         assert!(matches!(w.call(2, (1, 1), t + 30.0), Flooding::Ended(_)), "quiet for 30 s: over");
+    }
+
+    #[test]
+    fn a_flooder_who_quits_is_ended_by_the_sweep() {
+        let mut w = Watch::default();
+        let (t, _) = run(&mut w, 3, 40.0, 0.0, 120.0).expect("40/s floods");
+        assert!(w.sweep(t + 5.0).is_empty(), "too soon: not refilled");
+        let ended = w.sweep(t + 60.0);
+        assert!(matches!(&ended[..], [(3, e)] if e.calls > 1000 && e.secs >= 30.0), "{ended:?}");
+        assert!(w.players.is_empty());
     }
 
     #[test]

@@ -2936,7 +2936,12 @@ impl State {
         if now - self.swept >= 60.0 {
             self.swept = now;
             self.limiter.sweep(now);
-            self.flood.sweep(now);
+            // Floods that stopped with no call since, such as a player who quit while flooding.
+            for (subject, e) in self.flood.sweep(now) {
+                let name = self.users.name(&subject).map_or_else(|| "-".to_owned(), |n| n.to_string());
+                info!(subject, name = %name, secs = %format!("{:.0}", e.secs), calls = e.calls, per_sec = %format!("{:.1}", e.per_sec()),
+                      top = %e.shown_top(), "flooding ended");
+            }
         }
         // A roster that never names the caller (seat of an earlier boot): answer with what is known.
         let late: Vec<StreamKey> = self.friend_wait.iter().filter(|(_, at)| now >= **at).map(|(k, _)| *k).collect();
