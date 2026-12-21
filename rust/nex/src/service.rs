@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gateway::limits::{Bucket, TURN_BYTES_PER_SEC};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::flood;
 use crate::kerberos::{self, Key};
 use crate::relay::{self, Route};
 use crate::rmc::{Error, SUCCESS};
@@ -179,6 +180,9 @@ struct State {
     code_tries: HashMap<u64, Bucket>,
     /// That of players who uploaded none.
     no_common_data: Vec<u8>,
+    /// Flooding: every player's calls, strikes and timeouts ([`crate::flood`]), and when it was last swept.
+    flood: flood::Watch,
+    flood_swept: f64,
 }
 
 impl State {
@@ -224,6 +228,8 @@ pub struct Service {
     station: String,
     relay: Option<relay::Config>,
     public_ip: Option<Ipv4Addr>,
+    /// `NEX_FLOOD` when the service was made ([`crate::flood`]).
+    flood_mode: flood::Mode,
     state: Mutex<State>,
 }
 
@@ -249,8 +255,15 @@ impl Service {
             ),
             relay,
             public_ip,
+            flood_mode: flood::Mode::from_env(std::env::var("NEX_FLOOD").ok().as_deref()),
             state: Mutex::new(State { no_common_data, ..State::default() }),
         }
+    }
+
+    /// What is done about flooding, whatever `NEX_FLOOD` says (tests).
+    pub fn with_flood(mut self, mode: flood::Mode) -> Self {
+        self.flood_mode = mode;
+        self
     }
 
     /// The calls this crate does not answer go to `extension` first, and rooms are shown to players not in them as it
@@ -388,6 +401,11 @@ impl Service {
         if state.players.get(&pid).is_none_or(|p| p.link != client.link) {
             return Some(Err(Error::PERMISSION_DENIED));
         }
+        if self.flood_mode != flood::Mode::Off {
+            if let Some(refused) = self.flooding(&mut state, client, pid, protocol, method) {
+                return Some(refused);
+            }
+        }
         let mut events = Vec::new();
         let answer = match (protocol, method) {
             (NAT_TRAVERSAL, 6) => Ok(self.relay_settings()),
@@ -479,9 +497,58 @@ impl Service {
     /// Who signs in on `client`: the player the host program said, or whoever the game's token names.
     fn signed_in(&self, client: &Client, username: &str, token: &str) -> Option<u64> {
         let peer = client.peer.ip().to_canonical();
-        match &client.admitted {
+        let pid = match &client.admitted {
             Some(who) => self.accounts.admit(peer, who),
             None => self.accounts.sign_in(peer, username, token),
+        }?;
+        // A player kicked for flooding signs in again only when its timeout ends.
+        if self.flood_mode != flood::Mode::Off {
+            if let Some(left) = self.state().flood.timed_out(pid, now_secs()) {
+                tracing::warn!(pid, %peer, mins_left = (left / 60.0).ceil() as u64, "sign-in refused (timed out for flooding)");
+                return None;
+            }
+        }
+        Some(pid)
+    }
+
+    /// [`crate::flood`]: one call counted in its player's bucket. `Some`: refused, with this answer.
+    fn flooding(&self, state: &mut State, client: &Client, pid: u64, protocol: u16, method: u32) -> Option<Answer> {
+        let now = now_secs();
+        if now - state.flood_swept >= 60.0 {
+            state.flood_swept = now;
+            state.flood.sweep(now);
+        }
+        if state.flood.timed_out(pid, now).is_some() {
+            return Some(Err(Error::PERMISSION_DENIED));
+        }
+        let enforce = self.flood_mode == flood::Mode::Enforce;
+        match state.flood.call(pid, (protocol, method), now) {
+            flood::Flooding::No => None,
+            // NEX has no rate-limit code: a refused call is a denied one.
+            flood::Flooding::Over => enforce.then_some(Err(Error::PERMISSION_DENIED)),
+            flood::Flooding::Sustained(e) if !enforce => {
+                tracing::warn!(pid, peer = %client.peer, secs = %format!("{:.0}", e.secs), calls = e.calls,
+                               per_sec = %format!("{:.1}", e.per_sec()), top = %e.shown_top(), "flooding (watch only): would kick");
+                None
+            }
+            flood::Flooding::Sustained(e) => {
+                let (strike, secs) = state.flood.kick(pid, now);
+                tracing::warn!(pid, peer = %client.peer, strike, timeout_mins = (secs / 60.0) as u64, secs = %format!("{:.0}", e.secs),
+                               calls = e.calls, per_sec = %format!("{:.1}", e.per_sec()), top = %e.shown_top(), "flooding: kicked");
+                // Out of its rooms, as if it left; every later call is refused (it is no player here anymore).
+                state.players.remove(&pid);
+                state.readdress(pid);
+                let mut events = Vec::new();
+                state.rooms.leave_all(pid, &mut events);
+                state.rooms.place(pid, &[]);
+                state.send(events);
+                Some(Err(Error::PERMISSION_DENIED))
+            }
+            flood::Flooding::Ended(e) => {
+                tracing::info!(pid, peer = %client.peer, secs = %format!("{:.0}", e.secs), calls = e.calls,
+                               per_sec = %format!("{:.1}", e.per_sec()), top = %e.shown_top(), "flooding ended");
+                None
+            }
         }
     }
 
@@ -548,6 +615,11 @@ fn authentication_token(r: &mut Reader<'_>) -> Result<String, Error> {
 
 fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Seconds since the epoch, for the flood buckets.
+fn now_secs() -> f64 {
+    unix_ms() as f64 / 1000.0
 }
 
 /// What [`call`] says of a call it does not know, for the game's [`Extension`] to have. Nothing it knows answers so.

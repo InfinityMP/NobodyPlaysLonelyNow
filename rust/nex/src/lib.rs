@@ -21,6 +21,7 @@
 //!
 //! The wire formats follow the ones documented by NintendoClients (MIT, see `NOTICE.md`).
 
+pub mod flood;
 pub mod kerberos;
 pub mod natcheck;
 pub mod prudp;
