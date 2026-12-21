@@ -1739,6 +1739,7 @@ impl State {
                 Write::Update { name, fields, mask, exists } => {
                     let mut fields = fields.clone();
                     show_registered_name(&*rules, name, &mut fields, &writer, writer_number, writer_name.as_deref());
+                    rewrite_fields(&*rules, &lobby.mode, name, &mut fields, &writer, writer_number);
                     if let Some(n) = transformed.get(name) {
                         fields.set("upcsid", Value::Int(*n));
                     }
@@ -1805,6 +1806,7 @@ impl State {
                         .map(|mut w| {
                             if let Write::Update { name, fields, .. } = &mut w {
                                 show_registered_name(&*rules, name, fields, &writer, writer_number, writer_name.as_deref());
+                                rewrite_fields(&*rules, &lobby.mode, name, fields, &writer, writer_number);
                             }
                             w
                         })
@@ -3092,6 +3094,14 @@ fn show_registered_name(rules: &dyn GameRules, name: &str, fields: &mut Fields, 
             fields.set(field, Value::str(display));
         }
     }
+}
+
+/// The game's rules change the values of a member's write ([`GameRules::rewrite_fields`]): only of the fields the write
+/// carries (one the rules add is dropped; the order of the rest is kept).
+fn rewrite_fields(rules: &dyn GameRules, mode: &str, name: &str, fields: &mut Fields, writer: &str, writer_ussid: u32) {
+    let carried: Vec<String> = fields.0.iter().map(|(k, _)| k.clone()).collect();
+    rules.rewrite_fields(mode, name, writer, writer_ussid, fields);
+    fields.0.retain(|(k, _)| carried.contains(k));
 }
 
 /// May a member's game write (or delete) this document? `__us/*` is the server's: each member's identity, written

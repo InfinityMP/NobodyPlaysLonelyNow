@@ -92,6 +92,13 @@ impl GameRules for Example {
     fn name_field(&self, name: &str, writer: &str, ussid: u32) -> Option<&'static str> {
         own_profile(name, writer, ussid)?.then_some("name")
     }
+    fn rewrite_fields(&self, mode: &str, name: &str, writer: &str, ussid: u32, fields: &mut Fields) {
+        // the server's rating in the member's own Profile, whatever its game wrote (versus only); an added field is dropped
+        if mode == "versus" && own_profile(name, writer, ussid) == Some(true) && fields.contains("vr") {
+            fields.set("vr", Value::Int(4_500));
+            fields.set("server", Value::Int(1));
+        }
+    }
     fn group_write(&self, name: &str, fields: &Fields) -> Option<GroupWrite> {
         name.starts_with("docs/Party/").then(|| match fields.get("leader").and_then(Value::as_str) {
             Some(leader) if !leader.is_empty() => GroupWrite::Follow(leader.to_owned()),
@@ -1492,6 +1499,80 @@ fn with_bans_off_a_claimed_name_kicks_the_player_at_once_without_a_ban() {
     assert_eq!(w.core.counts()["versus"].players, 1);
     assert!(w.core.pending_bans().is_empty(), "a kick, not a ban: nothing for the seat server");
     assert!(sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).is_ok(), "name and address sign in again");
+}
+
+// ---- the rules' values in a member's write (MKWRecompMP's request, 2026-12-21: the server's VR) ------------------
+
+#[test]
+fn the_rules_rewrite_a_members_field_and_the_rest_stays_the_writers() {
+    let w = World::with_rules(CoreConfig { ban_enforce: false, spoof_kick: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
+    let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
+    let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
+    let ps = format!("docs/Profile/{ussid_b}");
+    let vr = |f: &Fields| f.get("vr").and_then(Value::as_int);
+    write(&w, &bia, &ps, name_field("Bia").with("vr", Value::Int(10_000)), None);
+    pushes(&mut ana);
+    // the game's merge of its rating alone (a two-field mask)
+    write(&w, &bia, &ps, Fields::new().with("vr", Value::Int(9_999)).with("coef", Value::Int(3)), Some(&["vr", "coef"]));
+    let shown: Vec<_> = changes(&pushes(&mut ana)).into_iter().filter(|c| c.2 == ps).collect();
+    assert_eq!(shown.last().map(|c| vr(&c.3)), Some(Some(4_500)), "the others are told the server's value");
+    let doc = get(&w, &ana, &ps).unwrap();
+    assert_eq!(vr(&doc), Some(4_500));
+    assert_eq!(doc.get("coef").and_then(Value::as_int), Some(3), "the mask's other field: the writer's");
+    assert_eq!(doc.get("name").and_then(Value::as_str), Some("Bia"), "outside the mask: kept");
+    assert!(doc.contains("badge"));
+    assert!(!doc.contains("server"), "a field the rules add is dropped");
+    assert_eq!(get(&w, &bia, &ps).and_then(|d| vr(&d)), Some(4_500), "the writer reads it rewritten too");
+    // a write without the field: nothing to rewrite, nothing added
+    write(&w, &bia, &ps, Fields::new().with("coef", Value::Int(4)), Some(&["coef"]));
+    let doc = get(&w, &ana, &ps).unwrap();
+    assert_eq!((vr(&doc), doc.get("coef").and_then(Value::as_int)), (Some(4_500), Some(4)));
+    // still the writer's document: it goes when its writer leaves
+    pushes(&mut ana);
+    let (sid, _) = bia.kus.take().unwrap();
+    w.core.half_closed(bia.gs_conn, sid);
+    w.advance(6.0);
+    let c = changes(&pushes(&mut ana));
+    assert!(c.iter().any(|c| c.2 == ps && c.1 == ChangeKind::Removed as u64), "removed with its writer: {c:?}");
+    assert_eq!(get(&w, &ana, &ps), None);
+}
+
+#[test]
+fn a_deferred_write_is_rewritten_too() {
+    let w = World::with_rules(CoreConfig { ban_enforce: false, spoof_kick: false, ..CoreConfig::default() }, Policy::default(), Arc::new(Example));
+    let mut ana = sign_in_from(&w, &dev_ticket("Ana"), Some("203.0.113.1")).unwrap();
+    let mut bia = sign_in_from(&w, &dev_ticket("Bia"), Some("203.0.113.2")).unwrap();
+    let (_, ussid_b) = matched(&w, &mut ana, &mut bia);
+    let ps = format!("docs/Profile/{ussid_b}");
+    defer(&w, &bia, "Leave/Profile", &[update(&ps, &Fields::new().with("vr", Value::Int(12_000)).with("coef", Value::Int(2)))]);
+    pushes(&mut ana);
+    let (sid, _) = bia.kus.take().unwrap();
+    w.core.half_closed(bia.gs_conn, sid);
+    w.advance(6.0);
+    let shown: Vec<_> = changes(&pushes(&mut ana)).into_iter().filter(|c| c.2 == ps && c.1 != ChangeKind::Removed as u64).collect();
+    assert_eq!(shown.len(), 1, "the deferment ran at the leave");
+    assert_eq!(shown[0].3.get("vr").and_then(Value::as_int), Some(4_500), "the server's value, not the deferred one");
+    assert_eq!(shown[0].3.get("coef").and_then(Value::as_int), Some(2));
+    assert!(!shown[0].3.contains("server"));
+}
+
+#[test]
+fn rules_that_rewrite_nothing_leave_writes_as_they_are() {
+    // the same write in a mode the rules don't touch
+    let w = world(Policy::default());
+    let mut ana = sign_in(&w, &dev_ticket("ana"));
+    let mut bia = sign_in(&w, &dev_ticket("bia"));
+    search(&w, &mut ana, "party");
+    search(&w, &mut bia, "party");
+    w.advance(11.0);
+    assignment(&mut ana).expect("assigned");
+    assignment(&mut bia).expect("assigned");
+    let ussid_b = ussid_of(&join_session(&w, &mut bia));
+    join_session(&w, &mut ana);
+    let ps = format!("docs/Profile/{ussid_b}");
+    write(&w, &bia, &ps, Fields::new().with("vr", Value::Int(10_000)), None);
+    assert_eq!(get(&w, &ana, &ps).and_then(|d| d.get("vr").and_then(Value::as_int)), Some(10_000));
 }
 
 // ---- flooding (Alex 2026-12-21) ---------------------------------------------------------------------

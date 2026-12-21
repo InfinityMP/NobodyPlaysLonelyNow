@@ -257,6 +257,16 @@ pub trait GameRules: Send + Sync + 'static {
         None
     }
 
+    /// A member's write of the document `name` in a lobby of `mode`, before it is stored: the rules may change the
+    /// values of its fields, for a value the server keeps and the writer's game must not decide (a rating the server
+    /// holds, say). Direct writes and deferments alike, after [`Self::name_field`]'s name. Only the fields the write
+    /// carries count: a field the rules add is dropped, so a merge's mask and the rest of the document stay the writer's.
+    /// The stored document keeps its writer (it still goes when its writer leaves). Runs under the lobby's lock: keep it
+    /// quick (no disk or network).
+    fn rewrite_fields(&self, mode: &str, name: &str, writer: &str, ussid: u32, fields: &mut Fields) {
+        let _ = (mode, name, writer, ussid, fields);
+    }
+
     /// What a write of the document `name` says about its writer's group, when the game keeps groups in a document.
     fn group_write(&self, name: &str, fields: &Fields) -> Option<GroupWrite> {
         let _ = (name, fields);
