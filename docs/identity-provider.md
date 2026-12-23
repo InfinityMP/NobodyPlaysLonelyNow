@@ -198,11 +198,11 @@ below), which is off until `oauth_client_id` is set.
   game and never tied, or one untied since (`profiles.untied_since`; for a database from before the column, counted from
   when this version first opened it). Reserved names stay; a name ban stays in its own table, so a banned name is still
   refused. The log names each deleted gamertag.
-- **An account changes in the Discord server alone** (`changes_in_discord_only`, off by default; needs `required`). Games
+- **An account changes on the network's site alone** (`changes_on_site_only`, off by default; needs `required`). Games
   and launchers hold what signs their player in, and the same key could delete the account, rename it or sign out its other
-  devices. With this on, all three are refused whoever asks (`403 DISCORD_ONLY`, before any PIN is looked at, with
-  `changes_message` or a built-in text), except a device signing itself out. They are the bot's to do, for the Discord
-  account the gamertag is tied to:
+  devices. With this on, all three are refused whoever asks (`403 SITE_ONLY`, before any PIN is looked at, with
+  `changes_message` or a built-in text), except a device signing itself out. They are done through the calls that the link
+  token opens, which the site and the bot make for the Discord account the gamertag is tied to:
   - `POST /identity/v1/discord/rename {"discordId", "name", "newName"}` (`name`: the gamertag as it is, typed again): as
     `PUT /players/me/name`, with the same answer, rules and refusals ("Renaming and deleting accounts");
   - `GET /identity/v1/discord/devices?discordId=`: `{"name", "devices": [{"id", "label", "created", "lastSeen", "games":
@@ -212,7 +212,7 @@ below), which is off until `oauth_client_id` is set.
     of them. `{"name", "removed"}`; `404 DEVICE_NOT_FOUND`. The PIN still signs in: `/discord/reset-pin` ends that too;
   - `POST /identity/v1/discord/delete`, above.
 
-  Turn it on last: first this version, then a bot that offers all of them, then the switch.
+  Turn it on last: first this version, then a site that offers all of them, then the switch.
 - **Leaving unties.** The bot calls `POST /identity/v1/discord/unlink {"discordId"}` when a member leaves, is banned or
   loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once, and within 30 s its seat on
   every server too (the seat check, "How a game server uses the Identity Provider"). After being away, the bot reads
@@ -295,8 +295,8 @@ account per hour.
 checking one costs no Argon2. A gamertag keeps up to 32 keys; one more drops the one unused the longest. A
 signed-in player lists them with `GET /identity/v1/devices` (bearer), which answers `{"devices": [{"id", "label",
 "created", "lastSeen", "current"}]}`, and signs one out for good with `DELETE /identity/v1/devices/{id}`: its key
-stops working and its sign-ins end. A device key deletes the profile as the PIN does (unless accounts change in the Discord
-server alone, above). The keys go with the profile.
+stops working and its sign-ins end. A device key deletes the profile as the PIN does (unless accounts change on the site
+alone, above). The keys go with the profile.
 
 `oauth_client_secret_file` and `oauth_bot_token_file` hold the Discord application's secret and its own bot's token.
 Use an application of its own for sign-in, not the links bot's. Its bot needs only Create Instant Invite, plus Manage
@@ -336,6 +336,55 @@ friends answer says when the latest came (`"invited"`), so `GET /identity/v1/fri
 A version of the Identity Provider from before play keys takes none of them (they are kept apart from the device keys), so
 going back to one signs games out and gives nobody more than they had.
 
+## Apps (`[apps]`)
+
+Optional, off by default: without it, any game may use the network's accounts. With it, whoever brings a game registers it
+first, as an **app**, on the network's own site. It needs sign-in with Discord, since an app belongs to a gamertag tied to one.
+
+**What an app is.** An id (3 to 24 of `a-z 0-9`, never changed, the `game` its passes name), a name, a description, a square
+picture, a contact, whether it has rooms and which servers it has (`none`, `listed`: those registered, `anyone`: whoever runs
+one), the links to its source code, and its developer. `kind` is `game` or `launcher`: a launcher signs a player in to every
+game and is played on nothing itself.
+
+**Its keys.** They are two things, and only one is a secret:
+
+| Key | Where | What it is |
+|---|---|---|
+| `app_<id>_<24 hex digits>` | in every copy of the game | Public. It says which app asks for a sign-in. A new one can be made and the old one ended, once players have updated: who signed in with it stays signed in. |
+| `secret_<id>_<43 characters>` | on one server | The seed (base64url) of the Ed25519 key that server signs with. Told once, when the server is registered. Only its public half is kept here, so nobody reads one out of the database. A server that has a key already registers its public half instead. |
+
+**Its states.** `test` at once: its developer plays it, and up to `testers` players who opened its test link. An operator
+approves it, once, and it is `public`. It can be `paused` by its developer, a moderator or an operator, and `banned` by an
+operator, alone or with all its developer has. A pause or a ban has a reason, which its developer reads (with the role of who
+did it, never the name), and can be appealed once within 30 days; whoever did it doesn't decide the appeal. An app whose
+developer deleted their account is paused. All of it is in the app's history, a table that takes no change and no deletion.
+
+**A sign-in to an app.** The game sends its key along: `POST discord/oauth/begin {"device", "appKey"}`. The `url` it gets is on
+the site, `{site_url}/authorize?code=…`, where the player, signed in with Discord there, reads whose app it is and what it will
+be able to do, and says yes or no (a new player picks a gamertag there too). The poll then answers `done {"name",
+"playKey", "avatarUrl", "created"}`: a key that plays this game alone ("Keys that only play"), never the player's own. The
+player finds it on the site under their account and ends it there; a new PIN ends it too. Refused at the start: `403
+APP_UNKNOWN`, `APP_KEY_ENDED`, `APP_PAUSED`, `APP_BANNED`; at the end, `failed` with `CANCELLED`, `APP_TEST_ONLY`, `BANNED` or
+`DISCORD_TOO_NEW`. `GET status` names the site as `site`.
+
+**Passes.** `POST tokens` signs one for a game when its app is open and the player may play it, for an address that is
+that app's: a registered server's, its records server's, a room's if it has rooms, any at all if `servers` is `anyone`, and
+the Identity Provider's own (`https://me.infinity.invalid`). Else `403` with `APP_UNKNOWN`, `APP_PAUSED`, `APP_BANNED`,
+`APP_TEST_ONLY` or `SERVER_NOT_REGISTERED`, and a sentence the game can show. A pause puts nobody out of a match: passes run
+out within minutes. Mods from before apps name no game: `unnamed_for` says for which servers they still get a pass (absent:
+all), and `GET admin/usage` counts them under `withoutGame`, so it is known when none is left.
+
+**What anybody may read.** `GET /identity/v1/apps` lists them: id, kind, state, rooms, servers and their public keys; for those
+approved also the name, description, picture, developer, records server, source links and servers' addresses.
+`GET /identity/v1/apps/<id>/image` is the picture.
+
+**What the site may do** is under `/identity/v1/site/*` (`identity::site` lists the calls), with a token of its own
+(`site_token_file`) that opens nothing else. The site says who is signed in; the Identity Provider decides what they may do.
+Operators are in this configuration, and moderators are who Discord says has `moderator_role`. Whatever gives power away or
+can't be taken back (approving, banning, deciding an appeal, keys, servers, deleting) also needs the access token of a Discord
+sign-in made at that moment, which the Identity Provider checks with Discord. So whoever stole the site's token still
+approves nothing and gets no server's key.
+
 ## Who still uses the old address
 
 An Identity Provider that moved (`also_issuer`) counts, by day and in memory, how often each of its addresses is asked and
@@ -364,7 +413,7 @@ A gamertag can't be deleted on its own: a player renames it, or deletes the whol
   `nextRenameAt` (unix seconds; null: now). Answers `{"name", "previousName", "nextRenameAt"}` and ends the player's
   sign-ins: sign in again under the new name (the PIN and device keys move with it, and so do friends and the reports
   the account filed or that name it). 429 `RENAME_TOO_SOON` (with `nextRenameAt`), `NAME_INVALID`, `NAME_REGISTERED`,
-  `NAME_RESERVED`, `BANNED`. With `[discord] changes_in_discord_only` both are done through the bot alone.
+  `NAME_RESERVED`, `BANNED`. With `[discord] changes_on_site_only` both are done on the site alone.
 - **Delete** (`DELETE /profiles/<name>` with the PIN or a device key, or the bot's `POST /discord/delete`) puts the
   account away: friends, requests, device keys, the Discord tie, avatar and acceptances go; the account id, its names,
   its last Discord account, its bans and the reports by or about it stay, for moderation. Signing in to it then
@@ -437,6 +486,7 @@ server. What it then shows (boards, records, profile stats) is read from those f
    - `POST tokens {"aud", "game"}` (bearer: the launcher's presence token; `game` optional): an identity token for that
      server (`identity::token`, prefix `nplnid1`);
    - `GET|POST play-keys`, `DELETE play-keys/:id`: see "Keys that only play";
+   - `GET apps`, `GET apps/:id/image`: the registered games, see "Apps";
    - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}], "gameAliases"}`, what servers check tokens with;
    - `GET friends/names` (bearer: an identity token): `{"name", "uid", "friends": [...], "friendAccounts": [...]}`;
    - `POST seats/friends {"token", "among"}`: which of a server's players are friends;
@@ -444,7 +494,8 @@ server. What it then shows (boards, records, profile stats) is read from those f
      account has any more. Whoever keeps something about its players asks now and then, and deletes theirs too;
    - `POST seats/check {"aud", "tokens"}` (at most 32 tokens, all for `aud`; 30 a minute per address):
      `{"gone": [{"index", "name", "reason"}], "unread": [index]}`, see "How a game server uses the Identity Provider";
-   - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.
+   - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`, and `site` where games are
+     registered.
 3. **Remote identity in `seat`:** *Done* (`seat::remote`, `config/server.toml` `[identity]`).
    - `[identity] url` (the issuer) and `internal_url` (where the server calls it: `http://127.0.0.1:7999` on the same
      machine, so the Identity Provider's per-address limits see each player's address, which the server forwards).

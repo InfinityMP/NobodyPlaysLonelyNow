@@ -34,6 +34,7 @@
 //! | wrong PINs, names  | ip         | 5 different gamertags in 24 h ban the address (guessing.rs) |
 //! | seat checks        | ip         | 30 per minute  |
 //! | PIN resets (bot)   | Discord id | 1 per 30 min   |
+//! | the site's calls   | Discord id | 120 per minute |
 //! | gamertags made (bot) | Discord id | 10 tries per hour; none for 30 min after deleting or untying one |
 //!
 //! Every refusal is a 429 with Retry-After.
@@ -82,6 +83,8 @@ pub const ID_TOKENS_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
 /// Play keys made: a launcher makes one for each game, once.
 pub const PLAY_KEYS_PER_NAME: Limit = Limit { max: 60, window_ms: 3_600_000 };
 pub const LINK_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
+/// What the network's site asks for one person (`crate::site`).
+pub const SITE_PER_DISCORD: Limit = Limit { max: 120, window_ms: 60_000 };
 /// A Discord account's PIN resets (only the resets that happen count): one, then 30 minutes.
 pub const PIN_RESET_PER_DISCORD: Limit = Limit { max: 1, window_ms: 30 * 60_000 };
 /// A Discord account's tries to make a gamertag through the bot (taken names count).

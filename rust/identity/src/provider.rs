@@ -20,6 +20,7 @@
 //!   (`discordSignIn`: the routes of [`crate::oauth`] are on).
 //! - `POST /identity/v1/seats/check {"aud", "tokens"}`: a game server asks which of its seated players no longer play
 //!   (see [`seats_check`]), every 30 s, and ends their seats.
+//! - `GET /identity/v1/apps`: the games registered with this network ([`crate::apps`]); passes are signed for those alone.
 //! - `PUT /identity/v1/snapshots/<game>`: the network's own game servers upload their stats ([`crate::snapshots`]).
 
 use std::net::SocketAddr;
@@ -55,6 +56,8 @@ pub struct Provider {
     friend_ids_for: Arc<Option<Vec<String>>>,
     /// How often it is reached by each of its names (`crate::usage`).
     usage: Arc<Usage>,
+    /// Passes signed for no game, by server: where there are apps, those of released mods from before them.
+    unnamed: Arc<Usage>,
     /// The network's game servers' stats snapshots (`crate::snapshots`); None: nobody uploads.
     snapshots: Option<Arc<crate::snapshots::Snapshots>>,
 }
@@ -68,6 +71,7 @@ impl Provider {
             audiences: Arc::default(),
             friend_ids_for: Arc::default(),
             usage: Arc::default(),
+            unnamed: Arc::default(),
             snapshots: None,
         }
     }
@@ -124,18 +128,25 @@ pub fn router(provider: Provider) -> Router {
         .merge(crate::discord::router(provider.accounts.clone(), PREFIX))
         .merge(crate::oauth::router(provider.accounts.clone(), PREFIX))
         .merge(crate::web::router(provider.accounts.clone(), PREFIX))
+        .merge(crate::site::router(provider.accounts.clone(), PREFIX))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
-        // after the 16 KiB limit: snapshots have their own (`[snapshots] max_bytes`)
+        // after the 16 KiB limit: an app's image has its own, and so have snapshots (`[snapshots] max_bytes`)
+        .merge(crate::site::upload_router(provider.accounts.clone(), PREFIX))
         .merge(crate::snapshots::router(provider.snapshots.clone(), PREFIX));
     crate::http::log_requests(crate::usage::counted(all, provider), "identity")
 }
 
-/// How often it was reached by each of its names, and by which clients ([`Usage::told`]): loopback, the stats token.
+/// How often it was reached by each of its names, and by which clients ([`Usage::told`]): loopback, the stats token. Where
+/// there are apps, `withoutGame` has the same of the passes that named no game, by server.
 async fn usage(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
     if !crate::http::stats_ok(&s.accounts, peer, &h) {
         return error(StatusCode::FORBIDDEN, "FORBIDDEN", "stats token only");
     }
-    no_store(s.usage.told(s.accounts.now()))
+    let mut told = s.usage.told(s.accounts.now());
+    if s.accounts.apps().is_some() {
+        told["withoutGame"] = s.unnamed.told(s.accounts.now());
+    }
+    no_store(told)
 }
 
 impl Provider {
@@ -156,7 +167,7 @@ async fn status(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<Socket
         return too_many(w);
     }
     let privacy = a.privacy();
-    let mut r = no_store(json!({
+    let mut answer = json!({
         "kind": "identity",
         "name": s.name.as_str(),
         "issuer": s.issuer.name_for_host(host(&h)),
@@ -165,7 +176,12 @@ async fn status(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<Socket
         "privacy": {"version": privacy.version, "enforced": privacy.enforce},
         // players can make and recover a gamertag with a Discord login (`crate::oauth`)
         "discordSignIn": a.oauth().is_some(),
-    }));
+    });
+    // Its games are registered: a sign-in begun with an app's key goes on there (`crate::apps`).
+    if let Some(apps) = a.apps() {
+        answer["site"] = json!(apps.site);
+    }
+    let mut r = no_store(answer);
     r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
     r
 }
@@ -230,6 +246,12 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
     let Some(uid) = a.registry().uid_signed_in(&who.name, &who.pin_hash) else {
         return error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"); // deleted since `member`
     };
+    if let Err(r) = crate::apps::pass_gate(a, &uid, game.as_deref(), &b.aud) {
+        return r.into();
+    }
+    if game.is_none() && a.apps().is_some() {
+        s.unnamed.count(&b.aud, h.get(header::USER_AGENT).and_then(|v| v.to_str().ok()), now);
+    }
     // Signed as the name it was asked by: a launcher or server that knows only the old name keeps seeing that one.
     let subject = Subject { sub: &who.key, uid: &uid, name: &who.name, aud: &b.aud, game: game.as_deref() };
     let token = s.issuer.issue(s.issuer.name_for_host(host(&h)), &subject, now / 1000);

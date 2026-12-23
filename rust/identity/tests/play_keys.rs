@@ -40,7 +40,7 @@ fn issuer() -> Issuer {
     Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600)
 }
 
-/// An Identity Provider with Discord required; `only_there`: accounts change in the Discord server alone.
+/// An Identity Provider with Discord required; `only_there`: accounts change on the site alone.
 fn idp(only_there: bool, change: impl FnOnce(Provider) -> Provider) -> Idp {
     let links = DiscordLinks {
         token: BOT.into(),
@@ -310,10 +310,10 @@ async fn a_service_learns_whose_account_is_gone() {
     assert_eq!((st, code(&r)), (StatusCode::BAD_REQUEST, "TOO_MANY"));
 }
 
-/// Accounts that change in the Discord server alone: refused everywhere else, whatever key asks and before the PIN is
-/// looked at, and done through the bot.
+/// Accounts that change on the network's site alone: refused everywhere else, whatever key asks and before the PIN is
+/// looked at, and done through the calls of the site and the bot.
 #[tokio::test]
-async fn an_account_changes_in_the_discord_server_alone() {
+async fn an_account_changes_on_the_site_alone() {
     let i = idp(true, |p| p);
     let (pin, key) = i.player("Ana", ANA);
     let r = i.accounts.registry();
@@ -328,11 +328,11 @@ async fn an_account_changes_in_the_discord_server_alone() {
         ("DELETE", format!("/devices/{}", id(&deck)), &launcher, Value::Null),
     ] {
         let (st, r) = i.call(method, &path, bearer, body).await;
-        assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "DISCORD_ONLY"), "{method} {path}: {r}");
-        assert!(r["error"]["message"].as_str().unwrap().contains("https://discord.gg/example"));
+        assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "SITE_ONLY"), "{method} {path}: {r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("website"));
     }
 
-    // In the Discord server: where Ana is signed in, by device and game.
+    // On the site: where Ana is signed in, by device and game.
     let by_pin = i.sign_in("Ana", &pin).await.unwrap();
     i.play_key(&launcher, "starfoxmp").await;
     i.play_key(&launcher, "mkwmp").await;

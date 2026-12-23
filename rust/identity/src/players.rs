@@ -20,8 +20,8 @@
 //!   unix seconds, null when a rename is allowed now). Answers `{"name", "previousName", "nextRenameAt"}`, and your
 //!   sign-ins end: sign in again under the new name (device keys move with it). 429 `RENAME_TOO_SOON` (with
 //!   `nextRenameAt`), 400 `NAME_INVALID`, 409 `NAME_REGISTERED` (also a name another account gave up in the last 60
-//!   days), 403 `NAME_RESERVED`, `BANNED`. Old names stay in the account's history for moderators. 403 `DISCORD_ONLY`
-//!   where that is done in the Discord server alone (`[discord] changes_in_discord_only`).
+//!   days), 403 `NAME_RESERVED`, `BANNED`. Old names stay in the account's history for moderators. 403 `SITE_ONLY`
+//!   where that is done on the network's site alone (`[discord] changes_on_site_only`).
 //!
 //! A game signed in with a play key changes neither: 403 `KEY_LIMITED`.
 //!

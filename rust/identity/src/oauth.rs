@@ -34,6 +34,10 @@
 //! a sign-in counts it); the page says "Link <gamertag> to @them"; confirmed, the gamertag is tied, and the poll says
 //! `done {"name", "linked": true}` (the game keeps its PIN, a hidden key from then on). A Discord account that has a
 //! gamertag already ties no other: `failed {"code": "DISCORD_HAS_GAMERTAG", "gamertag"}`, and nothing changes.
+//!
+//! An app (`[apps]`, [`crate::apps`]) begins with its key, `begin {"device", "appKey"}`, and its player is asked on the
+//! network's site instead: the url is `{site}/authorize?code=`, and [`crate::site`] settles it. Such a sign-in never gives
+//! the player's own key away: `done {"name", "playKey"}`, a key that plays that app's game alone.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -90,6 +94,15 @@ pub trait DiscordApi: Send + Sync + 'static {
     /// The user into the guild (guilds.join), with these roles: a new member gets them with the join, one already
     /// there gets them one by one. Err: a sentence for the log.
     fn join(&self, guild: &str, user: &str, access_token: &str, roles: &[String]) -> BoxFut<Result<(), String>>;
+    /// The user an access token of this very application is for: proof that they signed in with it, as a token of some
+    /// other application isn't.
+    fn whose(&self, access_token: &str) -> BoxFut<Result<DiscordUser, String>> {
+        self.me(access_token)
+    }
+    /// The roles a user has in the guild, asked as the bot; none for who isn't in it.
+    fn roles(&self, _guild: &str, _user: &str) -> BoxFut<Result<Vec<String>, String>> {
+        Box::pin(async { Err("this Discord tells no roles".into()) })
+    }
     /// One line in a channel, as the application's bot, pinging nobody. Err: a sentence for the log.
     fn post(&self, _channel: &str, _content: &str) -> BoxFut<Result<(), String>> {
         Box::pin(async { Err("this Discord can't post".into()) })
@@ -178,6 +191,44 @@ impl DiscordApi for RealDiscord {
                     Ok(())
                 }
                 s => Err(format!("guild join: HTTP {s}")),
+            }
+        })
+    }
+
+    fn whose(&self, access_token: &str) -> BoxFut<Result<DiscordUser, String>> {
+        #[derive(Deserialize)]
+        struct App {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct Authorization {
+            application: App,
+            user: DiscordUser,
+        }
+        let (req, ours) = (self.http.get(format!("{API}/oauth2/@me")).bearer_auth(access_token), self.client_id.clone());
+        Box::pin(async move {
+            let r = req.send().await.map_err(|e| format!("oauth2/@me: {e}"))?;
+            if !r.status().is_success() {
+                return Err(format!("oauth2/@me: HTTP {}", r.status().as_u16()));
+            }
+            let a: Authorization = r.json().await.map_err(|e| format!("oauth2/@me: {e}"))?;
+            if a.application.id == ours { Ok(a.user) } else { Err("oauth2/@me: a token of another application".into()) }
+        })
+    }
+
+    fn roles(&self, guild: &str, user: &str) -> BoxFut<Result<Vec<String>, String>> {
+        #[derive(Deserialize)]
+        struct Member {
+            roles: Vec<String>,
+        }
+        let Some(bot) = self.bot_token.clone() else { return Box::pin(async { Err("roles: no bot token".into()) }) };
+        let req = self.http.get(format!("{API}/guilds/{guild}/members/{user}")).header(header::AUTHORIZATION, format!("Bot {bot}"));
+        Box::pin(async move {
+            let r = req.send().await.map_err(|e| format!("roles: {e}"))?;
+            match r.status().as_u16() {
+                404 => Ok(Vec::new()),
+                200 => Ok(r.json::<Member>().await.map_err(|e| format!("roles: {e}"))?.roles),
+                s => Err(format!("roles: HTTP {s}")),
             }
         })
     }
@@ -360,6 +411,37 @@ impl OAuth {
     pub fn flows(&self, now: u64) -> usize {
         self.with_flows(now, |m| m.len())
     }
+
+    /// The sign-in that an app began and that waits for its player, by the code the game shows. `take`: it is being settled,
+    /// and nobody else can until [`Self::settle`].
+    pub(crate) fn asking(&self, code: &str, take: bool, now: u64) -> Option<Asking> {
+        let code = typed_code(code);
+        self.with_flows(now, |m| {
+            let (poll, fl) = m.iter_mut().find(|(_, f)| f.code == code && matches!(f.stage, Stage::Waiting))?;
+            let app = fl.app.clone()?;
+            if take {
+                fl.stage = Stage::Working;
+            }
+            Some(Asking { poll: poll.clone(), app, device: fl.device.clone(), code })
+        })
+    }
+
+    /// What became of it.
+    pub(crate) fn settle(&self, asking: &Asking, stage: Stage, now: u64) {
+        self.with_flows(now, |m| {
+            if let Some(fl) = m.get_mut(&asking.poll) {
+                fl.stage = stage;
+            }
+        });
+    }
+}
+
+/// A sign-in that an app began: its player is asked about it on the network's site.
+pub(crate) struct Asking {
+    poll: String,
+    pub app: String,
+    pub device: String,
+    pub code: String,
 }
 
 /// What the confirmation page shows above the agreement (`[discord] oauth_agreement_intro`, `oauth_rules`,
@@ -377,6 +459,8 @@ struct Flow {
     code: String,
     /// What the game calls the device it runs on, for the device list.
     device: String,
+    /// The app that began it, by its key: settled on the network's site alone, never here.
+    app: Option<String>,
     /// Link Discord: the gamertag to tie, its PIN proven at the start.
     link: Option<LinkOf>,
     /// Set when the browser went to Discord: what Discord gives back, once.
@@ -393,7 +477,7 @@ struct LinkOf {
     pin_hash: String,
 }
 
-enum Stage {
+pub(crate) enum Stage {
     /// The game waits for the browser.
     Waiting,
     /// Back from Discord: the confirmation page is up.
@@ -403,6 +487,8 @@ enum Stage {
     /// A Discord account with no gamertag: the game confirms or changes the suggested one.
     Choose { user: DiscordUser, suggested: String },
     Done { name: String, device_key: String, avatar_url: String },
+    /// An app's: a key that only plays.
+    Plays { name: String, play_key: String, avatar_url: String, created: bool },
     /// Link Discord: the gamertag is tied.
     Linked { name: String, avatar_url: String },
     /// `gamertag`: with DISCORD_HAS_GAMERTAG, the one the Discord account has.
@@ -504,6 +590,9 @@ struct BeginBody {
     /// What the game calls the device ("Windows PC", "Steam Deck"); the device list shows it.
     #[serde(default)]
     device: Option<String>,
+    /// The key of the app that asks ([`crate::apps`]).
+    #[serde(default)]
+    app_key: Option<String>,
     /// "link": Link Discord for `name`, proven with `pin`; else a sign-in.
     #[serde(default)]
     mode: Option<String>,
@@ -515,7 +604,9 @@ struct BeginBody {
 
 /// A sign-in starts: `{"code", "shownCode", "url", "pollToken", "expiresIn", "interval"}`. Body (optional):
 /// `{"device"}`; Link Discord: `{"device", "mode": "link", "name", "pin"}` (401 `PIN_WRONG`, counted as a sign-in's;
-/// 404 `NOT_FOUND`; 409 `GAMERTAG_HAS_DISCORD` when it is tied already). 429 per address; 503 `BUSY` when full.
+/// 404 `NOT_FOUND`; 409 `GAMERTAG_HAS_DISCORD` when it is tied already). An app's: `{"device", "appKey"}`, and `"app":
+/// {"id", "name"}` in the answer (403 `APP_UNKNOWN`, `APP_KEY_ENDED`, `APP_PAUSED`, `APP_BANNED`); where there are no apps the
+/// key is no matter. 429 per address; 503 `BUSY` when full.
 async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Option<Json<BeginBody>>) -> Response {
     let b = body.map(|Json(b)| b).unwrap_or_default();
     let device = b.device.clone().unwrap_or_default();
@@ -535,26 +626,42 @@ async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketA
         },
         Some(_) => return error(StatusCode::BAD_REQUEST, "BAD_MODE", "mode is \"link\" or none"),
     };
+    let app = match (a.apps(), b.app_key.as_deref()) {
+        (Some(_), Some(key)) if link.is_none() => match a.registry().app_of_key(key.trim()) {
+            Ok(app) => Some(app),
+            Err(r) => return r.into(),
+        },
+        _ => None,
+    };
     let o = oauth(&a);
     let (code, poll) = (new_code(), random_hex(32));
     let full = o.with_flows(now, |m| {
         if m.len() >= MAX_FLOWS {
             return true;
         }
-        m.insert(poll.clone(), Flow { code: code.clone(), device: device.clone(), link, state: None, redirect_uri: String::new(), created_ms: now, stage: Stage::Waiting });
+        let app = app.as_ref().map(|a| a.id.clone());
+        m.insert(poll.clone(), Flow { code: code.clone(), device: device.clone(), app, link, state: None, redirect_uri: String::new(), created_ms: now, stage: Stage::Waiting });
         false
     });
     if full {
         return error(StatusCode::SERVICE_UNAVAILABLE, "BUSY", "too many sign-ins at once; try again in a minute");
     }
-    no_store(json!({
+    let url = match (&app, a.apps()) {
+        (Some(_), Some(apps)) => format!("{}/authorize?code={code}", apps.site),
+        _ => format!("{}?code={code}", o.link_url_for(h.get(header::HOST).and_then(|v| v.to_str().ok()))),
+    };
+    let mut answer = json!({
         "code": code,
         "shownCode": shown_code(&code),
-        "url": format!("{}?code={code}", o.link_url_for(h.get(header::HOST).and_then(|v| v.to_str().ok()))),
+        "url": url,
         "pollToken": poll,
         "expiresIn": FLOW_MS / 1000,
         "interval": 2,
-    }))
+    });
+    if let Some(app) = app {
+        answer["app"] = json!({"id": app.id, "name": app.name});
+    }
+    no_store(answer)
 }
 
 /// Link Discord's start: the gamertag is untied, and the PIN is its own (wrong ones wait and count, as a sign-in's).
@@ -589,8 +696,8 @@ struct PollBody {
 
 /// Where a sign-in is: `{"state": "waiting" | "confirming"}`; `{"state": "choose", "suggested", "discordName",
 /// "avatarUrl"}`; `{"state": "done", "name", "deviceKey", "avatarUrl", "created": false}` (a gamertag the Discord
-/// account had: this device's key, which signs in where a PIN does); Link Discord: `{"state": "done", "name",
-/// "linked": true, "avatarUrl"}`; and `{"state": "failed", "code", "message"}` (with `"gamertag"` for
+/// account had: this device's key, which signs in where a PIN does); an app's: `{"state": "done", "name", "playKey",
+/// "avatarUrl", "created"}`; Link Discord: `{"state": "done", "name", "linked": true, "avatarUrl"}`; and `{"state": "failed", "code", "message"}` (with `"gamertag"` for
 /// DISCORD_HAS_GAMERTAG), each
 /// once (the sign-in is over then). 404 `SIGN_IN_NOT_FOUND`: unknown or past its 10 minutes.
 async fn poll(State(a): State<Accounts>, Json(b): Json<PollBody>) -> Response {
@@ -612,13 +719,16 @@ async fn poll(State(a): State<Accounts>, Json(b): Json<PollBody>) -> Response {
             Stage::Done { name, device_key, avatar_url } => {
                 json!({"state": "done", "name": name, "deviceKey": device_key, "avatarUrl": avatar_url, "created": false})
             }
+            Stage::Plays { name, play_key, avatar_url, created } => {
+                json!({"state": "done", "name": name, "playKey": play_key, "avatarUrl": avatar_url, "created": created})
+            }
             Stage::Linked { name, avatar_url } => json!({"state": "done", "name": name, "linked": true, "avatarUrl": avatar_url}),
             Stage::Failed { code, message, gamertag } => match gamertag {
                 Some(g) => json!({"state": "failed", "code": code, "message": message, "gamertag": g}),
                 None => json!({"state": "failed", "code": code, "message": message}),
             },
         };
-        if matches!(fl.stage, Stage::Done { .. } | Stage::Linked { .. } | Stage::Failed { .. }) {
+        if matches!(fl.stage, Stage::Done { .. } | Stage::Plays { .. } | Stage::Linked { .. } | Stage::Failed { .. }) {
             m.remove(&b.poll_token);
         }
         no_store(body)
@@ -663,36 +773,41 @@ async fn finish(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socket
     if let Err(r) = a.ban_gate(&ip, &name) {
         return r;
     }
+    match make_gamertag(&a, &user, &name, now).await {
+        Ok(pin) => {
+            o.with_flows(now, |m| m.remove(&b.poll_token));
+            let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
+            no_store(json!({"state": "done", "name": name, "pin": pin, "avatarUrl": avatar_url, "created": true}))
+        }
+        Err(r) => r,
+    }
+}
+
+/// A gamertag for a Discord account that has none, tied to it: its PIN. The account may play here, and agreed to the rules.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn make_gamertag(a: &Accounts, user: &DiscordUser, name: &str, now: u64) -> Result<String, Response> {
     {
         let mut l = a.limiter().lock().unwrap();
         let w = l.wait_ms(&format!("create:{}", user.id), limits::CREATE_AFTER_DROP, now);
         if w > 0 {
-            let secs = w.div_ceil(1000);
-            let body = json!({"error": {"code": "CREATE_WAIT", "message": "a new gamertag 30 minutes after deleting or untying one", "retryAfter": secs}});
-            return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+            return Err(discord::wait("CREATE_WAIT", "a new gamertag 30 minutes after deleting or untying one", w));
         }
         if let Err(w) = l.take(&format!("register:{}", user.id), limits::REGISTER_PER_DISCORD, now) {
-            return too_many(w);
+            return Err(too_many(w));
         }
     }
-    let (n, id) = (name.clone(), user.id.clone());
-    match a.hashing(move |r| r.register_discord(&n, &id, now / 1000)).await {
-        Ok(pin) => {
-            let _ = a.registry().set_discord_avatars(&[(user.id.clone(), user.avatar.clone())]);
-            if let Some(v) = &o.rules_version {
-                let _ = a.registry().set_rules(&name, v, now / 1000);
-            }
-            a.friends_changed();
-            let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
-            o.with_flows(now, |m| m.remove(&b.poll_token));
-            eprintln!("identity: {name} made by Discord sign-in, tied to its Discord account");
-            o.tied(&user.id, &name, "signin");
-            no_store(json!({"state": "done", "name": name, "pin": pin, "avatarUrl": avatar_url, "created": true}))
-        }
-        Err(e) => registry_error(e),
+    let (n, id) = (name.to_string(), user.id.clone());
+    let pin = a.hashing(move |r| r.register_discord(&n, &id, now / 1000)).await.map_err(registry_error)?;
+    let _ = a.registry().set_discord_avatars(&[(user.id.clone(), user.avatar.clone())]);
+    let o = oauth(a);
+    if let Some(v) = &o.rules_version {
+        let _ = a.registry().set_rules(name, v, now / 1000);
     }
+    a.friends_changed();
+    eprintln!("identity: {name} made by Discord sign-in, tied to its Discord account");
+    o.tied(&user.id, name, "signin");
+    Ok(pin)
 }
-
 #[derive(Deserialize)]
 struct LinkQuery {
     #[serde(default)]
@@ -716,13 +831,21 @@ async fn link_page(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Soc
         if !matches!(fl.stage, Stage::Waiting) {
             return None; // used already
         }
+        if fl.app.is_some() {
+            return Some(true);
+        }
         fl.state = Some(state.clone());
         fl.redirect_uri = redirect.clone();
-        Some(())
+        Some(false)
     });
     match found {
-        Some(()) => {
-            let mut r = (StatusCode::FOUND, [(header::LOCATION, o.authorize_url(&state, &redirect))]).into_response();
+        Some(app) => {
+            // An app's player is asked on the site, where it says who asks.
+            let to = match a.apps() {
+                Some(apps) if app => format!("{}/authorize?code={code}", apps.site),
+                _ => o.authorize_url(&state, &redirect),
+            };
+            let mut r = (StatusCode::FOUND, [(header::LOCATION, to)]).into_response();
             secure(&mut r);
             r
         }

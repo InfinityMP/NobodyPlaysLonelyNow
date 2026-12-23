@@ -166,7 +166,42 @@ pub struct IdentityConfig {
     /// nobody may upload.
     #[serde(default)]
     pub snapshots: Option<SnapshotsCfg>,
+    /// Apps (identity::apps): whoever brings a game to this network registers it, on the network's own site, and passes
+    /// that name a game are signed for registered ones alone. Absent: any game, as before.
+    #[serde(default)]
+    pub apps: Option<AppsCfg>,
 }
+
+/// `[apps]` (docs/identity-provider.md, "Apps"). Needs `[discord]` with sign-in: an app belongs to a gamertag tied to
+/// Discord, and players say yes to it on the site.
+#[derive(Debug, Deserialize)]
+pub struct AppsCfg {
+    /// The network's site, http(s)://host[:port]: a sign-in begun with an app's key goes on at `{site_url}/authorize`.
+    pub site_url: String,
+    /// File with the token the site sends (at least 32 characters). It opens the calls under `/identity/v1/site/` and
+    /// nothing else.
+    pub site_token_file: PathBuf,
+    /// Who runs the network, by Discord id: they alone approve apps and ban them and their developers.
+    #[serde(default)]
+    pub operators: Vec<String>,
+    /// The role, in the Discord server of `[discord] guild_id`, whose members may pause an app and decide appeals. Asked
+    /// of Discord itself, never of the site. Absent: the operators alone.
+    #[serde(default)]
+    pub moderator_role: Option<String>,
+    /// Released mods from before apps name no game when they ask for a pass. Absent: they still get one, for any server,
+    /// and are counted (`GET admin/usage`). A list: only for these servers. Empty: for none.
+    #[serde(default)]
+    pub unnamed_for: Option<Vec<String>>,
+    /// Players who may play an app that isn't approved yet, beside its developer.
+    #[serde(default = "d_app_testers")]
+    pub testers: usize,
+    /// Apps one developer may have.
+    #[serde(default = "d_apps_each")]
+    pub per_developer: usize,
+}
+
+fn d_app_testers() -> usize { 25 }
+fn d_apps_each() -> usize { 10 }
 
 /// `[snapshots]`: where uploads go and who may send them.
 #[derive(Debug, Deserialize)]
@@ -225,12 +260,12 @@ pub struct DiscordCfg {
     /// server", with `invite_url`.
     #[serde(default)]
     pub required_message: Option<String>,
-    /// true: deleting an account, renaming it and signing out another device happen in the Discord server alone (the
-    /// bot's calls). The same asked of the Identity Provider by a game or a launcher is refused, whatever key it holds,
-    /// so no program can take an account away from its player. Only with `required`.
+    /// true: deleting an account, renaming it and signing out another device happen on the network's own site alone (or
+    /// through its bot: the calls with the link token). The same asked of the Identity Provider by a game or a launcher is
+    /// refused, whatever key it holds, so no program can take an account away from its player. Only with `required`.
     #[serde(default)]
-    pub changes_in_discord_only: bool,
-    /// What a player reads then (at most 200 characters). Unset: that it is done in the Discord server, with `invite_url`.
+    pub changes_on_site_only: bool,
+    /// What a player reads then (at most 200 characters): say where the site is. Unset: that it is done there.
     #[serde(default)]
     pub changes_message: Option<String>,
     /// Sign in with Discord (identity::oauth): the Discord application's id. Unset: off. Its redirect, registered in
@@ -391,8 +426,30 @@ impl IdentityConfig {
             if d.changes_message.as_deref().is_some_and(|m| m.trim().is_empty() || m.len() > 200) {
                 return Err(ConfigError::Invalid("discord.changes_message must be 1..200 characters"));
             }
-            if d.changes_in_discord_only && !d.required {
-                return Err(ConfigError::Invalid("discord.changes_in_discord_only needs required = true (an untied player has no Discord to do it in)"));
+            if d.changes_on_site_only && !d.required {
+                return Err(ConfigError::Invalid("discord.changes_on_site_only needs required = true (an untied player has no Discord to sign in there with)"));
+            }
+        }
+        if let Some(p) = cfg.apps.as_mut() {
+            p.site_token_file = resolve(base, &p.site_token_file);
+            p.site_url = p.site_url.trim().trim_end_matches('/').to_string();
+            if !base_url(&p.site_url) {
+                return Err(ConfigError::Invalid("apps.site_url must be http(s)://host[:port], no path"));
+            }
+            if !cfg.discord.as_ref().is_some_and(|d| d.oauth_client_id.is_some()) {
+                return Err(ConfigError::Invalid("[apps] needs [discord] with oauth_client_id (an app belongs to a gamertag tied to Discord)"));
+            }
+            if !p.operators.iter().chain(&p.moderator_role).all(|id| snowflake(id)) {
+                return Err(ConfigError::Invalid("apps.operators and apps.moderator_role: Discord ids"));
+            }
+            if p.moderator_role.is_some() && !cfg.discord.as_ref().is_some_and(|d| d.oauth_bot_token_file.is_some()) {
+                return Err(ConfigError::Invalid("apps.moderator_role needs discord.oauth_bot_token_file (the bot reads who has the role)"));
+            }
+            if !p.unnamed_for.iter().flatten().all(|a| base_url(a)) {
+                return Err(ConfigError::Invalid("apps.unnamed_for: each one http(s)://host[:port], no path, as the server's endpoint"));
+            }
+            if p.testers > 1000 || !(1..=100).contains(&p.per_developer) {
+                return Err(ConfigError::Invalid("apps.testers must be 0..1000 and apps.per_developer 1..100"));
             }
         }
         if !base_url(&cfg.identity.public_url) {
@@ -888,6 +945,27 @@ mod tests {
         for bad in [format!("{ok}invite_url=\"http://discord.gg/x\"\n"), format!("{ok}min_account_age_days=4000\n"), "required=true\n".to_string()] {
             assert!(load(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn apps_section_is_checked_and_needs_sign_in_with_discord() {
+        let load = |discord: &str, apps: &str| {
+            let p = std::env::temp_dir().join("npln_identity_apps.toml");
+            let head = "[identity]\nname=\"x\"\npublic_url=\"https://id.example.net\"\n[token]\nkid=\"id1\"\nprivate_key_file=\"k\"\n[registry]\n";
+            std::fs::write(&p, format!("{head}{discord}{apps}")).unwrap();
+            IdentityConfig::load(&p)
+        };
+        let discord = "[discord]\nlink_token_file=\"l\"\noauth_client_id=\"1561214669320880001\"\noauth_client_secret_file=\"s\"\n";
+        let apps = "[apps]\nsite_url=\"https://play.example.net/\"\nsite_token_file=\"t.txt\"\n";
+        assert!(load(discord, "").unwrap().apps.is_none());
+        let a = load(discord, apps).unwrap().apps.unwrap();
+        assert_eq!((a.site_url.as_str(), a.testers, a.per_developer, a.unnamed_for), ("https://play.example.net", 25, 10, None));
+        assert!(a.site_token_file.is_absolute());
+        assert!(load("", apps).is_err(), "without Discord");
+        for bad in ["operators=[\"alex\"]", "moderator_role=\"mods\"", "moderator_role=\"1561214669320880777\"", "unnamed_for=[\"play.example.net\"]", "per_developer=0"] {
+            assert!(load(discord, &format!("{apps}{bad}\n")).is_err(), "{bad}");
+        }
+        assert!(load(discord, "[apps]\nsite_url=\"https://play.example.net/apps\"\nsite_token_file=\"t\"\n").is_err());
     }
 
     #[test]

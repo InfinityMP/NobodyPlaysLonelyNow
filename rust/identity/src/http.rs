@@ -102,6 +102,8 @@ pub struct Accounts {
     discord: Option<Arc<DiscordLinks>>,
     /// `[discord] oauth_*`: players sign in with Discord (`crate::oauth`).
     oauth: Option<Arc<crate::oauth::OAuth>>,
+    /// `[apps]`: games are registered, and passes that name one are for those alone (`crate::apps`).
+    apps: Option<Arc<crate::apps::Apps>>,
     clock: Clock,
 }
 
@@ -123,8 +125,19 @@ impl Accounts {
             seats,
             discord: None,
             oauth: None,
+            apps: None,
             clock,
         }
+    }
+
+    /// Let only registered games play (needs [`Self::with_discord`] and [`Self::with_oauth`]).
+    pub fn with_apps(mut self, apps: Option<Arc<crate::apps::Apps>>) -> Self {
+        self.apps = apps;
+        self
+    }
+
+    pub fn apps(&self) -> Option<&Arc<crate::apps::Apps>> {
+        self.apps.as_ref()
     }
 
     /// Let players sign in with Discord (needs [`Self::with_discord`] for its rules).
@@ -175,13 +188,13 @@ impl Accounts {
         (d.required && id.is_none()).then_some("DISCORD_REQUIRED")
     }
 
-    /// With `[discord] changes_in_discord_only`: `403 DISCORD_ONLY` for whatever takes an account away from its player
-    /// (deleting it, renaming it, signing out another device), whoever asks. The bot's calls are how it is done. Asked
-    /// before a PIN is looked at, so the refusal says nothing about it.
+    /// With `[discord] changes_on_site_only`: `403 SITE_ONLY` for whatever takes an account away from its player
+    /// (deleting it, renaming it, signing out another device), whoever asks. The site's and the bot's calls are how it is
+    /// done. Asked before a PIN is looked at, so the refusal says nothing about it.
     #[allow(clippy::result_large_err)]
     pub(crate) fn changes_gate(&self) -> Result<(), Response> {
         match self.discord.as_ref().and_then(|d| d.changes_refusal()) {
-            Some(message) => Err(error(StatusCode::FORBIDDEN, "DISCORD_ONLY", message)),
+            Some(message) => Err(error(StatusCode::FORBIDDEN, "SITE_ONLY", message)),
             None => Ok(()),
         }
     }
@@ -245,9 +258,9 @@ impl Accounts {
         &self.seats
     }
 
-    /// The operator's name for a game id, if it named it (`[games]`).
-    pub(crate) fn game_name(&self, id: &str) -> Option<&String> {
-        self.games.get(id)
+    /// The name of a game: the operator's (`[games]`), else its app's, once that is approved.
+    pub(crate) fn game_name(&self, id: &str) -> Option<String> {
+        self.games.get(id).cloned().or_else(|| self.apps.as_ref()?.name_of(&self.registry, id))
     }
 
     /// Run a registry call that hashes or verifies a PIN on a blocking
@@ -937,6 +950,9 @@ async fn presence_sign_in(
             if let Err(r) = s.discord_gate(&display) {
                 return r;
             }
+            if let Err(r) = crate::apps::key_gate(&s, &display, &hash) {
+                return r;
+            }
             let token = s.presence.lock().unwrap().sign_in(&display, &hash, now);
             let mut answer = json!({
                 "token": token,
@@ -1018,7 +1034,7 @@ async fn devices_list(State(s): State<Accounts>, h: HeaderMap) -> Response {
 }
 
 /// A device signs out for good: its key no longer signs in, and its sign-ins end now. 404 `NOT_FOUND`. While changes
-/// are made in the Discord server alone, a device signs out only itself ([`Accounts::changes_gate`]).
+/// are made on the site alone, a device signs out only itself ([`Accounts::changes_gate`]).
 async fn device_remove(State(s): State<Accounts>, h: HeaderMap, Path(id): Path<String>) -> Response {
     let (_, who) = match owner(&s, &h) {
         Ok(x) => x,
@@ -1074,6 +1090,10 @@ pub(crate) fn me(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response>
     if !s.registry.cred_live(&who.name, &who.pin_hash) {
         s.presence.lock().unwrap().end(&token);
         return Err(unauthorized());
+    }
+    if let Err(r) = crate::apps::key_gate(s, &who.name, &who.pin_hash) {
+        s.presence.lock().unwrap().end(&token);
+        return Err(r);
     }
     Ok((token, who))
 }
@@ -1195,7 +1215,7 @@ pub(crate) fn friends_answer(s: &Accounts, who: &Who) -> Result<serde_json::Valu
             if let (Some(a), true) = (activity, seat != Some("seated")) {
                 v["game"] = json!(a.game);
                 // The operator's name for it, never one the player sent.
-                if let Some(name) = s.games.get(&a.game) {
+                if let Some(name) = s.game_name(&a.game) {
                     v["gameName"] = json!(name);
                 }
                 v["server"] = json!(a.server);
@@ -1346,7 +1366,7 @@ async fn invites_waiting(State(s): State<Accounts>, h: HeaderMap) -> Response {
         .filter(|i| now.saturating_sub(i.at) < INVITE_TTL_MS)
         .filter_map(|i| Some((i, i.game.as_ref()?)))
         .filter(|(_, game)| only.as_ref().is_none_or(|o| o == *game))
-        .map(|(i, game)| (i.at, json!({"from": i.from, "game": game, "gameName": s.games.get(game), "at": i.at})))
+        .map(|(i, game)| (i.at, json!({"from": i.from, "game": game, "gameName": s.game_name(game), "at": i.at})))
         .collect();
     drop(inv);
     list.sort_by_key(|(at, _)| std::cmp::Reverse(*at));

@@ -50,9 +50,10 @@ spaceanimalsmp = "starfoxmp"
 # invite_url = "https://discord.gg/..."  # optional: named in the refusal players read
 # min_account_age_days = 7
 # required = false                       # true: a gamertag not tied to Discord can't sign in or get tokens
-# changes_in_discord_only = false        # true (with required): accounts are deleted and renamed, and other devices signed
-                                         # out, through the bot alone; the bot must offer all three first
-# changes_message = "Open #my-account in our Discord server."  # what a player who tries it in a game reads (200 characters)
+# changes_on_site_only = false           # true (with required): accounts are deleted and renamed, and other devices signed
+                                         # out, on your site (or by your bot) alone, never by a game; the site must offer
+                                         # all three first
+# changes_message = "Do that at play.example.net/me."  # what a player who tries it in a game reads (200 characters)
 # Sign in with Discord (docs/identity-provider.md). Unset oauth_client_id: off. Redirect: {public_url}/discord/callback
 # oauth_client_id = "1234567890123456789"                              # the sign-in Discord application's id
 # oauth_client_secret_file = "../scratch/keys/discord-oauth-secret.txt"
@@ -64,6 +65,18 @@ spaceanimalsmp = "starfoxmp"
 # oauth_rules = ["No piracy: ..."]                                      # rules quoted above the boxes
 # oauth_rules_url = "https://discord.com/channels/<guild>/<channel>"    # all the rules
 # oauth_events_channel = "1234567890123456789"                       # "npln tied <discord id> <gamertag> signin|link", for your bot
+
+# [apps]
+# Only registered games play (docs/identity-provider.md, "Apps"). Absent: any game does. Needs [discord] with sign-in.
+# site_url = "https://play.example.net"                        # your site: players say yes to an app there
+# site_token_file = "../scratch/keys/site-token.txt"           # 32+ random characters; the site has the same
+# operators = ["1234567890123456789"]                          # Discord ids: they alone approve and ban
+# moderator_role = "1234567890123456789"                       # in guild_id (needs oauth_bot_token_file): may pause apps
+                                                               # and decide appeals
+# unnamed_for = []                                             # passes that name no game (mods from before apps): absent,
+                                                               # for any server; a list, for those servers; empty, none
+# testers = 25                                                 # who may play an app before it is approved
+# per_developer = 10
 
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.

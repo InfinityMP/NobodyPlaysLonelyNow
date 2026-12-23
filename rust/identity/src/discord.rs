@@ -28,7 +28,8 @@
 //!   started.
 //! - `POST /identity/v1/discord/devices/remove {"discordId", "id"}`: signs one of them out; without `id`, all of them.
 //!
-//! With `changes_in_discord_only`, deleting, renaming and signing out another device work through these alone: a game or a
+//! The network's site makes the same calls, with the same token, for a player who signed in there with Discord. With
+//! `changes_on_site_only`, deleting, renaming and signing out another device work through these alone: a game or a
 //! launcher holds a key that signs its player in, and could otherwise do all three with it.
 //!
 //! After a delete or an untie, that Discord account makes no new gamertag for 30 minutes; one PIN reset per 30 minutes.
@@ -67,7 +68,7 @@ pub struct DiscordLinks {
     pub delete_untied_after_hours: u64,
     /// What an untied gamertag reads in the game; `None`: the built-in text.
     pub custom_message: Option<String>,
-    /// While `required`: accounts are deleted and renamed, and other devices signed out, through the bot alone.
+    /// While `required`: accounts are deleted and renamed, and other devices signed out, through these calls alone.
     pub changes_only_here: bool,
     /// What a player who tries it elsewhere reads; `None`: the built-in text.
     pub changes_message: Option<String>,
@@ -87,19 +88,16 @@ impl DiscordLinks {
             required: cfg.required,
             delete_untied_after_hours: cfg.delete_untied_after_hours,
             custom_message: cfg.required_message.clone(),
-            changes_only_here: cfg.changes_in_discord_only,
+            changes_only_here: cfg.changes_on_site_only,
             changes_message: cfg.changes_message.clone(),
         })
     }
 
-    /// The refusal of a change to the account that is made in the Discord server alone (fits the mods' 200
+    /// The refusal of a change to the account that is made on the network's site alone (fits the mods' 200
     /// characters); `None`: it may be made anywhere.
     pub fn changes_refusal(&self) -> Option<String> {
-        (self.required && self.changes_only_here).then(|| match (&self.changes_message, &self.invite_url) {
-            (Some(m), _) => m.clone(),
-            (None, Some(i)) => format!("To keep your account safe, this is done in our Discord server ({i})."),
-            (None, None) => "To keep your account safe, this is done in our Discord server.".to_string(),
-        })
+        let built_in = || "To keep your account safe, this is done on our website.".to_string();
+        (self.required && self.changes_only_here).then(|| self.changes_message.clone().unwrap_or_else(built_in))
     }
 
     /// The refusal a gamertag not tied to Discord gets (fits the mods' 200 characters).
@@ -144,13 +142,16 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
 #[allow(clippy::result_large_err)]
 pub(crate) fn the_bot(a: &Accounts, h: &HeaderMap) -> Result<Arc<DiscordLinks>, Response> {
     let d = a.discord().cloned().ok_or_else(|| error(StatusCode::NOT_FOUND, "NOT_FOUND", "no Discord links here"))?;
-    let sent = bearer(h).unwrap_or("").as_bytes();
-    let want = d.token.as_bytes();
-    let same = sent.len() == want.len() && sent.iter().zip(want).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
-    if !same {
+    if !sent(h, &d.token) {
         return Err(error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "the Discord bot's link token only"));
     }
     Ok(d)
+}
+
+/// Whether the request carries `want` as its bearer token, compared in constant time.
+pub(crate) fn sent(h: &HeaderMap, want: &str) -> bool {
+    let (sent, want) = (bearer(h).unwrap_or("").as_bytes(), want.as_bytes());
+    sent.len() == want.len() && sent.iter().zip(want).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[allow(clippy::result_large_err)]
@@ -233,7 +234,7 @@ fn tie_from_ms(d: &DiscordLinks, id: &str) -> u64 {
 }
 
 /// 403 `DISCORD_TOO_NEW` (`from`: Unix seconds) for an account younger than `min_account_age_days`.
-fn too_new(d: &DiscordLinks, id: &str, now: u64) -> Option<Response> {
+pub(crate) fn too_new(d: &DiscordLinks, id: &str, now: u64) -> Option<Response> {
     let from_ms = tie_from_ms(d, id);
     (now < from_ms).then(|| {
         let body = json!({"error": {
@@ -246,7 +247,7 @@ fn too_new(d: &DiscordLinks, id: &str, now: u64) -> Option<Response> {
 }
 
 /// 429 with `code` and the seconds to wait, in the body and in Retry-After.
-fn wait(code: &str, message: &str, wait_ms: u64) -> Response {
+pub(crate) fn wait(code: &str, message: &str, wait_ms: u64) -> Response {
     let secs = wait_ms.div_ceil(1000).max(1);
     let body = json!({"error": {"code": code, "message": message, "retryAfter": secs}});
     let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
@@ -539,7 +540,7 @@ async fn devices(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<Accoun
     let keys = a.registry().play_keys(&tied);
     let games = |device: Option<&str>| {
         let ids: std::collections::BTreeSet<&str> = keys.iter().filter(|k| k.device.as_deref() == device).filter_map(|k| k.game.as_deref()).collect();
-        ids.into_iter().map(|id| a.game_name(id).map_or(id, String::as_str)).collect::<Vec<_>>()
+        ids.into_iter().map(|id| a.game_name(id).unwrap_or_else(|| id.to_string())).collect::<Vec<_>>()
     };
     let list: Vec<_> = a
         .registry()
@@ -707,9 +708,9 @@ mod tests {
         assert_eq!(d.changes_refusal(), None);
         d.changes_only_here = true;
         let m = d.changes_refusal().unwrap();
-        assert!(m.contains("https://discord.gg/abcdefgh") && m.len() < 200, "{m}");
-        d.changes_message = Some("Press Start in #my-account".into());
-        assert_eq!(d.changes_refusal().as_deref(), Some("Press Start in #my-account"));
+        assert!(m.contains("website") && m.len() < 200, "{m}");
+        d.changes_message = Some("Do that at play.example.net/me".into());
+        assert_eq!(d.changes_refusal().as_deref(), Some("Do that at play.example.net/me"));
         let m = d.required_message();
         assert!(m.contains("/link") && m.contains("https://discord.gg/abcdefgh") && m.len() < 200, "{m}");
         d.custom_message = Some("Press Start in #my-account".into());

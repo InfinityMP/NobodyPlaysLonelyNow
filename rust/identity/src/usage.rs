@@ -20,10 +20,11 @@ use serde_json::{json, Value};
 use crate::provider::{host, Provider};
 
 const DAY_MS: u64 = 86_400_000;
-/// Clients told apart for one name; the rest are "other".
+/// Clients told apart for one name, and names; the rest are "other".
 const MAX_CLIENTS: usize = 64;
+const MAX_NAMES: usize = 256;
 
-type Day = BTreeMap<String, BTreeMap<String, u64>>;
+pub(crate) type Day = BTreeMap<String, BTreeMap<String, u64>>;
 
 #[derive(Default)]
 struct Days {
@@ -44,9 +45,10 @@ fn client(agent: Option<&str>) -> String {
 
 impl Usage {
     /// A request reached the name `name`. The day that ended with it, when one did.
-    fn count(&self, name: &str, agent: Option<&str>, now: u64) -> Option<Day> {
+    pub(crate) fn count(&self, name: &str, agent: Option<&str>, now: u64) -> Option<Day> {
         let mut d = self.0.lock().unwrap();
         let ended = d.turn(now / DAY_MS);
+        let name = if d.today.len() < MAX_NAMES || d.today.contains_key(name) { name } else { "other" };
         let clients = d.today.entry(name.to_string()).or_default();
         let who = client(agent);
         let who = if clients.len() < MAX_CLIENTS || clients.contains_key(&who) { who } else { "other".into() };
@@ -145,5 +147,9 @@ mod tests {
         let told = u.told(5);
         let clients = told["today"]["https://id.example.net"].as_object().unwrap();
         assert_eq!((clients.len(), clients["other"].as_u64()), (MAX_CLIENTS + 1, Some(1000 - MAX_CLIENTS as u64)));
+        (0..1000).for_each(|n| {
+            u.count(&format!("https://made-up-{n}.example"), None, 5);
+        });
+        assert_eq!(u.told(5)["today"].as_object().unwrap().len(), MAX_NAMES + 1);
     }
 }

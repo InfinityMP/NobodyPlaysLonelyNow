@@ -102,7 +102,7 @@ impl From<rusqlite::Error> for RegistryError {
 }
 
 pub struct Registry {
-    db: Mutex<Connection>,
+    pub(crate) db: Mutex<Connection>,
     path: Option<PathBuf>,
     reserved: Vec<String>, // name keys
     expire_secs: u64,
@@ -192,6 +192,12 @@ pub struct PlayKey {
     pub game: Option<String>,
     /// The id of the device it was made on (`None`: one signed in with the PIN).
     pub device: Option<String>,
+    /// The app its player gave it to on the network's site ([`Registry::add_app_key`]); `None`: a launcher made it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// What that app called the device then.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
     pub created: u64,
     pub last_seen: u64,
 }
@@ -355,7 +361,7 @@ fn report_err(code: &'static str, msg: impl Into<String>) -> RegistryError {
 }
 
 /// Printable text only, trimmed and cut to `max` characters.
-fn clean_text(s: &str, max: usize) -> String {
+pub(crate) fn clean_text(s: &str, max: usize) -> String {
     let t: String = s.chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
     t.trim().chars().take(max).collect()
 }
@@ -533,6 +539,11 @@ impl Registry {
                  PRIMARY KEY (key, id)
              ) WITHOUT ROWID;",
         )?;
+        // The app a player gave a play key to on the network's site ('': a launcher made it), and what it called the device.
+        if !has_col("play_keys", "app")? {
+            conn.execute_batch("ALTER TABLE play_keys ADD COLUMN app TEXT NOT NULL DEFAULT ''; ALTER TABLE play_keys ADD COLUMN label TEXT NOT NULL DEFAULT '';")?;
+        }
+        conn.execute_batch(crate::apps::SCHEMA)?;
         let r = Self {
             db: Mutex::new(conn),
             path: db_path,
@@ -883,14 +894,42 @@ impl Registry {
         if Self::plays_only(cred) {
             return Err(RegistryError::PlayKey);
         }
-        let game = game.unwrap_or(EVERY_GAME);
         let key = names::key(name);
-        let (id, secret, play_key) = new_key();
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         if Self::cred_row(&tx, &key, cred).is_none() {
             return Err(RegistryError::NotFound);
         }
+        let made = Self::insert_play_key(&tx, &key, game, Self::device_of_cred(cred).unwrap_or(""), ("", ""), now)?;
+        tx.commit()?;
+        Ok(made)
+    }
+
+    /// A play key that `name` themselves gives an app, on the network's site ([`crate::apps`]): for `game`, or for every
+    /// game (`None`: a launcher). It belongs to no device, so it ends when its player ends it, or with a new PIN.
+    pub fn add_app_key(&self, name: &str, app: &str, game: Option<&str>, label: &str, now: u64) -> Result<(String, String), RegistryError> {
+        let key = names::key(name);
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&key], |r| r.get::<_, i64>(0))? == 0 {
+            return Err(RegistryError::NotFound);
+        }
+        let label = clean_text(label, 40).replace('\n', " ");
+        let made = Self::insert_play_key(&tx, &key, game, "", (app, &label), now)?;
+        tx.commit()?;
+        Ok(made)
+    }
+
+    /// The app that the player gave the play key behind `cred` to; `None`: none did.
+    pub fn app_of_cred(&self, name: &str, cred: &str) -> Option<String> {
+        let id = cred.strip_prefix("play:")?.split(':').nth(1)?;
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT app FROM play_keys WHERE key = ?1 AND id = ?2 AND app <> ''", params![names::key(name), id], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    fn insert_play_key(tx: &Connection, key: &str, game: Option<&str>, device: &str, (app, label): (&str, &str), now: u64) -> Result<(String, String), RegistryError> {
+        let game = game.unwrap_or(EVERY_GAME);
+        let (id, secret, play_key) = new_key();
         for (same, keep) in [("game = ?3", MAX_PLAY_KEYS_PER_GAME), ("?3 = ?3", MAX_PLAY_KEYS)] {
             tx.execute(
                 &format!(
@@ -901,17 +940,16 @@ impl Registry {
             )?;
         }
         tx.execute(
-            "INSERT INTO play_keys (key, id, hash, game, device, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![key, id, sha_hex(&secret), game, Self::device_of_cred(cred).unwrap_or(""), now as i64],
+            "INSERT INTO play_keys (key, id, hash, game, device, app, label, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![key, id, sha_hex(&secret), game, device, app, label, now as i64],
         )?;
-        tx.commit()?;
         Ok((id, play_key))
     }
 
     /// The play keys of `name`, the latest used first.
     pub fn play_keys(&self, name: &str) -> Vec<PlayKey> {
         let db = self.db.lock().unwrap();
-        let Ok(mut st) = db.prepare("SELECT id, game, device, created, last_seen FROM play_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC, id") else {
+        let Ok(mut st) = db.prepare("SELECT id, game, device, created, last_seen, app, label FROM play_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC, id") else {
             return vec![];
         };
         st.query_map([names::key(name)], |r| {
@@ -919,6 +957,8 @@ impl Registry {
                 id: r.get(0)?,
                 game: Some(r.get::<_, String>(1)?).filter(|g| g != EVERY_GAME),
                 device: Some(r.get::<_, String>(2)?).filter(|d| !d.is_empty()),
+                app: Some(r.get::<_, String>(5)?).filter(|a| !a.is_empty()),
+                label: r.get(6)?,
                 created: r.get::<_, i64>(3)? as u64,
                 last_seen: r.get::<_, i64>(4)? as u64,
             })

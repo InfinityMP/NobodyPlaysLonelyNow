@@ -40,13 +40,18 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         Some(d) => crate::oauth::OAuth::from_config(d, &cfg.identity.public_url)?.map(|o| Arc::new(o.also_names(&cfg.identity.also_issuer))),
         None => None,
     };
+    let apps = match &cfg.apps {
+        Some(p) => Some(Arc::new(crate::apps::Apps::from_config(p)?)),
+        None => None,
+    };
     let accounts = Accounts::new(registry, admin_token, system_clock(), Arc::new(NoSeats))
         .with_privacy(policy)
         .with_games(cfg.games.clone())
         .with_game_aliases(cfg.game_aliases.clone())
         .with_stats_token(stats_token)
         .with_discord(discord)
-        .with_oauth(oauth);
+        .with_oauth(oauth)
+        .with_apps(apps);
     let keys: Vec<String> = issuer.public_keys().into_iter().map(|(kid, key)| format!("{kid}:{key}")).collect();
     let snapshots = match &cfg.snapshots {
         Some(s) => crate::snapshots::Snapshots::from_config(s, system_clock())?,
@@ -132,7 +137,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         None => println!("discord links: off (gamertag and PIN)"),
     }
     if provider.accounts().discord().is_some_and(|d| d.changes_refusal().is_some()) {
-        println!("accounts are deleted and renamed, and other devices signed out, in the Discord server alone");
+        println!("accounts are deleted and renamed, and other devices signed out, on the network's site alone");
     }
     if let Some(o) = provider.accounts().oauth() {
         println!(
@@ -143,6 +148,21 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
                 None => "no join (no oauth_bot_token_file)".to_string(),
             }
         );
+    }
+    match (&cfg.apps, provider.accounts().registry().apps()) {
+        (Some(p), Ok(apps)) => println!(
+            "apps: {} registered; players sign in to them at {}; {} operator(s), {}; passes that name no game {}",
+            apps.len(),
+            p.site_url,
+            p.operators.len(),
+            if p.moderator_role.is_some() { "moderators by role" } else { "no moderators" },
+            match p.unnamed_for.as_deref() {
+                None => "still for any server".to_string(),
+                Some([]) => "refused".to_string(),
+                Some(only) => format!("only for {}", only.join(", ")),
+            }
+        ),
+        _ => println!("apps: off (passes for any game)"),
     }
     let p = provider.accounts().privacy();
     println!(

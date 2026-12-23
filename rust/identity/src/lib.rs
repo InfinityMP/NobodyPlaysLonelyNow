@@ -3,11 +3,13 @@
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! The player's identity: gamertags and their PINs, consent to the privacy policy, friends, reports and bans
 //! (`registry`), the launcher's sign-ins (`presence`), the policy itself (`privacy`), what a name may be (`names`) and
-//! the rate limits that guard all of it (`limits`), and the network's game servers' stats snapshots (`snapshots`).
+//! the rate limits that guard all of it (`limits`), the network's game servers' stats snapshots (`snapshots`), and the
+//! games registered with the network (`apps`), which its site shows and changes (`site`).
 //!
 //! A seat server with its own accounts embeds this crate; an Identity Provider serves it to the game servers that
 //! trust it (docs/identity-provider.md).
 
+pub mod apps;
 pub mod discord;
 pub mod guessing;
 pub mod http;
@@ -20,6 +22,7 @@ pub mod privacy;
 pub mod provider;
 pub mod registry;
 pub mod serve;
+pub mod site;
 pub mod snapshots;
 pub mod usage;
 
