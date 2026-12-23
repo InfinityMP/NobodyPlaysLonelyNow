@@ -4,21 +4,21 @@ NobodyPlaysLonelyNow is free software under the **GNU Affero General Public Lice
 with the additional terms in `ADDITIONAL-TERMS.md` (SPDX: `AGPL-3.0-or-later`). Copyright (C) 2026 anarqz and
 contributors.
 
-## Attribution
+## Your changes
 
-A product built on this code, a mod, a launcher, an app or a server, must show this line, unchanged, in its legal or
-about notices (`ADDITIONAL-TERMS.md`, section 1):
-
-> Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow
-
-A server whose code you changed must also offer its source to the players who use it (the AGPL, section 13).
+Nothing built on this code has to credit it. A server whose code you changed must offer its source to the players who use
+it (the AGPL, section 13).
 
 ## The mod core
 
 The mod core (`mod-core/`) is under the same license, with an additional permission (`ADDITIONAL-TERMS.md`, section 3):
 a game's own program that can't be under the AGPL, for example a recompilation that ships code translated from the
-game, may link it, if the mod core and the mod's code based on it stay AGPL with their source offered, and the
-player can reach the attribution line from the mod's or the game's menus.
+game, may link it, if the mod core and the mod's code based on it stay AGPL with their source offered.
+
+## The token checker
+
+`rust/identity-token`, which signs and checks the passes players carry to a game server, is under the MIT license
+(`rust/identity-token/LICENSE`), so any server can use it, whatever its own license.
 
 Until commit 144f092 this repository was under the GNU GPL, version 3 or later, and the mod core also under the MIT
 License: those versions keep those licenses. Every contributor agreed to the change. The third-party file the mod

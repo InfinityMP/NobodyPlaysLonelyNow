@@ -51,5 +51,5 @@ means every older mod keeps asking for none, so decide before 1.0.
   and native), and the non-affiliation statement.
 - `NOTICE.md`: where the code comes from, and the NPLN submodule.
 - `LICENSE`: AGPL-3.0-or-later, the same as NPLN, with its additional terms (`npln/ADDITIONAL-TERMS.md`): the release
-  shows the line "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow" on a page the player can reach.
+  says so in its README or on a page the player can reach, with where its source is.
 - Push `main`, run `release.yml` by hand, unzip its artifact into a clean runtime and play once. Then tag.

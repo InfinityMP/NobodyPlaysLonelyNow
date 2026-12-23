@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
-// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
-// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
+// Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 // The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
 // Adapted from MKWMP 33f39f3 (native/probe/src/online/account.h).
 // The player's account on a server of the product: a name (3-16 of [A-Za-z0-9_-]) and the 6-digit PIN the server gave

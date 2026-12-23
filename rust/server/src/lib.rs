@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
-// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
-// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
+// Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! The server program of a game on the NPLN protocol, as a library: a game's own binary calls [`run`] with its
 //! product identity and its rules, and is then `server` (`server.exe` on Windows). One VM can run both parts:
 //!
@@ -56,10 +55,9 @@ pub struct RoomNow<'a> {
 /// See [`NexGame::rooms`].
 pub type Look = Box<dyn Fn(&[RoomNow<'_>]) + Send + Sync>;
 
-/// The attribution line every program built on NobodyPlaysLonelyNow keeps in the notices it shows (ADDITIONAL-TERMS.md,
-/// section 1): a server prints it at start and with `--version`.
+/// What a server is built on, said at its start and with `--version`: where its players find the source.
 pub const ATTRIBUTION: &str = "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow";
-/// Its license, next to the attribution line.
+/// Its license, on the next line.
 pub const LICENSE_NOTICE: &str =
     "Free software under the GNU AGPL, version 3 or later, with additional terms (ADDITIONAL-TERMS.md); no warranty.";
 
@@ -93,7 +91,7 @@ async fn run_game(product: product::Product, game: Game) {
         println!("{} server {}\nNobodyPlaysLonelyNow server {}\n{ATTRIBUTION}\n{LICENSE_NOTICE}", p.name, p.version, env!("CARGO_PKG_VERSION"));
         return;
     }
-    // Every command that serves says what it is built on (ADDITIONAL-TERMS.md, section 1.3).
+    // Every command that serves says what it is built on.
     if !matches!(cmd, Some("admin") | Some("keygen")) {
         eprintln!("{ATTRIBUTION}\n{LICENSE_NOTICE}");
     }

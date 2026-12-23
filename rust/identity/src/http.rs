@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
-// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
-// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
+// Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! The accounts' HTTP API: the privacy policy and consent, profiles (gamertags and PINs), the launcher's sign-in
 //! (presence), friends, game invitations, reports, bans and their admin calls. JSON in and out; a signed-in launcher
 //! authenticates with `Authorization: Bearer <token>`, an admin call with the admin token, from this machine only.

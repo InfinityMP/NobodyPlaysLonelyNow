@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
-// Free software under the GNU AGPL v3 or later (LICENSE) with the additional terms in ADDITIONAL-TERMS.md: a product
-// built on this file must show "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow".
+// Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! By which of its names an Identity Provider that moved is still reached, and by which clients: so that the old name can
 //! go once nobody asks for it. Counted by day, in memory; a client is what its software calls itself (`User-Agent`, its
 //! first word: `mkwmp`, `infinity-launcher/2.1.0`). Nothing about a player is kept: no address, name or account.

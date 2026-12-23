@@ -3,9 +3,7 @@
 __NAME__, Copyright (C) 2026 its contributors. GNU AGPL, version 3 or later (`LICENSE`), with NobodyPlaysLonelyNow's
 additional terms (`npln/ADDITIONAL-TERMS.md`).
 
-> Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow
-
-This mod shows that line on its online/about page, as NobodyPlaysLonelyNow's license requires; keep it there.
+Built on NobodyPlaysLonelyNow. Whoever changes this mod or its server offers the source of the changes, as the license says.
 
 - `npln/` is NobodyPlaysLonelyNow (https://github.com/InfinityMP/NobodyPlaysLonelyNow), a git submodule, under its own
   notice.

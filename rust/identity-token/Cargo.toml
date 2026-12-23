@@ -2,7 +2,8 @@
 name = "identity-token"
 version = "0.1.0"
 edition.workspace = true
-license.workspace = true
+# MIT, unlike the rest: any game server can check a player's pass with it, whatever its own license (LICENSE here).
+license = "MIT"
 
 # Only what signing and checking a token takes: a game server that is not built on this workspace can depend on this
 # crate alone (the `identity` crate brings SQLite and an HTTP server).

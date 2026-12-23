@@ -7,22 +7,10 @@ of this repository that names this file, and of every work based on such a file.
 
 Copyright (C) 2026 anarqz and contributors.
 
-## 1. Attribution (section 7(b))
+## 1. No credit line
 
-**The attribution line:**
-
-> Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow
-
-1. Keep the copyright notices, the license notices and the attribution line in every file that has them, and in every
-   copy or modified version of such a file.
-2. A work that contains this software, or a work based on it, in whole or in part, and that has an interactive user
-   interface, must show the attribution line among its **Appropriate Legal Notices** (section 0 and section 5(d) of
-   the license): on a screen, page or dialog that a user can reach from the work's own menus, together with the
-   work's license notice. The line is shown as text, legible, unchanged, and with the link as written (as a clickable
-   link where the interface can show one).
-3. A work without an interactive user interface (for example a server) must keep the attribution line in its
-   documentation and in the notices it shows or prints about itself, such as its `--version` or `--help` output, a
-   status or about page, or its log at start, where it has any of these.
+Earlier versions had to be credited, with a line of text, by whatever was built on them. That is no longer asked, for this
+version or for any earlier one. The copyright and license notices in the files stay, as the license says (sections 4 and 5).
 
 ## 2. Origin and names (sections 7(c) and 7(e))
 
@@ -30,8 +18,7 @@ Copyright (C) 2026 anarqz and contributors.
    for example in its name and version, and must not be presented as made, run or endorsed by anarqz or InfinityMP
    unless it is.
 2. This license grants no right to use the names "NobodyPlaysLonelyNow" and "InfinityMP", or their logos, as a trademark,
-   service mark or product name, except as needed to show the attribution line and to describe the origin of the work
-   truthfully.
+   service mark or product name, except as needed to describe the origin of the work truthfully.
 
 ## 3. Additional permission for the mod core (section 7, additional permissions)
 
@@ -49,13 +36,11 @@ providing the Corresponding Source of the Game Program's own code, **provided th
 1. The Mod Core, and every modification of it, stays under the GNU AGPL with these additional terms, and you convey its
    Corresponding Source (the Mod Core's and your modifications', including the mod's own code that is based on the
    Mod Core) as the license requires, sections 6 and 13 included.
-2. The combined work shows the attribution line as section 1 above requires: on a screen of the mod or of the Game
-   Program that a player can reach from the mod's or the game's own menus (an about, credits, settings or online page).
-3. The combined work names the license of the Mod Core (GNU AGPL version 3 or later, with these additional terms) and
-   says where its source is, next to the attribution line.
+2. The combined work names the license of the Mod Core (GNU AGPL version 3 or later, with these additional terms) and
+   says where its source is, in its documentation or on a screen a player can reach.
 
 When you convey a covered work based on the Mod Core, you may remove this additional permission from your copy, but
-not the terms of sections 1 and 2.
+not the terms of section 2.
 
 ## 4. Earlier versions
 
