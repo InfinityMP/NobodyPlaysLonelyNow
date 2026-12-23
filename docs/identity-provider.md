@@ -314,13 +314,14 @@ and Send Messages there.
 ## Keys that only play
 
 A PIN or a device key is the player: whoever holds one can do all the player can. A game needs far less. So a launcher that
-signed its player in asks for a **play key** for each game it starts, and hands the game that one:
+signed its player in asks for a **play key**, and hands the games that one:
 
-- `POST /identity/v1/play-keys {"game"}` (the launcher's presence bearer): `201 {"id", "key", "game"}`, the key shown once.
+- `POST /identity/v1/play-keys {"game"?}` (the launcher's presence bearer): `201 {"id", "key", "game"}`, the key shown once.
+  Without `game` it plays every game: that one goes in the account file the games of a computer share.
 - It has the form of a device key (`d.<8 hex>.<32 hex>`) and goes wherever a PIN goes, so every released mod takes it
-  unchanged. The sign-in's answer then has `"onlyGame"`.
-- **It does what playing takes, for its game alone:** signing in, tokens (each names its game, so no other game's server
-  takes one), friends and requests, invitations, what is being played, accepting the privacy policy, reports.
+onlyGame`."onlyGame"`.
+- **It does what playing takes, one made for a game for that game alone:** signing in, tokens (each then names that game,
+  so no other game's server takes one), friends and requests, invitations, what is being played, accepting the privacy policy, reports.
 - **It does nothing to the account.** `403 KEY_LIMITED` for deleting or renaming it, who sees its friends, its devices, a
   play key of its own, or another game's tokens, invitations and activity. It ties no gamertag to a Discord account.
 - **It ends with what made it:** with the device that asked for it, or, asked for by a device signed in with the PIN, when

@@ -88,9 +88,10 @@ impl Idp {
         if st == StatusCode::OK { Ok(r["token"].as_str().unwrap().into()) } else { Err(code(&r).into()) }
     }
 
-    /// A play key for `game`, asked for with the sign-in `t`: (its id, the key).
+    /// A play key for `game` ("": every game), asked for with the sign-in `t`: (its id, the key).
     async fn play_key(&self, t: &str, game: &str) -> (String, String) {
-        let (st, r) = self.call("POST", "/play-keys", t, json!({"game": game})).await;
+        let body = if game.is_empty() { json!({}) } else { json!({"game": game}) };
+        let (st, r) = self.call("POST", "/play-keys", t, body).await;
         assert_eq!(st, StatusCode::CREATED, "{r}");
         (r["id"].as_str().unwrap().into(), r["key"].as_str().unwrap().into())
     }
@@ -141,6 +142,33 @@ async fn a_play_key_plays_its_game() {
     assert_eq!(i.call("GET", "/friends", &launcher, Value::Null).await.0, StatusCode::OK);
 }
 
+/// One key for every game on the computer: what the games of one account file share. A pass names the game it was asked for.
+#[tokio::test]
+async fn one_play_key_plays_every_game() {
+    let i = idp(false, |p| p);
+    let (_, key) = i.player("Ana", ANA);
+    let launcher = i.sign_in("Ana", &key).await.unwrap();
+    let (id, play) = i.play_key(&launcher, "").await;
+    let (st, r) = i.call("POST", "/presence", "", json!({"name": "Ana", "pin": play})).await;
+    assert_eq!((st, &r["onlyPlays"], &r["onlyGame"]), (StatusCode::OK, &json!(true), &Value::Null), "{r}");
+    let games = r["token"].as_str().unwrap();
+    for game in [None, Some("starfoxmp"), Some("mkwmp")] {
+        let (st, r) = i.call("POST", "/tokens", games, json!({"aud": SF, "game": game})).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!(issuer().verifier().verify(r["token"].as_str().unwrap(), Some(SF), NOW).unwrap().game.as_deref(), game);
+    }
+    for game in ["starfoxmp", "mkwmp"] {
+        let (st, r) = i.call("PUT", "/presence/activity", games, json!({"game": game, "server": SF})).await;
+        assert_eq!(st, StatusCode::NO_CONTENT, "{r}");
+    }
+    let listed = i.call("GET", "/play-keys", &launcher, Value::Null).await.1;
+    assert_eq!((&listed["playKeys"][0]["id"], &listed["playKeys"][0]["game"]), (&json!(id), &Value::Null), "{listed}");
+    let (st, r) = i.call("POST", "/play-keys", &launcher, json!({"game": "*"})).await;
+    assert_eq!((st, code(&r)), (StatusCode::BAD_REQUEST, "GAME_INVALID"));
+    // The player's own sign-in says nothing of the kind.
+    let own = i.call("POST", "/presence", "", json!({"name": "Ana", "pin": key})).await.1;
+    assert!(own.get("onlyPlays").is_none() && own.get("onlyGame").is_none(), "{own}");
+}
 /// Nothing a game does with its key takes the account from its player, shows where else they are signed in, or speaks for
 /// another game.
 #[tokio::test]
@@ -153,24 +181,32 @@ async fn a_play_key_changes_nothing_of_the_account() {
     let device = i.call("GET", "/devices", &launcher, Value::Null).await.1["devices"][0]["id"].as_str().unwrap().to_string();
     let (_, play) = i.play_key(&launcher, "starfoxmp").await;
     let (other, _) = i.play_key(&launcher, "mkwmp").await;
+    let (_, every) = i.play_key(&launcher, "").await;
     let game = i.sign_in("Ana", &play).await.unwrap();
     let none = Value::Null;
-    for (method, path, bearer, body) in [
-        ("DELETE", "/profiles/Ana".to_string(), "", json!({"pin": play})),
-        ("PUT", "/players/me/name".into(), &game[..], json!({"name": "Stolen"})),
-        ("PUT", "/players/me/friends-visibility".into(), &game, json!({"friendsVisibility": "everyone"})),
-        ("GET", "/devices".into(), &game, none.clone()),
-        ("DELETE", format!("/devices/{device}"), &game, none.clone()),
-        ("POST", "/play-keys".into(), &game, json!({"game": "starfoxmp"})),
-        ("GET", "/play-keys".into(), &game, none.clone()),
-        ("DELETE", format!("/play-keys/{other}"), &game, none.clone()),
+    let mut tries = vec![];
+    for (key, signed_in) in [(&play, game.clone()), (&every, i.sign_in("Ana", &every).await.unwrap())] {
+        tries.extend([
+            ("DELETE", "/profiles/Ana".to_string(), String::new(), json!({"pin": key})),
+            ("PUT", "/players/me/name".into(), signed_in.clone(), json!({"name": "Stolen"})),
+            ("PUT", "/players/me/friends-visibility".into(), signed_in.clone(), json!({"friendsVisibility": "everyone"})),
+            ("GET", "/devices".into(), signed_in.clone(), none.clone()),
+            ("DELETE", format!("/devices/{device}"), signed_in.clone(), none.clone()),
+            ("POST", "/play-keys".into(), signed_in.clone(), json!({"game": "starfoxmp"})),
+            ("POST", "/play-keys".into(), signed_in.clone(), json!({})),
+            ("GET", "/play-keys".into(), signed_in.clone(), none.clone()),
+            ("DELETE", format!("/play-keys/{other}"), signed_in, none.clone()),
+        ]);
+    }
+    tries.extend([
         // another game's
-        ("POST", "/tokens".into(), &game, json!({"aud": SF, "game": "mkwmp"})),
-        ("PUT", "/presence/activity".into(), &game, json!({"game": "mkwmp", "server": SF})),
-        ("POST", "/invites".into(), &game, json!({"data": "01", "game": "mkwmp"})),
-        ("GET", "/invites?game=mkwmp".into(), &game, none),
-    ] {
-        let (st, r) = i.call(method, &path, bearer, body).await;
+        ("POST", "/tokens".into(), game.clone(), json!({"aud": SF, "game": "mkwmp"})),
+        ("PUT", "/presence/activity".into(), game.clone(), json!({"game": "mkwmp", "server": SF})),
+        ("POST", "/invites".into(), game.clone(), json!({"data": "01", "game": "mkwmp"})),
+        ("GET", "/invites?game=mkwmp".into(), game, none),
+    ]);
+    for (method, path, bearer, body) in tries {
+        let (st, r) = i.call(method, &path, &bearer, body).await;
         assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "KEY_LIMITED"), "{method} {path}: {r}");
         assert!(r["error"]["message"].as_str().unwrap().len() < 200);
     }
@@ -181,7 +217,7 @@ async fn a_play_key_changes_nothing_of_the_account() {
     i.accounts.registry().link_discord("Ana", &pin, ANA, NOW).unwrap();
     // All of it still stands, and a game's tries never counted as guesses at the PIN.
     assert!(i.sign_in("Ana", &pin).await.is_ok() && i.sign_in("Ana", &key).await.is_ok());
-    assert_eq!(i.call("GET", "/play-keys", &launcher, Value::Null).await.1["playKeys"].as_array().unwrap().len(), 2);
+    assert_eq!(i.call("GET", "/play-keys", &launcher, Value::Null).await.1["playKeys"].as_array().unwrap().len(), 3);
 }
 
 /// A play key ends with the device it was made on, or, made with the PIN, with that PIN. Its sign-ins end at once.

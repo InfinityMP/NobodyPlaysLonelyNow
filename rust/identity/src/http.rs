@@ -204,7 +204,7 @@ impl Accounts {
         &self.game_aliases
     }
 
-    /// The one game a sign-in bound to `cred` plays, by the id it is kept under; `None`: the player's own sign-in.
+    /// The one game a sign-in bound to `cred` plays, by the id it is kept under; `None`: every game.
     pub(crate) fn only_game(&self, cred: &str) -> Option<String> {
         Registry::game_of_cred(cred).map(|g| self.game_id(g.to_string()))
     }
@@ -943,8 +943,9 @@ async fn presence_sign_in(
                 "privacyVersion": s.privacy.version,
                 "privacyEnforced": s.privacy.enforce,
             });
-            if let Some(game) = s.only_game(&hash) {
-                answer["onlyGame"] = json!(game);
+            if Registry::plays_only(&hash) {
+                answer["onlyPlays"] = json!(true);
+                answer["onlyGame"] = json!(s.only_game(&hash));
             }
             no_store(answer)
         }
@@ -1038,13 +1039,13 @@ async fn device_remove(State(s): State<Accounts>, h: HeaderMap, Path(id): Path<S
 #[allow(clippy::result_large_err)]
 pub(crate) fn owner(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
     let (token, who) = me(s, h)?;
-    match Registry::game_of_cred(&who.pin_hash) {
-        Some(_) => Err(registry_error(RegistryError::PlayKey)),
-        None => Ok((token, who)),
+    if Registry::plays_only(&who.pin_hash) {
+        return Err(registry_error(RegistryError::PlayKey));
     }
+    Ok((token, who))
 }
 
-/// A play key speaks for its own game alone: `403 KEY_LIMITED` when `game` is another. A client that names none is an
+/// A play key made for one game speaks for that one: `403 KEY_LIMITED` when `game` is another. A client that names none is an
 /// older one, and may.
 #[allow(clippy::result_large_err)]
 pub(crate) fn plays(s: &Accounts, who: &Who, game: Option<&str>) -> Result<(), Response> {

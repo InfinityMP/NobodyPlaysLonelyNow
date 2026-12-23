@@ -528,7 +528,8 @@ async fn rename(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<RenameBod
 
 /// Where this Discord account's gamertag is signed in: `{"name", "devices": [{"id", "label", "created", "lastSeen",
 /// "games": [name]}], "games": [name]}`, the latest used first. `games`: those a device started, by the operator's names
-/// (an id it named no game for: the id); the outer ones, on a device signed in with the PIN, which has no key.
+/// (an id it named no game for: the id), where each has a key of its own; the outer ones, on a device signed in with
+/// the PIN, which has no key.
 async fn devices(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<AccountQuery>) -> Response {
     let tied = match owned(&a, &h, &q.discord_id) {
         Ok(t) => t,
@@ -536,7 +537,7 @@ async fn devices(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<Accoun
     };
     let keys = a.registry().play_keys(&tied);
     let games = |device: Option<&str>| {
-        let ids: std::collections::BTreeSet<&str> = keys.iter().filter(|k| k.device.as_deref() == device).map(|k| k.game.as_str()).collect();
+        let ids: std::collections::BTreeSet<&str> = keys.iter().filter(|k| k.device.as_deref() == device).filter_map(|k| k.game.as_deref()).collect();
         ids.into_iter().map(|id| a.game_name(id).map_or(id, String::as_str)).collect::<Vec<_>>()
     };
     let list: Vec<_> = a

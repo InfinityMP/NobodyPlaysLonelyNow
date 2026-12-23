@@ -181,12 +181,16 @@ fn play_cred(game: &str, id: &str, hash: &str) -> String {
     format!("play:{game}:{id}:{hash}")
 }
 
-/// A key that signs its player in to play one game and nothing more ([`Registry::add_play_key`]).
+/// Where a play key names its game: it plays every one.
+const EVERY_GAME: &str = "*";
+
+/// A key that signs its player in to play and nothing more ([`Registry::add_play_key`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayKey {
     pub id: String,
-    pub game: String,
+    /// The one game it plays (`None`: every game).
+    pub game: Option<String>,
     /// The id of the device it was made on (`None`: one signed in with the PIN).
     pub device: Option<String>,
     pub created: u64,
@@ -730,7 +734,7 @@ impl Registry {
     /// spelling and marks the profile as used.
     pub fn login(&self, name: &str, pin: &str, now: u64) -> Result<String, RegistryError> {
         match self.login_cred(name, pin, now)? {
-            (_, cred) if Self::game_of_cred(&cred).is_some() => Err(RegistryError::PlayKey),
+            (_, cred) if Self::plays_only(&cred) => Err(RegistryError::PlayKey),
             (name, _) => Ok(name),
         }
     }
@@ -814,7 +818,7 @@ impl Registry {
         let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
         let key = names::key(name);
         let cred = self.check_secret(&row, &key, pin, now)?;
-        if Self::game_of_cred(&cred).is_some() {
+        if Self::plays_only(&cred) {
             return Err(RegistryError::PlayKey);
         }
         // Only the row whose secret was checked (not a re-registration since).
@@ -859,15 +863,16 @@ impl Registry {
         )?)
     }
 
-    /// A new key that plays `game` as `name` and does nothing else to the account: what a launcher gives a game instead
-    /// of the player's own key. It has the form of a device key, so every game that takes one takes it. It belongs to
+    /// A new key that plays `game` (`None`: every game) as `name` and does nothing to the account: what a launcher gives
+    /// a game, or all of them, instead of the player's own key. It has the form of a device key, so every game that takes one takes it. It belongs to
     /// the device whose sign-in (`cred`) asked, and ends with that: with the device's key, or, for a device signed in
     /// with the PIN, when the PIN changes. `NotFound`: that sign-in is over. `PlayKey`: it is a play key itself.
     /// Answers the key's id and the key, shown once.
-    pub fn add_play_key(&self, name: &str, cred: &str, game: &str, now: u64) -> Result<(String, String), RegistryError> {
-        if Self::game_of_cred(cred).is_some() {
+    pub fn add_play_key(&self, name: &str, cred: &str, game: Option<&str>, now: u64) -> Result<(String, String), RegistryError> {
+        if Self::plays_only(cred) {
             return Err(RegistryError::PlayKey);
         }
+        let game = game.unwrap_or(EVERY_GAME);
         let key = names::key(name);
         let (id, secret, play_key) = new_key();
         let mut db = self.db.lock().unwrap();
@@ -901,7 +906,7 @@ impl Registry {
         st.query_map([names::key(name)], |r| {
             Ok(PlayKey {
                 id: r.get(0)?,
-                game: r.get(1)?,
+                game: Some(r.get::<_, String>(1)?).filter(|g| g != EVERY_GAME),
                 device: Some(r.get::<_, String>(2)?).filter(|d| !d.is_empty()),
                 created: r.get::<_, i64>(3)? as u64,
                 last_seen: r.get::<_, i64>(4)? as u64,
@@ -960,9 +965,14 @@ impl Registry {
         cred.strip_prefix("device:").and_then(|r| r.split(':').next())
     }
 
-    /// The one game a sign-in bound to `cred` plays (`None`: it is the player's own, by PIN or device key).
+    /// Whether a sign-in bound to `cred` came from a play key; else it is the player's own, by PIN or device key.
+    pub fn plays_only(cred: &str) -> bool {
+        cred.starts_with("play:")
+    }
+
+    /// The one game a sign-in bound to `cred` plays (`None`: every game).
     pub fn game_of_cred(cred: &str) -> Option<&str> {
-        cred.strip_prefix("play:").and_then(|r| r.split(':').next())
+        cred.strip_prefix("play:").and_then(|r| r.split(':').next()).filter(|g| *g != EVERY_GAME)
     }
 
     /// Admin: a new PIN for an existing name. The play keys made by the old one end with it.
@@ -2529,7 +2539,7 @@ mod tests {
         let pin = r.register("Ana", 1, false).unwrap();
         let device = r.add_device("Ana", "Windows PC", 1).unwrap();
         let cred = |name: &str, secret: &str| r.login_cred(name, secret, 1).map(|(_, cred)| cred);
-        let made = [&pin, &device].map(|s| r.add_play_key("Ana", &cred("Ana", s).unwrap(), "starfoxmp", 1).unwrap().1);
+        let made = [&pin, &device].map(|s| r.add_play_key("Ana", &cred("Ana", s).unwrap(), Some("starfoxmp"), 1).unwrap().1);
         assert_eq!(r.login("Ana", &made[0], 1), Err(RegistryError::PlayKey), "it is not the player");
         r.rename("Ana", "Anna", 2).unwrap();
         assert!(made.iter().all(|k| cred("Anna", k).is_ok()));
@@ -2560,16 +2570,16 @@ mod tests {
         let r = Registry::open(None, &[], 0).unwrap();
         let pin = r.register("Ana", 1, false).unwrap();
         let (_, me) = r.login_cred("Ana", &pin, 1).unwrap();
-        let (_, other) = r.add_play_key("Ana", &me, "mkwmp", 1).unwrap();
-        let keys: Vec<String> = (0..MAX_PLAY_KEYS_PER_GAME as u64).map(|n| r.add_play_key("Ana", &me, "starfoxmp", 10 + n).unwrap().1).collect();
+        let (_, other) = r.add_play_key("Ana", &me, Some("mkwmp"), 1).unwrap();
+        let keys: Vec<String> = (0..MAX_PLAY_KEYS_PER_GAME as u64).map(|n| r.add_play_key("Ana", &me, Some("starfoxmp"), 10 + n).unwrap().1).collect();
         assert!(r.login_cred("Ana", &keys[0], 100_000).is_ok(), "the first is used again");
-        let (_, new) = r.add_play_key("Ana", &me, "starfoxmp", 100_001).unwrap();
+        let (_, new) = r.add_play_key("Ana", &me, Some("starfoxmp"), 100_001).unwrap();
         assert_eq!(r.play_keys("Ana").len(), MAX_PLAY_KEYS_PER_GAME + 1);
         for (key, stays) in [(&other, true), (&keys[0], true), (&keys[1], false), (&keys[2], true), (&new, true)] {
             assert_eq!(r.login_cred("Ana", key, 100_002).is_ok(), stays);
         }
         for n in 0..MAX_PLAY_KEYS as u64 + 5 {
-            r.add_play_key("Ana", &me, &format!("game-{n}"), 200_000 + n).unwrap();
+            r.add_play_key("Ana", &me, Some(&format!("game-{n}")), 200_000 + n).unwrap();
         }
         assert_eq!(r.play_keys("Ana").len(), MAX_PLAY_KEYS);
     }

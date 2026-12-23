@@ -237,11 +237,11 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlayKeyBody {
-    game: String,
+    game: Option<String>,
 }
 
-/// `POST /identity/v1/play-keys {"game"}`: a key that plays that game as the player and does nothing to their account:
-/// `{"id", "key", "game"}`, the key shown once. It goes where a PIN goes. The launcher keeps it for the game and hands it
+/// `POST /identity/v1/play-keys {"game"?}`: a key that plays that game (none named: every game) as the player and does
+/// nothing to their account: `{"id", "key", "game"}`, the key shown once. It goes where a PIN goes. The launcher hands it
 /// over instead of the key it signed in with itself. 403 `KEY_LIMITED` for one signed in with a play key.
 async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKeyBody>) -> Response {
     let a = &s.accounts;
@@ -256,11 +256,11 @@ async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKey
     if let Err(w) = a.limiter().lock().unwrap().take(&format!("playkey:{}", who.key), limits::PLAY_KEYS_PER_NAME, now) {
         return too_many(w);
     }
-    if !valid_game(&b.game) {
+    if b.game.as_deref().is_some_and(|g| !valid_game(g)) {
         return error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: 1-24 of a-z 0-9 -");
     }
-    let game = a.game_id(b.game);
-    match a.registry().add_play_key(&who.name, &who.pin_hash, &game, now / 1000) {
+    let game = b.game.map(|g| a.game_id(g));
+    match a.registry().add_play_key(&who.name, &who.pin_hash, game.as_deref(), now / 1000) {
         Ok((id, key)) => (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(json!({"id": id, "key": key, "game": game}))).into_response(),
         Err(RegistryError::NotFound) => error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"),
         Err(e) => registry_error(e),
@@ -268,7 +268,7 @@ async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKey
 }
 
 /// The player's play keys: `{"playKeys": [{"id", "game", "device", "created", "lastSeen"}]}`, the latest used first.
-/// `device`: the id of the device it was made on, null for one signed in with the PIN.
+/// `game`: null for one that plays every game. `device`: the id of the device it was made on, null for one signed in with the PIN.
 async fn play_keys(State(s): State<Provider>, h: HeaderMap) -> Response {
     match owner(&s.accounts, &h) {
         Ok((_, who)) => no_store(json!({"playKeys": s.accounts.registry().play_keys(&who.name)})),
@@ -283,7 +283,7 @@ async fn play_key_remove(State(s): State<Provider>, h: HeaderMap, Path(id): Path
         Ok(x) => x,
         Err(r) => return r,
     };
-    if Registry::game_of_cred(&who.pin_hash).is_some() && who.pin_hash.split(':').nth(2) != Some(id.as_str()) {
+    if Registry::plays_only(&who.pin_hash) && who.pin_hash.split(':').nth(2) != Some(id.as_str()) {
         return registry_error(RegistryError::PlayKey);
     }
     match a.registry().remove_play_key(&who.name, &id) {
