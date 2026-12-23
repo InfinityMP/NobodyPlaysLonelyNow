@@ -399,9 +399,11 @@ device's own key as it always did, until `unnamed_sign_in = false` (`403 APP_REQ
 **Passes.** `POST tokens` signs one for a game when its app is open and the player may play it, for an address that is
 that app's: a registered server's, its records server's, a room's if it has rooms, and the player's own business with the
 Identity Provider (`https://me.infinity.invalid`). If `servers` is `anyone`, any other address too, except where another public
-app has its server or its records, and this network's own (the Identity Provider's names, the site). **A server still has to
-look at the `game` of a pass itself** (`Claims::for_game`): a community server is known to nobody here, and a server that answers
-to several addresses is registered by one. Else `403` with `APP_UNKNOWN`, `APP_PAUSED`, `APP_BANNED`,
+app has its server or its records. Never the Identity Provider's own names or `site_url`. **A server still has to look at the
+`game` of a pass itself** (`Claims::for_game`): a community server is known to nobody here, and a server that answers to several
+addresses is registered by one. An address belongs to the first public app that enters it (`409 ADDRESS_TAKEN` for the next, also
+when an operator approves one); nobody proves that it is theirs, so an operator can enter it for its owner, and end the
+other's. Else `403` with `APP_UNKNOWN`, `APP_PAUSED`, `APP_BANNED`,
 `APP_TEST_ONLY` or `SERVER_NOT_REGISTERED`, and a sentence the game can show. A pause puts nobody out of a match: passes run
 out within minutes. `appKey` in the call, which a game sends when `POST presence` answered `"apps": true`, is the copy's own app
 key: once that has ended, `403 APP_KEY_ENDED`. The app somebody signed in with counts as well: a paused launcher's players play
@@ -410,7 +412,9 @@ nothing with the key it got them.
 Mods from before apps name no game: `unnamed_for` says for which servers they still get a pass (absent: all; `rooms`: the rooms
 players host), and `GET admin/usage` counts them under `withoutGame`, so it is known when none is left. **As long as it is absent
 an app that is paused or banned gets around it by naming no game**, and so does one that never registered: write the list as
-soon as the released mods' servers are known.
+soon as the released mods' servers are known. A launcher that its player signed in to on the site needs no place on it: what it
+asks of the Identity Provider and of `site_url` itself is for no game, and always goes on. Launchers from before apps do, for
+every address they ask a token for.
 
 **What anybody may read.** `GET /identity/v1/apps` lists them: id, kind, state, rooms, servers and their public keys; for those
 approved also the name, description, picture, developer, records server, source links and servers' addresses.

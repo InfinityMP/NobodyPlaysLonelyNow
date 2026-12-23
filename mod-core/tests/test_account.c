@@ -675,6 +675,24 @@ static void test_apps(void) {
     r = seatapi_identity_token_as(id, &dock, "somegame", DOCK, aud, token, sizeof token);
     assert(r.status == 200 && token[0] && calls_say("game", "") && calls_say("appKey", ""));
 
+    // an answer that is too long is none: cut, it would be another key, PIN, name or page
+    SeatApiSigninState cut;
+    char body[160];
+    static const char *const longer[] = {"\"pin\":\"1234567\"", "\"playKey\":\"d.0123abcd.0123456789abcdef0123456789abcdef0\"",
+                                         "\"deviceKey\":\"d.0123abcd.0123456789abcdef0123456789abcdef0\""};
+    assert(seatapi_signin_parse("{\"state\":\"done\",\"name\":\"Rafa\",\"pin\":\"123456\"}", &cut) && !strcmp(cut.secret, "123456"));
+    assert(!seatapi_signin_parse("{\"state\":\"done\",\"name\":\"Rafa567890123456789\",\"pin\":\"123456\"}", &cut));
+    for (size_t i = 0; i < sizeof longer / sizeof *longer; i++) {
+        snprintf(body, sizeof body, "{\"state\":\"done\",\"name\":\"Rafa\",%s}", longer[i]);
+        assert(!seatapi_signin_parse(body, &cut) && !cut.secret[0]);
+    }
+    char page[400] = "{\"apps\":\"https://play.example.net/";
+    memset(page + strlen(page), 'a', 300);
+    snprintf(page + strlen(page), 4, "\"}");
+    fake("POST", "/test/v1/config", page);
+    r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
+    assert(is(&r, 0, "BAD_ANSWER") && !b.url[0]);
+
     // with apps, the page is on the network's site, and nowhere that a browser shouldn't go
     static const char *const nowhere[] = {"file:///C:", "javascript:alert(1)//", "https://a b", "https://", "https:///x", "https://play.example.net@elsewhere.example",
                                           "HTTPS:play.example.net", "https://a<b"};

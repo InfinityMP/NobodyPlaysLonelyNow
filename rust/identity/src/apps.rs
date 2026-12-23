@@ -629,11 +629,11 @@ impl Fields {
             app.server_source = link(l, "the source of the server")?;
         }
         if let Some(r) = &self.records {
-            let r = r.trim().trim_end_matches('/');
-            if !(r.is_empty() || (r.starts_with("https://") && valid_audience(r))) {
+            let r = r.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !(r.is_empty() || (r.starts_with("https://") && valid_audience(&r))) {
                 return Err(no(400, "APP_INVALID", "a records server is an address like https://records.example.net, with nothing after it"));
             }
-            app.records = r.into();
+            app.records = r;
         }
         if let Some(s) = &self.servers {
             if !SERVERS.contains(&s.as_str()) {
@@ -820,6 +820,30 @@ fn name_free(tx: &Transaction, app: &App) -> Done<()> {
     }
 }
 
+/// Whether an app that is public, another than `id`, has its server or its records server there. One that is banned holds
+/// nothing.
+fn is_anothers(db: &rusqlite::Connection, id: &str, address: &str) -> Done<bool> {
+    let mut q = db.prepare(&format!(
+        "{APP} WHERE a.id <> ?1 AND a.public IS NOT NULL AND (lower(a.records) = lower(?2)
+             OR EXISTS (SELECT 1 FROM app_servers s WHERE s.app = a.id AND s.ended IS NULL AND lower(s.address) = lower(?2)))"
+    ))?;
+    let apps = q.query_map([id, address], app_row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(apps.iter().any(|a| a.state() != "banned"))
+}
+
+/// Nobody enters the address of another public app's server as their own: its players' passes would be good there. An
+/// operator may, who knows whose it is.
+fn address_free(tx: &Transaction, id: &str, address: &str, by: &Actor) -> Done<()> {
+    if by.role != Role::Operator && !address.is_empty() && is_anothers(tx, id, address)? {
+        return Err(taken(address));
+    }
+    Ok(())
+}
+
+fn taken(address: &str) -> Refused {
+    no(409, "ADDRESS_TAKEN", format!("another app has {address} already. If it is yours, tell the operators"))
+}
+
 /// Its developer alone, and not while they are banned.
 fn owned(tx: &Transaction, id: &str, by: &Actor) -> Done<App> {
     let app = find(tx, id)?;
@@ -898,6 +922,7 @@ impl Registry {
             return Err(no(403, "DEVELOPER_BANNED", "this account may not make apps"));
         }
         name_free(tx, &app)?;
+        address_free(tx, id, &app.records, by)?;
         let mine: i64 = tx.query_row("SELECT COUNT(*) FROM apps WHERE owner = ?1", [&by.uid], |r| r.get(0))?;
         if mine as usize >= most && by.role != Role::Operator {
             return Err(no(409, "TOO_MANY_APPS", format!("one developer has at most {most} apps")));
@@ -922,10 +947,13 @@ impl Registry {
     pub fn change_app(&self, id: &str, fields: &Fields, by: &Actor, now: u64) -> Done<App> {
         self.apps_tx(|tx| {
             let mut app = owned(tx, id, by)?;
-            let was = app.name.clone();
+            let (was, records) = (app.name.clone(), app.records.clone());
             let changed = fields.write(&mut app, by.role)?;
             if app.name != was {
                 name_free(tx, &app)?;
+            }
+            if app.records != records {
+                address_free(tx, id, &app.records, by)?;
             }
             if !changed.is_empty() {
                 app.changes(now);
@@ -1032,17 +1060,6 @@ impl Registry {
         Ok(rows)
     }
 
-    /// Whether another app that is public has its server or its records server there.
-    fn is_anothers(&self, id: &str, address: &str) -> Done<bool> {
-        let db = self.db.lock().unwrap();
-        Ok(db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM apps a WHERE a.id <> ?1 AND a.public IS NOT NULL AND (lower(a.records) = lower(?2)
-                 OR EXISTS (SELECT 1 FROM app_servers s WHERE s.app = a.id AND s.ended IS NULL AND lower(s.address) = lower(?2))))",
-            params![id, address],
-            |r| r.get(0),
-        )?)
-    }
-
     /// A server of this app: with a public key it has, or with a new secret key, which is told once.
     pub fn add_app_server(&self, id: &str, name: &str, address: &str, key: Option<&str>, by: &Actor, now: u64) -> Done<(Server, Option<String>)> {
         self.apps_tx(|tx| Self::add_app_server_in(tx, id, name, address, key, by, now))
@@ -1072,6 +1089,7 @@ impl Registry {
         if n as usize >= MAX_SERVERS {
             return Err(no(409, "TOO_MANY_SERVERS", format!("an app has at most {MAX_SERVERS} servers: end one first")));
         }
+        address_free(tx, id, &address, by)?;
         let row = tx.execute(
             "INSERT OR IGNORE INTO app_servers (app, public_key, name, address, created) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, public, name, address, now as i64],
@@ -1222,6 +1240,15 @@ impl Registry {
                 }
                 app.ready()?;
                 name_free(tx, &app)?;
+                // It may have entered them before the other app was public.
+                let mut q = tx.prepare("SELECT address FROM app_servers WHERE app = ?1 AND ended IS NULL")?;
+                let mut at = q.query_map([id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                at.push(app.records.clone());
+                for address in at.iter().filter(|a| !a.is_empty()) {
+                    if is_anothers(tx, id, address)? {
+                        return Err(taken(address));
+                    }
+                }
                 (app.public, app.asked) = (Some(now), None);
                 app.seen(tx, now)?;
                 "approved"
@@ -1485,9 +1512,14 @@ pub(crate) struct Pass<'a> {
 pub(crate) fn pass_gate(a: &Accounts, p: &Pass) -> Done<()> {
     let Some(apps) = a.apps() else { return Ok(()) };
     let r = a.registry();
+    // What this network serves its launchers is for no game.
+    let network = p.ours || p.aud.eq_ignore_ascii_case(&apps.site);
     // What they signed in with is an app's too: a launcher's, say, which may be paused.
+    let mut launcher = false;
     if let Some(id) = r.app_of_cred(p.name, p.cred) {
-        r.app(&id)?.ok_or_else(unknown)?.open_to(r, p.uid)?;
+        let of = r.app(&id)?.ok_or_else(unknown)?;
+        of.open_to(r, p.uid)?;
+        launcher = of.is_launcher() && Registry::game_of_cred(p.cred).is_none();
     }
     if let Some(key) = p.app_key {
         let of = r.app_of_key(key)?;
@@ -1499,7 +1531,7 @@ pub(crate) fn pass_gate(a: &Accounts, p: &Pass) -> Done<()> {
         // No real server's name ends in .invalid: released mods call a player's room so.
         let good = |o: &String| o == p.aud || (o == "rooms" && p.aud.ends_with(".invalid"));
         return match &apps.unnamed_for {
-            Some(only) if !only.iter().any(good) => Err(no(403, "APP_REQUIRED", "This version of the game is too old to play online. Update it.")),
+            Some(only) if !(launcher && network) && !only.iter().any(good) => Err(no(403, "APP_REQUIRED", "This version of the game is too old to play online. Update it.")),
             _ => Ok(()),
         };
     };
@@ -1507,11 +1539,14 @@ pub(crate) fn pass_gate(a: &Accounts, p: &Pass) -> Done<()> {
     app.open_to(r, p.uid)?;
     let good = match p.aud.strip_prefix("https://") {
         Some(room) if room.ends_with(ROOM) => app.rooms,
-        _ if p.aud == SELF || (!app.records.is_empty() && app.records == p.aud) => true,
-        _ if r.app_servers(&app.id)?.iter().any(|s| s.ended.is_none() && s.address.eq_ignore_ascii_case(p.aud)) => true,
-        // Whoever hosts one, but not what is known to be something else: another game's server may not look at which game a
-        // pass is for, and what this network serves its launchers is for no game.
-        _ => app.servers == "anyone" && !p.ours && !p.aud.eq_ignore_ascii_case(&apps.site) && !r.is_anothers(&app.id, p.aud)?,
+        _ if p.aud == SELF => true,
+        _ if network => false,
+        _ => {
+            let own = app.records.eq_ignore_ascii_case(p.aud) || r.app_servers(&app.id)?.iter().any(|s| s.ended.is_none() && s.address.eq_ignore_ascii_case(p.aud));
+            // Its own once an operator approved it, or whoever's, but never what is another public app's: that one's server may
+            // not look at which game a pass is for.
+            (own && app.public.is_some()) || ((own || app.servers == "anyone") && !is_anothers(&r.db.lock().unwrap(), &app.id, p.aud)?)
+        }
     };
     if good { Ok(()) } else { Err(no(403, "SERVER_NOT_REGISTERED", format!("This server isn't one that {} plays on.", app.title()))) }
 }
@@ -1714,6 +1749,38 @@ pub(crate) mod tests {
         // Somebody else who names that key in an app of theirs, before or after, is in nobody's way.
         t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
         t.r.add_app_server("eves", "Mine", "https://oslo.example.net", Some(&plain), &t.other, 12).unwrap();
+    }
+
+    /// The address of a public app's server is nobody else's to enter, whether before it was public or after.
+    #[test]
+    fn a_public_app_s_addresses_are_its_own() {
+        let t = start();
+        let at = |s: &str| format!("https://{s}.example.net");
+        let records = |s: &str| Fields { records: Some(at(s)), ..Fields::default() };
+        for (id, name, by) in [("starblazer", "Star Blazer", &t.dev), ("eves", "Eve's", &t.other)] {
+            t.r.make_app(id, "game", &fields(name), by, 5, 10).unwrap();
+            t.r.change_app(id, &sources(), by, 10).unwrap();
+            t.r.set_app_image(id, &png(256), by, 10).unwrap();
+        }
+        t.r.change_app("starblazer", &records("Records"), &t.dev, 10).unwrap();
+        t.r.add_app_server("starblazer", "One", &at("one"), None, &t.dev, 10).unwrap();
+        // Neither is public: nobody can say yet whose it is.
+        let (early, _) = t.r.add_app_server("eves", "Early", &at("ONE"), None, &t.other, 11).unwrap();
+        let approve = |id: &str, now: u64| t.r.act_on_app(id, Act::Approve, "", &t.boss, None, now);
+        approve("starblazer", 12).unwrap();
+        assert_eq!(code(approve("eves", 13)), "ADDRESS_TAKEN");
+        t.r.end_app_server("eves", early.id, &t.other, 14).unwrap();
+        for s in ["one", "records"] {
+            assert_eq!(code(t.r.add_app_server("eves", "Late", &at(s), None, &t.other, 15)), "ADDRESS_TAKEN", "{s}");
+            assert_eq!(code(t.r.change_app("eves", &records(s), &t.other, 15)), "ADDRESS_TAKEN", "{s}");
+            let new = Fields { name: Some(format!("Third {s}")), ..records(s) };
+            assert_eq!(code(t.r.make_app("third", "game", &Fields { contact: Some("eve@example.net".into()), ..new }, &t.other, 5, 15)), "ADDRESS_TAKEN", "{s}");
+        }
+        approve("eves", 16).unwrap();
+        // One that is banned holds nothing, and an operator can enter what they like.
+        t.r.add_app_server("eves", "Theirs", &at("one"), None, &t.boss, 17).unwrap();
+        t.r.act_on_app("starblazer", Act::Ban, "It took money.", &t.boss, None, 18).unwrap();
+        t.r.add_app_server("eves", "Now free", &at("records"), None, &t.other, 19).unwrap();
     }
 
     /// What players see of a public app is what an operator last looked at.

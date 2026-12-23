@@ -191,6 +191,7 @@ int seatapi_app_key_ok(const char *app_key);
 // seatapi_identity_token for whoever signed in as who (seatapi_sign_in): it names the game that the token is for (NULL:
 // the one of a play key, else NPLN_PRODUCT_GAME) and says whose copy asks (app_key; none when the product has none either),
 // where the Identity Provider has apps. 403 with why: APP_UNKNOWN, APP_KEY_ENDED, APP_PAUSED, APP_TEST_ONLY, SERVER_NOT_REGISTERED, KEY_LIMITED.
+// For a game server. What the network serves a launcher is for no game: a launcher asks for that with seatapi_identity_token.
 SeatApiResult seatapi_identity_token_as(const char *accounts, const SeatApiPresence *who, const char *game, const char *app_key,
                                         const char *aud, char *token, size_t cap);
 // A play key: it signs the player in where a PIN goes, for one game, and can't change their account. POST

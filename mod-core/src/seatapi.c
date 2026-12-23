@@ -166,6 +166,22 @@ int seatapi_json_str(const char *body, const char *key, char *out, size_t cap) {
     return *p == '"';
 }
 
+// What held a PIN or a key, zeroed before it goes. (A plain memset of what nobody reads again, a compiler may leave out.)
+static void wipe(void *p, size_t n) {
+    for (volatile unsigned char *b = p; n--; b++) *b = 0;
+}
+
+// The string of key when all of it fits, else "" and 0: a key, a name or an address that lost its end is another one.
+static int whole(const char *body, const char *key, char *out, size_t cap) {
+    char t[512];
+    int ok = cap < sizeof t && seatapi_json_str(body, key, t, cap + 1) && strlen(t) < cap;
+    size_t n = ok ? strlen(t) : 0;
+    memcpy(out, t, n);
+    out[n] = 0;
+    wipe(t, sizeof t);
+    return ok;
+}
+
 int seatapi_json_int(const char *body, const char *key, long long *out) {
     const char *p = value_of(body, key);
     if (!p || !(*p == '-' || isdigit((unsigned char)*p))) return 0;
@@ -253,7 +269,9 @@ SeatApiResult seatapi_register_with(const char *base, const char *name, const ch
     if (pin) snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"}", name, pin);
     else snprintf(json, sizeof json, "{\"name\":\"%s\"}", name);
     SeatApiResult r = call("POST", base, "/seat/v1/profiles", NULL, json, out, sizeof out);
-    if (r.status == 201 && !(seatapi_json_str(out, "pin", got, SEATAPI_PIN_LEN + 1) && six_digits(got))) {
+    int pin_ok = r.status == 201 && whole(out, "pin", got, SEATAPI_PIN_LEN + 1) && six_digits(got);
+    wipe(json, sizeof json), wipe(out, sizeof out);
+    if (r.status == 201 && !pin_ok) {
         got[0] = 0;
         r.status = 0;
         snprintf(r.code, sizeof r.code, "BAD_ANSWER");
@@ -292,7 +310,9 @@ SeatApiResult seatapi_restore(const char *base, const char *name, const char *pi
         return r;
     }
     snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"}", name, pin);
-    return call("POST", base, "/seat/v1/profiles", NULL, json, out, sizeof out);   // (seatd.c: the answer's PIN is not read)
+    SeatApiResult r = call("POST", base, "/seat/v1/profiles", NULL, json, out, sizeof out);   // (seatd.c: the answer's PIN is not read)
+    wipe(json, sizeof json), wipe(out, sizeof out);
+    return r;
 }
 
 // A policy version as the server makes it (hex), short enough for the struct: it goes back into a JSON body.
@@ -389,6 +409,7 @@ SeatApiResult seatapi_join(const char *base, const char *name, const char *pin, 
     }
     snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"%s}", name, pin, mod_version_field(ver, sizeof ver));
     SeatApiResult r = call("POST", base, "/seat/v1/sessions", NULL, json, out, sizeof out);
+    wipe(json, sizeof json);
     if (r.status == 201 || r.status == 200) parse_view(out, v);
     return r;
 }
@@ -475,7 +496,7 @@ SeatApiResult seatapi_identity_token_as(const char *accounts, const SeatApiPrese
 }
 
 SeatApiResult seatapi_play_key(const char *accounts, const char *presence_token, const char *game, SeatApiPlayKey *k) {
-    char json[64], out[512], key[SEATAPI_DEVICE_KEY_LEN + 2], id[8 + 2];   // (one too long is seen, not cut)
+    char json[64], out[512];
     memset(k, 0, sizeof *k);
     if (!seatapi_is_identity(accounts) || !game || !game_ok(game)) {
         SeatApiResult r = {400, 0, "GAME_INVALID", "an Identity Provider, and a game's id"};
@@ -484,16 +505,14 @@ SeatApiResult seatapi_play_key(const char *accounts, const char *presence_token,
     snprintf(json, sizeof json, "{\"game\":\"%s\"}", game);
     SeatApiResult r = call("POST", accounts, "/seat/v1/play-keys", presence_token, json, out, sizeof out);
     if (r.status != 201) return r;
-    if (seatapi_json_str(out, "key", key, sizeof key) && seatapi_is_device_key(key) && seatapi_json_str(out, "id", id, sizeof id) &&
-        strlen(id) == 8 && lower_hex(id, 8)) {
-        memcpy(k->key, key, sizeof k->key);
-        memcpy(k->id, id, sizeof k->id);
-    } else {
+    if (!(whole(out, "key", k->key, sizeof k->key) && seatapi_is_device_key(k->key) && whole(out, "id", k->id, sizeof k->id) &&
+          strlen(k->id) == 8 && lower_hex(k->id, 8))) {
+        wipe(k, sizeof *k);
         r.status = 0;
         snprintf(r.code, sizeof r.code, "BAD_ANSWER");
         snprintf(r.message, sizeof r.message, "the Identity Provider's answer has no key");
     }
-    memset(out, 0, sizeof out), memset(key, 0, sizeof key);
+    wipe(out, sizeof out);
     return r;
 }
 
@@ -515,7 +534,7 @@ SeatApiResult seatapi_identity_token_for(const char *accounts, const char *name,
     if (r.status != 200 && r.status != 201) return r;
     r = seatapi_identity_token_as(accounts, &p, NULL, NULL, server, token, cap);
     seatapi_presence_end(accounts, p.token);   // the launcher's own sign-in is the friends service's
-    memset(&p, 0, sizeof p);
+    wipe(&p, sizeof p);
     return r;
 }
 
@@ -539,7 +558,7 @@ SeatApiResult seatapi_join_account(const char *server, const char *accounts, con
     memset(v, 0, sizeof *v);
     SeatApiResult r = seatapi_identity_token_for(accounts, name, pin, server, token, sizeof token);
     if (r.status == 200) r = seatapi_join_token(server, token, v);
-    memset(token, 0, sizeof token);
+    wipe(token, sizeof token);
     return r;
 }
 
@@ -575,7 +594,7 @@ SeatApiResult seatapi_activity(const char *accounts, const char *token, const ch
 }
 
 SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pin, SeatApiPresence *p) {
-    char json[SEATAPI_NAME_MAX + SEATAPI_SECRET_MAX + 96], out[1024], only[SEATAPI_GAME_MAX + 2];
+    char json[SEATAPI_NAME_MAX + SEATAPI_SECRET_MAX + 96], out[1024];
     memset(p, 0, sizeof *p);
     if (!seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
         SeatApiResult r = {400, 0, "NAME_INVALID", "the name or the PIN is not valid"};
@@ -583,17 +602,18 @@ SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pi
     }
     snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"}", name, pin);
     SeatApiResult r = call("POST", base, "/seat/v1/presence", NULL, json, out, sizeof out);
-    memset(json, 0, sizeof json);   // it held the PIN, or a key
+    wipe(json, sizeof json);
     if (r.status != 200 && r.status != 201) return r;
-    seatapi_json_str(out, "token", p->token, sizeof p->token);
-    if (!seatapi_json_str(out, "name", p->name, sizeof p->name) || !seatapi_name_ok(p->name)) p->name[0] = 0;
+    whole(out, "token", p->token, sizeof p->token);
+    if (!whole(out, "name", p->name, sizeof p->name) || !seatapi_name_ok(p->name)) p->name[0] = 0;
     p->privacy_known = seatapi_json_bool(out, "privacyAccepted", &p->privacy_accepted);
     seatapi_json_bool(out, "privacyEnforced", &p->privacy_enforced);
     seatapi_json_str(out, "privacyVersion", p->privacy_version, sizeof p->privacy_version);
     if (!version_ok(p->privacy_version)) p->privacy_version[0] = 0;
     seatapi_json_bool(out, "apps", &p->apps);
     seatapi_json_bool(out, "onlyPlays", &p->only_plays);
-    if (seatapi_json_str(out, "onlyGame", only, sizeof only) && game_ok(only)) memcpy(p->only_game, only, sizeof p->only_game);
+    if (whole(out, "onlyGame", p->only_game, sizeof p->only_game) && !game_ok(p->only_game)) p->only_game[0] = 0;
+    wipe(out, sizeof out);
     return r;
 }
 
@@ -888,7 +908,9 @@ SeatApiResult seatapi_profile_delete(const char *base, const char *name, const c
     }
     snprintf(path, sizeof path, "/seat/v1/profiles/%s", name);
     snprintf(json, sizeof json, "{\"pin\":\"%s\"}", pin);
-    return call("DELETE", base, path, NULL, json, out, sizeof out);
+    SeatApiResult r = call("DELETE", base, path, NULL, json, out, sizeof out);
+    wipe(json, sizeof json);
+    return r;
 }
 
 static void parse_report(const char *body, SeatApiReport *r) {
@@ -1013,17 +1035,17 @@ static SeatApiResult signin_begin(const char *accounts, const char *device, cons
         snprintf(json, sizeof json, "{\"device\":\"%s\"}", label);
     }
     SeatApiResult r = call("POST", accounts, "/seat/v1/discord/oauth/begin", NULL, json, out, sizeof out);
-    memset(json, 0, sizeof json);   // it held the PIN
+    wipe(json, sizeof json);
     if (r.status != 200) return r;
     long long v;
     const char *app, *app_end;   // an Identity Provider that has apps says which one asks; the page of any other is its own
     int site = app_key && seatapi_json_span(out, "app", &app, &app_end);
     seatapi_json_str(out, "shownCode", s->code, sizeof s->code);
-    seatapi_json_str(out, "url", s->url, sizeof s->url);
-    seatapi_json_str(out, "pollToken", s->poll_token, sizeof s->poll_token);
+    whole(out, "url", s->url, sizeof s->url);
+    whole(out, "pollToken", s->poll_token, sizeof s->poll_token);
     s->expires_in = seatapi_json_int(out, "expiresIn", &v) && v > 0 && v <= 3600 ? (int)v : 600;
     s->interval = seatapi_json_int(out, "interval", &v) && v >= 1 && v <= 30 ? (int)v : 2;
-    if (!s->code[0] || !page_ok(accounts, s->url, site) || !signin_token_ok(s->poll_token)) {
+    if (!s->code[0] || !s->url[0] || !page_ok(accounts, s->url, site) || !signin_token_ok(s->poll_token)) {
         memset(s, 0, sizeof *s);
         r.status = 0;
         snprintf(r.code, sizeof r.code, "BAD_ANSWER");
@@ -1053,7 +1075,7 @@ int seatapi_signin_parse(const char *body, SeatApiSigninState *o) {
     else if (!strcmp(state, "confirming")) o->state = SEATAPI_SIGNIN_CONFIRMING;
     else if (!strcmp(state, "choose")) {
         o->state = SEATAPI_SIGNIN_CHOOSE;
-        if (!seatapi_json_str(body, "suggested", o->suggested, sizeof o->suggested) || !seatapi_name_ok(o->suggested))
+        if (!whole(body, "suggested", o->suggested, sizeof o->suggested) || !seatapi_name_ok(o->suggested))
             o->suggested[0] = 0;
         if (seatapi_json_str(body, "discordName", shown, sizeof shown)) plain_text(shown, o->discord_name, sizeof o->discord_name);
     } else if (!strcmp(state, "done")) {
@@ -1061,23 +1083,23 @@ int seatapi_signin_parse(const char *body, SeatApiSigninState *o) {
         seatapi_json_bool(body, "created", &o->created);
         seatapi_json_bool(body, "linked", &o->linked);
         if (o->linked) {   // Link Discord: the gamertag tied; the game keeps the PIN it has
-            if (!seatapi_json_str(body, "name", o->name, sizeof o->name) || !seatapi_name_ok(o->name)) return memset(o, 0, sizeof *o), 0;
+            if (!whole(body, "name", o->name, sizeof o->name) || !seatapi_name_ok(o->name)) return memset(o, 0, sizeof *o), 0;
             return 1;
         }
         // an app's: a key that only plays; a gamertag the Discord account had: this device's key; one made now: its PIN
-        o->only_plays = seatapi_json_str(body, "playKey", o->secret, sizeof o->secret) && seatapi_is_device_key(o->secret);
-        if (!o->only_plays && (!seatapi_json_str(body, "deviceKey", o->secret, sizeof o->secret) || !seatapi_is_device_key(o->secret))) {
+        o->only_plays = whole(body, "playKey", o->secret, sizeof o->secret) && seatapi_is_device_key(o->secret);
+        if (!o->only_plays && (!whole(body, "deviceKey", o->secret, sizeof o->secret) || !seatapi_is_device_key(o->secret))) {
             o->secret[0] = 0;
-            if (seatapi_json_str(body, "pin", o->pin, sizeof o->pin) && six_digits(o->pin)) memcpy(o->secret, o->pin, sizeof o->pin);
+            if (whole(body, "pin", o->pin, sizeof o->pin) && six_digits(o->pin)) memcpy(o->secret, o->pin, sizeof o->pin);
             else o->pin[0] = 0;
         }
-        if (!seatapi_json_str(body, "name", o->name, sizeof o->name) || !seatapi_name_ok(o->name) || !o->secret[0])
-            return memset(o, 0, sizeof *o), 0;
+        if (!whole(body, "name", o->name, sizeof o->name) || !seatapi_name_ok(o->name) || !o->secret[0])
+            return wipe(o, sizeof *o), 0;
     } else if (!strcmp(state, "failed")) {
         o->state = SEATAPI_SIGNIN_FAILED;
         if (!seatapi_json_str(body, "code", o->code, sizeof o->code)) snprintf(o->code, sizeof o->code, "FAILED");
         if (seatapi_json_str(body, "message", shown, sizeof shown)) plain_text(shown, o->message, sizeof o->message);
-        if (!seatapi_json_str(body, "gamertag", o->gamertag, sizeof o->gamertag) || !seatapi_name_ok(o->gamertag)) o->gamertag[0] = 0;
+        if (!whole(body, "gamertag", o->gamertag, sizeof o->gamertag) || !seatapi_name_ok(o->gamertag)) o->gamertag[0] = 0;
     } else return 0;
     return 1;
 }
@@ -1091,7 +1113,7 @@ static SeatApiResult signin_call(const char *accounts, const char *path, const c
         snprintf(r.code, sizeof r.code, "BAD_ANSWER");
         snprintf(r.message, sizeof r.message, "the Identity Provider's answer is not a sign-in's");
     }
-    memset(out, 0, sizeof out);   // it held the key
+    wipe(out, sizeof out);   // it held the key
     return r;
 }
 

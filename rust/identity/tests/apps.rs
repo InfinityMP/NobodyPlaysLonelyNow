@@ -218,6 +218,14 @@ impl Idp {
         self.site(who, "authorize", json!({"code": code, "allow": true})).await.ok();
         self.poll(&poll).await["playKey"].as_str().unwrap().to_string()
     }
+    /// A launcher of Dev's, and Dev signed in to it: its key.
+    async fn dock(&self) -> String {
+        let fields = json!({"name": "Dock", "contact": "https://dock.example"});
+        let v = self.site(DEV, "apps", json!({"id": "dock", "kind": "launcher", "fields": fields})).await.ok();
+        let v = self.post("discord/oauth/begin", "", json!({"device": "Handheld", "appKey": v["appKey"]})).await.ok();
+        self.site(DEV, "authorize", json!({"code": v["code"], "allow": true})).await.ok();
+        self.poll(v["pollToken"].as_str().unwrap()).await["playKey"].as_str().unwrap().to_string()
+    }
     /// The presence of whoever signs in with this key.
     async fn here(&self, name: &str, key: &str) -> String {
         self.post("presence", "", json!({"name": name, "pin": key})).await.ok()["token"].as_str().unwrap().to_string()
@@ -532,6 +540,12 @@ async fn anyone_s_server_is_not_another_game_s() {
     }
     assert_eq!(t.pass(&here, "https://somebody.example", Some("starblazer")).await, "ok");
     assert_eq!(t.pass(&here, OURS, Some("starblazer")).await, "ok");
+    // Nor by calling it a server of its own. The network's own address gets it nothing either.
+    let enter = |name: &'static str, at: &'static str| t.site(DEV, "apps/starblazer/servers", json!({"name": name, "address": at}));
+    assert_eq!(enter("Mine", server).await.code(), "ADDRESS_TAKEN");
+    assert_eq!(t.site(DEV, "apps/starblazer", json!({"fields": {"records": "https://Records.moonracer.example"}})).await.code(), "ADDRESS_TAKEN");
+    enter("Theirs", SITE).await.ok();
+    assert_eq!(t.pass(&here, SITE, Some("starblazer")).await, "SERVER_NOT_REGISTERED");
     t.site(DEV, "apps/moonracer/servers/end", json!({"server": added["server"]["id"]})).await;
     assert_eq!(t.pass(&here, server, Some("starblazer")).await, "ok", "it has none there any more");
 }
@@ -582,11 +596,7 @@ async fn a_launcher_gives_each_game_a_key_of_its_own() {
     let t = idp(Some(apps()), &[]);
     let game_app = t.star_blazer().await;
     t.publish().await;
-    let fields = json!({"name": "Dock", "contact": "https://dock.example"});
-    let v = t.site(DEV, "apps", json!({"id": "dock", "kind": "launcher", "fields": fields})).await.ok();
-    let v = t.post("discord/oauth/begin", "", json!({"device": "Handheld", "appKey": v["appKey"]})).await.ok();
-    t.site(DEV, "authorize", json!({"code": v["code"], "allow": true})).await.ok();
-    let dock = t.poll(v["pollToken"].as_str().unwrap()).await["playKey"].as_str().unwrap().to_string();
+    let dock = t.dock().await;
     let here = t.here("Dev", &dock).await;
     let ask = async |here: &str, game: Value| t.post("play-keys", here, if game.is_null() { json!({}) } else { json!({"game": game}) }).await;
     assert_eq!(ask(&here, Value::Null).await.code(), "GAME_INVALID", "not another that plays them all");
@@ -757,6 +767,14 @@ async fn passes_without_a_game_are_counted_until_they_end() {
     assert_eq!(t.pass(&here, "https://0123456789abcdef01234567.oldgame.invalid", None).await, "ok", "a room of a released mod");
     assert_eq!(t.post("discord/oauth/begin", "", json!({"device": "PC"})).await.code(), "APP_REQUIRED");
     assert_eq!(t.post("discord/oauth/begin", "", json!({"device": "PC", "appKey": " "})).await.code(), "APP_REQUIRED");
+
+    // A launcher's own calls to the network name no game, and go on; those of a game it started, or of an old mod, don't.
+    let launcher = t.here("Dev", &t.dock().await).await;
+    for (what, aud) in [("the network", ISS), ("the site", SITE)] {
+        assert_eq!(t.pass(&launcher, aud, None).await, "ok", "{what}");
+        assert_eq!(t.pass(&here, aud, None).await, "APP_REQUIRED", "{what}");
+    }
+    assert_eq!(t.pass(&launcher, "https://other.example", None).await, "APP_REQUIRED");
 }
 
 #[tokio::test]
