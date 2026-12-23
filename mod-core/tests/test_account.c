@@ -718,7 +718,7 @@ static void test_apps(void) {
     r = seatapi_signin_poll(id, b.poll_token, &st);
     assert(r.status == 200 && st.state == SEATAPI_SIGNIN_DONE && st.only_plays && !strcmp(st.name, "Rafa") && !st.pin[0] && !st.created);
     r = seatapi_sign_in(id, st.name, st.secret, &dock);
-    assert(r.status == 200 && dock.apps && dock.only_plays && !dock.only_game[0]);
+    assert(r.status == 200 && dock.apps && dock.only_plays && !dock.only_game[0] && !dock.keeps_friends);
 
     // a token names a game, this one unless told another, and whose copy asks
     r = seatapi_identity_token(id, dock.token, aud, token, sizeof token);
@@ -747,7 +747,15 @@ static void test_apps(void) {
     r = seatapi_sign_in(id, "Rafa", first.key, &game);
     assert(is(&r, 401, "PIN_WRONG"));   // one for each game: the last
     r = seatapi_sign_in(id, "Rafa", k.key, &game);
-    assert(r.status == 200 && game.apps && game.only_plays && !strcmp(game.only_game, "somegame"));
+    assert(r.status == 200 && game.apps && game.only_plays && !strcmp(game.only_game, "somegame") && game.keeps_friends);
+    fake("POST", "/test/v1/friends", "{\"a\":\"Luz\",\"b\":\"Rafa\",\"kind\":\"friends\"}");
+    r = seatapi_friend_remove(id, game.token, "Luz");
+    assert(is(&r, 403, "KEY_LIMITED"));       // a game removes no friend ...
+    r = seatapi_friend_remove(id, dock.token, "Luz");
+    assert(r.status == 204);                  // ... and the launcher does
+    fake("POST", "/test/v1/friends", "{\"a\":\"Luz\",\"b\":\"Rafa\",\"kind\":\"request\"}");
+    r = seatapi_friend_remove(id, game.token, "Luz");
+    assert(r.status == 204);
     r = seatapi_identity_token_as(id, &game, NULL, NULL, aud, token, sizeof token);
     assert(r.status == 200 && calls_say("game", "somegame"));
     r = seatapi_identity_token_as(id, &game, "othergame", NULL, aud, token, sizeof token);

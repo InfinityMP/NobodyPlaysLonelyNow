@@ -117,7 +117,7 @@ static void test_notes(void) {
         {0, 403, "BANNED", 0, FRIENDS_E_BANNED},                    {0, 403, "DISCORD_REQUIRED", 0, FRIENDS_E_DISCORD_REQUIRED},
         {0, 0, "", 0, FRIENDS_E_UNREACHABLE},
         {0, 503, "", 0, FRIENDS_E_UNREACHABLE},                     {FRIENDS_ADD, 400, "REQUEST_INVALID", 0, FRIENDS_E_REFUSED},
-        {FRIENDS_ADD, 400, "NAME_INVALID", 0, FRIENDS_E_NAME_INVALID},
+        {FRIENDS_ADD, 400, "NAME_INVALID", 0, FRIENDS_E_NAME_INVALID}, {FRIENDS_REMOVE, 403, "KEY_LIMITED", 0, FRIENDS_E_REFUSED},
     };
     for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) {
         SeatApiResult r = {.status = k[i].status};
@@ -249,7 +249,7 @@ static void test_service(void) {
     assert(requests == 1);
     assert(act(FRIENDS_ACCEPT, "Luz") == FRIENDS_NOW && !strcmp(V.note_name, "Luz"));
     WAIT(V.list.nfriends == 1 && V.list.nincoming == 0);
-    assert(act(FRIENDS_REMOVE, "Luz") == FRIENDS_REMOVED);
+    assert(!V.keeps_friends && act(FRIENDS_REMOVE, "Luz") == FRIENDS_REMOVED);
     WAIT(V.list.nfriends == 0);
     assert(act(FRIENDS_ADD, "Luz") == FRIENDS_REQUEST_SENT);
     WAIT(V.list.noutgoing == 1 && !strcmp(V.list.outgoing[0].name, "Luz"));

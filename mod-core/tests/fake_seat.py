@@ -521,6 +521,8 @@ class Handler(BaseHTTPRequestHandler):
                     answer["apps"] = True
                 if SIGNED[token] in PLAY:
                     answer.update(onlyPlays=True, onlyGame=PLAY[SIGNED[token]]["game"])
+                    if answer["onlyGame"]:   # "dock", the launcher, has one for every game, and removes friends
+                        answer["keepsFriends"] = True
                 if not POLICY["legacy"]:
                     answer.update(privacyAccepted=accepted(name), privacyVersion=version(),
                                   privacyEnforced=POLICY["enforce"])
@@ -607,6 +609,8 @@ class Handler(BaseHTTPRequestHandler):
                 had = other and (frozenset((me, other)) in FRIENDS or (me, other) in REQUESTS or (other, me) in REQUESTS)
                 if not had:
                     return self.error(404, "REQUEST_NOT_FOUND")
+                if frozenset((me, other)) in FRIENDS and PLAY.get(SIGNED.get(self.bearer()), {}).get("game"):
+                    return self.error(403, "KEY_LIMITED")
                 FRIENDS.discard(frozenset((me, other)))
                 REQUESTS.discard((me, other))
                 REQUESTS.discard((other, me))

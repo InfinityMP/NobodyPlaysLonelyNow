@@ -1103,6 +1103,12 @@ impl Registry {
         cred.starts_with("play:")
     }
 
+    /// Whether a sign-in bound to `cred` may end a friendship: the player's own, and a launcher's that they signed in to on the
+    /// network's site. A game's may not, or any mod could empty somebody's list for good.
+    pub fn ends_friendships(&self, name: &str, cred: &str) -> bool {
+        !Self::plays_only(cred) || (Self::game_of_cred(cred).is_none() && self.app_of_cred(name, cred).is_some())
+    }
+
     /// The one game a sign-in bound to `cred` plays (`None`: every game).
     pub fn game_of_cred(cred: &str) -> Option<&str> {
         cred.strip_prefix("play:").and_then(|r| r.split(':').next()).filter(|g| *g != EVERY_GAME)
@@ -1600,16 +1606,27 @@ impl Registry {
     /// Reject a request from `other`, cancel one to `other`, or end a
     /// friendship: whatever links the two goes.
     pub fn remove_friend(&self, me: &str, other: &str) -> Result<(), RegistryError> {
+        self.unlink_friend(me, other, true)
+    }
+
+    /// Reject a request from `other` or cancel one to `other`. `PlayKey`: the two are friends, and stay so.
+    pub fn drop_request(&self, me: &str, other: &str) -> Result<(), RegistryError> {
+        self.unlink_friend(me, other, false)
+    }
+
+    fn unlink_friend(&self, me: &str, other: &str, friends_too: bool) -> Result<(), RegistryError> {
+        const THE_TWO: &str = "((requester = ?1 AND addressee = ?2) OR (requester = ?2 AND addressee = ?1))";
         let (mk, ok) = (names::key(me), names::key(other));
         let db = self.db.lock().unwrap();
-        let n = db.execute(
-            "DELETE FROM friendships WHERE (requester = ?1 AND addressee = ?2) OR (requester = ?2 AND addressee = ?1)",
-            params![mk, ok],
-        )?;
-        if n == 0 {
-            return Err(friend_err("REQUEST_NOT_FOUND", format!("{other} isn't on your friends list")));
+        let n = db.execute(&format!("DELETE FROM friendships WHERE {THE_TWO} AND (?3 OR status = 'pending')"), params![mk, ok, friends_too])?;
+        if n > 0 {
+            return Ok(());
         }
-        Ok(())
+        // What is left between them, if anything, is a friendship that this caller doesn't end.
+        if db.query_row(&format!("SELECT COUNT(*) FROM friendships WHERE {THE_TWO}"), params![mk, ok], |r| r.get::<_, i64>(0))? > 0 {
+            return Err(RegistryError::PlayKey);
+        }
+        Err(friend_err("REQUEST_NOT_FOUND", format!("{other} isn't on your friends list")))
     }
 
     /// `me`'s friends, incoming and outgoing requests, alphabetical.
@@ -2323,8 +2340,17 @@ mod tests {
         let among = r.friends_among(&["ana".into(), "cid".into()]).unwrap();
         assert!(among.contains(&("ana".into(), "Bia".into())) && among.contains(&("cid".into(), "Ana".into())));
         assert!(!among.iter().any(|(k, _)| k == "bia"));
+        // Who may only drop requests leaves friends alone.
+        assert!(matches!(r.drop_request("bia", "ana"), Err(RegistryError::PlayKey)));
+        assert!(matches!(r.drop_request("bia", "cid"), Err(RegistryError::Friend("REQUEST_NOT_FOUND", _))));
+        assert_eq!(friends(&r, "ana").0.len(), 2);
         r.remove_friend("bia", "ana").unwrap();
         assert_eq!(friends(&r, "ana").0, vec!["Cid".to_string()]);
+        for (asks, drops) in [("ana", "ana"), ("bia", "ana")] {
+            r.request_friend(asks, if asks == "ana" { "bia" } else { "ana" }, 6).unwrap();
+            r.drop_request(drops, "bia").unwrap();
+            assert_eq!(friends(&r, "ana"), (vec!["Cid".into()], vec![], vec![]));
+        }
         assert!(matches!(r.accept_friend("ana", "bia", 7), Err(RegistryError::Friend("REQUEST_NOT_FOUND", _))));
     }
 

@@ -180,6 +180,7 @@ typedef struct {
     int apps;                       // an Identity Provider whose games are registered: its tokens name one (below)
     int only_plays;                 // signed in with a play key: it plays, and changes nothing about the account ...
     char only_game[24 + 1];         // ... and plays this game alone ("": every game)
+    int keeps_friends;              // it removes no friend (403 KEY_LIMITED): the player does, on the site or in a launcher
 } SeatApiPresence;
 SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pin, SeatApiPresence *out);
 
@@ -256,7 +257,7 @@ SeatApiResult seatapi_friends_wait(const char *base, const char *token, const ch
                                    size_t cursor_cap, SeatApiFriends *out);
 SeatApiResult seatapi_friend_request(const char *base, const char *token, const char *name);   // POST: ask / accept theirs
 SeatApiResult seatapi_friend_accept(const char *base, const char *token, const char *name);
-SeatApiResult seatapi_friend_remove(const char *base, const char *token, const char *name);  // reject, cancel or end
+SeatApiResult seatapi_friend_remove(const char *base, const char *token, const char *name);  // reject, cancel or end (keeps_friends: not end)
 
 // ---- players' profiles (an Identity Provider, and a server that forwards to one: npln 2026-12-18 on)
 enum { SEATAPI_PLAYER_FRIENDS_MAX = 200, SEATAPI_RELATION_MAX = 7, SEATAPI_VISIBILITY_MAX = 8 };

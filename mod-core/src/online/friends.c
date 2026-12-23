@@ -315,17 +315,20 @@ static uint64_t failed(const SeatApiResult *r, int *fails) {
 }
 
 // The sign-in, with a profile the server purged (30 days unused) registered again with the saved PIN.
-static SeatApiResult sign_in(const Ident *id, char *token, size_t cap) {
-    token[0] = 0;
-    SeatApiResult r = seatapi_presence(id->base, id->name, id->pin, token, cap);
+static SeatApiResult sign_in(const Ident *id, char *token, size_t cap, int *keeps) {
+    SeatApiPresence p;
+    SeatApiResult r = seatapi_sign_in(id->base, id->name, id->pin, &p);
+    snprintf(token, cap, "%s", p.token);
     if (!token[0] && r.status == 404 && !strcmp(r.code, "PROFILE_NOT_FOUND")) {
         SeatApiResult q = seatapi_restore(id->base, id->name, id->pin);
         if (q.status == 201) {
             online_core_log("friends: the profile was purged by the server: restored with the saved PIN");
-            r = seatapi_presence(id->base, id->name, id->pin, token, cap);
+            r = seatapi_sign_in(id->base, id->name, id->pin, &p);
+            snprintf(token, cap, "%s", p.token);
         } else if (q.status == 409 || q.status == 403 || q.status == 400) r = q;
     }
     if (!token[0] && ok_status(r.status)) r.status = 0;   // an answer without a token is no sign-in
+    *keeps = p.keeps_friends;
     return r;
 }
 
@@ -363,7 +366,7 @@ static void service(void *arg) {
             token[0] = cursor[0] = 0, retry_at = 0, fails = lapsed = 0, g_refused = 0;
                     plat_lock(&g_lock);
             g_id = now;
-            g_view.loaded = g_view.online = 0;
+            g_view.loaded = g_view.online = g_view.keeps_friends = 0;
             memset(&g_view.list, 0, sizeof g_view.list);
             snprintf(g_view.name, sizeof g_view.name, "%s", now.name);
             if (!g_view.busy) g_view.note = FRIENDS_NOTE_NONE, g_view.note_name[0] = g_view.note_detail[0] = 0, g_note_is_poll = 0;
@@ -389,13 +392,15 @@ static void service(void *arg) {
         if (!token[0]) {
             cursor[0] = 0;
             set_state(FRIENDS_SIGNING_IN);
-            SeatApiResult r = sign_in(&now, token, sizeof token);
+            int keeps = 0;
+            SeatApiResult r = sign_in(&now, token, sizeof token, &keeps);
             if (!token[0]) {
                 retry_at = failed(&r, &fails);
                 continue;
             }
             plat_lock(&g_lock);
             snprintf(g_token, sizeof g_token, "%s", token);
+            if (g_view.keeps_friends != keeps) g_view.keeps_friends = keeps, g_view.rev++;
             plat_unlock(&g_lock);
             if (plat_load(&g_quit)) break;   // the stop ends this presence too
         }

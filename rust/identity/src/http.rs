@@ -987,6 +987,9 @@ async fn presence_sign_in(
                 answer["onlyPlays"] = json!(true);
                 answer["onlyGame"] = json!(s.only_game(&hash));
             }
+            if !s.registry.ends_friendships(&display, &hash) {
+                answer["keepsFriends"] = json!(true);
+            }
             no_store(answer)
         }
         Ok((None, _)) => registry_error(RegistryError::NotFound),
@@ -1449,7 +1452,7 @@ async fn friend_accept(State(s): State<Accounts>, Path(name): Path<String>, h: H
 }
 
 /// Reject a request, cancel yours, or remove a friend (allowed without privacy consent: it only
-/// removes data).
+/// removes data). A game signed in with a play key removes no friend: `403 KEY_LIMITED`.
 async fn friend_remove(State(s): State<Accounts>, Path(name): Path<String>, h: HeaderMap) -> Response {
     let (_, who) = match me(&s, &h) {
         Ok(x) => x,
@@ -1458,10 +1461,15 @@ async fn friend_remove(State(s): State<Accounts>, Path(name): Path<String>, h: H
     if let Err(r) = friend_act(&s, &who) {
         return r;
     }
-    match s.registry.remove_friend(&who.name, &name) {
+    let ends = s.registry.ends_friendships(&who.name, &who.pin_hash);
+    match if ends { s.registry.remove_friend(&who.name, &name) } else { s.registry.drop_request(&who.name, &name) } {
         Ok(()) => {
             s.friends_changed();
             StatusCode::NO_CONTENT.into_response()
+        }
+        // Games show the player these words as they are.
+        Err(RegistryError::PlayKey) => {
+            error(StatusCode::FORBIDDEN, "KEY_LIMITED", "A game can't remove friends. Do it in your launcher or on the network's site.")
         }
         Err(e) => registry_error(e),
     }

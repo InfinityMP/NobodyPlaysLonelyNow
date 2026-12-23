@@ -612,6 +612,7 @@ SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pi
     if (!version_ok(p->privacy_version)) p->privacy_version[0] = 0;
     seatapi_json_bool(out, "apps", &p->apps);
     seatapi_json_bool(out, "onlyPlays", &p->only_plays);
+    seatapi_json_bool(out, "keepsFriends", &p->keeps_friends);
     if (whole(out, "onlyGame", p->only_game, sizeof p->only_game) && !game_ok(p->only_game)) p->only_game[0] = 0;
     wipe(out, sizeof out);
     return r;

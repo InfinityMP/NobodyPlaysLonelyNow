@@ -627,6 +627,16 @@ async fn a_launcher_gives_each_game_a_key_of_its_own() {
     // Nor does a game make any that its player signed in to by itself.
     let alone = t.here("Dev", &t.sign_in(&game_app, DEV).await).await;
     assert_eq!(ask(&alone, json!("starblazer")).await.code(), "KEY_LIMITED");
+    // Neither removes a friend: that is for the launcher itself.
+    t.registry.request_friend("Dev", "Ana", NOW_MS / 1000).unwrap();
+    t.registry.accept_friend("Ana", "Dev", NOW_MS / 1000).unwrap();
+    let remove = async |here: &str| t.send("DELETE", "/identity/v1/friends/Ana", here, Body::empty()).await;
+    assert_eq!(signed["keepsFriends"], true);
+    for game in [&game, &alone] {
+        assert_eq!(remove(game).await.code(), "KEY_LIMITED");
+    }
+    assert!(t.post("presence", "", json!({"name": "Dev", "pin": dock})).await.ok().get("keepsFriends").is_none());
+    assert_eq!(remove(&here).await.status, StatusCode::NO_CONTENT);
 
     // The player sees one launcher, seen when its game was.
     t.clock.fetch_add(2 * 86_400_000, Ordering::SeqCst);

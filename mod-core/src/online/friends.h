@@ -79,6 +79,9 @@ typedef struct FriendsView {
     char note_detail[200];  // FRIENDS_E_REFUSED
     int online;             // friends online or playing
     char name[SEATAPI_NAME_MAX + 1];        // the account the list is of ("" when none)
+    // Signed in with a key that removes no friend: a page leaves FRIENDS_REMOVE out (it is refused, FRIENDS_E_REFUSED, with
+    // the server's words for the player). Asking, accepting, declining and cancelling work.
+    int keeps_friends;
     SeatApiFriends list;    // as the server orders it
 } FriendsView;
 

@@ -194,6 +194,7 @@ async fn a_play_key_changes_nothing_of_the_account() {
             ("POST", "/play-keys".into(), signed_in.clone(), json!({"game": "starfoxmp"})),
             ("POST", "/play-keys".into(), signed_in.clone(), json!({})),
             ("GET", "/play-keys".into(), signed_in.clone(), none.clone()),
+            ("DELETE", "/friends/Bia".into(), signed_in.clone(), none.clone()),
             ("DELETE", format!("/play-keys/{other}"), signed_in, none.clone()),
         ]);
     }
@@ -215,8 +216,39 @@ async fn a_play_key_changes_nothing_of_the_account() {
     assert_eq!((st, code(&r)), (StatusCode::UNAUTHORIZED, "PIN_WRONG"));
     i.accounts.registry().link_discord("Ana", &pin, ANA, NOW).unwrap();
     // All of it still stands, and a game's tries never counted as guesses at the PIN.
+    assert_eq!(i.call("GET", "/friends", &launcher, Value::Null).await.1["friends"][0]["name"], "Bia");
     assert!(i.sign_in("Ana", &pin).await.is_ok() && i.sign_in("Ana", &key).await.is_ok());
     assert_eq!(i.call("GET", "/play-keys", &launcher, Value::Null).await.1["playKeys"].as_array().unwrap().len(), 3);
+}
+
+/// A game asks for friends, accepts them, and says no to a request or takes its own back. The end of a friendship is the
+/// player's: with what they signed in with themselves.
+#[tokio::test]
+async fn a_game_ends_no_friendship() {
+    let i = idp(false, |p| p);
+    let ((_, key), (_, bias)) = (i.player("Ana", ANA), i.player("Bia", BIA));
+    let (ana, bia) = (i.sign_in("Ana", &key).await.unwrap(), i.sign_in("Bia", &bias).await.unwrap());
+    let (_, play) = i.play_key(&ana, "starfoxmp").await;
+    let signed = i.call("POST", "/presence", "", json!({"name": "Ana", "pin": play})).await.1;
+    assert_eq!(signed["keepsFriends"], true, "{signed}");
+    assert!(i.call("POST", "/presence", "", json!({"name": "Ana", "pin": key})).await.1.get("keepsFriends").is_none());
+    let game = signed["token"].as_str().unwrap();
+    let ask = async |who: &str, name: &str| i.call("POST", "/friends", who, json!({"name": name})).await.0;
+    let drop = async |who: &str, name: &str| i.call("DELETE", &format!("/friends/{name}"), who, Value::Null).await;
+    // Its own request, and somebody's.
+    assert!(ask(game, "Bia").await.is_success());
+    assert_eq!(drop(game, "Bia").await.0, StatusCode::NO_CONTENT);
+    assert!(ask(&bia, "Ana").await.is_success());
+    assert_eq!(drop(game, "Bia").await.0, StatusCode::NO_CONTENT);
+    let (st, r) = drop(game, "Bia").await;
+    assert_eq!((st, code(&r)), (StatusCode::NOT_FOUND, "REQUEST_NOT_FOUND"));
+    // Friends now, by the game's yes: from there on it is not the game's to end.
+    assert!(ask(&bia, "Ana").await.is_success());
+    assert_eq!(i.call("POST", "/friends/Bia/accept", game, Value::Null).await.0, StatusCode::NO_CONTENT);
+    let (st, r) = drop(game, "Bia").await;
+    assert_eq!((st, code(&r)), (StatusCode::FORBIDDEN, "KEY_LIMITED"));
+    assert!(r["error"]["message"].as_str().unwrap().contains("launcher"), "{r}");
+    assert_eq!(drop(&ana, "Bia").await.0, StatusCode::NO_CONTENT);
 }
 
 /// A play key ends with the device it was made on, or, made with the PIN, with that PIN. Its sign-ins end at once.
