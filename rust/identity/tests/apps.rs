@@ -5,7 +5,7 @@
 //! players say yes to it on the site, passes are signed for its servers alone, and nobody does more than is theirs.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -38,7 +38,12 @@ const BOSS: &str = "175928847299117065";
 const MODERATOR: &str = "175928847299117066";
 
 /// Discord, from memory: the access token of a sign-in is `access-<id>`.
-struct Fake;
+#[derive(Default)]
+struct Fake {
+    away: Arc<AtomicBool>,
+    /// How often it was asked for somebody's roles.
+    asked: Arc<AtomicU64>,
+}
 
 impl DiscordApi for Fake {
     fn exchange(&self, _: &str, _: &str) -> BoxFut<Result<String, String>> {
@@ -53,7 +58,9 @@ impl DiscordApi for Fake {
     }
     fn roles(&self, _: &str, user: &str) -> BoxFut<Result<Vec<String>, String>> {
         let roles = if user == MODERATOR { vec![MODERATORS.to_string()] } else { vec![] };
-        Box::pin(async move { Ok(roles) })
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let away = self.away.load(Ordering::SeqCst);
+        Box::pin(async move { if away { Err("HTTP 503".into()) } else { Ok(roles) } })
     }
 }
 
@@ -61,27 +68,34 @@ struct Idp {
     app: Router,
     registry: Arc<Registry>,
     clock: Arc<AtomicU64>,
+    /// Discord answers no question about roles; and how many there were.
+    away: Arc<AtomicBool>,
+    asked: Arc<AtomicU64>,
 }
 
 fn idp(apps: Option<Apps>, agreement: &[&str]) -> Idp {
     let clock = Arc::new(AtomicU64::new(NOW_MS));
     let c = clock.clone();
+    let fake = Fake::default();
+    let (away, asked) = (fake.away.clone(), fake.asked.clone());
     let links = DiscordLinks { token: "a-long-random-link-token-for-the-bot-0123456789".into(), min_account_age_days: 7, required: true, ..DiscordLinks::default() };
     let agreement = agreement.iter().map(|s| s.to_string()).collect();
-    let oauth = OAuth::new("1561214669320880001", ISS, Some("1561214669320880210".into()), vec![], agreement, Arc::new(Fake));
+    let oauth = OAuth::new("1561214669320880001", ISS, Some("1561214669320880210".into()), vec![], agreement, Arc::new(fake));
     let registry = Registry::open(None, &[], 365).unwrap();
     for (name, id) in [("Dev", DEV), ("Ana", PLAYER), ("Boss", BOSS), ("Mod", MODERATOR)] {
         registry.register_discord(name, id, NOW_MS / 1000).unwrap();
     }
     let accounts = Accounts::new(registry, None, Arc::new(move || c.load(Ordering::SeqCst)), Arc::new(NoSeats))
         .with_stats_token(Some(STATS_TOKEN.into()))
+        .with_games([("oldgame".to_string(), "Old Game".to_string())].into())
+        .with_game_aliases([("oldgamemp".to_string(), "oldgame".to_string())].into())
         .with_discord(Some(Arc::new(links)))
         .with_oauth(Some(Arc::new(oauth)))
         .with_apps(apps.map(Arc::new));
     let registry = accounts.registry().clone();
     let issuer = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600);
     let app = router(Provider::new(accounts, issuer, "Example")).layer(MockConnectInfo("127.0.0.1:4000".parse::<SocketAddr>().unwrap()));
-    Idp { app, registry, clock }
+    Idp { app, registry, clock, away, asked }
 }
 
 fn apps() -> Apps {
@@ -117,7 +131,10 @@ impl Idp {
     async fn send(&self, method: &str, uri: &str, bearer: &str, body: impl Into<Body>) -> Got {
         let r = Request::builder().method(method).uri(uri).header("content-type", "application/json");
         let r = if bearer.is_empty() { r } else { r.header("authorization", format!("Bearer {bearer}")) };
-        let res = self.app.clone().oneshot(r.body(body.into()).unwrap()).await.unwrap();
+        self.answer(r.body(body.into()).unwrap()).await
+    }
+    async fn answer(&self, r: Request<Body>) -> Got {
+        let res = self.app.clone().oneshot(r).await.unwrap();
         let header = |k: &str| res.headers().get(k).map(|v| v.to_str().unwrap().to_string());
         let (status, location, kind) = (res.status(), header("location"), header("content-type").unwrap_or_default());
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
@@ -131,13 +148,17 @@ impl Idp {
     }
     /// What the site asks for somebody, who signed in there with Discord a moment ago.
     async fn site(&self, who: &str, path: &str, mut body: Value) -> Got {
-        body["discordId"] = json!(who);
-        if body["accessToken"].is_null() && ["/keys", "/servers", "/end", "/act", "developers", "appeals/"].iter().any(|p| path.contains(p)) && !path.contains("testers") && !path.contains("connected") {
+        // These take no proof: they give nothing away.
+        if body["accessToken"].is_null() && path != "appeals" && !path.starts_with("test/") && !path.starts_with("connected") {
             body["accessToken"] = json!(format!("access-{who}"));
         }
-        self.post(&format!("site/{path}"), SITE_TOKEN, body).await
+        self.site_alone(who, path, body).await
     }
-    async fn site_get(&self, who: &str, path: &str) -> Got {
+    /// The same with what the site has by itself.
+    async fn site_alone(&self, who: &str, path: &str, mut body: Value) -> Got {
+        body["discordId"] = json!(who);
+        self.post(&format!("site/{path}"), SITE_TOKEN, body).await
+    }    async fn site_get(&self, who: &str, path: &str) -> Got {
         let and = if path.contains('?') { '&' } else { '?' };
         self.get(&format!("site/{path}{and}discordId={who}"), SITE_TOKEN).await
     }
@@ -156,9 +177,14 @@ impl Idp {
         made["appKey"].as_str().unwrap().to_string()
     }
 
+    async fn picture(&self, bytes: Vec<u8>, access: &str) -> Got {
+        let r = Request::builder().method("PUT").uri(format!("/identity/v1/site/apps/starblazer/image?discordId={DEV}"));
+        let r = r.header("authorization", format!("Bearer {SITE_TOKEN}")).header("x-access-token", access);
+        self.answer(r.body(bytes.into()).unwrap()).await
+    }
+
     async fn publish(&self) {
-        let up = self.send("PUT", &format!("/identity/v1/site/apps/starblazer/image?discordId={DEV}"), SITE_TOKEN, png(256)).await;
-        assert_eq!(up.status, StatusCode::OK, "{}", up.text);
+        self.picture(png(256), &format!("access-{DEV}")).await.ok();
         self.act(DEV, "developer", "ask", "").await.ok();
         self.act(BOSS, "operator", "approve", "").await.ok();
     }
@@ -208,6 +234,11 @@ async fn a_player_says_yes_to_an_app_on_the_site() {
     let key = t.star_blazer().await;
     t.publish().await;
     assert_eq!(t.get("status", "").await.ok()["site"], SITE);
+    // Whether it was begun where they are now: the test's own address, or somewhere else.
+    let (code, _) = t.begin(&key).await;
+    for (ip, near) in [("127.0.0.1", true), ("203.0.113.7", false), ("", false)] {
+        assert_eq!(t.site_get(PLAYER, &format!("authorize?code={code}&ip={ip}")).await.ok()["near"], near, "{ip}");
+    }
 
     let (code, poll) = t.begin(&key).await;
     let shown = format!("{}-{}", &code[..4], &code[4..]);
@@ -241,6 +272,12 @@ async fn a_player_says_yes_to_an_app_on_the_site() {
     t.site(PLAYER, "connected/end", json!({"key": app["key"]})).await;
     assert_eq!(t.get("friends", &here).await.code(), "PRESENCE_NOT_FOUND");
     assert_eq!(t.site_get(PLAYER, "connected").await.ok()["apps"], json!([]));
+
+    // An address that was banned signs in to nothing here either.
+    t.registry.ban_ip("203.0.113.9", "Somebody", "cheats", "", NOW_MS / 1000).unwrap();
+    let (code, _) = t.begin(t.site_get(DEV, "apps/starblazer").await.ok()["keys"][0]["key"].as_str().unwrap()).await;
+    assert_eq!(t.site_get(PLAYER, &format!("authorize?code={code}&ip=203.0.113.9")).await.ok()["refused"]["code"], "BANNED");
+    assert_eq!(t.site(PLAYER, "authorize", json!({"code": code, "allow": true, "ip": "203.0.113.9"})).await.code(), "BANNED");
 
     // Cancelled there: the game hears it.
     let keys = t.site_get(DEV, "apps/starblazer").await.ok()["keys"].clone();
@@ -278,6 +315,7 @@ async fn a_new_player_makes_a_gamertag_there() {
     assert_eq!((v["suggested"].as_str(), v["agreement"]["agreed"].as_bool()), (Some("an_a"), Some(false)));
     assert_eq!(v["agreement"]["statements"], json!(["I am 13 or older."]));
 
+    assert_eq!(t.site(DEV, "authorize", json!({"code": code, "allow": true, "agree": true, "accessToken": "made-up"})).await.code(), "SIGN_IN_AGAIN", "whoever it is");
     let answer = |name: &str, agree: bool, access: &str| json!({"code": code, "allow": true, "name": name, "agree": agree, "accessToken": access});
     let access = format!("access-{new}");
     // What they can put right leaves the sign-in where it was.
@@ -390,16 +428,39 @@ async fn the_site_s_token_alone_gives_no_power() {
         assert_eq!(t.post("site/apps", token, json!({"discordId": DEV, "id": "x", "kind": "game", "fields": {}})).await.status, StatusCode::UNAUTHORIZED);
         assert_eq!(t.get(&format!("site/apps?discordId={DEV}"), token).await.status, StatusCode::UNAUTHORIZED);
     }
-    // Without a Discord sign-in of that very person, the site can't act as an operator or hand out keys.
-    for proof in ["", "made-up", &format!("access-{DEV}")] {
-        let body = json!({"as": "operator", "what": "ban", "reason": "Because I say so.", "accessToken": proof});
-        assert_eq!(t.site(BOSS, "apps/starblazer/act", body).await.code(), "SIGN_IN_AGAIN", "{proof}");
-        assert_eq!(t.site(BOSS, "developers", json!({"name": "Dev", "ban": true, "reason": "Because.", "accessToken": proof})).await.code(), "SIGN_IN_AGAIN");
+    // Without a Discord sign-in of that very person, the site acts as nobody: not as an operator or a moderator, not as an
+    // app's developer, and it lets no app play as a player.
+    let key = t.site_get(DEV, "apps/starblazer").await.ok()["keys"][0]["key"].as_str().unwrap().to_string();
+    let (code, poll) = t.begin(&key).await;
+    let fields = json!({"name": "Mine", "contact": "me@example.net"});
+    for proof in [Value::Null, json!(""), json!("made-up"), json!(format!("access-{PLAYER}"))] {
+        for (who, path, body) in [
+            (DEV, "authorize", json!({"code": code, "allow": true})),
+            (DEV, "apps", json!({"id": "mine", "kind": "game", "fields": fields})),
+            (DEV, "apps/starblazer", json!({"fields": {"servers": "anyone"}})),
+            (DEV, "apps/starblazer/keys", json!({})),
+            (DEV, "apps/starblazer/keys/end", json!({"key": key})),
+            (DEV, "apps/starblazer/servers", json!({"name": "Mine", "address": "https://mine.example"})),
+            (DEV, "apps/starblazer/test-link", json!({})),
+            (DEV, "apps/starblazer/testers/end", json!({"name": "Ana"})),
+            (DEV, "apps/starblazer/act", json!({"as": "developer", "what": "delete"})),
+            (BOSS, "apps/starblazer", json!({"fields": {"name": "Official"}})),
+            (BOSS, "apps/starblazer/act", json!({"as": "operator", "what": "approve"})),
+            (BOSS, "apps/starblazer/act", json!({"as": "operator", "what": "pause", "reason": "Because I say so."})),
+            (BOSS, "apps/starblazer/act", json!({"as": "operator", "what": "resume"})),
+            (BOSS, "apps/starblazer/act", json!({"as": "operator", "what": "looked"})),
+            (MODERATOR, "apps/starblazer/act", json!({"as": "moderator", "what": "pause", "reason": "Because I say so."})),
+            (MODERATOR, "appeals/1", json!({"lift": true, "answer": "Because I say so."})),
+            (BOSS, "developers", json!({"name": "Dev", "ban": true, "reason": "Because I say so."})),
+        ] {
+            let mut body = body;
+            body["accessToken"] = proof.clone();
+            assert_eq!(t.site_alone(who, path, body).await.code(), "SIGN_IN_AGAIN", "{path} {proof}");
+        }
+        assert_eq!(t.picture(png(256), proof.as_str().unwrap_or_default()).await.code(), "SIGN_IN_AGAIN");
     }
-    let body = json!({"name": "Mine", "address": "https://mine.example", "accessToken": "made-up"});
-    assert_eq!(t.site(DEV, "apps/starblazer/servers", body).await.code(), "SIGN_IN_AGAIN");
-    assert_eq!(t.site(DEV, "apps/starblazer/keys", json!({"accessToken": "made-up"})).await.code(), "SIGN_IN_AGAIN");
-    // Whose app it is, isn't told; nor who may act as what, by asking.
+    assert_eq!(t.poll(&poll).await["state"], "waiting");
+    assert_eq!(t.site_get(DEV, "apps/starblazer").await.ok()["history"].as_array().unwrap().len(), 2, "made, and a server: nothing since");    // Whose app it is, isn't told; nor who may act as what, by asking.
     assert_eq!(t.site_get(PLAYER, "apps/starblazer").await.code(), "APP_NOT_FOUND");
     assert_eq!(t.act(DEV, "operator", "approve", "").await.code(), "NOT_YOURS_TO_DO");
     assert_eq!(t.site_get(DEV, "review").await.code(), "NOT_YOURS_TO_DO");
@@ -418,7 +479,12 @@ async fn keys_are_replaced_while_players_update() {
     assert_eq!(t.site(DEV, "apps/starblazer/keys/end", json!({"key": old})).await.status, StatusCode::NO_CONTENT);
     assert_eq!(t.post("discord/oauth/begin", "", json!({"appKey": old})).await.code(), "APP_KEY_ENDED");
     t.sign_in(&new, PLAYER).await;
-    let here = t.here("Ana", &mine).await; // who signed in with the old one stays
+    // Who signed in with the old one stays signed in; a copy of the game that still has it gets no pass.
+    let here = t.here("Ana", &mine).await;
+    let pass = |key: &str| t.post("tokens", &here, json!({"aud": OURS, "game": "starblazer", "appKey": key}));
+    assert_eq!(pass(&old).await.code(), "APP_KEY_ENDED");
+    assert_eq!(pass(&new).await.status, StatusCode::OK);
+    assert_eq!(pass("starblazer").await.code(), "APP_UNKNOWN");
     let server = t.site_get(DEV, "apps/starblazer").await.ok()["serverList"][0]["id"].clone();
     assert_eq!(t.site(DEV, "apps/starblazer/servers/end", json!({"server": server})).await.status, StatusCode::NO_CONTENT);
     assert_eq!(t.pass(&here, OURS, Some("starblazer")).await, "SERVER_NOT_REGISTERED");
@@ -441,6 +507,68 @@ async fn a_launcher_plays_every_game_that_is_registered() {
     assert_eq!(t.pass(&here, OURS, Some("starblazer")).await, "ok");
     assert_eq!(t.pass(&here, OURS, Some("dock")).await, "APP_UNKNOWN", "a launcher is no game");
     assert_eq!(t.pass(&here, OURS, Some("nobodys")).await, "APP_UNKNOWN");
+    let body = json!({"aud": OURS, "game": "starblazer", "appKey": v["appKey"]});
+    assert_eq!(t.post("tokens", &here, body).await.status, StatusCode::OK, "asked for by the launcher itself");
+    // Paused, it plays nothing any more, whoever signed in to it.
+    t.site(MODERATOR, "apps/dock/act", json!({"as": "moderator", "what": "pause", "reason": "It keeps passwords."})).await.ok();
+    assert_eq!(t.pass(&here, OURS, Some("starblazer")).await, "APP_PAUSED");
+}
+
+#[tokio::test]
+async fn a_gamertag_without_an_app() {
+    let t = idp(Some(apps()), &["I am 13 or older."]);
+    let new = "175928847299117099";
+    let v = t.site_get(new, "gamertag?username=new.ton").await.ok();
+    assert_eq!((v["player"].is_null(), v["suggested"].as_str(), v["refused"].is_null()), (true, Some("new_ton"), true));
+    assert_eq!(v["agreement"]["statements"], json!(["I am 13 or older."]));
+    let body = |name: &str, agree: bool| json!({"name": name, "agree": agree});
+    assert_eq!(t.site(new, "gamertag", body("Newton", false)).await.code(), "AGREEMENT_REQUIRED");
+    assert_eq!(t.site(new, "gamertag", body("ana", true)).await.code(), "NAME_REGISTERED");
+    assert_eq!(t.site_alone(new, "gamertag", body("Newton", true)).await.code(), "SIGN_IN_AGAIN");
+    let made = t.site(new, "gamertag", body("Newton", true)).await.ok();
+    t.here("Newton", made["pin"].as_str().unwrap()).await;
+    assert_eq!(t.site(new, "gamertag", body("Newton2", true)).await.code(), "DISCORD_HAS_GAMERTAG");
+    assert_eq!(t.site_get(new, "gamertag").await.ok()["player"], "Newton");
+}
+
+#[tokio::test]
+async fn the_network_s_own_games_are_nobody_s_to_take() {
+    let t = idp(Some(apps()), &[]);
+    let fields = |name: &str| json!({"name": name, "contact": "dev@example.net"});
+    let make = |who: &'static str, id: &str, name: &str| t.site(who, "apps", json!({"id": id, "kind": "game", "fields": fields(name)}));
+    for id in ["oldgame", "oldgamemp"] {
+        assert_eq!(make(DEV, id, "Mine").await.code(), "APP_ID_TAKEN", "{id}");
+    }
+    assert_eq!(make(DEV, "mine", "0ld Game").await.code(), "APP_NAME_TAKEN");
+    make(DEV, "mine", "Mine").await.ok();
+    assert_eq!(t.site(DEV, "apps/mine", json!({"fields": {"name": "OLD GAME"}})).await.code(), "APP_NAME_TAKEN");
+    make(BOSS, "oldgame", "Old Game").await.ok();
+}
+
+/// A Discord that stops answering takes nobody's role away at once, and is not asked again with every page.
+#[tokio::test]
+async fn who_moderates_while_discord_is_away() {
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    let review = || async { t.site_get(MODERATOR, "review").await.status };
+    assert_eq!(review().await, StatusCode::OK);
+    let before = t.asked.load(Ordering::SeqCst);
+    t.away.store(true, Ordering::SeqCst);
+    for (after_min, there) in [(6, true), (20, true), (40, false), (1, false)] {
+        t.clock.fetch_add(after_min * 60_000, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(review().await == StatusCode::OK, there, "{after_min} min later");
+        }
+    }
+    assert_eq!(t.asked.load(Ordering::SeqCst) - before, 4, "once a minute at most");
+    t.away.store(false, Ordering::SeqCst);
+    t.clock.fetch_add(60_000, Ordering::SeqCst);
+    assert_eq!(review().await, StatusCode::OK);
+    // A page that only shows a link goes by an answer of an hour ago.
+    let before = t.asked.load(Ordering::SeqCst);
+    t.clock.fetch_add(50 * 60_000, Ordering::SeqCst);
+    assert_eq!(t.site_get(MODERATOR, "apps").await.ok()["moderator"], true);
+    assert_eq!(t.asked.load(Ordering::SeqCst), before);
 }
 
 #[tokio::test]
@@ -451,13 +579,21 @@ async fn passes_without_a_game_are_counted_until_they_end() {
     assert_eq!(t.pass(&here, "https://old.example:8000", None).await, "ok");
     assert_eq!(t.get("admin/usage", STATS_TOKEN).await.ok()["withoutGame"]["today"], json!({"https://old.example:8000": {"unnamed": 1}}));
 
+    assert_eq!(t.get("admin/usage", STATS_TOKEN).await.ok()["withoutAppKey"]["today"], json!({}));
+    t.post("discord/oauth/begin", "", json!({"device": "PC"})).await.ok();
+    assert_eq!(t.get("admin/usage", STATS_TOKEN).await.ok()["withoutAppKey"]["today"], json!({"sign-ins": {"unnamed": 1}}));
+
     let mut only = apps();
-    only.unnamed_for = Some(vec!["https://old.example:8000".into()]);
+    only.unnamed_for = Some(vec!["https://old.example:8000".into(), "rooms".into()]);
+    only.sign_in_needs_key = true;
     let t = idp(Some(only), &[]);
     let device = t.registry.add_device("Ana", "PC", NOW_MS / 1000).unwrap();
     let here = t.here("Ana", &device).await;
     assert_eq!(t.pass(&here, "https://old.example:8000", None).await, "ok");
     assert_eq!(t.pass(&here, "https://other.example", None).await, "APP_REQUIRED");
+    assert_eq!(t.pass(&here, "https://0123456789abcdef01234567.oldgame.invalid", None).await, "ok", "a room of a released mod");
+    assert_eq!(t.post("discord/oauth/begin", "", json!({"device": "PC"})).await.code(), "APP_REQUIRED");
+    assert_eq!(t.post("discord/oauth/begin", "", json!({"device": "PC", "appKey": " "})).await.code(), "APP_REQUIRED");
 }
 
 #[tokio::test]
@@ -479,21 +615,32 @@ async fn without_apps_everything_is_as_it_was() {
 async fn pictures_are_public_once_somebody_looked() {
     let t = idp(Some(apps()), &[]);
     t.star_blazer().await;
-    let put = |b: Vec<u8>| t.send("PUT", "/identity/v1/site/apps/starblazer/image?discordId=175928847299117063", SITE_TOKEN, b);
+    let put = |b: Vec<u8>| t.picture(b, "access-175928847299117063");
     assert_eq!(put(b"<svg onload=x>".to_vec()).await.code(), "IMAGE_INVALID");
     assert_eq!(put([png(256), vec![0; 300 * 1024]].concat()).await.status, StatusCode::PAYLOAD_TOO_LARGE);
     let big = [png(256), vec![0; 200 * 1024]].concat();
     assert_eq!(put(big).await.status, StatusCode::OK, "past the other calls' limit");
-    assert_eq!(t.get("apps/starblazer/image", "").await.status, StatusCode::NOT_FOUND);
-    let r = t.get("apps/starblazer/image", SITE_TOKEN).await;
+    assert_eq!(t.get("apps/starblazer/image", "").await.status, StatusCode::NOT_FOUND);    let r = t.get("apps/starblazer/image", SITE_TOKEN).await;
     assert_eq!((r.status, r.kind.as_str()), (StatusCode::OK, "image/png"));
     t.publish().await;
     assert_eq!(t.get("apps/starblazer/image", "").await.status, StatusCode::OK);
-    // Changed since: the operator is told, until they looked.
+    let seen = t.get("apps", "").await.ok()["apps"][0]["image"].clone();
+    // Changed since: the operator is told, and nobody sees it until they looked.
     assert_eq!(t.site_get(BOSS, "review").await.ok()["apps"][0]["changedSince"], false);
     t.clock.fetch_add(60_000, Ordering::SeqCst);
     t.site(DEV, "apps/starblazer", json!({"fields": {"name": "Star Blazer 2"}})).await.ok();
-    assert_eq!(t.site_get(BOSS, "review").await.ok()["apps"][0]["changedSince"], true);
-    t.act(BOSS, "operator", "looked", "").await.ok();
+    put(png(512)).await.ok();
+    let app = t.site_get(BOSS, "review").await.ok()["apps"][0].clone();
+    assert_eq!((app["changedSince"].as_bool(), app["name"].as_str(), app["seenName"].as_str()), (Some(true), Some("Star Blazer 2"), Some("Star Blazer")));
+    let told = t.get("apps", "").await.ok()["apps"][0].clone();
+    assert_eq!((told["name"].as_str(), &told["image"]), (Some("Star Blazer"), &seen));
+    let bytes = |now: &'static str, token: &'static str| t.get(now, token);
+    let old = bytes("apps/starblazer/image", "").await.text;
+    assert_eq!(bytes("apps/starblazer/image?now=1", "").await.text, old, "the site alone");
+    assert_ne!(bytes("apps/starblazer/image?now=1", SITE_TOKEN).await.text, old);
+    let looked = |at: u64| t.site(BOSS, "apps/starblazer/act", json!({"as": "operator", "what": "looked", "changed": at}));
+    assert_eq!(looked(1).await.code(), "APP_CHANGED");
+    looked(app["changed"].as_u64().unwrap()).await.ok();
+    assert_eq!(t.get("apps", "").await.ok()["apps"][0]["name"], "Star Blazer 2");
     assert_eq!(t.site_get(BOSS, "review").await.ok()["apps"][0]["changedSince"], false);
 }

@@ -350,29 +350,44 @@ game and is played on nothing itself.
 
 | Key | Where | What it is |
 |---|---|---|
-| `app_<id>_<24 hex digits>` | in every copy of the game | Public. It says which app asks for a sign-in. A new one can be made and the old one ended, once players have updated: who signed in with it stays signed in. |
-| `secret_<id>_<43 characters>` | on one server | The seed (base64url) of the Ed25519 key that server signs with. Told once, when the server is registered. Only its public half is kept here, so nobody reads one out of the database. A server that has a key already registers its public half instead. |
+| `app_<id>_<24 hex digits>` | in every copy of the game | Public. It says which app asks, for a sign-in and for each pass. A new one can be made and the old one ended, once players have updated: the versions that have it then play online no more, while whoever signed in with one stays signed in for the next. |
+| `secret_<id>_<43 characters>` | on one server | The seed (base64url) of the Ed25519 key that server signs with. Told once, when the server is registered. Only its public half is kept here, so nobody reads one out of the database. A server that has a key already registers its public half instead. A key belongs to one server of one app; another app that names the same public half gets nothing by it. |
 
 **Its states.** `test` at once: its developer plays it, and up to `testers` players who opened its test link. An operator
 approves it, once, and it is `public`. It can be `paused` by its developer, a moderator or an operator, and `banned` by an
 operator, alone or with all its developer has. A pause or a ban has a reason, which its developer reads (with the role of who
 did it, never the name), and can be appealed once within 30 days; whoever did it doesn't decide the appeal. An app whose
-developer deleted their account is paused. All of it is in the app's history, a table that takes no change and no deletion.
+developer deleted their account is paused. A developer's ban is on their Discord account too, whatever gamertag that has next.
+All of it is in the app's history, a table that takes no change and no deletion; a developer makes 300 changes a day at most.
+
+**What players see of it.** Once it is public: the name, the description and the picture an operator last looked at. A change
+waits to be looked at (`"changedSince"`), and players see the old ones until then. No app takes a name that reads like that of a
+public one, or of a game in `[games]`; the ids in `[games]` and `[game_aliases]` are the operators' to give.
 
 **A sign-in to an app.** The game sends its key along: `POST discord/oauth/begin {"device", "appKey"}`. The `url` it gets is on
 the site, `{site_url}/authorize?code=…`, where the player, signed in with Discord there, reads whose app it is and what it will
-be able to do, and says yes or no (a new player picks a gamertag there too). The poll then answers `done {"name",
+be able to do, and says yes or no (a new player picks a gamertag there too). Yes takes a Discord sign-in made at that moment: a
+session of the site is not enough. When it was begun from another network than the one they are at (`"near": false`), the site
+asks for the code the game shows, so that nobody says yes to a sign-in somebody else sent them. The poll then answers `done {"name",
 "playKey", "avatarUrl", "created"}`: a key that plays this game alone ("Keys that only play"), never the player's own. The
 player finds it on the site under their account and ends it there; a new PIN ends it too. Refused at the start: `403
 APP_UNKNOWN`, `APP_KEY_ENDED`, `APP_PAUSED`, `APP_BANNED`; at the end, `failed` with `CANCELLED`, `APP_TEST_ONLY`, `BANNED` or
-`DISCORD_TOO_NEW`. `GET status` names the site as `site`.
+`DISCORD_TOO_NEW`. `GET status` names the site as `site`. A sign-in that names no app is from a mod made before them, and gets a
+device's own key as it always did, until `unnamed_sign_in = false` (`403 APP_REQUIRED`); `GET admin/usage` counts them under
+`withoutAppKey`.
 
 **Passes.** `POST tokens` signs one for a game when its app is open and the player may play it, for an address that is
 that app's: a registered server's, its records server's, a room's if it has rooms, any at all if `servers` is `anyone`, and
 the Identity Provider's own (`https://me.infinity.invalid`). Else `403` with `APP_UNKNOWN`, `APP_PAUSED`, `APP_BANNED`,
 `APP_TEST_ONLY` or `SERVER_NOT_REGISTERED`, and a sentence the game can show. A pause puts nobody out of a match: passes run
-out within minutes. Mods from before apps name no game: `unnamed_for` says for which servers they still get a pass (absent:
-all), and `GET admin/usage` counts them under `withoutGame`, so it is known when none is left.
+out within minutes. `appKey` in the call, which a game sends when `POST presence` answered `"apps": true`, is the copy's own app
+key: once that has ended, `403 APP_KEY_ENDED`. The app somebody signed in with counts as well: a paused launcher's players play
+nothing with the key it got them.
+
+Mods from before apps name no game: `unnamed_for` says for which servers they still get a pass (absent: all; `rooms`: the rooms
+players host), and `GET admin/usage` counts them under `withoutGame`, so it is known when none is left. **As long as it is absent
+an app that is paused or banned gets around it by naming no game**, and so does one that never registered: write the list as
+soon as the released mods' servers are known.
 
 **What anybody may read.** `GET /identity/v1/apps` lists them: id, kind, state, rooms, servers and their public keys; for those
 approved also the name, description, picture, developer, records server, source links and servers' addresses.
@@ -380,11 +395,11 @@ approved also the name, description, picture, developer, records server, source 
 
 **What the site may do** is under `/identity/v1/site/*` (`identity::site` lists the calls), with a token of its own
 (`site_token_file`) that opens nothing else. The site says who is signed in; the Identity Provider decides what they may do.
-Operators are in this configuration, and moderators are who Discord says has `moderator_role`. Whatever gives power away or
-can't be taken back (approving, banning, deciding an appeal, keys, servers, deleting) also needs the access token of a Discord
-sign-in made at that moment, which the Identity Provider checks with Discord. So whoever stole the site's token still
-approves nothing and gets no server's key.
-
+Operators are in this configuration, and moderators are who Discord says has `moderator_role`. Whoever changes an app, moderates
+or lets an app play as them needs the access token of a Discord sign-in made at that moment (within the hour), which the Identity
+Provider checks with Discord. So whoever stole the site's token reads what is there, and can sign players out of apps, put them
+among an app's testers, write an appeal, or ask for an approval, pause and end a pause as the app's developer. They approve
+nothing, change no app, get no key and play as nobody.
 ## Who still uses the old address
 
 An Identity Provider that moved (`also_issuer`) counts, by day and in memory, how often each of its addresses is asked and
@@ -483,7 +498,7 @@ server. What it then shows (boards, records, profile stats) is read from those f
      `"state": "playing"` with those three fields (a seat server serves it too), and `"gameName"` when the Identity
      Provider's `[games]` table names that game (`starfoxmp = "SpaceAnimalsMP"`): the operator's name, never the player's.
      A new game is named there, with no update of the other games' mods;
-   - `POST tokens {"aud", "game"}` (bearer: the launcher's presence token; `game` optional): an identity token for that
+   - `POST tokens {"aud", "game", "appKey"}` (bearer: the launcher's presence token; `game` and `appKey` optional): an identity token for that
      server (`identity::token`, prefix `nplnid1`);
    - `GET|POST play-keys`, `DELETE play-keys/:id`: see "Keys that only play";
    - `GET apps`, `GET apps/:id/image`: the registered games, see "Apps";

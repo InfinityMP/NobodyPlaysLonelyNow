@@ -74,7 +74,9 @@ spaceanimalsmp = "starfoxmp"
 # moderator_role = "1234567890123456789"                       # in guild_id (needs oauth_bot_token_file): may pause apps
                                                                # and decide appeals
 # unnamed_for = []                                             # passes that name no game (mods from before apps): absent,
-                                                               # for any server; a list, for those servers; empty, none
+                                                               # for any server; a list, for those servers and "rooms";
+                                                               # empty, none
+# unnamed_sign_in = true                                       # sign-ins that name no app (the same mods); false: refused
 # testers = 25                                                 # who may play an app before it is approved
 # per_developer = 10
 

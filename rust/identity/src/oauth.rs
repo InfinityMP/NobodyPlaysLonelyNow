@@ -204,6 +204,7 @@ impl DiscordApi for RealDiscord {
         struct Authorization {
             application: App,
             user: DiscordUser,
+            expires: String,
         }
         let (req, ours) = (self.http.get(format!("{API}/oauth2/@me")).bearer_auth(access_token), self.client_id.clone());
         Box::pin(async move {
@@ -212,7 +213,14 @@ impl DiscordApi for RealDiscord {
                 return Err(format!("oauth2/@me: HTTP {}", r.status().as_u16()));
             }
             let a: Authorization = r.json().await.map_err(|e| format!("oauth2/@me: {e}"))?;
-            if a.application.id == ours { Ok(a.user) } else { Err("oauth2/@me: a token of another application".into()) }
+            if a.application.id != ours {
+                return Err("oauth2/@me: a token of another application".into());
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            match signed_in_ago(&a.expires, now) {
+                Some(ago) if ago <= PROOF_SECS => Ok(a.user),
+                ago => Err(format!("oauth2/@me: a sign-in of {} min ago (expires {})", ago.unwrap_or_default() / 60, a.expires)),
+            }
         })
     }
 
@@ -249,6 +257,26 @@ impl DiscordApi for RealDiscord {
             }
         })
     }
+}
+
+/// How long a sign-in with Discord proves who somebody is.
+const PROOF_SECS: u64 = 3600;
+/// Discord's access tokens are good for seven days.
+const TOKEN_SECS: u64 = 604_800;
+
+/// How long ago the access token was made that `expires` then (ISO 8601, as Discord writes it, in UTC).
+fn signed_in_ago(expires: &str, now: u64) -> Option<u64> {
+    let n = |at: std::ops::Range<usize>| expires.get(at)?.parse::<i64>().ok();
+    let utc = expires.get(19..)?.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    if !matches!(utc, "Z" | "+00:00" | "") || expires.get(10..11)? != "T" {
+        return None;
+    }
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    // Days since 1970, March first in a year: February's length is the last thing that matters.
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1 - 719_468;
+    let end = days * 86_400 + n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)?;
+    Some((now + TOKEN_SECS).saturating_sub(u64::try_from(end).ok()?))
 }
 
 /// `[discord] oauth_*`, its secrets read.
@@ -422,7 +450,7 @@ impl OAuth {
             if take {
                 fl.stage = Stage::Working;
             }
-            Some(Asking { poll: poll.clone(), app, device: fl.device.clone(), code })
+            Some(Asking { poll: poll.clone(), app, device: fl.device.clone(), ip: fl.ip.clone(), code })
         })
     }
 
@@ -441,6 +469,7 @@ pub(crate) struct Asking {
     poll: String,
     pub app: String,
     pub device: String,
+    pub ip: String,
     pub code: String,
 }
 
@@ -459,6 +488,8 @@ struct Flow {
     code: String,
     /// What the game calls the device it runs on, for the device list.
     device: String,
+    /// The address it was begun from.
+    ip: String,
     /// The app that began it, by its key: settled on the network's site alone, never here.
     app: Option<String>,
     /// Link Discord: the gamertag to tie, its PIN proven at the start.
@@ -556,7 +587,7 @@ pub fn suggest(user: &DiscordUser, taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// A Latin letter with an accent as the plain letter (é: e), so "José" suggests "Jose".
-fn fold(c: char) -> char {
+pub(crate) fn fold(c: char) -> char {
     const FROM: &str = "ÀÁÂÃÄÅàáâãäåÇçÈÉÊËèéêëÌÍÎÏìíîïÑñÒÓÔÕÖØòóôõöøÙÚÛÜùúûüÝýÿ";
     const TO: &str = "AAAAAAaaaaaaCcEEEEeeeeIIIIiiiiNnOOOOOOooooooUUUUuuuuYyy";
     FROM.chars().position(|f| f == c).and_then(|i| TO.chars().nth(i)).unwrap_or(c)
@@ -605,8 +636,8 @@ struct BeginBody {
 /// A sign-in starts: `{"code", "shownCode", "url", "pollToken", "expiresIn", "interval"}`. Body (optional):
 /// `{"device"}`; Link Discord: `{"device", "mode": "link", "name", "pin"}` (401 `PIN_WRONG`, counted as a sign-in's;
 /// 404 `NOT_FOUND`; 409 `GAMERTAG_HAS_DISCORD` when it is tied already). An app's: `{"device", "appKey"}`, and `"app":
-/// {"id", "name"}` in the answer (403 `APP_UNKNOWN`, `APP_KEY_ENDED`, `APP_PAUSED`, `APP_BANNED`); where there are no apps the
-/// key is no matter. 429 per address; 503 `BUSY` when full.
+/// {"id", "name"}` in the answer (403 `APP_UNKNOWN`, `APP_KEY_ENDED`, `APP_PAUSED`, `APP_BANNED`, and `APP_REQUIRED` without a
+/// key where every sign-in needs one); where there are no apps the key is no matter. 429 per address; 503 `BUSY` when full.
 async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Option<Json<BeginBody>>) -> Response {
     let b = body.map(|Json(b)| b).unwrap_or_default();
     let device = b.device.clone().unwrap_or_default();
@@ -626,11 +657,18 @@ async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketA
         },
         Some(_) => return error(StatusCode::BAD_REQUEST, "BAD_MODE", "mode is \"link\" or none"),
     };
-    let app = match (a.apps(), b.app_key.as_deref()) {
-        (Some(_), Some(key)) if link.is_none() => match a.registry().app_of_key(key.trim()) {
+    let app = match (a.apps(), b.app_key.as_deref().map(str::trim).filter(|k| !k.is_empty())) {
+        (Some(_), Some(key)) if link.is_none() => match a.registry().app_of_key(key) {
             Ok(app) => Some(app),
             Err(r) => return r.into(),
         },
+        (Some(apps), None) if link.is_none() => {
+            apps.keyless.count("sign-ins", h.get(header::USER_AGENT).and_then(|v| v.to_str().ok()), now);
+            if apps.sign_in_needs_key {
+                return error(StatusCode::FORBIDDEN, "APP_REQUIRED", "This version of the game is too old to sign in. Update it.");
+            }
+            None
+        }
         _ => None,
     };
     let o = oauth(&a);
@@ -640,7 +678,8 @@ async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketA
             return true;
         }
         let app = app.as_ref().map(|a| a.id.clone());
-        m.insert(poll.clone(), Flow { code: code.clone(), device: device.clone(), app, link, state: None, redirect_uri: String::new(), created_ms: now, stage: Stage::Waiting });
+        let (code, device, ip) = (code.clone(), device.clone(), ip.clone());
+        m.insert(poll.clone(), Flow { code, device, ip, app, link, state: None, redirect_uri: String::new(), created_ms: now, stage: Stage::Waiting });
         false
     });
     if full {
@@ -659,7 +698,7 @@ async fn begin(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketA
         "interval": 2,
     });
     if let Some(app) = app {
-        answer["app"] = json!({"id": app.id, "name": app.name});
+        answer["app"] = json!({"id": app.id, "name": app.title()});
     }
     no_store(answer)
 }
@@ -1184,6 +1223,20 @@ fn too_many_page(wait_ms: u64) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_in_is_as_old_as_its_token() {
+        // 2026-12-23T10:00:00Z, and how Discord writes when a token made then ends.
+        let made = 1_798_020_000;
+        for expires in ["2026-12-30T10:00:00.123000+00:00", "2026-12-30T10:00:00+00:00", "2026-12-30T10:00:00Z"] {
+            assert_eq!(signed_in_ago(expires, made + 90), Some(90), "{expires}");
+        }
+        assert_eq!(signed_in_ago("2028-03-07T00:00:00Z", 1_835_395_200 + 5), Some(5), "made on a 29 February");
+        assert_eq!(signed_in_ago("2027-01-06T10:00:00Z", made), Some(0), "a clock that is behind");
+        for bad in ["", "2026-12-30", "2026-12-30T10:00:00+02:00", "2026-12-30 10:00:00Z", "tomorrow, at ten o'clock"] {
+            assert_eq!(signed_in_ago(bad, made), None, "{bad}");
+        }
+    }
 
     fn user(username: &str, global: Option<&str>) -> DiscordUser {
         DiscordUser { id: "175928847299117063".into(), username: username.into(), global_name: global.map(str::to_string), avatar: None }

@@ -189,9 +189,14 @@ pub struct AppsCfg {
     #[serde(default)]
     pub moderator_role: Option<String>,
     /// Released mods from before apps name no game when they ask for a pass. Absent: they still get one, for any server,
-    /// and are counted (`GET admin/usage`). A list: only for these servers. Empty: for none.
+    /// and are counted (`GET admin/usage`). A list: only for these servers, `rooms` for the rooms players host. Empty: for
+    /// none. As long as it is absent, an app that names no game plays on whatever becomes of it: write the list.
     #[serde(default)]
     pub unnamed_for: Option<Vec<String>>,
+    /// Those mods name no app when they begin a sign-in either, and get a device's own key. false: every sign-in names its
+    /// app (403 `APP_REQUIRED`). Until then they are counted.
+    #[serde(default = "yes")]
+    pub unnamed_sign_in: bool,
     /// Players who may play an app that isn't approved yet, beside its developer.
     #[serde(default = "d_app_testers")]
     pub testers: usize,
@@ -200,6 +205,7 @@ pub struct AppsCfg {
     pub per_developer: usize,
 }
 
+fn yes() -> bool { true }
 fn d_app_testers() -> usize { 25 }
 fn d_apps_each() -> usize { 10 }
 
@@ -445,8 +451,8 @@ impl IdentityConfig {
             if p.moderator_role.is_some() && !cfg.discord.as_ref().is_some_and(|d| d.oauth_bot_token_file.is_some()) {
                 return Err(ConfigError::Invalid("apps.moderator_role needs discord.oauth_bot_token_file (the bot reads who has the role)"));
             }
-            if !p.unnamed_for.iter().flatten().all(|a| base_url(a)) {
-                return Err(ConfigError::Invalid("apps.unnamed_for: each one http(s)://host[:port], no path, as the server's endpoint"));
+            if !p.unnamed_for.iter().flatten().all(|a| a == "rooms" || base_url(a)) {
+                return Err(ConfigError::Invalid("apps.unnamed_for: each one http(s)://host[:port], no path, as the server's endpoint, or rooms"));
             }
             if p.testers > 1000 || !(1..=100).contains(&p.per_developer) {
                 return Err(ConfigError::Invalid("apps.testers must be 0..1000 and apps.per_developer 1..100"));
@@ -960,6 +966,9 @@ mod tests {
         assert!(load(discord, "").unwrap().apps.is_none());
         let a = load(discord, apps).unwrap().apps.unwrap();
         assert_eq!((a.site_url.as_str(), a.testers, a.per_developer, a.unnamed_for), ("https://play.example.net", 25, 10, None));
+        assert!(a.unnamed_sign_in);
+        let only = load(discord, &format!("{apps}unnamed_for=[\"rooms\", \"https://old.example:8000\"]\nunnamed_sign_in=false\n")).unwrap().apps.unwrap();
+        assert!(only.unnamed_for.is_some_and(|l| l.len() == 2) && !only.unnamed_sign_in);
         assert!(a.site_token_file.is_absolute());
         assert!(load("", apps).is_err(), "without Discord");
         for bad in ["operators=[\"alex\"]", "moderator_role=\"mods\"", "moderator_role=\"1561214669320880777\"", "unnamed_for=[\"play.example.net\"]", "per_developer=0"] {

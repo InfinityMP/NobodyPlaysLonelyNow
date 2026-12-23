@@ -258,6 +258,11 @@ impl Accounts {
         &self.seats
     }
 
+    /// The games the operator named, by id.
+    pub(crate) fn games(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.games
+    }
+
     /// The name of a game: the operator's (`[games]`), else its app's, once that is approved.
     pub(crate) fn game_name(&self, id: &str) -> Option<String> {
         self.games.get(id).cloned().or_else(|| self.apps.as_ref()?.name_of(&self.registry, id))
@@ -963,6 +968,10 @@ async fn presence_sign_in(
                 "privacyVersion": s.privacy.version,
                 "privacyEnforced": s.privacy.enforce,
             });
+            // `/tokens` takes the key of the app that asks.
+            if s.apps.is_some() {
+                answer["apps"] = json!(true);
+            }
             if Registry::plays_only(&hash) {
                 answer["onlyPlays"] = json!(true);
                 answer["onlyGame"] = json!(s.only_game(&hash));

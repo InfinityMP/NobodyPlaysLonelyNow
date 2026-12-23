@@ -137,14 +137,16 @@ pub fn router(provider: Provider) -> Router {
 }
 
 /// How often it was reached by each of its names, and by which clients ([`Usage::told`]): loopback, the stats token. Where
-/// there are apps, `withoutGame` has the same of the passes that named no game, by server.
+/// there are apps, `withoutGame` has the same of the passes that named no game, by server, and `withoutAppKey` of the sign-ins
+/// that named no app.
 async fn usage(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
     if !crate::http::stats_ok(&s.accounts, peer, &h) {
         return error(StatusCode::FORBIDDEN, "FORBIDDEN", "stats token only");
     }
     let mut told = s.usage.told(s.accounts.now());
-    if s.accounts.apps().is_some() {
+    if let Some(apps) = s.accounts.apps() {
         told["withoutGame"] = s.unnamed.told(s.accounts.now());
+        told["withoutAppKey"] = apps.keyless.told(s.accounts.now());
     }
     no_store(told)
 }
@@ -209,6 +211,10 @@ struct TokenBody {
     /// The game it is for: the token then says so, and that game's servers alone take it. A play key's is always its own.
     #[serde(default)]
     game: Option<String>,
+    /// The key of the app that asks ([`crate::apps`]), where `/presence` answers `"apps": true`: a copy of the game whose key
+    /// has ended gets none.
+    #[serde(default, rename = "appKey")]
+    app_key: Option<String>,
 }
 
 /// A token for one server, for the signed-in launcher's player (consent first, when it is enforced).
@@ -246,7 +252,8 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
     let Some(uid) = a.registry().uid_signed_in(&who.name, &who.pin_hash) else {
         return error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"); // deleted since `member`
     };
-    if let Err(r) = crate::apps::pass_gate(a, &uid, game.as_deref(), &b.aud) {
+    let asked = crate::apps::Pass { name: &who.name, uid: &uid, cred: &who.pin_hash, game: game.as_deref(), app_key: b.app_key.as_deref(), aud: &b.aud };
+    if let Err(r) = crate::apps::pass_gate(a, &asked) {
         return r.into();
     }
     if game.is_none() && a.apps().is_some() {

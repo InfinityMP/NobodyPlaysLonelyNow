@@ -15,7 +15,11 @@
 //!
 //! A new app is in `test`: its developer plays it, and those who opened its test link. An operator approves it once and it
 //! is `public`. It can be `paused` (by its developer, a moderator or an operator) and `banned` (by an operator, alone or
-//! with its developer and all they have). Whatever is done to an app is in its history, which can only grow.
+//! with its developer and all they have). Whatever is done to an app is in its history, which can only grow. A developer's
+//! ban is on the account and on its Discord account: neither a new gamertag nor a new account is a way around it.
+//!
+//! What players see of an app, its name, its description and its picture, is what an operator last looked at: a public app
+//! that takes another's name shows it to nobody before.
 //!
 //! This file has the rules and the tables; [`crate::site`] the calls the network's site makes.
 
@@ -45,6 +49,8 @@ pub const MAX_SERVERS: usize = 64;
 pub const MAX_IMAGE: usize = 256 * 1024;
 /// The sides of an app's image, in pixels: it is square.
 pub const IMAGE_SIDE: std::ops::RangeInclusive<u32> = 128..=1024;
+/// What a developer may change in a day: the history keeps all of it.
+const MAX_CHANGES: i64 = 300;
 /// How long after a pause or a ban its developer may appeal, once.
 pub const APPEAL_SECS: u64 = 30 * 86_400;
 /// A pass for a room, which has no address: `https://<code>.room.infinity.invalid`.
@@ -79,13 +85,18 @@ pub(crate) const SCHEMA: &str = "
         hold_at       INTEGER NOT NULL DEFAULT 0,
         test_code     TEXT NOT NULL DEFAULT '',
         created       INTEGER NOT NULL,
-        changed       INTEGER NOT NULL
+        changed       INTEGER NOT NULL,
+        seen_name        TEXT NOT NULL DEFAULT '', -- as an operator last looked at it: what players see once it is public
+        seen_description TEXT NOT NULL DEFAULT '',
+        seen_image       TEXT NOT NULL DEFAULT ''
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS apps_owner ON apps(owner);
-    CREATE TABLE IF NOT EXISTS app_images (
-        app   TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+    CREATE TABLE IF NOT EXISTS app_images (       -- the one it has, and the one players see
+        app   TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        hash  TEXT NOT NULL,
         type  TEXT NOT NULL,
-        bytes BLOB NOT NULL
+        bytes BLOB NOT NULL,
+        PRIMARY KEY (app, hash)
     );
     CREATE TABLE IF NOT EXISTS app_keys (
         key     TEXT PRIMARY KEY,
@@ -96,11 +107,12 @@ pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS app_servers (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         app        TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        public_key TEXT NOT NULL UNIQUE,
+        public_key TEXT NOT NULL,                 -- another app may name the same one: it says nothing about this app
         name       TEXT NOT NULL,
         address    TEXT NOT NULL,
         created    INTEGER NOT NULL,
-        ended      INTEGER
+        ended      INTEGER,
+        UNIQUE (app, public_key)
     );
     CREATE INDEX IF NOT EXISTS app_servers_app ON app_servers(app);
     CREATE TABLE IF NOT EXISTS app_testers (
@@ -110,10 +122,11 @@ pub(crate) const SCHEMA: &str = "
         PRIMARY KEY (app, uid)
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS developers (       -- the banned ones
-        uid    TEXT PRIMARY KEY,
-        banned INTEGER NOT NULL,
-        who    TEXT NOT NULL,
-        reason TEXT NOT NULL
+        uid     TEXT PRIMARY KEY,
+        discord TEXT NOT NULL,                    -- the Discord account of that account, whatever gamertag it gets next
+        banned  INTEGER NOT NULL,
+        who     TEXT NOT NULL,
+        reason  TEXT NOT NULL
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS app_appeals (
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,6 +150,7 @@ pub(crate) const SCHEMA: &str = "
         detail    TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS app_history_app ON app_history(app);
+    CREATE INDEX IF NOT EXISTS app_history_developer ON app_history(developer, at);
     CREATE TRIGGER IF NOT EXISTS app_history_is_kept BEFORE DELETE ON app_history BEGIN SELECT RAISE(ABORT, 'the history only grows'); END;
     CREATE TRIGGER IF NOT EXISTS app_history_is_final BEFORE UPDATE ON app_history BEGIN SELECT RAISE(ABORT, 'the history only grows'); END;
 ";
@@ -194,6 +208,15 @@ pub struct Actor {
     pub role: Role,
 }
 
+/// What is known of who moderates.
+#[derive(Clone, Copy)]
+struct Known {
+    yes: bool,
+    /// When Discord said so, and when it was last asked.
+    told: u64,
+    asked: u64,
+}
+
 /// `[apps]`, its token read.
 #[derive(Default)]
 pub struct Apps {
@@ -204,16 +227,26 @@ pub struct Apps {
     pub operators: Vec<String>,
     pub moderator_role: Option<String>,
     pub unnamed_for: Option<Vec<String>>,
+    /// Every sign-in names its app ([`config::AppsCfg::unnamed_sign_in`]).
+    pub sign_in_needs_key: bool,
     pub testers: usize,
     pub per_developer: usize,
-    /// Who has the moderators' role, as Discord last said, and when.
-    roles: Mutex<HashMap<String, (u64, bool)>>,
+    /// The sign-ins that named no app, by client.
+    pub(crate) keyless: crate::usage::Usage,
+    /// Who has the moderators' role.
+    roles: Mutex<HashMap<String, Known>>,
     /// The public apps' names, until one changes.
     names: Mutex<Option<Arc<BTreeMap<String, String>>>>,
+    /// What everybody may read ([`crate::site`]), and when it was made.
+    pub(crate) list: Mutex<Option<(u64, axum::body::Bytes)>>,
 }
 
-/// How long Discord's word on a role is kept.
-const ROLE_MS: u64 = 5 * 60_000;
+/// How old Discord's word on a role may be for something to be done with it, and for a page to go by it.
+pub(crate) const ROLE_MS: u64 = 5 * 60_000;
+pub(crate) const ROLE_SHOWN_MS: u64 = 60 * 60_000;
+/// While Discord doesn't answer: how long its last word counts, and how soon it is asked again.
+const ROLE_KEPT_MS: u64 = 60 * 60_000;
+const ROLE_RETRY_MS: u64 = 60_000;
 
 impl Apps {
     pub fn from_config(cfg: &config::AppsCfg) -> Result<Self, String> {
@@ -228,6 +261,7 @@ impl Apps {
             operators: cfg.operators.clone(),
             moderator_role: cfg.moderator_role.clone(),
             unnamed_for: cfg.unnamed_for.clone(),
+            sign_in_needs_key: !cfg.unnamed_sign_in,
             testers: cfg.testers,
             per_developer: cfg.per_developer,
             ..Self::default()
@@ -238,29 +272,31 @@ impl Apps {
         self.operators.iter().any(|o| o == discord)
     }
 
-    /// Whether this Discord account has the moderators' role now. When Discord doesn't answer: no.
-    pub async fn moderates(&self, a: &Accounts, discord: &str) -> bool {
+    /// Whether this Discord account has the moderators' role, going by an answer of Discord's that is `max_age` old at most.
+    /// When Discord doesn't answer: what it said within the hour, else no.
+    pub async fn moderates(&self, a: &Accounts, discord: &str, max_age: u64) -> bool {
         let (Some(role), Some(o)) = (&self.moderator_role, a.oauth()) else { return false };
         let Some(guild) = &o.guild_id else { return false };
         let now = a.now();
-        if let Some((at, yes)) = self.roles.lock().unwrap().get(discord) {
-            if now.saturating_sub(*at) < ROLE_MS {
-                return *yes;
-            }
+        let known = self.roles.lock().unwrap().get(discord).copied();
+        let last = known.is_some_and(|k| k.yes && now.saturating_sub(k.told) < ROLE_KEPT_MS);
+        match known {
+            Some(k) if now.saturating_sub(k.told) < max_age => return k.yes,
+            Some(k) if now.saturating_sub(k.asked) < ROLE_RETRY_MS => return last,
+            _ => {}
         }
-        let yes = match o.api.roles(guild, discord).await {
-            Ok(roles) => roles.contains(role),
+        let new = match o.api.roles(guild, discord).await {
+            Ok(roles) => Known { yes: roles.contains(role), told: now, asked: now },
             Err(e) => {
                 eprintln!("identity: who moderates: {e}");
-                return false;
+                Known { yes: last, told: known.map_or(0, |k| k.told), asked: now }
             }
         };
         let mut kept = self.roles.lock().unwrap();
-        kept.retain(|_, (at, _)| now.saturating_sub(*at) < ROLE_MS);
-        kept.insert(discord.into(), (now, yes));
-        yes
+        kept.retain(|_, k| now.saturating_sub(k.asked) < ROLE_KEPT_MS);
+        kept.insert(discord.into(), new);
+        new.yes
     }
-
     /// The public apps' names by id.
     pub(crate) fn names(&self, r: &Registry) -> Arc<BTreeMap<String, String>> {
         self.names.lock().unwrap().get_or_insert_with(|| Arc::new(r.public_app_names())).clone()
@@ -272,7 +308,33 @@ impl Apps {
 
     pub(crate) fn changed(&self) {
         *self.names.lock().unwrap() = None;
+        *self.list.lock().unwrap() = None;
     }
+}
+
+/// A name as an eye in a hurry reads it: no case, no accents, no spaces, a 0 for an o.
+pub(crate) fn alike(name: &str) -> String {
+    let c = |c: char| match crate::oauth::fold(c).to_ascii_lowercase() {
+        '0' => 'o',
+        '1' | 'l' | '!' | '|' => 'i',
+        '3' => 'e',
+        '4' | '@' => 'a',
+        '5' | '$' => 's',
+        '7' => 't',
+        c => c,
+    };
+    name.chars().map(c).filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Whether it sounds like the network's own.
+fn sounds_like_ours(name: &str) -> bool {
+    let name = alike(name);
+    OURS.iter().any(|w| name.contains(&alike(w)))
+}
+
+/// What a name is written with: Latin letters, digits and plain signs. A letter of another script can pass for one of these.
+fn plain_name(name: &str) -> bool {
+    name.chars().all(|c| matches!(c, ' '..='~' | '\u{c0}'..='\u{17f}' | '\u{2013}' | '\u{2014}' | '\u{2019}' | '\u{2122}' | '\u{ae}') && !matches!(c, '"' | '\\' | '{' | '}' | '\u{d7}' | '\u{f7}'))
 }
 
 /// An app's id: 3 to 24 of a-z 0-9.
@@ -341,11 +403,30 @@ pub struct App {
     pub changed: u64,
     /// Its developer is banned, with all their apps.
     pub developer_banned: bool,
+    /// What players see of it once it is public: what an operator last looked at.
+    pub seen_name: String,
+    pub seen_description: String,
+    pub seen_image: String,
 }
 
-const APP: &str = "SELECT a.id, a.name, a.kind, a.description, a.image, a.owner, (SELECT p.name FROM profiles p WHERE p.uid = a.owner), a.contact,
+/// The ban of the account $uid, or of its Discord account: `d` in a query of `developers d`.
+macro_rules! ban_of {
+    ($uid:literal) => {
+        concat!(
+            "(d.uid = ", $uid, " OR (d.discord <> '' AND d.discord = COALESCE(
+                (SELECT COALESCE(p.discord_id, p.discord_ever) FROM profiles p WHERE p.uid = ", $uid, "),
+                (SELECT g.discord_id FROM deleted_accounts g WHERE g.uid = ", $uid, "))))"
+        )
+    };
+}
+
+const APP: &str = concat!(
+    "SELECT a.id, a.name, a.kind, a.description, a.image, a.owner, (SELECT p.name FROM profiles p WHERE p.uid = a.owner), a.contact,
     a.rooms, a.servers, a.game_source, a.server_source, a.records, a.public, a.asked, a.looked, a.hold, a.hold_role, a.hold_who, a.hold_reason,
-    a.hold_at, a.test_code, a.created, a.changed, EXISTS (SELECT 1 FROM developers d WHERE d.uid = a.owner) FROM apps a";
+    a.hold_at, a.test_code, a.created, a.changed, EXISTS (SELECT 1 FROM developers d WHERE ",
+    ban_of!("a.owner"),
+    "), a.seen_name, a.seen_description, a.seen_image FROM apps a"
+);
 
 fn app_row(r: &Row) -> rusqlite::Result<App> {
     let n = |i: usize| r.get::<_, i64>(i).map(|v| v as u64);
@@ -376,6 +457,9 @@ fn app_row(r: &Row) -> rusqlite::Result<App> {
         created: n(22)?,
         changed: n(23)?,
         developer_banned: r.get(24)?,
+        seen_name: r.get(25)?,
+        seen_description: r.get(26)?,
+        seen_image: r.get(27)?,
     })
 }
 
@@ -395,11 +479,36 @@ impl App {
         self.kind == "launcher"
     }
 
+    /// What players see of it: its name, its description, its picture. Of one that isn't public, what it has.
+    pub fn face(&self) -> [&str; 3] {
+        if self.public.is_some() {
+            [&self.seen_name, &self.seen_description, &self.seen_image]
+        } else {
+            [&self.name, &self.description, &self.image]
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        self.face()[0]
+    }
+
+    /// An operator looked at it as it is.
+    fn seen(&mut self, tx: &Transaction, now: u64) -> Done<()> {
+        self.looked = now;
+        (self.seen_name, self.seen_description, self.seen_image) = (self.name.clone(), self.description.clone(), self.image.clone());
+        self.drop_images(tx)
+    }
+
+    fn drop_images(&self, tx: &Transaction) -> Done<()> {
+        tx.execute("DELETE FROM app_images WHERE app = ?1 AND hash NOT IN (?2, ?3)", params![self.id, self.image, self.seen_image])?;
+        Ok(())
+    }
+
     /// Why nobody signs in to it or plays it now, for the player; a test app's players are looked at elsewhere.
     fn closed(&self) -> Done<()> {
         match self.state() {
-            "banned" => Err(no(403, "APP_BANNED", format!("{} can't be played online any more.", self.name))),
-            "paused" => Err(no(403, "APP_PAUSED", format!("Online play for {} is paused for now.", self.name))),
+            "banned" => Err(no(403, "APP_BANNED", format!("{} can't be played online any more.", self.title()))),
+            "paused" => Err(no(403, "APP_PAUSED", format!("Online play for {} is paused for now.", self.title()))),
             _ => Ok(()),
         }
     }
@@ -427,9 +536,10 @@ impl App {
             .map(|s| if open { json!({"publicKey": s.public_key, "name": s.name, "address": s.address}) } else { json!({"publicKey": s.public_key}) })
             .collect();
         if open {
-            v["name"] = json!(self.name);
-            v["description"] = json!(self.description);
-            v["image"] = json!(self.image);
+            let [name, description, image] = self.face();
+            v["name"] = json!(name);
+            v["description"] = json!(description);
+            v["image"] = json!(image);
             v["developer"] = json!(self.developer);
             v["records"] = json!(self.records);
             v["source"] = json!({"game": self.game_source, "server": self.server_source});
@@ -480,10 +590,10 @@ impl Fields {
         if let Some(n) = &self.name {
             let n = clean_text(n, 200).replace('\n', " ");
             // Released mods read names without a full JSON parser.
-            if !(2..=40).contains(&n.chars().count()) || n.len() > config::GAME_NAME_MAX || n.contains(['"', '\\', '{', '}']) {
-                return Err(no(400, "APP_INVALID", "a name has 2 to 40 characters, with no quotes, backslashes or braces"));
+            if !(2..=40).contains(&n.chars().count()) || n.len() > config::GAME_NAME_MAX || !plain_name(&n) {
+                return Err(no(400, "APP_INVALID", "a name has 2 to 40 letters, digits and plain signs: no quotes, backslashes or braces"));
             }
-            if role != Role::Operator && n != was.name && OURS.iter().any(|w| n.to_lowercase().contains(w)) {
+            if role != Role::Operator && n != was.name && sounds_like_ours(&n) {
                 return Err(no(400, "APP_NAME_OURS", "a name can't sound like the network's own: leave out \"Infinity\" and \"official\""));
             }
             app.name = n;
@@ -605,6 +715,16 @@ pub struct Appeal {
     pub answer: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct Banned {
+    /// `None`: they have no gamertag now.
+    pub developer: Option<String>,
+    /// One of their apps.
+    pub app: Option<String>,
+    pub at: u64,
+    pub reason: String,
+}
+
 /// What somebody does to an app that needs no more than a reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
@@ -647,6 +767,13 @@ fn note(tx: &Transaction, app: &App, by: &Actor, what: &str, detail: &str, now: 
 }
 
 fn line(tx: &Transaction, app: &str, developer: &str, by: &Actor, what: &str, detail: &str, now: u64) -> Done<()> {
+    if by.role == Role::Developer {
+        let day = now.saturating_sub(86_400) as i64;
+        let sql = "SELECT COUNT(*) FROM app_history WHERE developer = ?1 AND at > ?2 AND role = 'developer'";
+        if tx.query_row(sql, params![developer, day], |r| r.get::<_, i64>(0))? >= MAX_CHANGES {
+            return Err(no(429, "TOO_MANY_CHANGES", "that is a lot of changes for one day; go on tomorrow"));
+        }
+    }
     tx.execute(
         "INSERT INTO app_history (at, app, developer, role, who, what, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![now as i64, app, developer, by.role.word(), by.discord, what, detail],
@@ -659,10 +786,11 @@ fn save(tx: &Transaction, a: &App) -> Done<()> {
     tx.execute(
         "UPDATE apps SET name = ?2, description = ?3, image = ?4, contact = ?5, rooms = ?6, servers = ?7, game_source = ?8, server_source = ?9,
              records = ?10, public = ?11, asked = ?12, looked = ?13, hold = ?14, hold_role = ?15, hold_who = ?16, hold_reason = ?17, hold_at = ?18,
-             test_code = ?19, changed = ?20 WHERE id = ?1",
+             test_code = ?19, changed = ?20, seen_name = ?21, seen_description = ?22, seen_image = ?23 WHERE id = ?1",
         params![
             a.id, a.name, a.description, a.image, a.contact, a.rooms, a.servers, a.game_source, a.server_source, a.records, n(a.public), n(a.asked),
-            a.looked as i64, a.hold, a.hold_role, a.hold_who, a.hold_reason, a.hold_at as i64, a.test_code, a.changed as i64
+            a.looked as i64, a.hold, a.hold_role, a.hold_who, a.hold_reason, a.hold_at as i64, a.test_code, a.changed as i64, a.seen_name,
+            a.seen_description, a.seen_image
         ],
     )?;
     Ok(())
@@ -670,6 +798,17 @@ fn save(tx: &Transaction, a: &App) -> Done<()> {
 
 fn find(tx: &Transaction, id: &str) -> Done<App> {
     tx.query_row(&format!("{APP} WHERE a.id = ?1"), [id], app_row).optional()?.ok_or_else(|| no(404, "APP_NOT_FOUND", "there is no such app"))
+}
+
+/// No public app has a name that reads like this one's.
+fn name_free(tx: &Transaction, app: &App) -> Done<()> {
+    let mut q = tx.prepare("SELECT name, seen_name FROM apps WHERE public IS NOT NULL AND id <> ?1")?;
+    let names = q.query_map([&app.id], |r| Ok([r.get::<_, String>(0)?, r.get(1)?]))?.collect::<Result<Vec<_>, _>>()?;
+    let mine = alike(&app.name);
+    match names.iter().flatten().find(|n| alike(n) == mine) {
+        Some(n) => Err(no(409, "APP_NAME_TAKEN", format!("there is an app called {n} already"))),
+        None => Ok(()),
+    }
 }
 
 /// Its developer alone, and not while they are banned.
@@ -721,7 +860,7 @@ impl Registry {
     }
 
     fn public_app_names(&self) -> BTreeMap<String, String> {
-        self.apps_where("WHERE a.public IS NOT NULL", []).unwrap_or_default().into_iter().map(|a| (a.id, a.name)).collect()
+        self.apps_where("WHERE a.public IS NOT NULL", []).unwrap_or_default().into_iter().map(|a| (a.title().to_string(), a.id)).map(|(name, id)| (id, name)).collect()
     }
 
     /// A new app in test, and its first app key.
@@ -745,6 +884,7 @@ impl Registry {
             if banned(tx, &by.uid)?.is_some() {
                 return Err(no(403, "DEVELOPER_BANNED", "this account may not make apps"));
             }
+            name_free(tx, &app)?;
             let mine: i64 = tx.query_row("SELECT COUNT(*) FROM apps WHERE owner = ?1", [&by.uid], |r| r.get(0))?;
             if mine as usize >= most && by.role != Role::Operator {
                 return Err(no(409, "TOO_MANY_APPS", format!("one developer has at most {most} apps")));
@@ -770,7 +910,11 @@ impl Registry {
     pub fn change_app(&self, id: &str, fields: &Fields, by: &Actor, now: u64) -> Done<App> {
         self.apps_tx(|tx| {
             let mut app = owned(tx, id, by)?;
+            let was = app.name.clone();
             let changed = fields.write(&mut app, by.role)?;
+            if app.name != was {
+                name_free(tx, &app)?;
+            }
             if !changed.is_empty() {
                 app.changed = now;
                 save(tx, &app)?;
@@ -790,8 +934,9 @@ impl Registry {
         self.apps_tx(|tx| {
             let mut app = owned(tx, id, by)?;
             if app.image != hash {
-                tx.execute("INSERT OR REPLACE INTO app_images (app, type, bytes) VALUES (?1, ?2, ?3)", params![id, kind, bytes])?;
+                tx.execute("INSERT OR IGNORE INTO app_images (app, hash, type, bytes) VALUES (?1, ?2, ?3, ?4)", params![id, hash, kind, bytes])?;
                 (app.image, app.changed) = (hash, now);
+                app.drop_images(tx)?;
                 save(tx, &app)?;
                 note(tx, &app, by, "changed", "image", now)?;
             }
@@ -799,10 +944,10 @@ impl Registry {
         })
     }
 
-    /// An app's image: its type, its bytes.
-    pub fn app_image(&self, id: &str) -> Option<(String, Vec<u8>)> {
+    /// An app's image by its hash: its type, its bytes.
+    pub fn app_image(&self, id: &str, hash: &str) -> Option<(String, Vec<u8>)> {
         let db = self.db.lock().unwrap();
-        db.query_row("SELECT type, bytes FROM app_images WHERE app = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
+        db.query_row("SELECT type, bytes FROM app_images WHERE app = ?1 AND hash = ?2", [id, hash], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
     }
 
     // ---- its keys
@@ -828,7 +973,8 @@ impl Registry {
         })
     }
 
-    /// Nobody signs in with this app key any more; who did stays signed in.
+    /// Nobody signs in with this app key any more, nor does a copy of the game that has it get another pass: the versions with
+    /// it are over. Its players stay signed in, for the next one.
     pub fn end_app_id_key(&self, id: &str, key: &str, by: &Actor, now: u64) -> Done<()> {
         self.apps_tx(|tx| {
             let app = owned(tx, id, by)?;
@@ -848,7 +994,7 @@ impl Registry {
         let Some((id, ended)) = found else { return Err(unknown()) };
         let app = self.app_of_id_open(&id)?;
         if ended {
-            return Err(no(403, "APP_KEY_ENDED", format!("This version of {} is too old to sign in. Update it.", app.name)));
+            return Err(no(403, "APP_KEY_ENDED", format!("This version of {} is too old to play online. Update it.", app.title())));
         }
         Ok(app)
     }
@@ -902,7 +1048,7 @@ impl Registry {
                 params![id, public, name, address, now as i64],
             )?;
             if row == 0 {
-                return Err(no(409, "KEY_TAKEN", "that key belongs to a server that is registered already, or once was"));
+                return Err(no(409, "KEY_TAKEN", "this app has a server with that key already, or once had"));
             }
             let server = Server { id: tx.last_insert_rowid(), public_key: public.clone(), name: name.clone(), address: address.clone(), created: now, ended: None };
             note(tx, &app, by, "server added", &format!("{name}, {address}"), now)?;
@@ -948,7 +1094,7 @@ impl Registry {
         self.apps_tx(|tx| {
             let others: i64 = tx.query_row("SELECT COUNT(*) FROM app_testers WHERE app = ?1 AND uid <> ?2", params![app.id, uid], |r| r.get(0))?;
             if others as usize >= most && app.owner != uid {
-                return Err(no(409, "TEST_FULL", format!("{} has all the testers it can have", app.name)));
+                return Err(no(409, "TEST_FULL", format!("{} has all the testers it can have", app.title())));
             }
             tx.execute("INSERT OR IGNORE INTO app_testers (app, uid, added) VALUES (?1, ?2, ?3)", params![app.id, uid, now as i64])?;
             Ok(())
@@ -985,7 +1131,8 @@ impl Registry {
 
     // ---- what is done to it
 
-    pub fn act_on_app(&self, id: &str, act: Act, why: &str, by: &Actor, now: u64) -> Done<App> {
+    /// `as_of`: when it had last changed for whoever approves it or looks at it. It is not what they saw if it changed since.
+    pub fn act_on_app(&self, id: &str, act: Act, why: &str, by: &Actor, as_of: Option<u64>, now: u64) -> Done<App> {
         let may = |roles: &[Role]| if roles.contains(&by.role) { Ok(()) } else { Err(no(403, "NOT_YOURS_TO_DO", "that is not yours to do")) };
         self.apps_tx(|tx| {
             let mut app = match by.role {
@@ -998,6 +1145,9 @@ impl Registry {
                 app.asked = None;
             };
             let wrong = |what: &str| Err(no(409, "APP_STATE", format!("{} is {}: {what}", app.id, app.state())));
+            if matches!(act, Act::Approve | Act::Looked) && as_of.is_some_and(|at| at != app.changed) {
+                return Err(no(409, "APP_CHANGED", format!("{} changed since you opened it: look at it again", app.id)));
+            }
             let word = match act {
                 Act::Ask => {
                     may(&[Role::Developer])?;
@@ -1039,7 +1189,9 @@ impl Registry {
                         return wrong("only one in test is approved");
                     }
                     app.ready()?;
-                    (app.public, app.asked, app.looked) = (Some(now), None, now);
+                    name_free(tx, &app)?;
+                    (app.public, app.asked) = (Some(now), None);
+                    app.seen(tx, now)?;
                     "approved"
                 }
                 Act::Refuse => {
@@ -1069,9 +1221,11 @@ impl Registry {
                 }
                 Act::Looked => {
                     may(&[Role::Operator])?;
-                    app.looked = now;
-                    save(tx, &app)?;
-                    return Ok(app);
+                    if app.public.is_none() {
+                        return wrong("only a public one's changes wait for you");
+                    }
+                    app.seen(tx, now)?;
+                    "changes seen"
                 }
                 Act::Delete => {
                     may(&[Role::Developer, Role::Operator])?;
@@ -1090,13 +1244,19 @@ impl Registry {
         })
     }
 
-    /// Bans a developer: all their apps, and any new one.
+    /// Bans a developer: all their apps, and any new one, whatever account their Discord account has next.
     pub fn ban_developer(&self, uid: &str, why: &str, by: &Actor, now: u64) -> Done<()> {
         let why = reason(why, true)?;
         self.apps_tx(|tx| {
-            if tx.execute("INSERT OR IGNORE INTO developers (uid, banned, who, reason) VALUES (?1, ?2, ?3, ?4)", params![uid, now as i64, by.discord, why])? == 0 {
+            if banned(tx, uid)?.is_some() {
                 return Err(no(409, "DEVELOPER_BANNED", "this developer is banned already"));
             }
+            tx.execute(
+                "INSERT INTO developers (uid, discord, banned, who, reason) VALUES (?1, COALESCE(
+                     (SELECT COALESCE(discord_id, discord_ever) FROM profiles WHERE uid = ?1),
+                     (SELECT discord_id FROM deleted_accounts WHERE uid = ?1), ''), ?2, ?3, ?4)",
+                params![uid, now as i64, by.discord, why],
+            )?;
             tx.execute("UPDATE apps SET asked = NULL WHERE owner = ?1", [uid])?;
             line(tx, "", uid, by, "developer banned", &why, now)
         })
@@ -1104,21 +1264,32 @@ impl Registry {
 
     pub fn unban_developer(&self, uid: &str, why: &str, by: &Actor, now: u64) -> Done<()> {
         self.apps_tx(|tx| {
-            if tx.execute("DELETE FROM developers WHERE uid = ?1", [uid])? == 0 {
+            if !lift_ban(tx, uid)? {
                 return Err(no(404, "DEVELOPER_NOT_BANNED", "this developer isn't banned"));
             }
             line(tx, "", uid, by, "developer's ban lifted", &reason(why, false)?, now)
         })
     }
 
-    /// The banned developers: gamertag, since when, why.
-    pub fn banned_developers(&self) -> Done<Vec<(Option<String>, u64, String)>> {
-        let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT (SELECT p.name FROM profiles p WHERE p.uid = d.uid), d.banned, d.reason FROM developers d ORDER BY d.banned DESC")?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)))?.collect::<Result<_, _>>()?;
-        Ok(rows)
+    /// The account id of an app's developer, who may have deleted their account.
+    pub fn developer_of(&self, app: &str) -> Done<Option<String>> {
+        Ok(self.app(app)?.map(|a| a.owner))
     }
 
+    /// The banned developers.
+    pub fn banned_developers(&self) -> Done<Vec<Banned>> {
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare(
+            "SELECT COALESCE((SELECT p.name FROM profiles p WHERE d.discord <> '' AND p.discord_id = d.discord),
+                             (SELECT p.name FROM profiles p WHERE p.uid = d.uid)),
+                    (SELECT a.id FROM apps a WHERE a.owner = d.uid ORDER BY a.id LIMIT 1), d.banned, d.reason
+             FROM developers d ORDER BY d.banned DESC",
+        )?;
+        let rows = q
+            .query_map([], |r| Ok(Banned { developer: r.get(0)?, app: r.get(1)?, at: r.get::<_, i64>(2)? as u64, reason: r.get(3)? }))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
     /// Since when a developer is banned, and why.
     pub fn developer_ban(&self, uid: &str) -> Done<Option<(u64, String)>> {
         self.apps_tx(|tx| Ok(banned(tx, uid)?.map(|(at, _, why)| (at, why))))
@@ -1207,7 +1378,7 @@ impl Registry {
                         a.hold.clear();
                         save(tx, a)?;
                     }
-                    None => _ = tx.execute("DELETE FROM developers WHERE uid = ?1", [&developer])?,
+                    None => _ = lift_ban(tx, &developer)?,
                 }
             }
             line(tx, &id, &developer, by, if lift { "appeal granted" } else { "appeal turned down" }, &answer, now)
@@ -1225,12 +1396,15 @@ impl Registry {
     }
 }
 
-/// A developer's ban: since when, by whom, why.
+/// A developer's ban, or their Discord account's: since when, by whom, why.
 fn banned(tx: &Transaction, uid: &str) -> Done<Option<(u64, String, String)>> {
     let row = |r: &Row| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?));
-    Ok(tx.query_row("SELECT banned, who, reason FROM developers WHERE uid = ?1", [uid], row).optional()?)
+    Ok(tx.query_row(concat!("SELECT d.banned, d.who, d.reason FROM developers d WHERE ", ban_of!("?1")), [uid], row).optional()?)
 }
 
+fn lift_ban(tx: &Transaction, uid: &str) -> Done<bool> {
+    Ok(tx.execute(concat!("DELETE FROM developers AS d WHERE ", ban_of!("?1")), [uid])? > 0)
+}
 fn new_app_key(tx: &Transaction, app: &App, now: u64) -> Done<String> {
     let key = format!("app_{}_{}", app.id, random_hex(12));
     tx.execute("INSERT INTO app_keys (key, app, created) VALUES (?1, ?2, ?3)", params![key, app.id, now as i64])?;
@@ -1241,32 +1415,61 @@ fn unknown() -> Refused {
     no(403, "APP_UNKNOWN", "This game isn't registered with this network. An update of it may help.")
 }
 
-/// Whether this player may get a pass for `aud` in `game`; every network without `[apps]` says yes. A pass that names no game
-/// is for released mods from before apps ([`config::AppsCfg::unnamed_for`]).
-pub(crate) fn pass_gate(a: &Accounts, uid: &str, game: Option<&str>, aud: &str) -> Done<()> {
+/// A pass somebody asks for.
+pub(crate) struct Pass<'a> {
+    /// Who, by gamertag and by account id, and what they signed in with.
+    pub name: &'a str,
+    pub uid: &'a str,
+    pub cred: &'a str,
+    pub game: Option<&'a str>,
+    /// The app key of the copy of the game that asks.
+    pub app_key: Option<&'a str>,
+    pub aud: &'a str,
+}
+
+/// Whether the player gets it; every network without `[apps]` says yes. A pass that names no game is for released mods from
+/// before apps ([`config::AppsCfg::unnamed_for`]).
+pub(crate) fn pass_gate(a: &Accounts, p: &Pass) -> Done<()> {
     let Some(apps) = a.apps() else { return Ok(()) };
-    let Some(game) = game else {
+    let r = a.registry();
+    // What they signed in with is an app's too: a launcher's, say, which may be paused.
+    if let Some(id) = r.app_of_cred(p.name, p.cred) {
+        r.app(&id)?.ok_or_else(unknown)?.open_to(r, p.uid)?;
+    }
+    if let Some(key) = p.app_key {
+        let of = r.app_of_key(key)?;
+        if !of.is_launcher() && p.game.is_some_and(|g| g != of.id) {
+            return Err(unknown());
+        }
+    }
+    let Some(game) = p.game else {
+        // No real server's name ends in .invalid: released mods call a player's room so.
+        let good = |o: &String| o == p.aud || (o == "rooms" && p.aud.ends_with(".invalid"));
         return match &apps.unnamed_for {
-            Some(only) if !only.iter().any(|o| o == aud) => Err(no(403, "APP_REQUIRED", "This version of the game is too old to play online. Update it.")),
+            Some(only) if !only.iter().any(good) => Err(no(403, "APP_REQUIRED", "This version of the game is too old to play online. Update it.")),
             _ => Ok(()),
         };
     };
-    let app = a.registry().app(game)?.filter(|app| !app.is_launcher()).ok_or_else(unknown)?;
-    app.closed()?;
-    if app.state() == "test" && !a.registry().is_tester(&app, uid) {
-        return Err(tests_only(&app));
-    }
-    let good = match aud.strip_prefix("https://") {
+    let app = r.app(game)?.filter(|app| !app.is_launcher()).ok_or_else(unknown)?;
+    app.open_to(r, p.uid)?;
+    let good = match p.aud.strip_prefix("https://") {
         Some(room) if room.ends_with(ROOM) => app.rooms,
-        _ if aud == SELF || app.servers == "anyone" => true,
-        _ if !app.records.is_empty() && app.records == aud => true,
-        _ => a.registry().app_servers(&app.id)?.iter().any(|s| s.ended.is_none() && s.address.eq_ignore_ascii_case(aud)),
+        _ if p.aud == SELF || app.servers == "anyone" => true,
+        _ if !app.records.is_empty() && app.records == p.aud => true,
+        _ => r.app_servers(&app.id)?.iter().any(|s| s.ended.is_none() && s.address.eq_ignore_ascii_case(p.aud)),
     };
-    if good { Ok(()) } else { Err(no(403, "SERVER_NOT_REGISTERED", format!("This server isn't one that {} plays on.", app.name))) }
+    if good { Ok(()) } else { Err(no(403, "SERVER_NOT_REGISTERED", format!("This server isn't one that {} plays on.", app.title()))) }
 }
 
+impl App {
+    /// It is neither paused nor banned, and this player may play it.
+    fn open_to(&self, r: &Registry, uid: &str) -> Done<()> {
+        self.closed()?;
+        if self.state() == "test" && !r.is_tester(self, uid) { Err(tests_only(self)) } else { Ok(()) }
+    }
+}
 pub(crate) fn tests_only(app: &App) -> Refused {
-    no(403, "APP_TEST_ONLY", format!("{} is still being tested. Its developer can give you a test link.", app.name))
+    no(403, "APP_TEST_ONLY", format!("{} is still being tested. Its developer can give you a test link.", app.title()))
 }
 
 /// A key its player gave an app works while that app is not banned.
@@ -1356,8 +1559,13 @@ mod tests {
         make("second", &t.dev).unwrap();
         assert_eq!(code(make("third", &t.dev)), "TOO_MANY_APPS");
         let named = |n: &str| t.r.change_app("second", &Fields { name: Some(n.into()), ..Fields::default() }, &t.dev, 11);
-        assert_eq!(code(named("Infinity Racer")), "APP_NAME_OURS");
-        assert_eq!(code(named("a\"b")), "APP_INVALID");
+        for ours in ["Infinity Racer", "0fficial Racer", "lnf1n1ty", "Ìnfinity"] {
+            assert_eq!(code(named(ours)), "APP_NAME_OURS", "{ours}");
+        }
+        for bad in ["a\"b", "Inf\u{456}nity", "\u{202e}abc"] {
+            assert_eq!(code(named(bad)), "APP_INVALID", "{bad:?}");
+        }
+        named("Pokéball \u{2013} Löwe & Co.").unwrap();
         assert_eq!(code(t.r.change_app("second", &Fields::default(), &t.other, 11)), "APP_NOT_FOUND", "whose it is, is not told");
         for bad in ["http://git.example.net/x", "https://user@evil.example/", "javascript:alert(1)", "https://x.y/\"onload"] {
             assert_eq!(code(t.r.change_app("second", &Fields { game_source: Some(bad.into()), ..Fields::default() }, &t.dev, 11)), "APP_INVALID", "{bad}");
@@ -1368,14 +1576,15 @@ mod tests {
     fn it_is_approved_once_it_is_whole_and_then_stays_whole() {
         let t = start();
         t.r.make_app("starblazer", "game", &fields("Star Blazer"), &t.dev, 5, 10).unwrap();
-        let act = |a: Act, why: &str, by: &Actor, at: u64| t.r.act_on_app("starblazer", a, why, by, at);
+        let act = |a: Act, why: &str, by: &Actor, at: u64| t.r.act_on_app("starblazer", a, why, by, None, at);
         assert_eq!(code(act(Act::Ask, "", &t.dev, 11)), "APP_NOT_READY");
         t.r.change_app("starblazer", &sources(), &t.dev, 11).unwrap();
         assert!(act(Act::Ask, "", &t.dev, 11).unwrap_err().message.contains("an image"));
         assert_eq!(code(t.r.set_app_image("starblazer", &png(32), &t.dev, 11)), "IMAGE_INVALID");
         assert_eq!(code(t.r.set_app_image("starblazer", b"<svg/>", &t.dev, 11)), "IMAGE_INVALID");
         t.r.set_app_image("starblazer", &png(256), &t.dev, 11).unwrap();
-        assert_eq!(t.r.app_image("starblazer").unwrap().0, "image/png");
+        let image = t.r.app("starblazer").unwrap().unwrap().image;
+        assert_eq!(t.r.app_image("starblazer", &image).unwrap().0, "image/png");
         assert_eq!(act(Act::Ask, "", &t.dev, 12).unwrap().asked, Some(12));
         for nobody in [&t.dev, &t.moderator] {
             assert_eq!(code(act(Act::Approve, "", nobody, 13)), "NOT_YOURS_TO_DO");
@@ -1426,13 +1635,61 @@ mod tests {
             assert_eq!(code(add("Oslo", bad, None)), "SERVER_INVALID", "{bad}");
         }
         assert_eq!(code(t.r.add_app_server("starblazer", "x", "https://a.example", None, &t.other, 12)), "APP_NOT_FOUND");
+        // Somebody else who names that key in an app of theirs, before or after, is in nobody's way.
+        t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
+        t.r.add_app_server("eves", "Mine", "https://oslo.example.net", Some(&plain), &t.other, 12).unwrap();
+    }
+
+    /// What players see of a public app is what an operator last looked at.
+    #[test]
+    fn an_approved_app_can_t_become_another_unseen() {
+        let t = start();
+        let public = |id: &str, name: &str, by: &Actor, at: u64| {
+            t.r.make_app(id, "game", &fields(name), by, 5, at).unwrap();
+            t.r.change_app(id, &sources(), by, at).unwrap();
+            t.r.set_app_image(id, &png(256), by, at).unwrap();
+            t.r.act_on_app(id, Act::Approve, "", &t.boss, None, at).unwrap()
+        };
+        let first = public("starblazer", "Star Blazer", &t.dev, 10);
+        public("eves", "Eve's Game", &t.other, 10);
+        let named = |n: &str| t.r.change_app("eves", &Fields { name: Some(n.into()), ..Fields::default() }, &t.other, 20);
+        for taken in ["Star Blazer", "STAR-BLAZER", "5tar B1azer"] {
+            assert_eq!(code(named(taken)), "APP_NAME_TAKEN", "{taken}");
+        }
+        assert_eq!(code(t.r.make_app("third", "game", &fields("star blazer"), &t.other, 5, 20)), "APP_NAME_TAKEN");
+        named("Eve's Other Game").unwrap();
+        let changed = t.r.set_app_image("eves", &png(512), &t.other, 21).unwrap();
+        assert_eq!((changed.name.as_str(), changed.title()), ("Eve's Other Game", "Eve's Game"));
+        let told = changed.told(&[]);
+        assert_eq!((told["name"].as_str(), told["image"].as_str()), (Some("Eve's Game"), Some(first.image.as_str())));
+        assert!(t.r.app_image("eves", &first.image).is_some() && t.r.app_image("eves", &changed.image).is_some());
+        // It changed again after the operator opened it.
+        t.r.set_app_image("eves", &png(300), &t.other, 22).unwrap();
+        assert_eq!(code(t.r.act_on_app("eves", Act::Looked, "", &t.boss, Some(21), 23)), "APP_CHANGED");
+        let seen = t.r.act_on_app("eves", Act::Looked, "", &t.boss, Some(22), 23).unwrap();
+        assert_eq!((seen.title(), seen.face()[2]), ("Eve's Other Game", seen.image.as_str()));
+        assert!(t.r.app_image("eves", &first.image).is_none() && t.r.app_image("eves", &changed.image).is_none(), "nobody sees those any more");
+        assert_eq!(t.r.app_history("eves", "").unwrap()[0].what, "changes seen");
+    }
+
+    #[test]
+    fn a_developer_changes_so_much_in_a_day() {
+        let t = start();
+        t.r.make_app("starblazer", "game", &fields("Star Blazer"), &t.dev, 5, 10).unwrap();
+        for _ in 1..MAX_CHANGES {
+            t.r.new_test_code("starblazer", &t.dev, 11).unwrap();
+        }
+        assert_eq!(code(t.r.new_test_code("starblazer", &t.dev, 12)), "TOO_MANY_CHANGES");
+        assert_eq!(code(t.r.make_app("another", "game", &fields("Another"), &t.dev, 5, 12)), "TOO_MANY_CHANGES");
+        t.r.act_on_app("starblazer", Act::Pause, "It asks for PINs.", &t.moderator, None, 12).unwrap();
+        t.r.new_test_code("starblazer", &t.dev, 11 + 86_400).unwrap();
     }
 
     #[test]
     fn a_pause_is_lifted_by_whoever_made_it_or_by_an_appeal() {
         let t = start();
         t.r.make_app("starblazer", "game", &fields("Star Blazer"), &t.dev, 5, 10).unwrap();
-        let act = |a: Act, why: &str, by: &Actor, at: u64| t.r.act_on_app("starblazer", a, why, by, at);
+        let act = |a: Act, why: &str, by: &Actor, at: u64| t.r.act_on_app("starblazer", a, why, by, None, at);
         // The developer's own pause; a moderator's takes its place, and then the developer can't end it.
         act(Act::Pause, "", &t.dev, 20).unwrap();
         act(Act::Resume, "", &t.dev, 21).unwrap();
@@ -1477,6 +1734,33 @@ mod tests {
         assert_eq!(t.r.app("starblazer").unwrap().unwrap().state(), "paused");
         t.r.register_discord("Dev", &t.dev.discord, 40).unwrap();
         assert_eq!(t.r.app("starblazer").unwrap().unwrap().state(), "test");
+    }
+
+    #[test]
+    fn a_ban_goes_where_the_developer_goes() {
+        let t = start();
+        t.r.make_app("starblazer", "game", &fields("Star Blazer"), &t.dev, 5, 10).unwrap();
+        // They delete their account before the ban, which then comes by the app.
+        t.r.delete_discord(&t.dev.discord, "Dev", 20).unwrap();
+        let owner = t.r.developer_of("starblazer").unwrap().unwrap();
+        t.r.ban_developer(&owner, "Sells seats.", &t.boss, 21).unwrap();
+        let list = t.r.banned_developers().unwrap();
+        assert_eq!((list[0].developer.as_deref(), list[0].app.as_deref()), (None, Some("starblazer")));
+        t.r.register_discord("Dev", &t.dev.discord, 40).unwrap();
+        assert_eq!(t.r.app("starblazer").unwrap().unwrap().state(), "banned");
+        // They leave the Discord server, which unties them, and come back under a new gamertag: another account.
+        t.r.unlink_discord_id(&t.dev.discord, 50).unwrap();
+        t.r.register_discord("Newcomer", &t.dev.discord, 60).unwrap();
+        let new = Actor { uid: t.r.uid("Newcomer").unwrap(), ..t.dev.clone() };
+        assert_ne!(new.uid, t.dev.uid);
+        assert_eq!(code(t.r.make_app("another", "game", &fields("Another"), &new, 5, 61)), "DEVELOPER_BANNED");
+        assert_eq!(t.r.developer_ban(&new.uid).unwrap().unwrap().1, "Sells seats.");
+        assert_eq!(code(t.r.ban_developer(&new.uid, "Again.", &t.boss, 62)), "DEVELOPER_BANNED");
+        assert_eq!(t.r.banned_developers().unwrap()[0].developer.as_deref(), Some("Newcomer"));
+        t.r.appeal("", "Nobody ever paid for a seat, and here is why.", &new, 63).unwrap();
+        t.r.unban_developer(&new.uid, "", &t.boss, 64).unwrap();
+        assert!(t.r.banned_developers().unwrap().is_empty());
+        t.r.make_app("another", "game", &fields("Another"), &new, 5, 65).unwrap();
     }
 
     #[test]

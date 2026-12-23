@@ -35,6 +35,7 @@
 //! | seat checks        | ip         | 30 per minute  |
 //! | PIN resets (bot)   | Discord id | 1 per 30 min   |
 //! | the site's calls   | Discord id | 120 per minute |
+//! | apps' pictures     | ip         | 120 per minute |
 //! | gamertags made (bot) | Discord id | 10 tries per hour; none for 30 min after deleting or untying one |
 //!
 //! Every refusal is a 429 with Retry-After.
