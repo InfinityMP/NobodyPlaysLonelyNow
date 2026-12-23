@@ -130,6 +130,8 @@ fn idp_with(agreement: Vec<String>, own_pictures: bool) -> Idp {
 struct Got {
     status: StatusCode,
     location: Option<String>,
+    /// Where the page's forms may lead.
+    forms: String,
     text: String,
 }
 
@@ -144,8 +146,10 @@ async fn send(app: &Router, method: &str, uri: &str, ctype: &str, body: String) 
     let res = app.clone().oneshot(r).await.unwrap();
     let status = res.status();
     let location = res.headers().get("location").map(|v| v.to_str().unwrap().to_string());
+    let rules = res.headers().get("content-security-policy").map(|v| v.to_str().unwrap()).unwrap_or_default();
+    let forms = rules.split("; ").find_map(|r| r.strip_prefix("form-action ")).unwrap_or_default().to_string();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    Got { status, location, text: String::from_utf8_lossy(&bytes).into_owned() }
+    Got { status, location, forms, text: String::from_utf8_lossy(&bytes).into_owned() }
 }
 
 async fn post(app: &Router, uri: &str, body: Value) -> Got {
@@ -263,7 +267,7 @@ async fn bearer_get(t: &Idp, uri: &str, token: &str) -> Got {
     let res = t.app.clone().oneshot(r).await.unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    Got { status, location: None, text: String::from_utf8_lossy(&bytes).into_owned() }
+    Got { status, location: None, forms: String::new(), text: String::from_utf8_lossy(&bytes).into_owned() }
 }
 
 #[tokio::test]
@@ -396,12 +400,15 @@ async fn codes_last_ten_minutes_and_finish_only_when_choosing() {
     let f = post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "anarqz"})).await;
     assert_eq!(f.json()["error"]["code"], "SIGN_IN_STATE");
     t.clock.fetch_add(10 * 60_000 + 1, Ordering::SeqCst);
-    assert_eq!(get(&t.app, &format!("/link?code={code}")).await.status, StatusCode::NOT_FOUND);
+    let over = get(&t.app, &format!("/link?code={code}")).await;
+    assert!(over.status == StatusCode::NOT_FOUND && over.text.contains("name=code"));
     assert_eq!(poll(&t, &token).await.status, StatusCode::NOT_FOUND);
     // the page without a code: a box for it
     let p = get(&t.app, "/link").await;
     assert!(p.status == StatusCode::OK && p.text.contains("name=code"));
     assert!(!p.text.contains("<script"));
+    // which goes on to Discord, and a browser asks the page's rule about that too
+    assert_eq!((p.forms.as_str(), over.forms.as_str()), ("'self' https://discord.com", "'self' https://discord.com"));
 }
 
 /// `[discord] own_pictures`: a sign-in tells no game Discord's address of a picture, which holds the player's id.

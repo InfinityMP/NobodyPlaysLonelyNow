@@ -884,7 +884,7 @@ struct LinkQuery {
 async fn link_page(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Query(q): Query<LinkQuery>) -> Response {
     let now = a.now();
     let Some(code) = q.code.as_deref().map(typed_code).filter(|c| !c.is_empty()) else {
-        return page(StatusCode::OK, "Sign in to Infinity", &code_form(""));
+        return code_page(&a, StatusCode::OK, "Sign in to Infinity", "");
     };
     if let Err(w) = a.limiter().lock().unwrap().take(&format!("oauthpage:{}", client_ip(peer, &h)), limits::OAUTH_PAGE_PER_IP, now) {
         return too_many_page(w);
@@ -915,10 +915,11 @@ async fn link_page(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Soc
             secure(&mut r);
             r
         }
-        None => page(
+        None => code_page(
+            &a,
             StatusCode::NOT_FOUND,
             "That code didn't work",
-            &format!("<p>The code <b>{}</b> is wrong, used already, or older than 10 minutes. Check it, or start again in the game.</p>{}", esc(&shown_code(&code)), code_form("")),
+            &format!("<p>The code <b>{}</b> is wrong, used already, or older than 10 minutes. Check it, or start again in the game.</p>", esc(&shown_code(&code))),
         ),
     }
 }
@@ -1147,6 +1148,11 @@ fn esc(s: &str) -> String {
 }
 
 fn secure(r: &mut Response) {
+    secure_with(r, "'self'");
+}
+
+/// `forms`: where a form on the page may lead, redirects after it included.
+fn secure_with(r: &mut Response, forms: &str) {
     let h = r.headers_mut();
     h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
@@ -1154,7 +1160,7 @@ fn secure(r: &mut Response) {
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; style-src 'unsafe-inline'; img-src https://cdn.discordapp.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        format!("default-src 'none'; style-src 'unsafe-inline'; img-src https://cdn.discordapp.com; form-action {forms}; frame-ancestors 'none'; base-uri 'none'")
             .parse()
             .unwrap(),
     );
@@ -1182,13 +1188,16 @@ fn page(status: StatusCode, title: &str, body: &str) -> Response {
     r
 }
 
-fn code_form(code: &str) -> String {
-    format!(
-        "<p>Type the code your game shows.</p><form method=get action='/link'>\
-         <input type=text name=code value='{}' maxlength=9 autocomplete=off autofocus placeholder='K7Q2-M9XD'>\
-         <button>Continue with Discord</button></form>",
-        esc(code)
-    )
+/// A page with a box for a code. The answer to the code is a redirect to Discord, or to the site for an app's, and browsers
+/// hold the form to that as well: a rule that names neither makes the button do nothing.
+fn code_page(a: &Accounts, status: StatusCode, title: &str, before: &str) -> Response {
+    let form = "<p>Type the code your game shows.</p><form method=get action='/link'>\
+         <input type=text name=code maxlength=9 autocomplete=off autofocus placeholder='K7Q2-M9XD'>\
+         <button>Continue with Discord</button></form>";
+    let mut r = page(status, title, &format!("{before}{form}"));
+    let site = a.apps().map(|apps| apps.site.as_str()).unwrap_or_default();
+    secure_with(&mut r, format!("'self' https://discord.com {site}").trim_end());
+    r
 }
 
 fn confirm_form(o: &OAuth, user: &DiscordUser, code: &str, tied: Option<&str>, form: &str) -> String {

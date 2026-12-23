@@ -114,6 +114,7 @@ fn apps() -> Apps {
 struct Got {
     status: StatusCode,
     location: Option<String>,
+    rules: String,
     kind: String,
     text: String,
 }
@@ -142,8 +143,9 @@ impl Idp {
         let res = self.app.clone().oneshot(r).await.unwrap();
         let header = |k: &str| res.headers().get(k).map(|v| v.to_str().unwrap().to_string());
         let (status, location, kind) = (res.status(), header("location"), header("content-type").unwrap_or_default());
+        let rules = header("content-security-policy").unwrap_or_default();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        Got { status, location, kind, text: String::from_utf8_lossy(&bytes).into_owned() }
+        Got { status, location, rules, kind, text: String::from_utf8_lossy(&bytes).into_owned() }
     }
     async fn post(&self, path: &str, bearer: &str, body: Value) -> Got {
         self.send("POST", &format!("/identity/v1/{path}"), bearer, body.to_string()).await
@@ -321,6 +323,8 @@ async fn an_app_s_sign_in_never_goes_the_old_way() {
     // Whoever types the code on the old page is sent to where the app's name is shown.
     let r = t.send("GET", &format!("/link?code={code}"), "", Body::empty()).await;
     assert_eq!((r.status, r.location), (StatusCode::FOUND, Some(format!("{SITE}/authorize?code={code}"))));
+    let typed = t.send("GET", "/link", "", Body::empty()).await;
+    assert!(typed.rules.contains(&format!("form-action 'self' https://discord.com {SITE};")), "{}", typed.rules);
     // A game from before apps goes on as it did, and its sign-in is none of the site's.
     let v = t.post("discord/oauth/begin", "", json!({"device": "PC"})).await.ok();
     let old = v["code"].as_str().unwrap();
