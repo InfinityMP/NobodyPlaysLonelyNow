@@ -369,6 +369,9 @@ async fn a_launcher_sees_invitations_without_taking_them() {
     for body in [json!({"data": "01", "game": "starfoxmp"}), json!({"data": "02", "game": "unnamed-game"}), json!({"data": "03"})] {
         assert_eq!(i.call("POST", "/invites", &ana, body).await.0, StatusCode::OK);
     }
+    // The friends list says when the latest came, so one that comes ends the wait for a change of it.
+    let invited = async |t: &str| i.call("GET", "/friends", t, Value::Null).await.1.get("invited").cloned();
+    assert_eq!((invited(&bia).await, invited(&ana).await), (Some(json!(NOW_MS)), None));
     let waiting = async |t: &str| {
         let (st, r) = i.call("GET", "/invites/waiting", t, Value::Null).await;
         assert_eq!(st, StatusCode::OK, "{r}");

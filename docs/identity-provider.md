@@ -319,7 +319,7 @@ signed its player in asks for a **play key**, and hands the games that one:
 - `POST /identity/v1/play-keys {"game"?}` (the launcher's presence bearer): `201 {"id", "key", "game"}`, the key shown once.
   Without `game` it plays every game: that one goes in the account file the games of a computer share.
 - It has the form of a device key (`d.<8 hex>.<32 hex>`) and goes wherever a PIN goes, so every released mod takes it
-onlyGame`."onlyGame"`.
+  unchanged. The sign-in's answer then has `"onlyPlays": true`, and in `"onlyGame"` the game it is for (null: every game).
 - **It does what playing takes, one made for a game for that game alone:** signing in, tokens (each then names that game,
   so no other game's server takes one), friends and requests, invitations, what is being played, accepting the privacy policy, reports.
 - **It does nothing to the account.** `403 KEY_LIMITED` for deleting or renaming it, who sees its friends, its devices, a
@@ -329,7 +329,8 @@ onlyGame`."onlyGame"`.
   own. A gamertag holds 8 for one game and 128 in all, and one more drops the one unused the longest.
 
 `GET /identity/v1/invites/waiting` is for that launcher too: `{"invites": [{"from", "game", "gameName", "at"}]}`, who
-invites the player to which game. It takes none of them, and says nothing of what they carry: the game does that. And
+invites the player to which game. It takes none of them, and says nothing of what they carry: the game does that. The
+friends answer says when the latest came (`"invited"`), so `GET /identity/v1/friends?since=` answers as one comes. And
 `GET /identity/v1/friends?accounts=1` gives each friend's account id as `uid`, for a game that knows its players by account.
 
 A version of the Identity Provider from before play keys takes none of them (they are kept apart from the device keys), so

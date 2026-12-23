@@ -177,6 +177,35 @@ async fn a_friend_who_changes_games_ends_the_wait_for_a_change() {
     assert_eq!((r["friends"][0]["game"].as_str(), r["friends"][0]["gameName"].as_str()), (Some("mkwmp"), Some("MKW")));
 }
 
+/// A friend's invitation ends the wait too, once; one to somebody else does not.
+#[tokio::test]
+async fn an_invitation_ends_the_wait_for_a_change() {
+    let app = app(Policy::default());
+    let (ana, bia, cid) = (sign_up(&app, "Ana").await, sign_up(&app, "Bia").await, sign_up(&app, "Cid").await);
+    befriend(&app, &ana, &bia, "Bia", "Ana").await;
+    befriend(&app, &ana, &cid, "Cid", "Ana").await;
+    let (_, r) = call(&app, "GET", "/identity/v1/friends", Some(&bia), None).await;
+    let wait = |cursor: u64| {
+        let (app, bia, uri) = (app.clone(), bia.clone(), format!("/identity/v1/friends?since={cursor}"));
+        tokio::spawn(async move { call(&app, "GET", &uri, Some(&bia), None).await.1 })
+    };
+    let invite = async |to: &str| {
+        let body = json!({"to": [to], "data": "01", "game": "starfoxmp"});
+        assert_eq!(call(&app, "POST", "/identity/v1/invites", Some(&ana), Some(body)).await.1, json!({"sent": [to]}));
+    };
+    let held = wait(r["cursor"].as_u64().unwrap());
+    invite("Cid").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(!held.is_finished(), "that one is Cid's");
+    invite("Bia").await;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), held).await.expect("the invitation answers").unwrap();
+    assert!(r["invited"].is_u64() && r["friends"][0]["name"] == "Ana", "{r}");
+    let held = wait(r["cursor"].as_u64().unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(!held.is_finished(), "told once");
+    held.abort();
+}
+
 /// The wait ends for a change to the player's own list only: strangers signing in, playing and befriending each other
 /// elsewhere on the server keep it waiting (every device used to ask again on each of those).
 #[tokio::test]

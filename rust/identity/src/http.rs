@@ -1108,7 +1108,7 @@ fn friends_cursor(answer: &serde_json::Value) -> u64 {
 }
 
 /// Friends with their state, and requests both ways. With `?since=<cursor>`
-/// from the last answer, waits (up to 25 s) until this player's list changes.
+/// from the last answer, waits (up to 25 s) until this player's list changes or an invitation comes (`invited`, when).
 /// `?accounts=1` gives each friend's account id (`uid`) too: what a game knows
 /// them by when they meet in it.
 async fn friends_list(State(s): State<Accounts>, Query(q): Query<FriendsQuery>, h: HeaderMap) -> Response {
@@ -1219,6 +1219,15 @@ pub(crate) fn friends_answer(s: &Accounts, who: &Who) -> Result<serde_json::Valu
     if let Some((id, avatar)) = s.registry.discord_avatar_of(&who.name) {
         answer["myAvatarUrl"] = json!(crate::discord::avatar_url(&id, avatar.as_deref()));
     }
+    // When the latest invitation waiting for them came: a new one ends their wait for a change, like a friend's.
+    let only = s.only_game(&who.pin_hash);
+    let invited = s.invites.lock().unwrap().get(&who.key).into_iter().flatten()
+        .filter(|i| now.saturating_sub(i.at) < INVITE_TTL_MS && only.as_ref().is_none_or(|o| i.game.as_ref() == Some(o)))
+        .map(|i| i.at)
+        .max();
+    if let Some(at) = invited {
+        answer["invited"] = json!(at);
+    }
     Ok(answer)
 }
 
@@ -1281,7 +1290,7 @@ async fn invite_send(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<Invi
         q.push(Invite { from: who.name.clone(), game: game.clone(), data: b.data.to_ascii_lowercase(), at: now });
         q.truncate(16);
     }
-    s.friends_changed(); // wakes the recipients' friends long-poll
+    s.friends_changed(); // ends the recipients' wait for a change of their friends list
     no_store(json!({"sent": wanted}))
 }
 
