@@ -366,7 +366,7 @@ struct AccountQuery {
 
 /// What the bot's account wizard shows a member: `{"name"}` (their gamertag, or null), `banned`, and as Unix seconds
 /// when they may next `createAfter` (make a gamertag), `resetAfter` (reset its PIN) and `tieFrom` (tie or make one at
-/// all: the account's age); null when they may now. `deleteUntiedHours`: how long an untied gamertag lasts (0: always).
+/// all: the account's age) and `renameAfter` (rename it); null when they may now. `deleteUntiedHours`: how long an untied gamertag lasts (0: always).
 async fn account(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<AccountQuery>) -> Response {
     let d = match the_bot(&a, &h) {
         Ok(d) => d,
@@ -385,8 +385,10 @@ async fn account(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<Accoun
     };
     let at = |w: u64| (w > 0).then(|| (now + w).div_ceil(1000));
     let tie_from = tie_from_ms(&d, &q.discord_id);
+    let name = a.registry().name_of_discord(&q.discord_id);
     no_store(json!({
-        "name": a.registry().name_of_discord(&q.discord_id),
+        "renameAfter": name.as_ref().and_then(|n| a.registry().next_rename_at(n, now / 1000)),
+        "name": name,
         "banned": a.registry().banned_discord(&q.discord_id),
         "createAfter": at(create),
         "resetAfter": at(reset),

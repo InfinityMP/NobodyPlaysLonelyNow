@@ -335,8 +335,11 @@ async fn an_account_changes_in_the_discord_server_alone() {
     // Renamed there, once every 60 days, and only the gamertag that is theirs.
     let rename = async |name: &str, new: &str| i.call("POST", "/discord/rename", BOT, json!({"discordId": ANA, "name": name, "newName": new})).await;
     assert_eq!(code(&rename("Bia", "Anna").await.1), "GAMERTAG_MISMATCH");
+    let may = async || i.call("GET", &format!("/discord/account?discordId={ANA}"), BOT, Value::Null).await.1.get("renameAfter").cloned();
+    assert_eq!(may().await, Some(Value::Null));
     let (st, r) = rename("ana", "Anna").await;
     assert_eq!((st, r), (StatusCode::OK, json!({"name": "Anna", "previousName": "Ana", "nextRenameAt": NOW + 60 * 86_400})));
+    assert_eq!(may().await, Some(json!(NOW + 60 * 86_400)));
     assert_eq!(code(&rename("Anna", "Annika").await.1), "RENAME_TOO_SOON");
     assert!(i.sign_in("Anna", &pin).await.is_ok());
     // Not for whoever isn't the bot, nor for a Discord account without a gamertag.

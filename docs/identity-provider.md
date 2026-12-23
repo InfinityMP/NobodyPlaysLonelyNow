@@ -182,8 +182,8 @@ below), which is off until `oauth_client_id` is set.
   `retryAfter`). A gamertag not tied yet still needs the operator (`server admin reset-pin`).
 - **A gamertag can be made in the Discord server, tied at once.** The bot's account wizard asks
   `GET /identity/v1/discord/account?discordId=` what to show a member: `name` (their gamertag, or null), `banned`, and as
-  Unix seconds `createAfter`, `resetAfter` and `tieFrom` (null when they may now), and `deleteUntiedHours`. A member with
-  no gamertag picks a name, and the bot calls `POST /identity/v1/discord/register {"discordId", "name"}`: the gamertag is
+  Unix seconds `createAfter`, `resetAfter`, `renameAfter` and `tieFrom` (null when they may now), and
+  `deleteUntiedHours`. A member with no gamertag picks a name, and the bot calls `POST /identity/v1/discord/register {"discordId", "name"}`: the gamertag is
   registered already tied to that Discord account (`{"name", "pin"}`, the PIN shown to them only), so it plays at once;
   the player puts the gamertag and PIN in the mod. The same checks as a link apply (the account's age and bans, one
   gamertag per Discord account) and the name rules of any registration (`NAME_INVALID`, `NAME_REGISTERED`,
