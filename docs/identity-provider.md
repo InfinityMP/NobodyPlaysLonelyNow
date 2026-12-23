@@ -87,6 +87,9 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
   only play", below). A server takes no token of another game. One without `game` is good for any, which is what released
   mods send. The id is the one the Identity Provider keeps the game under (`[game_aliases]`): `GET /keys` carries those as
   `gameAliases`, so a server whose game has another id takes both.
+- **`app` says which app asked for it**, when the player signed in to that app with its app key ("Apps"). A service that tells
+  the token's bearer about other players then tells no Discord id, nor an address that holds one ("Pictures that name
+  nobody"). Without it, the player's own launcher asked, or a game from before apps.
 
 ### Replacing the signing key
 
@@ -241,7 +244,7 @@ below), which is off until `oauth_client_id` is set.
 - **Pictures that name nobody.** Discord's addresses hold the player's Discord id, so a game signed in as an app (a play
   key) never gets one: each `avatarUrl` it is told, in the sign-in, `/friends` and `/players`, is
   `{public_url}/identity/v1/pictures/<32 hex digits>.png`. The name is random (`profiles.picture`), a new one whenever the
-  picture or the Discord account changes. `GET` needs no token, always answers a PNG, and may be kept a day (`max-age=86400`);
+  picture or the Discord account changes. `GET` needs no token, always answers a PNG, and may be kept a day by whoever asked (`private, max-age=86400`);
   the Identity Provider loads it from Discord and holds it in memory alone, a day at most. `404 PICTURE_NOT_FOUND` for an old name,
   a gamertag that was untied, deleted or banned, and while Discord doesn't answer. Everybody else (games and launchers
   from before apps, which load from Discord's CDN alone) gets Discord's addresses until `own_pictures = true` gives ours to

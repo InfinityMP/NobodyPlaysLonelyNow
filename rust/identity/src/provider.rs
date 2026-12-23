@@ -261,7 +261,8 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
         s.unnamed.count(&b.aud, h.get(header::USER_AGENT).and_then(|v| v.to_str().ok()), now);
     }
     // Signed as the name it was asked by: a launcher or server that knows only the old name keeps seeing that one.
-    let subject = Subject { sub: &who.key, uid: &uid, name: &who.name, aud: &b.aud, game: game.as_deref() };
+    let app = a.registry().app_of_cred(&who.name, &who.pin_hash);
+    let subject = Subject { sub: &who.key, uid: &uid, name: &who.name, aud: &b.aud, game: game.as_deref(), app: app.as_deref() };
     let token = s.issuer.issue(s.issuer.name_for_host(host(&h)), &subject, now / 1000);
     no_store(json!({"token": token, "name": who.name, "aud": b.aud, "expiresAt": now / 1000 + s.issuer.ttl_secs()}))
 }

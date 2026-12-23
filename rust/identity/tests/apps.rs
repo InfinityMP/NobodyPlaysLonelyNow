@@ -504,6 +504,18 @@ async fn keys_are_replaced_while_players_update() {
     assert_eq!(t.pass(&here, "https://somebody.example", Some("starblazer")).await, "ok");
 }
 
+/// A tester who deletes their account leaves their place to somebody else.
+#[tokio::test]
+async fn a_tester_who_is_gone_takes_no_place() {
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    let link = t.site(DEV, "apps/starblazer/test-link", json!({})).await.ok()["testCode"].as_str().unwrap().to_string();
+    t.site(PLAYER, &format!("test/{link}"), json!({})).await.ok();
+    assert_eq!(t.site(MODERATOR, &format!("test/{link}"), json!({})).await.code(), "TEST_FULL");
+    t.registry.delete_discord(PLAYER, "Ana", NOW_MS / 1000).unwrap();
+    t.site(MODERATOR, &format!("test/{link}"), json!({})).await.ok();
+}
+
 #[tokio::test]
 async fn a_launcher_plays_every_game_that_is_registered() {
     let t = idp(Some(apps()), &[]);
@@ -521,6 +533,12 @@ async fn a_launcher_plays_every_game_that_is_registered() {
     assert_eq!(t.pass(&here, OURS, Some("nobodys")).await, "APP_UNKNOWN");
     let body = json!({"aud": OURS, "game": "starblazer", "appKey": v["appKey"]});
     assert_eq!(t.post("tokens", &here, body).await.status, StatusCode::OK, "asked for by the launcher itself");
+    // Its passes say so, wherever they are for; the player's own launcher's don't.
+    let verifier = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600).verifier();
+    let app_of = |v: Value| verifier.verify(v["token"].as_str().unwrap(), None, NOW_MS / 1000).unwrap().app;
+    assert_eq!(app_of(t.post("tokens", &here, json!({"aud": ISS})).await.ok()).as_deref(), Some("dock"));
+    let device = t.registry.add_device("Dev", "PC", NOW_MS / 1000).unwrap();
+    assert_eq!(app_of(t.post("tokens", &t.here("Dev", &device).await, json!({"aud": ISS})).await.ok()), None);
     // Paused, it plays nothing any more, whoever signed in to it.
     t.site(MODERATOR, "apps/dock/act", json!({"as": "moderator", "what": "pause", "reason": "It keeps passwords."})).await.ok();
     assert_eq!(t.pass(&here, OURS, Some("starblazer")).await, "APP_PAUSED");

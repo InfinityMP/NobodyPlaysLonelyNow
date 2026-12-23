@@ -130,6 +130,11 @@ impl Accounts {
         if faces == Faces::Own || self.own_pictures() { self.picture_url(face) } else { Some(face.at_discord()) }
     }
 
+    /// The same for whoever just signed in with Discord in a game from before apps. `name`: their gamertag, once they have one.
+    pub(crate) fn face_signed_in(&self, user: &crate::oauth::DiscordUser, name: Option<&str>) -> Option<String> {
+        if self.own_pictures() { self.picture_url(&self.registry().face_of(name?)?) } else { Some(crate::discord::avatar_url(&user.id, user.avatar.as_deref())) }
+    }
+
     /// Writes `face` into an object of an answer: `avatarUrl`, and `pictureUrl` for the site; null for none.
     pub(crate) fn show_face(&self, v: &mut Value, face: Option<&Face>, faces: Faces) {
         v["avatarUrl"] = json!(face.and_then(|f| self.face_url(f, faces)));
@@ -180,7 +185,7 @@ async fn picture(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socke
     let Some(Some(bytes)) = got else { return none() };
     let headers = [
         (header::CONTENT_TYPE, "image/png"),
-        (header::CACHE_CONTROL, "public, max-age=86400"),
+        (header::CACHE_CONTROL, "private, max-age=86400"), // no cache in between keeps one of an account that is gone
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
     ];

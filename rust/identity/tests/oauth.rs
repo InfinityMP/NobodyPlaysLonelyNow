@@ -97,6 +97,10 @@ struct Idp {
 const OLD_NAME: &str = "https://id.old.example.org";
 
 fn idp(agreement: Vec<String>) -> Idp {
+    idp_with(agreement, false)
+}
+
+fn idp_with(agreement: Vec<String>, own_pictures: bool) -> Idp {
     let clock = Arc::new(AtomicU64::new(NOW_MS));
     let c = clock.clone();
     let links = DiscordLinks {
@@ -106,6 +110,7 @@ fn idp(agreement: Vec<String>) -> Idp {
         required: true,
         delete_untied_after_hours: 24,
         custom_message: None,
+        own_pictures,
         ..DiscordLinks::default()
     };
     let discord = Arc::new(FakeDiscord::default());
@@ -397,6 +402,33 @@ async fn codes_last_ten_minutes_and_finish_only_when_choosing() {
     let p = get(&t.app, "/link").await;
     assert!(p.status == StatusCode::OK && p.text.contains("name=code"));
     assert!(!p.text.contains("<script"));
+}
+
+/// `[discord] own_pictures`: a sign-in tells no game Discord's address of a picture, which holds the player's id.
+#[tokio::test]
+async fn a_sign_in_tells_no_id_once_all_can_do_without() {
+    let t = idp_with(vec![], true);
+    let ours = |v: &Value| v["avatarUrl"].as_str().unwrap().starts_with(&format!("{ISS}/identity/v1/pictures/")) && !v.to_string().contains(OLD);
+    t.discord.login("c1", OLD, "anarqz", Some("Anarqz"));
+    let (token, page) = to_confirmation(&t, "c1", "PC").await;
+    confirm(&t, &page, 0).await;
+    let v = poll(&t, &token).await.json();
+    assert!(v["state"] == "choose" && v["avatarUrl"].is_null(), "{v}");
+    let v = post(&t.app, "/identity/v1/discord/oauth/finish", json!({"pollToken": token, "name": "Anarqz"})).await.json();
+    assert!(v["state"] == "done" && ours(&v), "{v}");
+    t.discord.login("c2", OLD, "anarqz", None);
+    let (token, page) = to_confirmation(&t, "c2", "Steam Deck").await;
+    confirm(&t, &page, 0).await;
+    let v = poll(&t, &token).await.json();
+    assert!(v["deviceKey"].is_string() && ours(&v), "{v}");
+
+    let t = idp_with(vec![], true);
+    let pin = post(&t.app, "/identity/v1/profiles", json!({"name": "Teste"})).await.json()["pin"].as_str().unwrap().to_string();
+    t.discord.login("l1", OLD, "anarqz", None);
+    let (token, page) = link_to_confirmation(&t, "teste", &pin, "l1").await;
+    confirm(&t, &page, 0).await;
+    let v = poll(&t, &token).await.json();
+    assert!(v["linked"] == true && ours(&v), "{v}");
 }
 
 /// Link Discord: a gamertag made with a PIN, tied through the same browser flow.

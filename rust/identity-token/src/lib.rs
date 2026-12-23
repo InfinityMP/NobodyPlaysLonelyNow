@@ -52,6 +52,10 @@ pub struct Claims {
     /// not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<String>,
+    /// The app the player signed in to with its app key, when it asked for this token: whoever answers it tells nobody's
+    /// Discord id. `None`: the player's own launcher, or a game from before apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub iat: u64,
     pub exp: u64,
 }
@@ -78,6 +82,8 @@ pub struct Subject<'a> {
     /// The server's public seat endpoint.
     pub aud: &'a str,
     pub game: Option<&'a str>,
+    /// The app that asks for it ([`Claims::app`]).
+    pub app: Option<&'a str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -213,7 +219,7 @@ impl Issuer {
 
     /// The same, naming `iss` as its issuer: one of its own names (`name_for_host`).
     pub fn sign_as(&self, iss: &str, sub: &str, uid: &str, name: &str, aud: &str, now: u64) -> String {
-        self.issue(iss, &Subject { sub, uid, name, aud, game: None }, now)
+        self.issue(iss, &Subject { sub, uid, name, aud, game: None, app: None }, now)
     }
 
     /// A token for `who`, naming `iss` (one of its own names) as its issuer. `now` in seconds.
@@ -228,6 +234,7 @@ impl Issuer {
             name: who.name.into(),
             aud: who.aud.into(),
             game: who.game.map(Into::into),
+            app: who.app.map(Into::into),
             iat: now,
             exp: now + self.ttl_secs,
         };
@@ -440,7 +447,7 @@ mod tests {
     #[test]
     fn a_token_for_one_game_is_no_good_in_another() {
         let i = issuer(1);
-        let who = Subject { sub: "ana", uid: "u1", name: "Ana", aud: AUD, game: None };
+        let who = Subject { sub: "ana", uid: "u1", name: "Ana", aud: AUD, game: None, app: None };
         let plain = i.issue(ISS, &who, 1000);
         assert_eq!(plain, i.sign("ana", "u1", "Ana", AUD, 1000));
         assert!(!String::from_utf8(B64.decode(plain.split('.').nth(1).unwrap()).unwrap()).unwrap().contains("game"));
@@ -454,7 +461,7 @@ mod tests {
         let long = "a".repeat(16);
         let (aud, uid, game) = (format!("https://{}.example.net:65535", "a".repeat(174)), "f".repeat(32), "g".repeat(24));
         assert!(aud.len() == 200 && valid_audience(&aud));
-        let t = i.issue(ISS, &Subject { sub: &long, uid: &uid, name: &long, aud: &aud, game: Some(&game) }, 4_000_000_000);
+        let t = i.issue(ISS, &Subject { sub: &long, uid: &uid, name: &long, aud: &aud, game: Some(&game), app: Some(&game) }, 4_000_000_000);
         assert!(t.len() < MAX_LEN, "{}", t.len());
     }
 

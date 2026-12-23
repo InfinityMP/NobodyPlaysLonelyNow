@@ -544,11 +544,11 @@ pub(crate) enum Stage {
     Working,
     /// A Discord account with no gamertag: the game confirms or changes the suggested one.
     Choose { user: DiscordUser, suggested: String },
-    Done { name: String, device_key: String, avatar_url: String },
+    Done { name: String, device_key: String, avatar_url: Option<String> },
     /// An app's: a key that only plays.
     Plays { name: String, play_key: String, avatar_url: String, created: bool },
     /// Link Discord: the gamertag is tied.
-    Linked { name: String, avatar_url: String },
+    Linked { name: String, avatar_url: Option<String> },
     /// `gamertag`: with DISCORD_HAS_GAMERTAG, the one the Discord account has.
     Failed { code: &'static str, message: String, gamertag: Option<String> },
 }
@@ -780,7 +780,7 @@ async fn poll(State(a): State<Accounts>, Json(b): Json<PollBody>) -> Response {
                 "state": "choose",
                 "suggested": suggested,
                 "discordName": user.shown(),
-                "avatarUrl": discord::avatar_url(&user.id, user.avatar.as_deref()),
+                "avatarUrl": a.face_signed_in(user, None),
             }),
             Stage::Done { name, device_key, avatar_url } => {
                 json!({"state": "done", "name": name, "deviceKey": device_key, "avatarUrl": avatar_url, "created": false})
@@ -842,7 +842,7 @@ async fn finish(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socket
     match make_gamertag(&a, &user, &name, now).await {
         Ok(pin) => {
             o.with_flows(now, |m| m.remove(&b.poll_token));
-            let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
+            let avatar_url = a.face_signed_in(&user, Some(&name));
             no_store(json!({"state": "done", "name": name, "pin": pin, "avatarUrl": avatar_url, "created": true}))
         }
         Err(r) => r,
@@ -1078,7 +1078,7 @@ async fn confirm(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socke
                 a.friends_changed();
                 eprintln!("identity: {spelling} tied to a Discord account (Link Discord)");
                 o.tied(&user.id, &spelling, "link");
-                let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
+                let avatar_url = a.face_signed_in(&user, Some(&spelling));
                 set(Stage::Linked { name: spelling.clone(), avatar_url });
                 page(StatusCode::OK, "Linked", &format!("<p><b>{}</b> is linked to your Discord account. You can go back to the game.</p>", esc(&spelling)))
             }
@@ -1113,7 +1113,7 @@ async fn confirm(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Socke
             }
             a.pin_failures_forget(&tied);
             eprintln!("identity: {tied} signed in with Discord on a device");
-            let avatar_url = discord::avatar_url(&user.id, user.avatar.as_deref());
+            let avatar_url = a.face_signed_in(&user, Some(&tied));
             set(Stage::Done { name: tied.clone(), device_key, avatar_url });
             page(StatusCode::OK, "You're signed in", &format!("<p>Welcome back, <b>{}</b>. You can go back to the game.</p>", esc(&tied)))
         }

@@ -730,6 +730,7 @@ impl Registry {
             params![uid, key, name, discord, created, now as i64, why],
         )?;
         db.execute("INSERT INTO name_history (uid, key, name, until, why) VALUES (?1, ?2, ?3, ?4, ?5)", params![uid, key, name, now as i64, why])?;
+        db.execute("DELETE FROM app_testers WHERE uid = ?1", [&uid])?;
         Ok(db.execute("DELETE FROM profiles WHERE key = ?1", [key])? > 0)
     }
 
