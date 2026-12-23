@@ -103,6 +103,10 @@ pub trait DiscordApi: Send + Sync + 'static {
     fn roles(&self, _guild: &str, _user: &str) -> BoxFut<Result<Vec<String>, String>> {
         Box::pin(async { Err("this Discord tells no roles".into()) })
     }
+    /// The bytes of a picture at an address of Discord's CDN. Err: a sentence for the log, without the address.
+    fn picture(&self, _url: &str) -> BoxFut<Result<Vec<u8>, String>> {
+        Box::pin(async { Err("this Discord has no pictures".into()) })
+    }
     /// One line in a channel, as the application's bot, pinging nobody. Err: a sentence for the log.
     fn post(&self, _channel: &str, _content: &str) -> BoxFut<Result<(), String>> {
         Box::pin(async { Err("this Discord can't post".into()) })
@@ -241,6 +245,24 @@ impl DiscordApi for RealDiscord {
         })
     }
 
+    fn picture(&self, url: &str) -> BoxFut<Result<Vec<u8>, String>> {
+        let req = self.http.get(url);
+        Box::pin(async move {
+            let mut r = req.send().await.map_err(|e| e.without_url().to_string())?;
+            if !r.status().is_success() {
+                return Err(format!("HTTP {}", r.status().as_u16()));
+            }
+            let mut bytes = Vec::new();
+            while let Some(some) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
+                bytes.extend_from_slice(&some);
+                if bytes.len() > crate::pictures::MAX_BYTES {
+                    return Err("too large".into());
+                }
+            }
+            Ok(bytes)
+        })
+    }
+
     fn post(&self, channel: &str, content: &str) -> BoxFut<Result<(), String>> {
         let Some(bot) = self.bot_token.clone() else { return Box::pin(async { Err("post: no bot token".into()) }) };
         let req = self
@@ -334,6 +356,11 @@ impl OAuth {
     pub fn also_names(mut self, names: &[String]) -> Self {
         self.also_names = names.iter().map(|n| n.trim_end_matches('/').to_string()).collect();
         self
+    }
+
+    /// The Identity Provider's own address, without a slash at its end.
+    pub fn base(&self) -> &str {
+        self.link_url.strip_suffix("/link").unwrap_or(&self.link_url)
     }
 
     /// The other name a request reached (its Host header, port and case aside), if it reached one.

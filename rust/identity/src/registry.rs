@@ -43,6 +43,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 
 use crate::names;
+use crate::pictures::Face;
 
 const DAY: u64 = 86_400;
 /// last_seen is rewritten at most this often per name (fewer writes).
@@ -397,9 +398,8 @@ pub struct FriendLists {
     pub incoming: Vec<(String, u64)>,
     /// (name, since) you asked.
     pub outgoing: Vec<(String, u64)>,
-    /// Friends tied to a Discord account, by display name: (Discord id, avatar as the bot last sent it, `None` for
-    /// Discord's default picture).
-    pub discord: std::collections::HashMap<String, (String, Option<String>)>,
+    /// Friends tied to a Discord account, by display name.
+    pub discord: std::collections::HashMap<String, Face>,
 }
 
 fn friend_err(code: &'static str, msg: impl Into<String>) -> RegistryError {
@@ -475,6 +475,20 @@ impl Registry {
         if !has_col("profiles", "discord_avatar")? {
             conn.execute_batch("ALTER TABLE profiles ADD COLUMN discord_avatar TEXT;")?;
         }
+        // That picture's name in the addresses of our own (`crate::pictures`): a random one, another whenever the picture is
+        // another, none for a gamertag that isn't tied. The database sees to it itself, whatever changes the row.
+        if !has_col("profiles", "picture")? {
+            conn.execute_batch("ALTER TABLE profiles ADD COLUMN picture TEXT;")?;
+        }
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS profiles_picture ON profiles(picture) WHERE picture IS NOT NULL;
+             CREATE TRIGGER IF NOT EXISTS picture_of_a_new_profile AFTER INSERT ON profiles WHEN NEW.discord_id IS NOT NULL
+             BEGIN UPDATE profiles SET picture = lower(hex(randomblob(16))) WHERE key = NEW.key; END;
+             CREATE TRIGGER IF NOT EXISTS picture_of_a_changed_profile AFTER UPDATE OF discord_id, discord_avatar ON profiles
+             WHEN NEW.discord_id IS NOT OLD.discord_id OR NEW.discord_avatar IS NOT OLD.discord_avatar
+             BEGIN UPDATE profiles SET picture = CASE WHEN NEW.discord_id IS NULL THEN NULL ELSE lower(hex(randomblob(16))) END WHERE key = NEW.key; END;
+             UPDATE profiles SET picture = lower(hex(randomblob(16))) WHERE discord_id IS NOT NULL AND picture IS NULL;",
+        )?;
         // The Discord server's rules, as agreed to on the Discord sign-in page (`[discord] oauth_agreement`): the
         // SHA-256 of their text, and when. Gone with the profile.
         if !has_col("profiles", "rules_version")? {
@@ -1090,12 +1104,21 @@ impl Registry {
         .flatten()
     }
 
-    /// The Discord account a gamertag is tied to and its avatar as the bot last sent it (`None` inside: Discord's
-    /// default picture). `None`: not tied.
-    pub fn discord_avatar_of(&self, name: &str) -> Option<(String, Option<String>)> {
+    /// The Discord account a gamertag is tied to, and its picture. `None`: not tied.
+    pub fn face_of(&self, name: &str) -> Option<Face> {
+        self.face_where("key = ?1", &names::key(name))
+    }
+
+    /// The same by the picture's name, while the gamertag that has it stands.
+    pub fn face_of_picture(&self, picture: &str) -> Option<Face> {
+        let face = self.face_where("picture = ?1 AND NOT EXISTS (SELECT 1 FROM bans WHERE kind = 'name' AND value = profiles.key)", picture)?;
+        (!self.banned_discord(&face.discord)).then_some(face)
+    }
+
+    fn face_where(&self, which: &str, is: &str) -> Option<Face> {
         let db = self.db.lock().unwrap();
-        db.query_row("SELECT discord_id, discord_avatar FROM profiles WHERE key = ?1 AND discord_id IS NOT NULL", [names::key(name)], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        db.query_row(&format!("SELECT discord_id, discord_avatar, picture FROM profiles WHERE discord_id IS NOT NULL AND {which}"), [is], |r| {
+            Ok(Face { discord: r.get(0)?, avatar: r.get(1)?, picture: r.get(2)? })
         })
         .optional()
         .ok()
@@ -1553,7 +1576,7 @@ impl Registry {
         let mk = names::key(me);
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(
-            "SELECT p.name, f.status, f.requester = ?1, f.created, p.discord_id, p.discord_avatar
+            "SELECT p.name, f.status, f.requester = ?1, f.created, p.discord_id, p.discord_avatar, p.picture
              FROM friendships f JOIN profiles p
                ON p.key = CASE WHEN f.requester = ?1 THEN f.addressee ELSE f.requester END
              WHERE f.requester = ?1 OR f.addressee = ?1
@@ -1565,17 +1588,19 @@ impl Registry {
                 r.get::<_, String>(1)?,
                 r.get::<_, bool>(2)?,
                 r.get::<_, i64>(3)? as u64,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
+                match r.get(4)? {
+                    Some(discord) => Some(Face { discord, avatar: r.get(5)?, picture: r.get(6)? }),
+                    None => None,
+                },
             ))
         })?;
         let mut out = FriendLists::default();
         for row in rows {
-            let (name, status, mine, since, discord, avatar) = row?;
+            let (name, status, mine, since, face) = row?;
             match (status.as_str(), mine) {
                 ("accepted", _) => {
-                    if let Some(d) = discord {
-                        out.discord.insert(name.clone(), (d, avatar));
+                    if let Some(face) = face {
+                        out.discord.insert(name.clone(), face);
                     }
                     out.friends.push(name)
                 }
@@ -2613,6 +2638,26 @@ mod tests {
 
     /// Play keys go where their account goes, also when a version of this program from before them renames it, and go
     /// with it when it is deleted.
+    /// A registry from before pictures had names of their own, and an older program at work on a new one.
+    #[test]
+    fn every_tied_gamertag_has_a_picture_s_name() {
+        let r = reg();
+        r.register_discord("Ana", DA, 1000).unwrap();
+        let first = r.face_of("Ana").unwrap().picture.unwrap();
+        assert_eq!((first.len(), r.face_of_picture(&first).unwrap().discord.as_str()), (32, DA));
+        let db = |sql: &str| r.db.lock().unwrap().execute_batch(sql).unwrap();
+        // What an older program does to it: it knows nothing of the column.
+        db("UPDATE profiles SET last_seen = 2, discord_avatar = NULL WHERE key = 'ana'");
+        assert_eq!(r.face_of("Ana").unwrap().picture.unwrap(), first, "nothing changed");
+        db("UPDATE profiles SET discord_avatar = '8342729096ea3675442027381ff50dfe' WHERE key = 'ana'");
+        let second = r.face_of("Ana").unwrap().picture.unwrap();
+        assert!(second != first && r.face_of_picture(&first).is_none());
+        db("UPDATE profiles SET discord_id = NULL WHERE key = 'ana'");
+        assert!(r.face_of("Ana").is_none() && r.face_of_picture(&second).is_none());
+        db("INSERT INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id) VALUES ('bia', 'Bia', 'x', 1, 1, 'u9', '175928847299117099')");
+        assert_eq!(r.face_of("Bia").unwrap().picture.unwrap().len(), 32);
+    }
+
     #[test]
     fn play_keys_follow_a_rename_and_end_with_the_account() {
         let r = Registry::open(None, &[], 0).unwrap();

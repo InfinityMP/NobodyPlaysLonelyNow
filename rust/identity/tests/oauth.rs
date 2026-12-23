@@ -244,7 +244,7 @@ async fn a_new_player_signs_in_with_discord_and_picks_a_gamertag() {
     assert_eq!(t.registry.name_of_discord(OLD).as_deref(), Some("Anarqz"));
     assert_eq!(posted(&t).await, vec![format!("{EVENTS}: npln tied {OLD} Anarqz signin")], "the server's bot is told");
     assert!(t.registry.rules_of("Anarqz").is_none()); // no agreement configured: nothing recorded
-    assert!(t.registry.discord_avatar_of("Anarqz").unwrap().1.is_some());
+    assert!(t.registry.face_of("Anarqz").unwrap().avatar.is_some());
     // over: the sign-in is gone
     assert_eq!(poll(&t, &token).await.status, StatusCode::NOT_FOUND);
     // the game signs in with the PIN, as ever (tied: the gate lets it in)

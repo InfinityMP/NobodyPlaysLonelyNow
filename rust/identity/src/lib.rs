@@ -17,6 +17,7 @@ pub mod http;
 pub mod limits;
 pub mod names;
 pub mod oauth;
+pub mod pictures;
 pub mod presence;
 pub mod players;
 pub mod privacy;

@@ -54,6 +54,9 @@ spaceanimalsmp = "starfoxmp"
                                          # out, on your site (or by your bot) alone, never by a game; the site must offer
                                          # all three first
 # changes_message = "Do that at play.example.net/me."  # what a player who tries it in a game reads (200 characters)
+# own_pictures = false                   # true: nobody is told a picture's address at Discord, which holds the player's
+                                         # Discord id, but one here. Games signed in as apps never are; set it once your
+                                         # launcher and older games take pictures from here too
 # Sign in with Discord (docs/identity-provider.md). Unset oauth_client_id: off. Redirect: {public_url}/discord/callback
 # oauth_client_id = "1234567890123456789"                              # the sign-in Discord application's id
 # oauth_client_secret_file = "../scratch/keys/discord-oauth-secret.txt"

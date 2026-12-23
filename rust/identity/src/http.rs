@@ -104,6 +104,7 @@ pub struct Accounts {
     oauth: Option<Arc<crate::oauth::OAuth>>,
     /// `[apps]`: games are registered, and passes that name one are for those alone (`crate::apps`).
     apps: Option<Arc<crate::apps::Apps>>,
+    pictures: Arc<crate::pictures::Pictures>,
     clock: Clock,
 }
 
@@ -126,6 +127,7 @@ impl Accounts {
             discord: None,
             oauth: None,
             apps: None,
+            pictures: Arc::default(),
             clock,
         }
     }
@@ -138,6 +140,10 @@ impl Accounts {
 
     pub fn apps(&self) -> Option<&Arc<crate::apps::Apps>> {
         self.apps.as_ref()
+    }
+
+    pub(crate) fn pictures(&self) -> &Arc<crate::pictures::Pictures> {
+        &self.pictures
     }
 
     /// Let players sign in with Discord (needs [`Self::with_discord`] for its rules).
@@ -1184,7 +1190,7 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<FriendsQuery>, 
 /// [`friends_answer`], with the friends' account ids when asked for.
 #[allow(clippy::result_large_err)]
 fn friends_of(s: &Accounts, who: &Who, accounts: bool) -> Result<serde_json::Value, Response> {
-    let mut answer = friends_answer(s, who)?;
+    let mut answer = friends_answer(s, who, s.faces_for(who))?;
     if accounts {
         let uid = s.registry.uid_signed_in(&who.name, &who.pin_hash).unwrap_or_default();
         let ids: std::collections::HashMap<String, String> =
@@ -1200,7 +1206,7 @@ fn friends_of(s: &Accounts, who: &Who, accounts: bool) -> Result<serde_json::Val
 
 /// What a friends answer shows, without its cursor.
 #[allow(clippy::result_large_err)]
-pub(crate) fn friends_answer(s: &Accounts, who: &Who) -> Result<serde_json::Value, Response> {
+pub(crate) fn friends_answer(s: &Accounts, who: &Who, faces: crate::pictures::Faces) -> Result<serde_json::Value, Response> {
     let lists = s.registry.friend_lists(&who.name).map_err(registry_error)?;
     let now = s.now();
     // The seats' states first, then the presences: no two locks held at once.
@@ -1222,9 +1228,9 @@ pub(crate) fn friends_answer(s: &Accounts, who: &Who) -> Result<serde_json::Valu
                 (None, None) => "offline",
             };
             let mut v = json!({"name": name, "state": state});
-            // Their Discord avatar, on Discord's CDN (the mod loads it from there; we keep only the hash).
-            if let Some((id, avatar)) = lists.discord.get(&name) {
-                v["avatarUrl"] = json!(crate::discord::avatar_url(id, avatar.as_deref()));
+            // Their Discord avatar (we keep only its hash).
+            if let Some(face) = lists.discord.get(&name) {
+                s.show_face(&mut v, Some(face), faces);
             }
             if let (Some(a), true) = (activity, seat != Some("seated")) {
                 v["game"] = json!(a.game);
@@ -1249,8 +1255,8 @@ pub(crate) fn friends_answer(s: &Accounts, who: &Who) -> Result<serde_json::Valu
     });
     // The player's own Discord avatar (their profile page). Its own key, never "avatarUrl": a mod that looks a key up
     // anywhere in the answer must not take a friend's for its own.
-    if let Some((id, avatar)) = s.registry.discord_avatar_of(&who.name) {
-        answer["myAvatarUrl"] = json!(crate::discord::avatar_url(&id, avatar.as_deref()));
+    if let Some(url) = s.registry.face_of(&who.name).and_then(|f| s.face_url(&f, faces)) {
+        answer["myAvatarUrl"] = json!(url);
     }
     // When the latest invitation waiting for them came: a new one ends their wait for a change, like a friend's.
     let only = s.only_game(&who.pin_hash);

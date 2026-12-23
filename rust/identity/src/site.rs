@@ -370,8 +370,7 @@ async fn let_in(a: &Accounts, o: &OAuth, app: &App, asking: &Asking, b: &Yes, no
     let (name, pin) = welcome(a, o, b, now).await?; // a new one's PIN: the site gives another to whoever wants one
     let game = (!app.is_launcher()).then_some(app.id.as_str());
     let (_, play_key) = a.registry().add_app_key(&name, &app.id, game, &asking.device, now / 1000).map_err(registry_error)?;
-    let avatar = a.registry().discord_avatar_of(&name).and_then(|(_, v)| v);
-    let avatar_url = discord::avatar_url(&b.discord_id, avatar.as_deref());
+    let avatar_url = a.registry().face_of(&name).and_then(|f| a.picture_url(&f)).unwrap_or_default();
     Ok((name.clone(), Stage::Plays { name, play_key, avatar_url, created: pin.is_some() }))
 }
 

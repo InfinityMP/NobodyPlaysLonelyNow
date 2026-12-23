@@ -5,7 +5,7 @@
 //! friends, and anyone sees a gamertag's public profile. The portal calls these from its own server, never a browser,
 //! with the Discord bot's link token (`Authorization: Bearer <token>`), as the bot does; none exist without `[discord]`.
 //!
-//! - `GET /identity/v1/web/profile?name=`: `{"name", "avatarUrl", "friendsVisibility", "friends": [{"name", "avatarUrl"}]}`,
+//! - `GET /identity/v1/web/profile?name=`: `{"name", "avatarUrl", "pictureUrl", "friendsVisibility", "friends": [{"name", "avatarUrl", "pictureUrl"}]}`,
 //!   no states.
 //!   404 `PROFILE_NOT_FOUND` for a gamertag that isn't registered or is banned.
 //! - `GET /identity/v1/web/friends?discordId=`: the friends answer the mods get (states, games, requests both ways) for
@@ -25,7 +25,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::discord::{avatar_url, discord_id, the_bot};
+use crate::discord::{discord_id, the_bot};
+use crate::pictures::Faces;
 use crate::http::{error, friends_answer, no_store, registry_error, too_many, Accounts};
 use crate::limits;
 use crate::presence::Who;
@@ -75,11 +76,16 @@ async fn profile(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<NameQu
         .iter()
         .filter(|f| !a.registry().banned_name(f))
         .take(PROFILE_FRIENDS)
-        .map(|f| json!({"name": f, "avatarUrl": lists.discord.get(f).map(|(id, av)| avatar_url(id, av.as_deref()))}))
+        .map(|f| {
+            let mut v = json!({"name": f});
+            a.show_face(&mut v, lists.discord.get(f), Faces::Both);
+            v
+        })
         .collect();
-    let avatar = a.registry().discord_avatar_of(&spelling).map(|(id, av)| avatar_url(&id, av.as_deref()));
     let visible = a.registry().friends_visible(&spelling);
-    no_store(json!({"name": spelling, "avatarUrl": avatar, "friendsVisibility": visible, "friends": friends}))
+    let mut answer = json!({"name": spelling, "friendsVisibility": visible, "friends": friends});
+    a.show_face(&mut answer, a.registry().face_of(&spelling).as_ref(), Faces::Both);
+    no_store(answer)
 }
 
 #[derive(Deserialize)]
@@ -111,7 +117,7 @@ async fn friends(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<Discor
     if let Err(w) = a.limiter().lock().unwrap().take(&format!("webfget:{}", who.key), limits::FRIENDS_GET_PER_TOKEN, a.now()) {
         return too_many(w);
     }
-    match friends_answer(&a, &who) {
+    match friends_answer(&a, &who, Faces::Both) {
         Ok(mut answer) => {
             answer["name"] = json!(who.name);
             no_store(answer)

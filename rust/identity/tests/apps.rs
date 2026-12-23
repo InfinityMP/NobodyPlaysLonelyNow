@@ -41,7 +41,7 @@ const MODERATOR: &str = "175928847299117066";
 #[derive(Default)]
 struct Fake {
     away: Arc<AtomicBool>,
-    /// How often it was asked for somebody's roles.
+    /// How often it was asked for somebody's roles, or for a picture.
     asked: Arc<AtomicU64>,
 }
 
@@ -55,6 +55,11 @@ impl DiscordApi for Fake {
     }
     fn join(&self, _: &str, _: &str, _: &str, _: &[String]) -> BoxFut<Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+    fn picture(&self, url: &str) -> BoxFut<Result<Vec<u8>, String>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let (away, good) = (self.away.load(Ordering::SeqCst), url.starts_with("https://cdn.discordapp.com/"));
+        Box::pin(async move { if away || !good { Err("HTTP 503".into()) } else { Ok(png(64)) } })
     }
     fn roles(&self, _: &str, user: &str) -> BoxFut<Result<Vec<String>, String>> {
         let roles = if user == MODERATOR { vec![MODERATORS.to_string()] } else { vec![] };
@@ -651,6 +656,98 @@ async fn without_apps_everything_is_as_it_was() {
     assert_eq!(t.get(&format!("site/apps?discordId={DEV}"), SITE_TOKEN).await.status, StatusCode::NOT_FOUND);
     assert!(t.get("status", "").await.ok()["site"].is_null());
     assert!(t.get("admin/usage", STATS_TOKEN).await.ok()["withoutGame"].is_null());
+}
+
+/// An app is told nobody's Discord id: a picture has an address here, which ends with the account.
+#[tokio::test]
+async fn a_picture_s_address_tells_an_app_nothing() {
+    const LINK_TOKEN: &str = "a-long-random-link-token-for-the-bot-0123456789";
+    const HASH: &str = "8342729096ea3675442027381ff50dfe";
+    let t = idp(Some(apps()), &[]);
+    let app_key = t.star_blazer().await;
+    t.publish().await;
+    t.registry.request_friend("Dev", "Ana", NOW_MS / 1000).unwrap();
+    t.registry.accept_friend("Ana", "Dev", NOW_MS / 1000).unwrap();
+    let bot = |hash: Value| t.post("discord/avatars", LINK_TOKEN, json!({"avatars": [{"discordId": DEV, "avatar": hash}]}));
+    bot(json!(HASH)).await.ok();
+
+    // Signed in as an app: not one id in anything it gets.
+    let (code, poll) = t.begin(&app_key).await;
+    t.site(PLAYER, "authorize", json!({"code": code, "allow": true})).await.ok();
+    let done = t.poll(&poll).await;
+    let here = t.here("Ana", done["playKey"].as_str().unwrap()).await;
+    let friends = t.get("friends", &here).await.ok();
+    let seen = [done, friends.clone(), t.get("players/me", &here).await.ok(), t.get("players/Dev", &here).await.ok()];
+    for v in &seen {
+        let text = v.to_string();
+        assert!(!text.contains(DEV) && !text.contains(PLAYER) && !text.contains("discordapp") && !text.contains(HASH), "{text}");
+        assert!(text.contains(&format!("{ISS}/identity/v1/pictures/")), "{text}");
+    }
+    let path = |v: &Value| v.as_str().unwrap().strip_prefix(&format!("{ISS}/identity/v1/")).unwrap().to_string();
+    let (devs, mine) = (path(&friends["friends"][0]["avatarUrl"]), path(&friends["myAvatarUrl"]));
+    assert_ne!(devs, mine);
+    assert_eq!(devs, path(&seen[3]["avatarUrl"]), "the same wherever it is told");
+
+    // Anybody with the address sees it, and Discord is asked once.
+    let before = t.asked.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        let r = t.get(&devs, "").await;
+        assert_eq!((r.status, r.kind.as_str()), (StatusCode::OK, "image/png"));
+    }
+    assert_eq!(t.asked.load(Ordering::SeqCst), before + 1);
+    for wrong in ["pictures/00000000000000000000000000000000.png", "pictures/..%2F..%2Fstatus.png", "pictures/x.png", &devs.replace(".png", "")] {
+        assert_eq!(t.get(wrong, "").await.status, StatusCode::NOT_FOUND, "{wrong}");
+    }
+
+    // A game or a launcher from before apps gets Discord's own: it would show no other. The site gets both.
+    let device = t.registry.add_device("Ana", "PC", NOW_MS / 1000).unwrap();
+    let old = t.here("Ana", &device).await;
+    let r = t.get("friends", &old).await.ok();
+    assert_eq!(r["friends"][0]["avatarUrl"], format!("https://cdn.discordapp.com/avatars/{DEV}/{HASH}.png?size=64"));
+    assert!(r["myAvatarUrl"].as_str().unwrap().contains("discordapp") && r["friends"][0]["pictureUrl"].is_null());
+    for v in [t.get(&format!("web/friends?discordId={PLAYER}"), LINK_TOKEN).await.ok(), t.get("web/profile?name=Ana", LINK_TOKEN).await.ok()] {
+        assert_eq!(path(&v["friends"][0]["pictureUrl"]), devs);
+        assert!(v["friends"][0]["avatarUrl"].as_str().unwrap().contains(DEV));
+    }
+
+    // Another picture, another address; and none for whoever left, was banned, or is gone.
+    bot(json!(null)).await.ok();
+    assert_eq!(t.get(&devs, "").await.status, StatusCode::NOT_FOUND);
+    let now = path(&t.get("friends", &here).await.ok()["friends"][0]["avatarUrl"]);
+    // Discord away: no picture, and it isn't asked again at once.
+    t.away.store(true, Ordering::SeqCst);
+    let before = t.asked.load(Ordering::SeqCst);
+    assert_eq!(t.get(&now, "").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(t.get(&now, "").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(t.asked.load(Ordering::SeqCst), before + 1);
+    t.away.store(false, Ordering::SeqCst);
+    t.clock.fetch_add(6 * 60_000, Ordering::SeqCst);
+    assert_eq!(t.get(&now, "").await.status, StatusCode::OK);
+    t.registry.unlink_discord("Dev", NOW_MS / 1000).unwrap();
+    assert_eq!(t.get(&now, "").await.status, StatusCode::NOT_FOUND, "though it is still held");
+    assert_eq!(t.get(&mine, "").await.status, StatusCode::OK);
+    t.registry.rename("Ana", "Annika", NOW_MS / 1000).unwrap();
+    assert_eq!(t.get(&mine, "").await.status, StatusCode::OK, "a new name is the same account");
+    t.registry.delete_discord(PLAYER, "Annika", NOW_MS / 1000).unwrap();
+    assert_eq!(t.get(&mine, "").await.status, StatusCode::NOT_FOUND);
+}
+
+/// `[discord] own_pictures`: nobody is told an id any more, whatever they signed in with.
+#[tokio::test]
+async fn no_one_is_told_discord_s_address_once_all_can_do_without() {
+    let links = DiscordLinks { token: "a-long-random-link-token-for-the-bot-0123456789".into(), min_account_age_days: 7, own_pictures: true, ..DiscordLinks::default() };
+    let registry = Registry::open(None, &[], 365).unwrap();
+    registry.register_discord("Ana", PLAYER, NOW_MS / 1000).unwrap();
+    let device = registry.add_device("Ana", "PC", NOW_MS / 1000).unwrap();
+    let oauth = OAuth::new("1561214669320880001", ISS, None, vec![], vec![], Arc::new(Fake::default()));
+    let accounts = Accounts::new(registry, None, Arc::new(|| NOW_MS), Arc::new(NoSeats)).with_discord(Some(Arc::new(links))).with_oauth(Some(Arc::new(oauth)));
+    let registry = accounts.registry().clone();
+    let app = router(Provider::new(accounts, Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600), "Example"));
+    let t = Idp { app: app.layer(MockConnectInfo("127.0.0.1:4000".parse::<SocketAddr>().unwrap())), registry, clock: Arc::default(), away: Arc::default(), asked: Arc::default() };
+    let here = t.here("Ana", &device).await;
+    for v in [t.get("friends", &here).await.ok(), t.get("web/profile?name=Ana", "a-long-random-link-token-for-the-bot-0123456789").await.ok()] {
+        assert!(v.to_string().contains(&format!("{ISS}/identity/v1/pictures/")) && !v.to_string().contains(PLAYER), "{v}");
+    }
 }
 
 #[tokio::test]

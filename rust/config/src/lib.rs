@@ -339,6 +339,11 @@ pub struct DiscordCfg {
     /// What a player reads then (at most 200 characters): say where the site is. Unset: that it is done there.
     #[serde(default)]
     pub changes_message: Option<String>,
+    /// true: every client gets players' pictures at addresses of the Identity Provider's own, which tell nothing. false:
+    /// only games that sign in as apps do, and everybody else Discord's, which hold the player's Discord id: games and
+    /// launchers released before there were others load a picture from Discord's CDN alone, and would show none.
+    #[serde(default)]
+    pub own_pictures: bool,
     /// Sign in with Discord (identity::oauth): the Discord application's id. Unset: off. Its redirect, registered in
     /// Discord's developer portal, is `{identity.public_url}/discord/callback`.
     #[serde(default)]

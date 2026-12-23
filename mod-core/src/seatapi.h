@@ -207,16 +207,17 @@ typedef struct {
     // Provider's, for the player to read: "" when it has none for that game. UTF-8, no control characters.
     char game[SEATAPI_GAME_MAX + 1];
     char game_name[SEATAPI_GAME_NAME_MAX + 1];
-    // A friend's Discord avatar (friends only, never requests): a 64-pixel PNG on Discord's CDN, to load from there
-    // with plat_http_ex and NO bearer (the account's tokens never go to Discord). "" when the server gives none (not
-    // tied to Discord, an older server, a server's own accounts) or gives anything but an https://cdn.discordapp.com/
-    // address. It changes when the friend's avatar does, so a picture can be cached by its URL.
+    // A friend's Discord avatar (friends only, never requests): a 64-pixel PNG on Discord's CDN, or at an address of the
+    // Identity Provider's own (https://<host>/identity/v1/pictures/<32 hex digits>.png), to load from there with
+    // plat_http_ex and NO bearer (the account's tokens never go along). "" when the server gives none (not tied to
+    // Discord, an older server, a server's own accounts) or gives any other address. It changes when the friend's avatar
+    // does, so a picture can be cached by its URL.
     char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];
 } SeatApiFriend;
 typedef struct {
     int nfriends, nincoming, noutgoing;
     SeatApiFriend friends[SEATAPI_FRIENDS_MAX], incoming[SEATAPI_REQUESTS_MAX], outgoing[SEATAPI_REQUESTS_MAX];
-    // The signed-in player's own Discord avatar (`myAvatarUrl`), as avatar_url above: Discord's CDN only, "" when the
+    // The signed-in player's own Discord avatar (`myAvatarUrl`), with the same checks as avatar_url above; "" when the
     // server gives none (not tied, an older server).
     char my_avatar_url[SEATAPI_AVATAR_URL_MAX + 1];
 } SeatApiFriends;
@@ -233,7 +234,7 @@ SeatApiResult seatapi_friend_remove(const char *base, const char *token, const c
 enum { SEATAPI_PLAYER_FRIENDS_MAX = 200, SEATAPI_RELATION_MAX = 7, SEATAPI_VISIBILITY_MAX = 8 };
 typedef struct {
     char name[SEATAPI_NAME_MAX + 1];              // as registered
-    char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];  // Discord's CDN only, as SeatApiFriend's; "" for none
+    char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];  // checked as SeatApiFriend's; "" for none
     char relation[SEATAPI_RELATION_MAX + 1];      // "owner", "friend", "member"
     // Presence, shown only to the owner and their friends: online -1 when not shown, else 0 or 1. playing 1 with game
     // (an NPLN_PRODUCT_GAME) and game_name (the Identity Provider's name for it, "" if none) when they play.
@@ -279,7 +280,7 @@ typedef struct {
     int state;                                      // SEATAPI_SIGNIN_*
     char suggested[SEATAPI_NAME_MAX + 1];           // CHOOSE
     char discord_name[64];                          // CHOOSE: the Discord account's display name
-    char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];    // CHOOSE, DONE: Discord's CDN only, else ""
+    char avatar_url[SEATAPI_AVATAR_URL_MAX + 1];    // CHOOSE, DONE: checked as SeatApiFriend's, else ""
     char name[SEATAPI_NAME_MAX + 1];                // DONE
     char secret[SEATAPI_SECRET_MAX + 1];            // DONE: what signs in where a PIN goes: this device's key, or pin
     char pin[SEATAPI_PIN_LEN + 1];                  // DONE after finish: the new gamertag's PIN (keep it unseen); else ""

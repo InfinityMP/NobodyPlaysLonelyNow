@@ -234,10 +234,18 @@ below), which is off until `oauth_client_id` is set.
   `GET /friends`, each friend tied to Discord gets `avatarUrl`: a 64-pixel PNG on `https://cdn.discordapp.com/`
   (`/avatars/<id>/<hash>.png?size=64`, `/guilds/<guild>/users/<id>/avatars/<hash>.png?size=64`, or
   `/embed/avatars/<n>.png`), at most 143 characters. Requests carry none, and neither does `/friends/names` (game
-  servers). A change wakes the long poll. The mod loads the picture from Discord itself, with no bearer, and keeps it
-  by its URL (mod-core: `SeatApiFriend.avatar_url`, kept only when it is that CDN). A friend not tied has none: show
-  initials. The signed-in player's own avatar comes at the top of the same answer as `myAvatarUrl` (its own key, so a
+  servers). A change wakes the long poll. The mod loads the picture from that address, with no bearer, and keeps it
+  by its URL (mod-core: `SeatApiFriend.avatar_url`, kept only when it is that CDN or an address of the next point). A
+  friend not tied has none: show initials. The signed-in player's own avatar comes at the top of the same answer as `myAvatarUrl` (its own key, so a
   friend's `avatarUrl` is never taken for it; mod-core `SeatApiFriends.my_avatar_url`), absent when not tied.
+- **Pictures that name nobody.** Discord's addresses hold the player's Discord id, so a game signed in as an app (a play
+  key) never gets one: each `avatarUrl` it is told, in the sign-in, `/friends` and `/players`, is
+  `{public_url}/identity/v1/pictures/<32 hex digits>.png`. The name is random (`profiles.picture`), a new one whenever the
+  picture or the Discord account changes. `GET` needs no token, always answers a PNG, and may be kept a day (`max-age=86400`);
+  the Identity Provider loads it from Discord and holds it in memory alone, a day at most. `404 PICTURE_NOT_FOUND` for an old name,
+  a gamertag that was untied, deleted or banned, and while Discord doesn't answer. Everybody else (games and launchers
+  from before apps, which load from Discord's CDN alone) gets Discord's addresses until `own_pictures = true` gives ours to
+  all. The site's calls (`/web/friends`, `/web/profile`) get both: `avatarUrl` by the same rule, and `pictureUrl`, ours.
 
 The link token (`link_token_file`, 32+ characters) is the only secret: the bot has the same one. Without
 `oauth_client_id`, the Identity Provider holds no Discord token or secret.
@@ -370,7 +378,8 @@ the site, `{site_url}/authorize?code=…`, where the player, signed in with Disc
 be able to do, and says yes or no (a new player picks a gamertag there too). Yes takes a Discord sign-in made at that moment: a
 session of the site is not enough. When it was begun from another network than the one they are at (`"near": false`), the site
 asks for the code the game shows, so that nobody says yes to a sign-in somebody else sent them. The poll then answers `done {"name",
-"playKey", "avatarUrl", "created"}`: a key that plays this game alone ("Keys that only play"), never the player's own. The
+"playKey", "avatarUrl", "created"}`: a key that plays this game alone ("Keys that only play"), never the player's own, and a
+picture's address that doesn't hold their Discord id ("Pictures that name nobody"). The
 player finds it on the site under their account and ends it there; a new PIN ends it too. Refused at the start: `403
 APP_UNKNOWN`, `APP_KEY_ENDED`, `APP_PAUSED`, `APP_BANNED`; at the end, `failed` with `CANCELLED`, `APP_TEST_ONLY`, `BANNED` or
 `DISCORD_TOO_NEW`. `GET status` names the site as `site`. A sign-in that names no app is from a mod made before them, and gets a

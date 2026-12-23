@@ -46,10 +46,39 @@ impl DiscordApi for MadeUp {
     fn join(&self, _: &str, _: &str, _: &str, _: &[String]) -> BoxFut<Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+    fn picture(&self, url: &str) -> BoxFut<Result<Vec<u8>, String>> {
+        let picture = face(url.bytes().fold(7, |h: u32, b| h.wrapping_mul(31).wrapping_add(b.into())));
+        Box::pin(async move { Ok(picture) })
+    }
     fn roles(&self, _: &str, user: &str) -> BoxFut<Result<Vec<String>, String>> {
         let roles = if user == PEOPLE[3].0 { vec![MODERATORS.to_string()] } else { vec![] };
         Box::pin(async move { Ok(roles) })
     }
+}
+
+/// A PNG of 64 by 64: a disc on a plain ground, in colours of this number.
+fn face(n: u32) -> Vec<u8> {
+    use std::io::Write;
+    let colour = |n: u32| [(n >> 16) as u8 | 0x40, (n >> 8) as u8 | 0x40, n as u8 | 0x40];
+    let mut lines = Vec::new();
+    for y in 0..64i32 {
+        lines.push(0); // no filter
+        for x in 0..64i32 {
+            lines.extend(colour(if (x - 32).pow(2) + (y - 32).pow(2) < 400 { n } else { !n }));
+        }
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&lines).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, data) in [(b"IHDR", [&[0, 0, 0, 64, 0, 0, 0, 64][..], &[8, 2, 0, 0, 0]].concat()), (b"IDAT", z.finish().unwrap()), (b"IEND", Vec::new())] {
+        let body = [&kind[..], &data].concat();
+        let mut crc = flate2::Crc::new();
+        crc.update(&body);
+        png.extend((data.len() as u32).to_be_bytes());
+        png.extend(&body);
+        png.extend(crc.sum().to_be_bytes());
+    }
+    png
 }
 
 fn now_ms() -> u64 {
@@ -68,6 +97,10 @@ async fn main() {
     let registry = Registry::open(None, &[], 365).unwrap();
     for (id, name) in &PEOPLE[..4] {
         registry.register_discord(name, id, now_ms() / 1000).unwrap();
+    }
+    for (from, to) in [("Ann", "Boss"), ("Dev", "Ann")] {
+        registry.request_friend(from, to, now_ms() / 1000).unwrap();
+        registry.accept_friend(to, from, now_ms() / 1000).unwrap();
     }
     if let Some(file) = args.next() {
         let file = config::FirstApps::load(file).expect("the file of apps");

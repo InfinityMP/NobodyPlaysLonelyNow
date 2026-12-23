@@ -602,11 +602,20 @@ static void plain_text(const char *s, char *out, size_t cap) {
     out[k] = 0;
 }
 
-// A friend's avatar address, kept only when it is Discord's CDN and plain URL characters (a server can't make the mod
-// fetch anything else). Pure.
+// A player's picture, kept only when it is on Discord's CDN, in plain URL characters, or is an Identity Provider's own:
+// https://<host>/identity/v1/pictures/<32 hex digits>.png and nothing else (a server can't make the mod fetch anything
+// else). Pure.
 static int avatar_url_ok(const char *u) {
-    static const char cdn[] = "https://cdn.discordapp.com/";
-    if (strncmp(u, cdn, sizeof cdn - 1) || !u[sizeof cdn - 1]) return 0;
+    static const char cdn[] = "https://cdn.discordapp.com/", own[] = "/identity/v1/pictures/";
+    if (strncmp(u, cdn, sizeof cdn - 1)) {
+        if (strncmp(u, "https://", 8)) return 0;
+        size_t host = strspn(u + 8, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:");
+        const char *q = u + 8 + host;
+        if (!host || strncmp(q, own, sizeof own - 1)) return 0;
+        q += sizeof own - 1;
+        return strspn(q, "0123456789abcdef") == 32 && !strcmp(q + 32, ".png");
+    }
+    if (!u[sizeof cdn - 1]) return 0;
     for (const char *q = u; *q; q++)
         if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || strchr("/:._-?=&", *q)))
             return 0;

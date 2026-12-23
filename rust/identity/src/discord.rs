@@ -72,6 +72,8 @@ pub struct DiscordLinks {
     pub changes_only_here: bool,
     /// What a player who tries it elsewhere reads; `None`: the built-in text.
     pub changes_message: Option<String>,
+    /// No answer has a picture's address on Discord's CDN, which holds its owner's Discord id (`crate::pictures`).
+    pub own_pictures: bool,
 }
 
 impl DiscordLinks {
@@ -90,6 +92,7 @@ impl DiscordLinks {
             custom_message: cfg.required_message.clone(),
             changes_only_here: cfg.changes_on_site_only,
             changes_message: cfg.changes_message.clone(),
+            own_pictures: cfg.own_pictures,
         })
     }
 
@@ -704,6 +707,7 @@ mod tests {
             custom_message: None,
             changes_only_here: false,
             changes_message: None,
+            own_pictures: false,
         };
         assert_eq!(d.changes_refusal(), None);
         d.changes_only_here = true;

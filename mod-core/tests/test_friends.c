@@ -175,7 +175,7 @@ static void test_service(void) {
     PLAYS("null");
     WAIT(!strcmp(LUZ.state, "offline"));
 
-    // a friend's Discord avatar: Discord's CDN only (kept, the list redrawn when it changes), anything else left out,
+    // a friend's Discord avatar: Discord's CDN or an Identity Provider's own (kept, the list redrawn when it changes), anything else left out,
     // and a playing friend with the longest address and the longest avatar still fits
 #define AVATAR(url) post("/test/v1/avatar", "{\"name\":\"Luz\",\"avatarUrl\":" url "}")
 #define CDN "https://cdn.discordapp.com/"
@@ -187,7 +187,15 @@ static void test_service(void) {
     AVATAR("\"https:\\/\\/cdn.discordapp.com\\/embed\\/avatars\\/3.png\"");   // escaped slashes are slashes
     WAIT(!strcmp(LUZ.avatar_url, CDN "embed/avatars/3.png"));
     assert(V.rev != drawn);
-    const char *refused[] = {"\"https://evil.example/a.png\"", "\"http://cdn.discordapp.com/a.png\"",
+#define HEX32 "0123456789abcdef0123456789abcdef"
+#define OWN "https://id.example.net:7447/identity/v1/pictures/"
+    AVATAR("\"" OWN HEX32 ".png\"");
+    WAIT(!strcmp(LUZ.avatar_url, OWN HEX32 ".png"));
+    const char *refused[] = {"\"http://id.example.net/identity/v1/pictures/" HEX32 ".png\"", "\"" OWN HEX32 ".png?a=1\"",
+                             "\"" OWN HEX32 "0.png\"", "\"" OWN "x/../" HEX32 ".png\"", "\"" OWN HEX32 "\"",
+                             "\"https://me@id.example.net/identity/v1/pictures/" HEX32 ".png\"",
+                             "\"https:///identity/v1/pictures/" HEX32 ".png\"", "\"https://evil.example/x?/identity/v1/pictures/" HEX32 ".png\"",
+                             "\"https://evil.example/a.png\"", "\"http://cdn.discordapp.com/a.png\"",
                              "\"https://cdn.discordapp.com.evil.example/a.png\"", "\"" CDN "\"",
                              "\"" CDN "a/../../x.png\"", "\"" CDN "a b.png\"", "\"" CDN "a\\\"b.png\"", "7"};
     for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {

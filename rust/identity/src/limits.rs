@@ -67,6 +67,8 @@ pub const FRIENDS_GET_PER_TOKEN: Limit = Limit { max: 120, window_ms: 60_000 };
 pub const POLL_PER_SESSION: Limit = Limit { max: 60, window_ms: 60_000 };
 pub const ROSTER_PER_TOKEN: Limit = Limit { max: 120, window_ms: 60_000 };
 pub const READS_PER_IP: Limit = Limit { max: 120, window_ms: 60_000 };
+/// Players' pictures: a friends list has up to a hundred, and a house one address.
+pub const PICTURES_PER_IP: Limit = Limit { max: 600, window_ms: 60_000 };
 const DAY_MS: u64 = 86_400_000;
 pub const REPORT_PER_NAME: Limit = Limit { max: 5, window_ms: DAY_MS };
 pub const REPORT_PER_IP: Limit = Limit { max: 10, window_ms: DAY_MS };

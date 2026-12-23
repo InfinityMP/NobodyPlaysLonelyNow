@@ -132,12 +132,13 @@ fn answer(a: &Accounts, me: &Who, name: &str) -> Response {
             Err(e) => return registry_error(e),
         }
     };
+    let faces = a.faces_for(me);
     let visible = r.friends_visible(&spelling);
     let friends = if !relation.sees_friends(&visible) {
         Value::Null
     } else if relation == Relation::Owner {
         // The owner's own list: what the friends API shows them, each friend's state and game.
-        match friends_answer(a, me) {
+        match friends_answer(a, me, faces) {
             Ok(v) => Value::Array(
                 v["friends"]
                     .as_array()
@@ -161,14 +162,14 @@ fn answer(a: &Accounts, me: &Who, name: &str) -> Response {
                     .iter()
                     .filter(|f| !r.banned_name(f))
                     .take(PROFILE_FRIENDS)
-                    .map(|f| json!({"name": f, "avatarUrl": l.discord.get(f).map(|(id, av)| crate::discord::avatar_url(id, av.as_deref()))}))
+                    .map(|f| json!({"name": f, "avatarUrl": l.discord.get(f).and_then(|x| a.face_url(x, faces))}))
                     .collect(),
             ),
             Err(e) => return registry_error(e),
         }
     };
     let (online, playing) = if relation == Relation::Member { (Value::Null, Value::Null) } else { presence_of(a, &spelling, &key) };
-    let avatar = r.discord_avatar_of(&spelling).map(|(id, av)| crate::discord::avatar_url(&id, av.as_deref()));
+    let avatar = r.face_of(&spelling).and_then(|f| a.face_url(&f, faces));
     let mut body = json!({
         "name": spelling,
         "avatarUrl": avatar,
