@@ -634,6 +634,105 @@ static void test_discord(void) {
     signin_set_opener(NULL);
 }
 
+// ---- apps: a sign-in that ends with a play key, tokens that name their game, a launcher's keys for its games
+#define DOCK "app_dock_0123456789abcdef01234567"
+static int calls_say(const char *what, const char *value) {
+    char want[120];
+    snprintf(want, sizeof want, "\"%s\": \"%s\"", what, value);
+    return strstr(fake("GET", "/test/v1/state", NULL), want) != NULL;
+}
+static int is(const SeatApiResult *r, int status, const char *code) { return r->status == status && !strcmp(r->code, code); }
+
+static void test_apps(void) {
+    char id[180], token[SEATAPI_TOKEN_MAX + 1];
+    const char *aud = "https://play.example.net";
+    snprintf(id, sizeof id, "http://localhost:%s" SEATAPI_IDENTITY_TAG, strrchr(g_server, ':') + 1);
+    SeatApiSignin b;
+    SeatApiSigninState st;
+    SeatApiPresence dock, game;
+    SeatApiPlayKey k;
+    SeatApiResult r;
+
+    static const char *const bad[] = {NULL, "", "app_dock", "app__0123456789abcdef01234567", "app_dock_0123456789ABCDEF01234567", "secret_dock_0123456789abcdef01234567",
+                                      "app_do\"ck_0123456789abcdef01234567", "app_dock_0123456789abcdef012345678", "app_abcdefghijklmnopqrstuvwxy_0123456789abcdef01234567"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        assert(!seatapi_app_key_ok(bad[i]));
+        r = seatapi_signin_begin_app(id, "PC", bad[i], &b);
+        assert(is(&r, 400, "APP_KEY_INVALID"));
+    }
+    assert(seatapi_app_key_ok(DOCK) && seatapi_app_key_ok("app_abcdefghijklmnopqrstuvwx_0123456789abcdef01234567") && seatapi_app_key_ok("app_a-1_0123456789abcdef01234567"));
+
+    // no apps there: the key is no matter, the page is its own, the key is the device's; tokens name nothing
+    fake("POST", "/test/v1/config", "{\"discord\":true}");
+    r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
+    assert(r.status == 200 && !strncmp(b.url, "http://localhost:", 17));
+    fake("POST", "/test/v1/discord", "{\"as\":\"Rafa\"}");
+    r = seatapi_signin_poll(id, b.poll_token, &st);
+    assert(r.status == 200 && st.state == SEATAPI_SIGNIN_DONE && !st.only_plays && seatapi_is_device_key(st.secret));
+    r = seatapi_sign_in(id, "Rafa", st.secret, &dock);
+    assert(r.status == 200 && !dock.apps && !dock.only_plays && !dock.only_game[0]);
+    r = seatapi_identity_token_as(id, &dock, "somegame", DOCK, aud, token, sizeof token);
+    assert(r.status == 200 && token[0] && calls_say("game", "") && calls_say("appKey", ""));
+
+    // with apps, the page is on the network's site, and nowhere that a browser shouldn't go
+    static const char *const nowhere[] = {"file:///C:", "javascript:alert(1)//", "https://a b"};
+    for (size_t i = 0; i < sizeof nowhere / sizeof *nowhere; i++) {
+        char json[100];
+        snprintf(json, sizeof json, "{\"apps\":\"%s\"}", nowhere[i]);
+        fake("POST", "/test/v1/config", json);
+        r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
+        assert(is(&r, 0, "BAD_ANSWER") && !b.url[0]);
+    }
+    fake("POST", "/test/v1/config", "{\"apps\":\"https://play.example.net\"}");
+    r = seatapi_signin_begin_app(id, "Handheld", "app_gone_0123456789abcdef01234567", &b);
+    assert(is(&r, 403, "APP_KEY_ENDED"));
+    r = seatapi_signin_begin(id, "Handheld", &b);
+    assert(r.status == 200 && !strncmp(b.url, "http://localhost:", 17));   // no app's: as ever
+    r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
+    assert(r.status == 200 && !strncmp(b.url, "https://play.example.net/authorize?code=", 40) && strlen(b.code) == 9);
+    r = seatapi_signin_poll(id, b.poll_token, &st);
+    assert(r.status == 200 && st.state == SEATAPI_SIGNIN_WAITING);
+    fake("POST", "/test/v1/discord", "{\"as\":\"Rafa\"}");
+    r = seatapi_signin_poll(id, b.poll_token, &st);
+    assert(r.status == 200 && st.state == SEATAPI_SIGNIN_DONE && st.only_plays && !strcmp(st.name, "Rafa") && !st.pin[0] && !st.created);
+    r = seatapi_sign_in(id, st.name, st.secret, &dock);
+    assert(r.status == 200 && dock.apps && dock.only_plays && !dock.only_game[0]);
+
+    // a token names a game, this one unless told another, and whose copy asks
+    r = seatapi_identity_token(id, dock.token, aud, token, sizeof token);
+    assert(is(&r, 403, "APP_REQUIRED") && !token[0]);
+    r = seatapi_identity_token_as(id, &dock, "somegame", DOCK, aud, token, sizeof token);
+    assert(r.status == 200 && token[0] && calls_say("game", "somegame") && calls_say("appKey", DOCK));
+    r = seatapi_identity_token_as(id, &dock, "some\"game", DOCK, aud, token, sizeof token);
+    assert(is(&r, 400, "GAME_INVALID"));
+    r = seatapi_identity_token_for(id, "Rafa", "222222", aud, token, sizeof token);
+    assert(r.status == 200 && calls_say("game", NPLN_PRODUCT_GAME) && calls_say("appKey", ""));
+
+    // the launcher gives a game a key of its own: it plays that game, and makes none itself
+    r = seatapi_play_key(id, dock.token, NULL, &k);
+    assert(is(&r, 400, "GAME_INVALID"));
+    r = seatapi_play_key(id, dock.token, "somegame", &k);
+    assert(r.status == 201 && seatapi_is_device_key(k.key) && strlen(k.id) == 8 && strcmp(k.key, st.secret));
+    r = seatapi_sign_in(id, "Rafa", k.key, &game);
+    assert(r.status == 200 && game.apps && game.only_plays && !strcmp(game.only_game, "somegame"));
+    r = seatapi_identity_token_as(id, &game, NULL, NULL, aud, token, sizeof token);
+    assert(r.status == 200 && calls_say("game", "somegame"));
+    r = seatapi_identity_token_as(id, &game, "othergame", NULL, aud, token, sizeof token);
+    assert(is(&r, 403, "KEY_LIMITED"));
+    SeatApiPlayKey none;
+    r = seatapi_play_key(id, game.token, "somegame", &none);
+    assert(is(&r, 403, "KEY_LIMITED") && !none.key[0]);
+    r = seatapi_play_key_end(id, dock.token, "../../x");
+    assert(is(&r, 404, "KEY_NOT_FOUND"));
+    r = seatapi_play_key_end(id, dock.token, k.id);
+    assert(r.status == 204);
+    r = seatapi_play_key_end(id, dock.token, k.id);
+    assert(is(&r, 404, "KEY_NOT_FOUND"));
+    r = seatapi_sign_in(id, "Rafa", k.key, &game);
+    assert(is(&r, 401, "PIN_WRONG"));
+    fake("POST", "/test/v1/config", "{\"apps\":\"\",\"discord\":false}");
+}
+
 // ---- servers_follow: the settings of a version that knew no Identity Provider, and a server that names one by now
 static int calls_status(void) {
     const char *s = strstr(fake("GET", "/test/v1/state", NULL), "\"status\": ");
@@ -824,6 +923,7 @@ int main(int argc, char **argv) {
     test_identity();
     test_follow();
     test_discord();
+    test_apps();
     test_shared();
     printf("test_account: ok\n");
     return 0;

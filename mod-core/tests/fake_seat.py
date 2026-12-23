@@ -25,6 +25,10 @@ to that gamertag: this device gets a key), {username} (a new player: the gamerta
 {drop: true} (forgotten, as a lapsed one). A device key signs in wherever the PIN does. A Link Discord (begin {mode:
 "link", name, pin}: the PIN proven first) ends with {as: the same name} (tied: done, linked) or {as: another gamertag}
 (that Discord account has one: DISCORD_HAS_GAMERTAG).
+
+Its games are registered when POST /test/v1/config {apps: <the site's address>} says so ("": they aren't): a token names a
+game, and a sign-in begun with an appKey goes on at the site and ends with a play key, the app "dock"'s for every game (it is
+a launcher, and makes one for each: /identity/v1/play-keys), another app's for its own game.
 """
 import hashlib
 import json
@@ -42,12 +46,23 @@ PROFILES = {"Rafa": "222222", "Luz": "333333"}   # name -> PIN; two players alre
 PRESENCE = {}    # token -> name
 SESSIONS = {}    # id -> {key, name}: the seats
 POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a PIN.\n", "enforce": False, "legacy": False,
-          "identity": "", "discord": False,
+          "identity": "", "discord": False, "apps": "",
           # what a mod must make its game trust; not a real certificate, only bytes a test can compare
           "lobbyCa": "-----BEGIN CERTIFICATE-----\nMIIBC8r+AQIDBAUG\n-----END CERTIFICATE-----\n"}
 TOKENS = {}      # identity token -> (name, aud)
-CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0}   # what the tests look at
+CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0, "game": "", "appKey": ""}   # what the tests look at
 ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invites|players)(/|\?|$)")
+
+
+def play_key(name, game, parent=None):
+    """A new play key of name, as an Identity Provider makes them: (its id, the key)."""
+    kid = uuid.uuid4().hex[:8]
+    key = "d.%s.%s" % (kid, uuid.uuid4().hex)
+    DEVICES[key] = name
+    PLAY[key] = {"id": kid, "game": game, "parent": parent}
+    return kid, key
+
+
 ACCEPTED = {}    # name -> the policy version it accepted
 FRIENDS = set()  # frozenset({a, b}): two names that are friends
 REQUESTS = set() # (from, to): a friend request waiting
@@ -55,6 +70,8 @@ AVATAR = {}      # name -> the avatarUrl an Identity Provider's list gives a fri
 ACTIVITY = {}    # name -> what an Identity Provider's list says of a friend who plays: {game, gameName?, server, joinable}
 DEVICES = {}     # device key -> name: the keys Discord sign-ins gave
 SIGNINS = {}     # poll token -> {code, device, state, link, ...}: the Discord sign-ins that run, the newest last
+PLAY = {}        # play key (in DEVICES too) -> {id, game (None: every one), parent (the id of the key that made it)}
+SIGNED = {}      # presence token -> what it signed in with
 LINKED = set()   # gamertags made with a PIN that Link Discord tied
 VISIBLE = {}     # name -> who sees its friends list ("members" when not set)
 CHANGES = [0]    # counts the changes of the two above: the friends list's cursor
@@ -280,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             p, b = self.route(), self.body()
             if p == "/test/v1/config":   # the fake's own: the tests set the policy
-                for k in ("text", "enforce", "legacy", "identity", "lobbyCa", "discord"):
+                for k in ("text", "enforce", "legacy", "identity", "lobbyCa", "discord", "apps"):
                     if k in b:
                         POLICY[k] = b[k]
                 return self.send(204)
@@ -313,6 +330,9 @@ class Handler(BaseHTTPRequestHandler):
                         s.update(state="linked", name=has)
                     else:
                         s.update(state="failed", failCode="DISCORD_HAS_GAMERTAG", gamertag=has)
+                elif canon(b.get("as", "")) and s["app"]:
+                    s.update(state="done", name=canon(b["as"]),
+                             playKey=play_key(canon(b["as"]), None if s["app"] == "dock" else s["app"])[1])
                 elif canon(b.get("as", "")):
                     key = "d.%s.%s" % (uuid.uuid4().hex[:8], uuid.uuid4().hex)
                     DEVICES[key] = canon(b["as"])
@@ -332,9 +352,15 @@ class Handler(BaseHTTPRequestHandler):
                         return self.error(401, "PIN_WRONG")
                 poll = uuid.uuid4().hex
                 code = "".join(random.choice("23456789ABCDEFGHJKMNPQRSTUVWXYZ") for _ in range(8))
-                SIGNINS[poll] = {"code": code, "device": str(b.get("device", "")), "state": "waiting", "link": link}
-                return self.send(200, {"shownCode": code[:4] + "-" + code[4:], "url": "http://%s/link" % self.headers["Host"],
-                                       "pollToken": poll, "expiresIn": 600, "interval": 1})
+                app = str(b.get("appKey", "")).split("_")[1:2] if POLICY["apps"] and not link else []
+                if app == ["gone"]:
+                    return self.error(403, "APP_KEY_ENDED")
+                SIGNINS[poll] = {"code": code, "device": str(b.get("device", "")), "state": "waiting", "link": link, "app": "".join(app)}
+                answer = {"shownCode": code[:4] + "-" + code[4:], "url": "http://%s/link" % self.headers["Host"],
+                          "pollToken": poll, "expiresIn": 600, "interval": 1}
+                if app:
+                    answer.update(url="%s/authorize?code=%s" % (POLICY["apps"], code), app={"id": app[0], "name": "An App"})
+                return self.send(200, answer)
             if p in ("/seat/v1/discord/oauth/poll", "/seat/v1/discord/oauth/finish") and POLICY["discord"]:
                 poll = str(b.get("pollToken", ""))
                 s = SIGNINS.get(poll)
@@ -355,7 +381,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, {"state": "choose", "suggested": s["suggested"], "discordName": s["discordName"]})
                 if s["state"] == "done":
                     del SIGNINS[poll]
-                    return self.send(200, {"state": "done", "name": s["name"], "deviceKey": s["deviceKey"], "created": False})
+                    what = "playKey" if "playKey" in s else "deviceKey"
+                    return self.send(200, {"state": "done", "name": s["name"], what: s[what], "created": False})
                 if s["state"] == "linked":
                     del SIGNINS[poll]
                     return self.send(200, {"state": "done", "name": s["name"], "linked": True})
@@ -435,9 +462,27 @@ class Handler(BaseHTTPRequestHandler):
                 me = self.friend_caller()
                 if not me:
                     return
+                CALLS["game"], CALLS["appKey"] = str(b.get("game", "")), str(b.get("appKey", ""))
+                if set(b) - ({"aud", "game", "appKey"} if POLICY["apps"] else {"aud"}):
+                    return self.send(422)   # one from before apps knows no such word
+                if POLICY["apps"] and not b.get("game"):
+                    return self.error(403, "APP_REQUIRED")
+                if PLAY.get(SIGNED.get(self.bearer()), {}).get("game") not in (None, b.get("game")):
+                    return self.error(403, "KEY_LIMITED")
                 token = "nplnid1.%s.%s" % (uuid.uuid4().hex, uuid.uuid4().hex)
                 TOKENS[token] = (me, str(b.get("aud", "")))
                 return self.send(200, {"token": token, "name": me, "aud": TOKENS[token][1], "expiresAt": 0})
+            if p == "/seat/v1/play-keys":
+                me = self.friend_caller()
+                if not me:
+                    return
+                own = PLAY.get(SIGNED.get(self.bearer()))
+                if own and (own["game"] or own["parent"]):
+                    return self.error(403, "KEY_LIMITED")
+                if set(b) != {"game"}:
+                    return self.error(400, "GAME_INVALID")
+                kid, key = play_key(me, b["game"], own and own["id"])
+                return self.send(201, {"id": kid, "key": key, "game": b["game"]})
             if p == "/seat/v1/sessions" and "identityToken" in b:   # a seat on a server that trusts an Identity Provider
                 held = TOKENS.get(b["identityToken"])
                 if not held:
@@ -463,8 +508,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(201, dict(self.view(sid), sessionKey=SESSIONS[sid]["key"]))
                 token = uuid.uuid4().hex
                 PRESENCE[token] = name
+                SIGNED[token] = str(b.get("pin", ""))
                 touch()
                 answer = {"token": token, "name": name, "ttlMs": 90000}
+                if POLICY["apps"]:
+                    answer["apps"] = True
+                if SIGNED[token] in PLAY:
+                    answer.update(onlyPlays=True, onlyGame=PLAY[SIGNED[token]]["game"])
                 if not POLICY["legacy"]:
                     answer.update(privacyAccepted=accepted(name), privacyVersion=version(),
                                   privacyEnforced=POLICY["enforce"])
@@ -519,6 +569,17 @@ class Handler(BaseHTTPRequestHandler):
                 ACCEPTED.pop(name, None)
                 for t in [t for t, n in PRESENCE.items() if n == name]:
                     del PRESENCE[t]
+                return self.send(204)
+            m = re.match(r"^/seat/v1/play-keys/([^/]+)$", p)
+            if m:
+                me = self.friend_caller()
+                if not me:
+                    return
+                ended = [k for k, v in PLAY.items() if DEVICES.get(k) == me and m.group(1) in (v["id"], v["parent"])]
+                if not ended:
+                    return self.error(404, "KEY_NOT_FOUND")
+                for k in ended:
+                    del DEVICES[k], PLAY[k]
                 return self.send(204)
             m = re.match(r"^/seat/v1/sessions/([^/]+)$", p)
             if m:
