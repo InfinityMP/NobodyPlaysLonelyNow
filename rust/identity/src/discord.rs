@@ -23,6 +23,14 @@
 //! - `POST /identity/v1/discord/register {"discordId", "name"}`: a member with no gamertag makes one in the Discord
 //!   server; it is tied to their Discord account at once, and its PIN shown to them only.
 //! - `POST /identity/v1/discord/delete {"discordId", "name"}`: a member deletes their gamertag; the name becomes free.
+//! - `POST /identity/v1/discord/rename {"discordId", "name", "newName"}`: a member renames their gamertag, once every 60
+//!   days, as `PUT /players/me/name` does.
+//! - `GET /identity/v1/discord/devices?discordId=`: where a member is signed in: their devices, and the games each one
+//!   started.
+//! - `POST /identity/v1/discord/devices/remove {"discordId", "id"}`: signs one of them out; without `id`, all of them.
+//!
+//! With `changes_in_discord_only`, deleting, renaming and signing out another device work through these alone: a game or a
+//! launcher holds a key that signs its player in, and could otherwise do all three with it.
 //!
 //! After a delete or an untie, that Discord account makes no new gamertag for 30 minutes; one PIN reset per 30 minutes.
 //! While links are `required`, a gamertag left untied for `delete_untied_after_hours` is deleted (`crate::serve`).
@@ -49,6 +57,7 @@ const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: u64 = 86_400_000;
 
 /// `[discord]`, its token read.
+#[derive(Default)]
 pub struct DiscordLinks {
     /// What the bot sends.
     pub token: String,
@@ -59,6 +68,10 @@ pub struct DiscordLinks {
     pub delete_untied_after_hours: u64,
     /// What an untied gamertag reads in the game; `None`: the built-in text.
     pub custom_message: Option<String>,
+    /// While `required`: accounts are deleted and renamed, and other devices signed out, through the bot alone.
+    pub changes_only_here: bool,
+    /// What a player who tries it elsewhere reads; `None`: the built-in text.
+    pub changes_message: Option<String>,
 }
 
 impl DiscordLinks {
@@ -75,6 +88,18 @@ impl DiscordLinks {
             required: cfg.required,
             delete_untied_after_hours: cfg.delete_untied_after_hours,
             custom_message: cfg.required_message.clone(),
+            changes_only_here: cfg.changes_in_discord_only,
+            changes_message: cfg.changes_message.clone(),
+        })
+    }
+
+    /// The refusal of a change to the account that is made in the Discord server alone (fits the mods' 200
+    /// characters); `None`: it may be made anywhere.
+    pub fn changes_refusal(&self) -> Option<String> {
+        (self.required && self.changes_only_here).then(|| match (&self.changes_message, &self.invite_url) {
+            (Some(m), _) => m.clone(),
+            (None, Some(i)) => format!("To keep your account safe, this is done in our Discord server ({i})."),
+            (None, None) => "To keep your account safe, this is done in our Discord server.".to_string(),
         })
     }
 
@@ -110,6 +135,9 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&p("/discord/account"), get(account))
         .route(&p("/discord/register"), post(register))
         .route(&p("/discord/delete"), post(delete))
+        .route(&p("/discord/rename"), post(rename))
+        .route(&p("/discord/devices"), get(devices))
+        .route(&p("/discord/devices/remove"), post(devices_remove))
         .with_state(accounts)
 }
 
@@ -455,6 +483,102 @@ async fn delete(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<DeleteBod
     }
 }
 
+/// The gamertag tied to a Discord account that may change it: neither is banned.
+#[allow(clippy::result_large_err)]
+fn owned(a: &Accounts, h: &HeaderMap, discord: &str) -> Result<String, Response> {
+    the_bot(a, h)?;
+    discord_id(discord)?;
+    if a.registry().banned_discord(discord) {
+        return Err(registry_error(RegistryError::Banned));
+    }
+    let tied = a.registry().name_of_discord(discord);
+    let tied = tied.ok_or_else(|| error(StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND", "this Discord account has no gamertag tied"))?;
+    if a.registry().banned_name(&tied) {
+        return Err(registry_error(RegistryError::Banned));
+    }
+    Ok(tied)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RenameBody {
+    discord_id: String,
+    /// The gamertag as it is, typed again: it must be the one tied to the account.
+    name: String,
+    new_name: String,
+}
+
+/// The gamertag tied to this Discord account, renamed ([`crate::registry::Registry::rename`]): `{"name", "previousName",
+/// "nextRenameAt"}`. Its sign-ins end; its devices sign in again under the new name. Refused as `PUT /players/me/name`
+/// refuses, and 404 `PROFILE_NOT_FOUND`, 409 `GAMERTAG_MISMATCH` (`name`), 403 `BANNED`.
+async fn rename(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<RenameBody>) -> Response {
+    let tied = match owned(&a, &h, &b.discord_id) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if crate::names::key(&tied) != crate::names::key(b.name.trim()) {
+        return mismatch(&tied);
+    }
+    let now = a.now();
+    if let Err(w) = a.limiter().lock().unwrap().take(&format!("rename:{}", b.discord_id), limits::REGISTER_PER_DISCORD, now) {
+        return too_many(w);
+    }
+    crate::players::renamed(&a, &tied, b.new_name.trim(), now)
+}
+
+/// Where this Discord account's gamertag is signed in: `{"name", "devices": [{"id", "label", "created", "lastSeen",
+/// "games": [name]}], "games": [name]}`, the latest used first. `games`: those a device started, by the operator's names
+/// (an id it named no game for: the id); the outer ones, on a device signed in with the PIN, which has no key.
+async fn devices(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<AccountQuery>) -> Response {
+    let tied = match owned(&a, &h, &q.discord_id) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let keys = a.registry().play_keys(&tied);
+    let games = |device: Option<&str>| {
+        let ids: std::collections::BTreeSet<&str> = keys.iter().filter(|k| k.device.as_deref() == device).map(|k| k.game.as_str()).collect();
+        ids.into_iter().map(|id| a.game_name(id).map_or(id, String::as_str)).collect::<Vec<_>>()
+    };
+    let list: Vec<_> = a
+        .registry()
+        .devices(&tied)
+        .into_iter()
+        .map(|d| json!({"id": d.id, "label": d.label, "created": d.created, "lastSeen": d.last_seen, "games": games(Some(&d.id))}))
+        .collect();
+    no_store(json!({"name": tied, "devices": list, "games": games(None)}))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DevicesRemoveBody {
+    discord_id: String,
+    /// The device; without one, every device and game.
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// Signs a device of this Discord account's gamertag out for good, with the games it started; without `id`, all of them,
+/// and only the PIN still signs in (`/discord/reset-pin` ends that too). `{"name", "removed"}`; 404 `DEVICE_NOT_FOUND`.
+async fn devices_remove(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<DevicesRemoveBody>) -> Response {
+    let tied = match owned(&a, &h, &b.discord_id) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let removed = match &b.id {
+        Some(id) => a.registry().remove_device(&tied, id).map(|_| 1),
+        None => a.registry().remove_all_devices(&tied),
+    };
+    match removed {
+        Ok(n) => {
+            // Their sign-ins fail from now on; the friends lists learn at once.
+            a.friends_changed();
+            no_store(json!({"name": tied, "removed": n}))
+        }
+        Err(RegistryError::NotFound) => error(StatusCode::NOT_FOUND, "DEVICE_NOT_FOUND", "that device is not signed in"),
+        Err(e) => registry_error(e),
+    }
+}
+
 /// The most avatars one call carries (the bot sends its sweep in parts): 100 of the longest kind fit the 16 KiB body
 /// limit.
 pub const AVATARS_PER_CALL: usize = 100;
@@ -575,7 +699,15 @@ mod tests {
             required: true,
             delete_untied_after_hours: 24,
             custom_message: None,
+            changes_only_here: false,
+            changes_message: None,
         };
+        assert_eq!(d.changes_refusal(), None);
+        d.changes_only_here = true;
+        let m = d.changes_refusal().unwrap();
+        assert!(m.contains("https://discord.gg/abcdefgh") && m.len() < 200, "{m}");
+        d.changes_message = Some("Press Start in #my-account".into());
+        assert_eq!(d.changes_refusal().as_deref(), Some("Press Start in #my-account"));
         let m = d.required_message();
         assert!(m.contains("/link") && m.contains("https://discord.gg/abcdefgh") && m.len() < 200, "{m}");
         d.custom_message = Some("Press Start in #my-account".into());

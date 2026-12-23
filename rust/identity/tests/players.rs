@@ -36,6 +36,7 @@ fn idp() -> (Router, Arc<Registry>) {
         required: false,
         delete_untied_after_hours: 24,
         custom_message: None,
+        ..DiscordLinks::default()
     };
     let games = BTreeMap::from([("mkwmp".to_string(), "Mario Kart World".to_string())]);
     let accounts = Accounts::new(Registry::open(None, &[], 365).unwrap(), None, Arc::new(|| NOW_MS), Arc::new(NoSeats))

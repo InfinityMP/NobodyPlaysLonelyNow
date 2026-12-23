@@ -40,9 +40,17 @@ pub struct IdPrivacy {
 
 struct Known {
     verifier: Verifier,
+    /// The ids tokens for this server's game may name it by ([`own_games`]).
+    games: Vec<String>,
     privacy: Option<IdPrivacy>,
     /// When keys were last fetched (ms), whatever came of it.
     fetched_at: Option<u64>,
+}
+
+/// This server's game: its own ids, and the ones the Identity Provider keeps it under (`aliases`, from its keys).
+fn own_games(aliases: &Value) -> Vec<String> {
+    let own = [product::get().id, product::get().game];
+    own.iter().flat_map(|id| [Some(*id), aliases[*id].as_str()]).flatten().map(String::from).collect()
 }
 
 /// The Identity Provider this server trusts.
@@ -95,7 +103,7 @@ impl Remote {
             also: Vec::new(),
             also_iss: Vec::new(),
             http,
-            known: Mutex::new(Known { verifier: Verifier::new(url), privacy: None, fetched_at: None }),
+            known: Mutex::new(Known { verifier: Verifier::new(url), games: own_games(&Value::Null), privacy: None, fetched_at: None }),
         }
     }
 
@@ -150,7 +158,8 @@ impl Remote {
             }
             r = known.verifier.verify(token, Some(aud), now / 1000);
         }
-        r
+        // A token made for another game takes no seat here, even when it was addressed to this server.
+        r.and_then(|c| c.for_game(&known.games.iter().map(String::as_str).collect::<Vec<_>>()))
     }
 
     /// The Identity Provider's privacy policy, once it was read.
@@ -172,6 +181,7 @@ impl Remote {
             let (Some(kid), Some(pk)) = (k["kid"].as_str(), k["publicKey"].as_str()) else { continue };
             v.add(kid, pk).map_err(|e| format!("key {kid}: {e}"))?;
         }
+        let games = own_games(&keys["gameAliases"]);
         let privacy = match self.get_json(&format!("{}{ID_PREFIX}/status", self.base)).await {
             Ok(s) => s["privacy"]["version"].as_str().map(|version| IdPrivacy {
                 version: version.to_string(),
@@ -181,6 +191,7 @@ impl Remote {
         };
         let mut k = self.known.lock().unwrap();
         k.verifier = v;
+        k.games = games;
         if privacy.is_some() {
             k.privacy = privacy;
         }

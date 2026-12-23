@@ -17,6 +17,10 @@ kid = "id1"
 private_key_file = "../scratch/keys/identity-ed25519.key"   # `server keygen`; never share it
 ttl_secs = 600                        # a token's life; the launcher asks for another as needed
 # audiences = ["https://play.example.net:8000"]   # only these servers (their seat endpoints) get tokens; absent: any
+# friend_ids_for = ["https://play.example.net:8000"]  # only these servers read the account ids of a player's friends;
+                                      # the others get names, and ask who is a friend among their own players. Absent: any
+# also_keys = ["id2:<public key>"]    # published and taken beside the key it signs with: to replace that key
+                                      # (docs/identity-provider.md, "Replacing the signing key")
 
 [registry]
 # Gamertags, PINs (hashed), consent, friends, reports and bans: SQLite. A seat server's
@@ -46,6 +50,9 @@ spaceanimalsmp = "starfoxmp"
 # invite_url = "https://discord.gg/..."  # optional: named in the refusal players read
 # min_account_age_days = 7
 # required = false                       # true: a gamertag not tied to Discord can't sign in or get tokens
+# changes_in_discord_only = false        # true (with required): accounts are deleted and renamed, and other devices signed
+                                         # out, through the bot alone; the bot must offer all three first
+# changes_message = "Open #my-account in our Discord server."  # what a player who tries it in a game reads (200 characters)
 # Sign in with Discord (docs/identity-provider.md). Unset oauth_client_id: off. Redirect: {public_url}/discord/callback
 # oauth_client_id = "1234567890123456789"                              # the sign-in Discord application's id
 # oauth_client_secret_file = "../scratch/keys/discord-oauth-secret.txt"

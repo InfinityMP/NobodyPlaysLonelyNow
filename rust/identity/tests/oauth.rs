@@ -107,6 +107,7 @@ fn idp(agreement: Vec<String>) -> Idp {
         required: true,
         delete_untied_after_hours: 24,
         custom_message: None,
+        ..DiscordLinks::default()
     };
     let discord = Arc::new(FakeDiscord::default());
     let oauth = OAuth::new("1561214669320880001", ISS, Some(GUILD.into()), vec![MEMBER.into()], agreement, Arc::new(Fake(discord.clone())))

@@ -71,6 +71,8 @@ pub enum RegistryError {
     Discord(&'static str, String),
     /// The account was deleted (within [`NAME_HOLD`]): signing in with its Discord account brings it back.
     AccountDeleted,
+    /// Asked with a play key, which plays its game and does nothing to the account ([`Registry::add_play_key`]).
+    PlayKey,
     /// Renamed less than [`RENAME_EVERY`] ago: the next rename is allowed from then (seconds).
     RenameTooSoon(u64),
     Io(String),
@@ -87,6 +89,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::Banned => f.write_str(&ban_message()),
             RegistryError::Friend(_, m) | RegistryError::Report(_, m) | RegistryError::Discord(_, m) => f.write_str(m),
             RegistryError::AccountDeleted => f.write_str("this account was deleted; sign in with Discord to bring it back"),
+            RegistryError::PlayKey => f.write_str("a game can't change your account: its key only plays"),
             RegistryError::RenameTooSoon(_) => f.write_str("a gamertag can be renamed once every 60 days"),
             RegistryError::Io(m) => write!(f, "registry: {m}"),
         }
@@ -139,7 +142,11 @@ pub fn valid_pin(pin: &str) -> bool {
 }
 
 /// Device keys a gamertag holds at most; one more drops the one unused the longest.
-pub const MAX_DEVICES: usize = 8;
+pub const MAX_DEVICES: usize = 32;
+
+/// Play keys a gamertag holds at most for one game, and in all; one more drops the one unused the longest.
+pub const MAX_PLAY_KEYS_PER_GAME: usize = 8;
+pub const MAX_PLAY_KEYS: usize = 128;
 
 /// A device key, `d.<id>.<secret>` (8 and 32 hex digits): what a Discord sign-in gives the device it ran on, which
 /// it sends where a PIN goes. 128 random bits, so stored as a SHA-256 (no Argon2: nothing to guess).
@@ -155,9 +162,35 @@ fn sha_hex(s: &str) -> String {
     sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A new key of that form: (its id, its secret, the key).
+fn new_key() -> (String, String, String) {
+    let mut b = [0u8; 20];
+    rand::rngs::OsRng.fill(&mut b);
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let (id, secret) = hex.split_at(8);
+    (id.into(), secret.into(), format!("d.{id}.{secret}"))
+}
+
 /// What a sign-in by a device key is bound to (as a PIN sign-in is bound to the PIN's hash): it ends with the key.
 fn device_cred(id: &str, hash: &str) -> String {
     format!("device:{id}:{hash}")
+}
+
+/// The same for a play key.
+fn play_cred(game: &str, id: &str, hash: &str) -> String {
+    format!("play:{game}:{id}:{hash}")
+}
+
+/// A key that signs its player in to play one game and nothing more ([`Registry::add_play_key`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayKey {
+    pub id: String,
+    pub game: String,
+    /// The id of the device it was made on (`None`: one signed in with the PIN).
+    pub device: Option<String>,
+    pub created: u64,
+    pub last_seen: u64,
 }
 
 /// A device that signed in with Discord.
@@ -482,6 +515,21 @@ impl Registry {
                  PRIMARY KEY (key, id)
              ) WITHOUT ROWID;",
         )?;
+        // Play keys: what a launcher hands a game instead of the player's own key ([`Registry::add_play_key`]). In a
+        // table of their own, so a version from before them takes none of them for a device key; they follow a rename by
+        // themselves, so it can still rename an account that has some.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS play_keys (
+                 key       TEXT NOT NULL REFERENCES profiles(key) ON DELETE CASCADE ON UPDATE CASCADE,
+                 id        TEXT NOT NULL,
+                 hash      TEXT NOT NULL,      -- SHA-256 of the secret
+                 game      TEXT NOT NULL,
+                 device    TEXT NOT NULL,      -- the device key it was made with; '' the PIN
+                 created   INTEGER NOT NULL,
+                 last_seen INTEGER NOT NULL,
+                 PRIMARY KEY (key, id)
+             ) WITHOUT ROWID;",
+        )?;
         let r = Self {
             db: Mutex::new(conn),
             path: db_path,
@@ -678,13 +726,16 @@ impl Registry {
         Ok(pin)
     }
 
-    /// Check a PIN. On success returns the registered spelling and marks the
-    /// profile as used.
+    /// Check a PIN or a device key: the player themselves, so no play key (`PlayKey`). On success returns the registered
+    /// spelling and marks the profile as used.
     pub fn login(&self, name: &str, pin: &str, now: u64) -> Result<String, RegistryError> {
-        self.login_cred(name, pin, now).map(|(n, _)| n)
+        match self.login_cred(name, pin, now)? {
+            (_, cred) if Self::game_of_cred(&cred).is_some() => Err(RegistryError::PlayKey),
+            (name, _) => Ok(name),
+        }
     }
 
-    /// [`Self::login`] with the PIN or a device key; also what the sign-in is bound to (see [`Self::cred_live`]).
+    /// [`Self::login`] with a play key too; also what the sign-in is bound to (see [`Self::cred_live`]).
     pub fn login_cred(&self, name: &str, secret: &str, now: u64) -> Result<(String, String), RegistryError> {
         if self.banned_name(name) {
             return Err(RegistryError::Banned);
@@ -698,31 +749,29 @@ impl Registry {
         Ok((row.name, cred))
     }
 
-    /// The PIN or a device key of `row`: what a sign-in with it is bound to, else `WrongPin`.
+    /// The PIN, a device key or a play key of `row`: what a sign-in with it is bound to, else `WrongPin`.
     fn check_secret(&self, row: &Row, key: &str, secret: &str, now: u64) -> Result<String, RegistryError> {
-        if let Some((id, s)) = parse_device_key(secret) {
-            let db = self.db.lock().unwrap();
-            let stored: Option<(String, i64)> = db
-                .query_row("SELECT hash, last_seen FROM device_keys WHERE key = ?1 AND id = ?2", params![key, id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let Some((id, s)) = parse_device_key(secret) else {
+            let right = valid_pin(secret) && pin_ok(secret, &row.pin_hash);
+            return if right { Ok(row.pin_hash.clone()) } else { Err(RegistryError::WrongPin) };
+        };
+        let hash = sha_hex(s);
+        let db = self.db.lock().unwrap();
+        for table in ["device_keys", "play_keys"] {
+            let game = if table == "play_keys" { "game" } else { "''" };
+            let found: Option<(String, i64)> = db
+                .query_row(&format!("SELECT {game}, last_seen FROM {table} WHERE key = ?1 AND id = ?2 AND hash = ?3"), params![key, id, hash], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()?;
-            let hash = sha_hex(s);
-            return match stored {
-                Some((h, seen)) if h == hash => {
-                    if now.saturating_sub(seen as u64) >= SEEN_GRANULARITY {
-                        db.execute("UPDATE device_keys SET last_seen = ?3 WHERE key = ?1 AND id = ?2", params![key, id, now as i64])?;
-                    }
-                    Ok(device_cred(id, &h))
-                }
-                _ => Err(RegistryError::WrongPin),
-            };
+            let Some((game, seen)) = found else { continue };
+            if now.saturating_sub(seen as u64) >= SEEN_GRANULARITY {
+                db.execute(&format!("UPDATE {table} SET last_seen = ?3 WHERE key = ?1 AND id = ?2"), params![key, id, now as i64])?;
+            }
+            return Ok(if game.is_empty() { device_cred(id, &hash) } else { play_cred(&game, id, &hash) });
         }
-        if valid_pin(secret) && pin_ok(secret, &row.pin_hash) {
-            Ok(row.pin_hash.clone())
-        } else {
-            Err(RegistryError::WrongPin)
-        }
+        Err(RegistryError::WrongPin)
     }
-
     /// Whether a sign-in bound to `cred` ([`Self::login_cred`]) still holds: the PIN unchanged, the device key kept.
     pub fn cred_live(&self, name: &str, cred: &str) -> bool {
         let db = self.db.lock().unwrap();
@@ -732,8 +781,9 @@ impl Registry {
     /// (created, uid) of the profile `key` while `cred` signs it in.
     fn cred_row(db: &Connection, key: &str, cred: &str) -> Option<(i64, String)> {
         db.query_row(
-            "SELECT created, uid FROM profiles p WHERE key = ?1 AND (pin_hash = ?2 OR EXISTS
-                 (SELECT 1 FROM device_keys d WHERE d.key = p.key AND 'device:' || d.id || ':' || d.hash = ?2))",
+            "SELECT created, uid FROM profiles p WHERE key = ?1 AND (pin_hash = ?2
+                 OR EXISTS (SELECT 1 FROM device_keys d WHERE d.key = p.key AND 'device:' || d.id || ':' || d.hash = ?2)
+                 OR EXISTS (SELECT 1 FROM play_keys g WHERE g.key = p.key AND 'play:' || g.game || ':' || g.id || ':' || g.hash = ?2))",
             params![key, cred],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -758,12 +808,15 @@ impl Registry {
         if deleted { RegistryError::AccountDeleted } else { RegistryError::NotFound }
     }
 
-    /// The owner deletes their account (with its PIN or a device key): it is put away ([`Self::retire`]), its name
-    /// held for [`NAME_HOLD`]; signing in with its Discord account brings it back.
+    /// The owner deletes their account (with its PIN or a device key, never a play key): it is put away
+    /// ([`Self::retire`]), its name held for [`NAME_HOLD`]; signing in with its Discord account brings it back.
     pub fn delete(&self, name: &str, pin: &str, now: u64) -> Result<(), RegistryError> {
         let row = self.live(name, now)?.ok_or(RegistryError::NotFound)?;
         let key = names::key(name);
         let cred = self.check_secret(&row, &key, pin, now)?;
+        if Self::game_of_cred(&cred).is_some() {
+            return Err(RegistryError::PlayKey);
+        }
         // Only the row whose secret was checked (not a re-registration since).
         let db = self.db.lock().unwrap();
         if Self::cred_row(&db, &key, &cred).is_some() {
@@ -773,13 +826,10 @@ impl Registry {
     }
 
     /// A new device key for `name` (a Discord sign-in on a device), shown once. Past [`MAX_DEVICES`], the key unused
-    /// the longest goes.
+    /// the longest goes, and the play keys made with it.
     pub fn add_device(&self, name: &str, label: &str, now: u64) -> Result<String, RegistryError> {
         let key = names::key(name);
-        let mut b = [0u8; 20];
-        rand::rngs::OsRng.fill(&mut b);
-        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        let (id, secret) = hex.split_at(8);
+        let (id, secret, device_key) = new_key();
         let label: String = clean_text(label, 40).replace('\n', " ");
         let label = if label.is_empty() { "Device".to_string() } else { label };
         let mut db = self.db.lock().unwrap();
@@ -794,12 +844,81 @@ impl Registry {
         )?;
         tx.execute(
             "INSERT INTO device_keys (key, id, hash, label, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![key, id, sha_hex(secret), label, now as i64],
+            params![key, id, sha_hex(&secret), label, now as i64],
         )?;
+        Self::drop_orphans(&tx, &key)?;
         tx.commit()?;
-        Ok(format!("d.{id}.{secret}"))
+        Ok(device_key)
     }
 
+    /// The play keys whose device is gone go too.
+    fn drop_orphans(db: &Connection, key: &str) -> Result<usize, RegistryError> {
+        Ok(db.execute(
+            "DELETE FROM play_keys WHERE key = ?1 AND device <> '' AND device NOT IN (SELECT id FROM device_keys WHERE key = ?1)",
+            [key],
+        )?)
+    }
+
+    /// A new key that plays `game` as `name` and does nothing else to the account: what a launcher gives a game instead
+    /// of the player's own key. It has the form of a device key, so every game that takes one takes it. It belongs to
+    /// the device whose sign-in (`cred`) asked, and ends with that: with the device's key, or, for a device signed in
+    /// with the PIN, when the PIN changes. `NotFound`: that sign-in is over. `PlayKey`: it is a play key itself.
+    /// Answers the key's id and the key, shown once.
+    pub fn add_play_key(&self, name: &str, cred: &str, game: &str, now: u64) -> Result<(String, String), RegistryError> {
+        if Self::game_of_cred(cred).is_some() {
+            return Err(RegistryError::PlayKey);
+        }
+        let key = names::key(name);
+        let (id, secret, play_key) = new_key();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if Self::cred_row(&tx, &key, cred).is_none() {
+            return Err(RegistryError::NotFound);
+        }
+        for (same, keep) in [("game = ?3", MAX_PLAY_KEYS_PER_GAME), ("?3 = ?3", MAX_PLAY_KEYS)] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM play_keys WHERE key = ?1 AND id IN
+                         (SELECT id FROM play_keys WHERE key = ?1 AND {same} ORDER BY last_seen DESC, created DESC LIMIT -1 OFFSET ?2)"
+                ),
+                params![key, (keep - 1) as i64, game],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO play_keys (key, id, hash, game, device, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![key, id, sha_hex(&secret), game, Self::device_of_cred(cred).unwrap_or(""), now as i64],
+        )?;
+        tx.commit()?;
+        Ok((id, play_key))
+    }
+
+    /// The play keys of `name`, the latest used first.
+    pub fn play_keys(&self, name: &str) -> Vec<PlayKey> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut st) = db.prepare("SELECT id, game, device, created, last_seen FROM play_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC, id") else {
+            return vec![];
+        };
+        st.query_map([names::key(name)], |r| {
+            Ok(PlayKey {
+                id: r.get(0)?,
+                game: r.get(1)?,
+                device: Some(r.get::<_, String>(2)?).filter(|d| !d.is_empty()),
+                created: r.get::<_, i64>(3)? as u64,
+                last_seen: r.get::<_, i64>(4)? as u64,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    /// A play key of `name` ends. `NotFound`: no such key.
+    pub fn remove_play_key(&self, name: &str, id: &str) -> Result<(), RegistryError> {
+        let db = self.db.lock().unwrap();
+        match db.execute("DELETE FROM play_keys WHERE key = ?1 AND id = ?2", params![names::key(name), id])? {
+            0 => Err(RegistryError::NotFound),
+            _ => Ok(()),
+        }
+    }
     /// The devices that signed `name` in with Discord, the latest used first.
     pub fn devices(&self, name: &str) -> Vec<Device> {
         let db = self.db.lock().unwrap();
@@ -813,32 +932,54 @@ impl Registry {
         .unwrap_or_default()
     }
 
-    /// A device of `name` signs out for good (its key no longer signs in). `NotFound`: no such device.
+    /// A device of `name` signs out for good: its key no longer signs in, nor do the play keys made with it.
+    /// `NotFound`: no such device.
     pub fn remove_device(&self, name: &str, id: &str) -> Result<(), RegistryError> {
-        let db = self.db.lock().unwrap();
-        match db.execute("DELETE FROM device_keys WHERE key = ?1 AND id = ?2", params![names::key(name), id])? {
-            0 => Err(RegistryError::NotFound),
-            _ => Ok(()),
+        let key = names::key(name);
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if tx.execute("DELETE FROM device_keys WHERE key = ?1 AND id = ?2", params![key, id])? == 0 {
+            return Err(RegistryError::NotFound);
         }
+        Self::drop_orphans(&tx, &key)?;
+        tx.commit()?;
+        Ok(())
     }
 
-    /// The device id a sign-in bound to `cred` came from (`None`: the PIN).
+    /// Every device and every game of `name` signs out for good: how many there were. What still signs in is the PIN.
+    pub fn remove_all_devices(&self, name: &str) -> Result<usize, RegistryError> {
+        let key = names::key(name);
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let n = tx.execute("DELETE FROM device_keys WHERE key = ?1", [&key])? + tx.execute("DELETE FROM play_keys WHERE key = ?1", [&key])?;
+        tx.commit()?;
+        Ok(n)
+    }
+    /// The device id a sign-in bound to `cred` came from (`None`: the PIN, or a play key).
     pub fn device_of_cred(cred: &str) -> Option<&str> {
         cred.strip_prefix("device:").and_then(|r| r.split(':').next())
     }
 
-    /// Admin: a new PIN for an existing name.
+    /// The one game a sign-in bound to `cred` plays (`None`: it is the player's own, by PIN or device key).
+    pub fn game_of_cred(cred: &str) -> Option<&str> {
+        cred.strip_prefix("play:").and_then(|r| r.split(':').next())
+    }
+
+    /// Admin: a new PIN for an existing name. The play keys made by the old one end with it.
     pub fn reset_pin(&self, name: &str) -> Result<String, RegistryError> {
         if self.row(&names::key(name))?.is_none() {
             return Err(RegistryError::NotFound);
         }
         let pin = new_pin();
         let hash = hash_pin(&pin);
-        let db = self.db.lock().unwrap();
-        match db.execute("UPDATE profiles SET pin_hash = ?2 WHERE key = ?1", params![names::key(name), hash])? {
-            0 => Err(RegistryError::NotFound),
-            _ => Ok(pin),
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if tx.execute("UPDATE profiles SET pin_hash = ?2 WHERE key = ?1", params![names::key(name), hash])? == 0 {
+            return Err(RegistryError::NotFound);
         }
+        tx.execute("DELETE FROM play_keys WHERE key = ?1 AND device = ''", [names::key(name)])?;
+        tx.commit()?;
+        Ok(pin)
     }
 
     /// `name` agreed to the rules of version `version` (the SHA-256 of their text) at `now` (seconds).
@@ -1451,6 +1592,13 @@ impl Registry {
         )?;
         let rows = st.query_map([&key], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(Some(rows.collect::<Result<_, _>>()?))
+    }
+
+    /// Which of the accounts `among` are friends of the account `uid`. `None`: no such account (any more).
+    pub fn friends_here(&self, uid: &str, among: &[String]) -> Result<Option<Vec<String>>, RegistryError> {
+        let Some(friends) = self.friends_of_uid(uid)? else { return Ok(None) };
+        let friends: std::collections::HashSet<String> = friends.into_iter().map(|(_, uid)| uid).collect();
+        Ok(Some(among.iter().filter(|u| friends.contains(*u)).cloned().collect()))
     }
 
     /// The PIN hash of a profile (tokens are bound to it).
@@ -2371,5 +2519,58 @@ mod tests {
         assert!(r.exists("Kept", 1));
         drop(r);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Play keys go where their account goes, also when a version of this program from before them renames it, and go
+    /// with it when it is deleted.
+    #[test]
+    fn play_keys_follow_a_rename_and_end_with_the_account() {
+        let r = Registry::open(None, &[], 0).unwrap();
+        let pin = r.register("Ana", 1, false).unwrap();
+        let device = r.add_device("Ana", "Windows PC", 1).unwrap();
+        let cred = |name: &str, secret: &str| r.login_cred(name, secret, 1).map(|(_, cred)| cred);
+        let made = [&pin, &device].map(|s| r.add_play_key("Ana", &cred("Ana", s).unwrap(), "starfoxmp", 1).unwrap().1);
+        assert_eq!(r.login("Ana", &made[0], 1), Err(RegistryError::PlayKey), "it is not the player");
+        r.rename("Ana", "Anna", 2).unwrap();
+        assert!(made.iter().all(|k| cred("Anna", k).is_ok()));
+        // What a version that knows nothing of play keys does to rename one.
+        {
+            let mut db = r.db.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 UPDATE profiles SET key = 'annika', name = 'Annika' WHERE key = 'anna';
+                 UPDATE device_keys SET key = 'annika' WHERE key = 'anna';",
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(made.iter().all(|k| cred("Annika", k).is_ok()));
+        r.delete("Annika", &pin, 3).unwrap();
+        assert_eq!(r.play_keys("Annika"), []);
+        // Someone else takes the name one day: none of them opens it.
+        let r2 = Registry::open(None, &[], 0).unwrap();
+        r2.register("Annika", 4, false).unwrap();
+        assert_eq!(r2.login_cred("Annika", &made[0], 4), Err(RegistryError::WrongPin));
+    }
+
+    /// One game can't push another's keys out, and the one unused the longest goes first.
+    #[test]
+    fn so_many_play_keys_and_the_one_unused_the_longest_goes() {
+        let r = Registry::open(None, &[], 0).unwrap();
+        let pin = r.register("Ana", 1, false).unwrap();
+        let (_, me) = r.login_cred("Ana", &pin, 1).unwrap();
+        let (_, other) = r.add_play_key("Ana", &me, "mkwmp", 1).unwrap();
+        let keys: Vec<String> = (0..MAX_PLAY_KEYS_PER_GAME as u64).map(|n| r.add_play_key("Ana", &me, "starfoxmp", 10 + n).unwrap().1).collect();
+        assert!(r.login_cred("Ana", &keys[0], 100_000).is_ok(), "the first is used again");
+        let (_, new) = r.add_play_key("Ana", &me, "starfoxmp", 100_001).unwrap();
+        assert_eq!(r.play_keys("Ana").len(), MAX_PLAY_KEYS_PER_GAME + 1);
+        for (key, stays) in [(&other, true), (&keys[0], true), (&keys[1], false), (&keys[2], true), (&new, true)] {
+            assert_eq!(r.login_cred("Ana", key, 100_002).is_ok(), stays);
+        }
+        for n in 0..MAX_PLAY_KEYS as u64 + 5 {
+            r.add_play_key("Ana", &me, &format!("game-{n}"), 200_000 + n).unwrap();
+        }
+        assert_eq!(r.play_keys("Ana").len(), MAX_PLAY_KEYS);
     }
 }

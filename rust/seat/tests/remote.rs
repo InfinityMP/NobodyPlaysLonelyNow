@@ -62,7 +62,10 @@ impl H {
     async fn build(policy: Policy, also: &[String], format: Option<TicketFormat>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let idp = format!("http://{}", listener.local_addr().unwrap());
-        let accounts = Accounts::new(Registry::open(None, &[], 30).unwrap(), None, system_clock(), Arc::new(NoSeats)).with_privacy(policy);
+        // This server's game ("npln", as the workspace's own identity) is kept there under another id.
+        let accounts = Accounts::new(Registry::open(None, &[], 30).unwrap(), None, system_clock(), Arc::new(NoSeats))
+            .with_privacy(policy)
+            .with_game_aliases([("npln".to_string(), "npln-before".to_string())].into());
         let issuer = identity::token::Issuer::new(&idp, "id1", SigningKey::from_bytes(&[5; 32]), 600);
         let idp_accounts = accounts.clone();
         let app = provider::router(Provider::new(accounts, issuer, "Infinity Official"));
@@ -125,6 +128,13 @@ impl H {
 
     async fn token(&self, signed_in: &str, aud: &str) -> String {
         let (st, r) = self.idp("POST", "/identity/v1/tokens", Some(signed_in), Some(json!({"aud": aud}))).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        r["token"].as_str().unwrap().to_string()
+    }
+
+    /// A token that names the game it is for.
+    async fn token_for(&self, signed_in: &str, game: &str) -> String {
+        let (st, r) = self.idp("POST", "/identity/v1/tokens", Some(signed_in), Some(json!({"aud": AUD, "game": game}))).await;
         assert_eq!(st, StatusCode::OK, "{r}");
         r["token"].as_str().unwrap().to_string()
     }
@@ -222,6 +232,44 @@ async fn a_token_takes_a_seat_and_brings_its_friends_to_the_lobby() {
     assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("TOKEN_INVALID")));
     let (st, _) = h.seat("POST", "/seat/v1/sessions", None, Some(json!({"identityToken": "nplnid1.x.y"})), &[]).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+/// A game holds a key that plays that game alone. Its tokens take seats in that game, whichever of the game's ids they
+/// name it by, and in no other's.
+#[tokio::test]
+async fn a_game_s_key_takes_seats_in_that_game_alone() {
+    let h = H::new(Policy::default()).await;
+    let ana = h.sign_up("Ana").await;
+    // Seated, and up again: a gamertag has one seat.
+    let sits = async |token: &str| {
+        let (id, key) = h.seat_with(token).await;
+        assert_eq!(h.seat("DELETE", &format!("/seat/v1/sessions/{id}"), Some(&key), None, &[]).await.0, StatusCode::NO_CONTENT);
+    };
+    // Asked for by the game itself, by the id this server has or the one the Identity Provider keeps it under.
+    for game in ["npln", "npln-before"] {
+        sits(&h.token_for(&ana, game).await).await;
+    }
+    let sign_in = async |game: &str| {
+        let (st, r) = h.idp("POST", "/identity/v1/play-keys", Some(&ana), Some(json!({"game": game}))).await;
+        assert_eq!(st, StatusCode::CREATED, "{r}");
+        let (st, r) = h.idp("POST", "/identity/v1/presence", None, Some(json!({"name": "Ana", "pin": r["key"]}))).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        r["token"].as_str().unwrap().to_string()
+    };
+    sits(&h.token(&sign_in("npln").await, AUD).await).await;
+    let refused = async |body: Value| {
+        let (st, r) = h.seat("POST", "/seat/v1/sessions", None, Some(body), &[]).await;
+        (st, r["error"]["code"].as_str().unwrap_or("").to_string())
+    };
+    let wrong = (StatusCode::UNAUTHORIZED, "TOKEN_INVALID".to_string());
+    assert_eq!(refused(json!({"identityToken": h.token(&sign_in("another-game").await, AUD).await})).await, wrong);
+    assert_eq!(refused(json!({"identityToken": h.token_for(&ana, "another-game").await})).await, wrong);
+
+    // A released mod sends its key as a name and PIN, and the server asks for the token: just the same.
+    let key = async |game: &str| h.idp("POST", "/identity/v1/play-keys", Some(&ana), Some(json!({"game": game}))).await.1["key"].clone();
+    let (st, r) = h.seat("POST", "/seat/v1/sessions", None, Some(json!({"name": "Ana", "pin": key("npln").await})), &[]).await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    assert_eq!(refused(json!({"name": "Ana", "pin": key("another-game").await})).await, wrong);
 }
 
 #[tokio::test]

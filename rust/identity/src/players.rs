@@ -21,7 +21,10 @@
 //!   unix seconds, null when a rename is allowed now). Answers `{"name", "previousName", "nextRenameAt"}`, and your
 //!   sign-ins end: sign in again under the new name (device keys move with it). 429 `RENAME_TOO_SOON` (with
 //!   `nextRenameAt`), 400 `NAME_INVALID`, 409 `NAME_REGISTERED` (also a name another account gave up in the last 60
-//!   days), 403 `NAME_RESERVED`, `BANNED`. Old names stay in the account's history for moderators.
+//!   days), 403 `NAME_RESERVED`, `BANNED`. Old names stay in the account's history for moderators. 403 `DISCORD_ONLY`
+//!   where that is done in the Discord server alone (`[discord] changes_in_discord_only`).
+//!
+//! A game signed in with a play key changes neither: 403 `KEY_LIMITED`.
 //!
 //! 401 `PRESENCE_NOT_FOUND` (sign in again), 429 with `Retry-After` ([`limits::PLAYERS_PER_TOKEN`],
 //! [`limits::PLAYER_LOOKUPS_PER_NAME`], [`limits::SETTINGS_PER_TOKEN`]).
@@ -34,7 +37,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::http::{error, friends_answer, member, no_store, registry_error, too_many, Accounts};
+use crate::http::{error, friends_answer, member, no_store, owner, registry_error, too_many, Accounts};
 use crate::limits;
 use crate::names;
 use crate::presence::Who;
@@ -191,22 +194,32 @@ struct RenameBody {
 /// The owner renames their gamertag ([`crate::registry::Registry::rename`]). Their sign-ins under the old name end:
 /// the launcher signs in again under the new one (its device key moved with it).
 async fn rename(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<RenameBody>) -> Response {
-    let (token, who) = match member(&a, &h) {
+    let (token, who) = match owner(&a, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
+    if let Err(r) = a.changes_gate() {
+        return r;
+    }
+    if let Err(r) = a.privacy_gate(&who.name) {
+        return r;
+    }
     let now = a.now();
     if let Err(w) = a.limiter().lock().unwrap().take(&format!("pset:{token}"), limits::SETTINGS_PER_TOKEN, now) {
         return too_many(w);
     }
-    let new = b.name.trim().to_string();
-    match a.registry().rename(&who.name, &new, now / 1000) {
+    renamed(&a, &who.name, b.name.trim(), now)
+}
+
+/// `name` becomes `new`, asked by its player (here, or in the Discord server through the bot).
+pub(crate) fn renamed(a: &Accounts, name: &str, new: &str, now: u64) -> Response {
+    match a.registry().rename(name, new, now / 1000) {
         Ok((spelling, next)) => {
-            a.seats().drop_name(&who.name, now);
-            a.presence().lock().unwrap().end_name(&who.name);
+            a.seats().drop_name(name, now);
+            a.presence().lock().unwrap().end_name(name);
             a.friends_changed();
-            eprintln!("identity: {} renamed to {spelling}", who.name);
-            no_store(json!({"name": spelling, "previousName": who.name, "nextRenameAt": next}))
+            eprintln!("identity: {name} renamed to {spelling}");
+            no_store(json!({"name": spelling, "previousName": name, "nextRenameAt": next}))
         }
         Err(e) => registry_error(e),
     }
@@ -233,10 +246,13 @@ struct VisibilityBody {
 }
 
 async fn set_visibility(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<VisibilityBody>) -> Response {
-    let (token, who) = match member(&a, &h) {
+    let (token, who) = match owner(&a, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
+    if let Err(r) = a.privacy_gate(&who.name) {
+        return r;
+    }
     if let Err(w) = a.limiter().lock().unwrap().take(&format!("pset:{token}"), limits::SETTINGS_PER_TOKEN, a.now()) {
         return too_many(w);
     }

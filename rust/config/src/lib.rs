@@ -226,6 +226,14 @@ pub struct DiscordCfg {
     /// server", with `invite_url`.
     #[serde(default)]
     pub required_message: Option<String>,
+    /// true: deleting an account, renaming it and signing out another device happen in the Discord server alone (the
+    /// bot's calls). The same asked of the Identity Provider by a game or a launcher is refused, whatever key it holds,
+    /// so no program can take an account away from its player. Only with `required`.
+    #[serde(default)]
+    pub changes_in_discord_only: bool,
+    /// What a player reads then (at most 200 characters). Unset: that it is done in the Discord server, with `invite_url`.
+    #[serde(default)]
+    pub changes_message: Option<String>,
     /// Sign in with Discord (identity::oauth): the Discord application's id. Unset: off. Its redirect, registered in
     /// Discord's developer portal, is `{identity.public_url}/discord/callback`.
     #[serde(default)]
@@ -312,6 +320,15 @@ pub struct IdentityToken {
     /// (the audience its tokens must name). Empty: any server may take this Identity Provider's accounts.
     #[serde(default)]
     pub audiences: Vec<String>,
+    /// Other keys to publish and take beside the one it signs with, each `kid:base64url-public-key` (as `server keygen`
+    /// prints it): the next one before it is used, the last one until its tokens have run out.
+    #[serde(default)]
+    pub also_keys: Vec<String>,
+    /// The only servers that learn the account ids of a player's friends (`friendAccounts` of `GET friends/names`), by
+    /// their public seat endpoint. The others get names, and ask who is a friend of whom among their own players
+    /// (`POST friends/here`). Absent: every server learns them.
+    #[serde(default)]
+    pub friend_ids_for: Option<Vec<String>>,
 }
 
 fn d_identity_ttl() -> u64 { 600 }
@@ -372,6 +389,12 @@ impl IdentityConfig {
             if d.required_message.as_deref().is_some_and(|m| m.trim().is_empty() || m.len() > 200) {
                 return Err(ConfigError::Invalid("discord.required_message must be 1..200 characters"));
             }
+            if d.changes_message.as_deref().is_some_and(|m| m.trim().is_empty() || m.len() > 200) {
+                return Err(ConfigError::Invalid("discord.changes_message must be 1..200 characters"));
+            }
+            if d.changes_in_discord_only && !d.required {
+                return Err(ConfigError::Invalid("discord.changes_in_discord_only needs required = true (an untied player has no Discord to do it in)"));
+            }
         }
         if !base_url(&cfg.identity.public_url) {
             return Err(ConfigError::Invalid("identity.public_url must be http(s)://host[:port], no path"));
@@ -390,6 +413,12 @@ impl IdentityConfig {
         }
         if !cfg.token.audiences.iter().all(|a| base_url(a)) {
             return Err(ConfigError::Invalid("token.audiences: each one http(s)://host[:port], no path, as the server's endpoint"));
+        }
+        if !cfg.token.friend_ids_for.iter().flatten().all(|a| base_url(a)) {
+            return Err(ConfigError::Invalid("token.friend_ids_for: each one http(s)://host[:port], no path, as the server's endpoint"));
+        }
+        if !cfg.token.also_keys.iter().all(|k| k.split_once(':').is_some_and(|(kid, key)| !kid.is_empty() && !key.is_empty())) {
+            return Err(ConfigError::Invalid("token.also_keys: each one kid:base64url-public-key"));
         }
         let id_ok = |id: &str| (1..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         if !cfg.games.iter().all(|(id, name)| id_ok(id) && game_name_ok(name)) {

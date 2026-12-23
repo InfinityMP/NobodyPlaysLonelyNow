@@ -83,6 +83,23 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
   `uid`. A game server that keeps data for a player keeps it under (`iss`, `uid`). Nothing tells a server that an
   account is gone: it needs its own rule for data nobody uses.
 - The token also lets its audience read that player's friend names (below), and nothing else.
+- **`game` says which game it is for**, when it was asked for with one (`{"aud", "game"}`) or with a play key ("Keys that
+  only play", below). A server takes no token of another game. One without `game` is good for any, which is what released
+  mods send. The id is the one the Identity Provider keeps the game under (`[game_aliases]`): `GET /keys` carries those as
+  `gameAliases`, so a server whose game has another id takes both.
+
+### Replacing the signing key
+
+`[token] also_keys` lists other keys, each `kid:public-key` (as `server keygen` prints it). They are published by `GET
+/keys` and tokens they signed are taken, but none is signed with. Servers fetch the keys every 5 minutes, and again when a
+token names one they don't know. To replace a key with nobody signed out:
+
+1. Make the next one (`server keygen id2`), and list it: `also_keys = ["id2:<its public key>"]`. Restart.
+2. Ten minutes later sign with it: `kid = "id2"`, its file, and the old one listed: `also_keys = ["id1:<its public
+   key>"]`. Restart.
+3. A day later (a token's life, and the seats checked with old tokens) drop the old one from the list.
+
+When a key has leaked, skip step 1 and never list it: every server that asks again stops taking it.
 
 ## How a game server uses the Identity Provider
 
@@ -98,7 +115,12 @@ Same format as seat tickets (`ticket` crate): `<prefix>.<payload>.<sig>`, Ed2551
    once per seat with the player's token (`GET /identity/v1/friends/names`, bearer = the token, whose `aud` is this
    server), and again when the mod brings a fresh token (`PUT /seat/v1/sessions/:id/identity`). Which of those friends are seated here is the
    server's own knowledge, as today.
-   Besides `friends` (names), the answer has `friendAccounts`: `[{"name", "uid"}]`.
+   Besides `friends` (names), the answer has `friendAccounts`: `[{"name", "uid"}]`. With `[token] friend_ids_for` only
+   the servers listed there get those: an account id is for life and the same everywhere, so a server that isn't the
+   network's own learns none of people who never came to it.
+   Any server asks about the players it has instead: `POST /identity/v1/friends/here {"token", "among": [uid, …]}` (at most
+   400, from their own tokens) answers `{"uid", "friends": [uid, …]}`, those among them who are friends of the token's
+   player. The token must be in date.
    A game server without an NPLN lobby has its launcher carry them instead: `PUT /seat/v1/sessions/:id/presence
    {"data"}` (bearer: the session key) leaves what the game shows of where its player is, at most 1024 printable
    characters only that game understands, and answers `{"friends": [{"name", "data"}]}` for the friends seated here.
@@ -176,6 +198,21 @@ below), which is off until `oauth_client_id` is set.
   game and never tied, or one untied since (`profiles.untied_since`; for a database from before the column, counted from
   when this version first opened it). Reserved names stay; a name ban stays in its own table, so a banned name is still
   refused. The log names each deleted gamertag.
+- **An account changes in the Discord server alone** (`changes_in_discord_only`, off by default; needs `required`). Games
+  and launchers hold what signs their player in, and the same key could delete the account, rename it or sign out its other
+  devices. With this on, all three are refused whoever asks (`403 DISCORD_ONLY`, before any PIN is looked at, with
+  `changes_message` or a built-in text), except a device signing itself out. They are the bot's to do, for the Discord
+  account the gamertag is tied to:
+  - `POST /identity/v1/discord/rename {"discordId", "name", "newName"}` (`name`: the gamertag as it is, typed again): as
+    `PUT /players/me/name`, with the same answer, rules and refusals ("Renaming and deleting accounts");
+  - `GET /identity/v1/discord/devices?discordId=`: `{"name", "devices": [{"id", "label", "created", "lastSeen", "games":
+    [name]}], "games": [name]}`, where the account is signed in and the games each device started (the outer `games`: from a
+    device signed in with the PIN, which has no key of its own);
+  - `POST /identity/v1/discord/devices/remove {"discordId", "id"}` signs one out for good with its games; without `id`, all
+    of them. `{"name", "removed"}`; `404 DEVICE_NOT_FOUND`. The PIN still signs in: `/discord/reset-pin` ends that too;
+  - `POST /identity/v1/discord/delete`, above.
+
+  Turn it on last: first this version, then a bot that offers all of them, then the switch.
 - **Leaving unties.** The bot calls `POST /identity/v1/discord/unlink {"discordId"}` when a member leaves, is banned or
   loses the role, and when the player types `/unlink`; that gamertag's sign-ins end at once, and within 30 s its seat on
   every server too (the seat check, "How a game server uses the Identity Provider"). After being away, the bot reads
@@ -255,10 +292,11 @@ be framed, and send no referrer. Every page is limited to 30 per address per 10 
 account per hour.
 
 **Devices.** A device key is `d.<8 hex>.<32 hex>`. Its 128 random bits are stored as a SHA-256 in `device_keys`, so
-checking one costs no Argon2. A gamertag keeps up to 8 keys; a ninth sign-in drops the one unused the longest. A
+checking one costs no Argon2. A gamertag keeps up to 32 keys; one more drops the one unused the longest. A
 signed-in player lists them with `GET /identity/v1/devices` (bearer), which answers `{"devices": [{"id", "label",
 "created", "lastSeen", "current"}]}`, and signs one out for good with `DELETE /identity/v1/devices/{id}`: its key
-stops working and its sign-ins end. A device key deletes the profile as the PIN does. The keys go with the profile.
+stops working and its sign-ins end. A device key deletes the profile as the PIN does (unless accounts change in the Discord
+server alone, above). The keys go with the profile.
 
 `oauth_client_secret_file` and `oauth_bot_token_file` hold the Discord application's secret and its own bot's token.
 Use an application of its own for sign-in, not the links bot's. Its bot needs only Create Instant Invite, plus Manage
@@ -272,6 +310,36 @@ server's own bot reads that channel and acts (Infinity's posts the #welcome card
 sign-in application's bot. A post that fails is logged and the tie stands. A sign-in of a gamertag tied already posts
 nothing, and the bot's own `/link` and register post nothing (the bot knows those). The sign-in bot needs View Channel
 and Send Messages there.
+
+## Keys that only play
+
+A PIN or a device key is the player: whoever holds one can do all the player can. A game needs far less. So a launcher that
+signed its player in asks for a **play key** for each game it starts, and hands the game that one:
+
+- `POST /identity/v1/play-keys {"game"}` (the launcher's presence bearer): `201 {"id", "key", "game"}`, the key shown once.
+- It has the form of a device key (`d.<8 hex>.<32 hex>`) and goes wherever a PIN goes, so every released mod takes it
+  unchanged. The sign-in's answer then has `"onlyGame"`.
+- **It does what playing takes, for its game alone:** signing in, tokens (each names its game, so no other game's server
+  takes one), friends and requests, invitations, what is being played, accepting the privacy policy, reports.
+- **It does nothing to the account.** `403 KEY_LIMITED` for deleting or renaming it, who sees its friends, its devices, a
+  play key of its own, or another game's tokens, invitations and activity. It ties no gamertag to a Discord account.
+- **It ends with what made it:** with the device that asked for it, or, asked for by a device signed in with the PIN, when
+  the PIN changes. `GET /identity/v1/play-keys` lists them, `DELETE /identity/v1/play-keys/{id}` ends one; a game may end its
+  own. A gamertag holds 8 for one game and 128 in all, and one more drops the one unused the longest.
+
+`GET /identity/v1/invites/waiting` is for that launcher too: `{"invites": [{"from", "game", "gameName", "at"}]}`, who
+invites the player to which game. It takes none of them, and says nothing of what they carry: the game does that. And
+`GET /identity/v1/friends?accounts=1` gives each friend's account id as `uid`, for a game that knows its players by account.
+
+A version of the Identity Provider from before play keys takes none of them (they are kept apart from the device keys), so
+going back to one signs games out and gives nobody more than they had.
+
+## Who still uses the old address
+
+An Identity Provider that moved (`also_issuer`) counts, by day and in memory, how often each of its addresses is asked and
+by which client: the first word of the `User-Agent`. No address, gamertag or account. `GET /identity/v1/admin/usage` (from
+its own machine, with the stats token) answers `{"today": {address: {client: requests}}, "yesterday": {…}}`, and the log gets
+each day's sum. The old address can go once nothing but strangers' scanners asks for it.
 
 ## Players' profiles (`/identity/v1/players/*`)
 
@@ -294,7 +362,7 @@ A gamertag can't be deleted on its own: a player renames it, or deletes the whol
   `nextRenameAt` (unix seconds; null: now). Answers `{"name", "previousName", "nextRenameAt"}` and ends the player's
   sign-ins: sign in again under the new name (the PIN and device keys move with it, and so do friends and the reports
   the account filed or that name it). 429 `RENAME_TOO_SOON` (with `nextRenameAt`), `NAME_INVALID`, `NAME_REGISTERED`,
-  `NAME_RESERVED`, `BANNED`.
+  `NAME_RESERVED`, `BANNED`. With `[discord] changes_in_discord_only` both are done through the bot alone.
 - **Delete** (`DELETE /profiles/<name>` with the PIN or a device key, or the bot's `POST /discord/delete`) puts the
   account away: friends, requests, device keys, the Discord tie, avatar and acceptances go; the account id, its names,
   its last Discord account, its bans and the reports by or about it stay, for moderation. Signing in to it then
@@ -363,10 +431,12 @@ server. What it then shows (boards, records, profile stats) is read from those f
      `"state": "playing"` with those three fields (a seat server serves it too), and `"gameName"` when the Identity
      Provider's `[games]` table names that game (`starfoxmp = "SpaceAnimalsMP"`): the operator's name, never the player's.
      A new game is named there, with no update of the other games' mods;
-   - `POST tokens {"aud"}` (bearer: the launcher's presence token): an identity token for that server
-     (`identity::token`, prefix `nplnid1`);
-   - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}]}`, what servers check tokens with;
+   - `POST tokens {"aud", "game"}` (bearer: the launcher's presence token; `game` optional): an identity token for that
+     server (`identity::token`, prefix `nplnid1`);
+   - `GET|POST play-keys`, `DELETE play-keys/:id`: see "Keys that only play";
+   - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}], "gameAliases"}`, what servers check tokens with;
    - `GET friends/names` (bearer: an identity token): `{"name", "uid", "friends": [...], "friendAccounts": [...]}`;
+   - `POST friends/here {"token", "among"}`: which of a server's players are friends;
    - `POST seats/check {"aud", "tokens"}` (at most 32 tokens, all for `aud`; 30 a minute per address):
      `{"gone": [{"index", "name", "reason"}], "unread": [index]}`, see "How a game server uses the Identity Provider";
    - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.

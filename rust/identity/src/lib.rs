@@ -22,6 +22,7 @@ pub mod provider;
 pub mod registry;
 pub mod serve;
 pub mod snapshots;
+pub mod usage;
 
 /// Identity tokens, in a crate of their own: a game server that only checks them needs nothing else of this one.
 pub use identity_token as token;

@@ -20,6 +20,9 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     let issuer = Issuer::from_seed_b64(&cfg.identity.public_url, &t.kid, &seed, t.ttl_secs)
         .map_err(|e| format!("{}: {e}", t.private_key_file.display()))?
         .also_issuers(&cfg.identity.also_issuer);
+    let issuer = t.also_keys.iter().filter_map(|k| k.split_once(':')).try_fold(issuer, |i, (kid, key)| {
+        i.also_key(kid, key).map_err(|_| format!("[token] also_keys: {kid} is no other key's id with a base64url Ed25519 public key"))
+    })?;
     let reg = &cfg.registry;
     let registry = Registry::open(reg.file.as_deref(), &reg.reserved_names, reg.expire_days.unwrap_or(config::IDENTITY_EXPIRE_DAYS)).map_err(|e| e.to_string())?;
     let (profiles, db) = (registry.count(), registry.path().map(|p| p.display().to_string()));
@@ -45,7 +48,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         .with_stats_token(stats_token)
         .with_discord(discord)
         .with_oauth(oauth);
-    let key = format!("{}:{}", issuer.kid(), issuer.public_key_b64());
+    let keys: Vec<String> = issuer.public_keys().into_iter().map(|(kid, key)| format!("{kid}:{key}")).collect();
     let snapshots = match &cfg.snapshots {
         Some(s) => crate::snapshots::Snapshots::from_config(s, system_clock())?,
         None => None,
@@ -54,7 +57,10 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
         Some(s) => println!("snapshots: from {} into {} (at most {} bytes, one per game per server every {} s)", s.server_ids().join(", "), cfg.snapshots.as_ref().unwrap().dir.display(), s.max_bytes(), cfg.snapshots.as_ref().unwrap().min_interval_secs),
         None => println!("snapshots: off (no [[snapshots.server]])"),
     }
-    let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone()).with_audiences(cfg.token.audiences.clone()).with_snapshots(snapshots);
+    let provider = Provider::new(accounts.clone(), issuer, cfg.identity.name.clone())
+        .with_audiences(cfg.token.audiences.clone())
+        .with_friend_ids_for(cfg.token.friend_ids_for.clone())
+        .with_snapshots(snapshots);
 
     // Sweep lapsed sign-ins, rate limits and unused profiles even when no request arrives; and once a minute, while
     // Discord links are required, the gamertags left untied too long.
@@ -99,10 +105,18 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     if !cfg.identity.also_issuer.is_empty() {
         println!("identity: tokens it signed as {} still read as its own ([identity] also_issuer)", cfg.identity.also_issuer.join(", "));
     }
-    println!("token key {key}; tokens last {} s", cfg.token.ttl_secs);
+    println!("token key {}; tokens last {} s", keys[0], cfg.token.ttl_secs);
+    if keys.len() > 1 {
+        println!("also taken and published ([token] also_keys): {}", keys[1..].join(", "));
+    }
     match cfg.token.audiences.as_slice() {
         [] => println!("tokens for any server"),
         only => println!("tokens only for {}", only.join(", ")),
+    }
+    match cfg.token.friend_ids_for.as_deref() {
+        None => println!("friends' account ids: for every server ([token] friend_ids_for is not set)"),
+        Some([]) => println!("friends' account ids: for no server"),
+        Some(only) => println!("friends' account ids: only for {}", only.join(", ")),
     }
     println!("registry: {profiles} profiles in {}", db.unwrap_or_else(|| "memory (no [registry] file!)".to_string()));
     match &cfg.discord {
@@ -117,6 +131,9 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
             }
         ),
         None => println!("discord links: off (gamertag and PIN)"),
+    }
+    if provider.accounts().discord().is_some_and(|d| d.changes_refusal().is_some()) {
+        println!("accounts are deleted and renamed, and other devices signed out, in the Discord server alone");
     }
     if let Some(o) = provider.accounts().oauth() {
         println!(

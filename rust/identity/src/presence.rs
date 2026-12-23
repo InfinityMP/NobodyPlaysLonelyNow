@@ -20,8 +20,9 @@ use crate::names;
 
 /// A presence without any request for this long is gone.
 pub const TTL_MS: u64 = 90_000;
-/// Presences per profile (several devices).
-const MAX_PER_NAME: usize = 4;
+/// Presences per profile: several devices, and on each the launcher and the games it started, which sign in by
+/// themselves.
+const MAX_PER_NAME: usize = 16;
 
 struct Entry {
     key: String,
@@ -237,14 +238,14 @@ mod tests {
     }
 
     #[test]
-    fn at_most_four_per_profile_and_end_name() {
+    fn at_most_so_many_per_profile_and_end_name() {
         let mut p = Presence::default();
         let first = p.sign_in("Ana", "h", 0);
-        for i in 1..=4 {
+        for i in 1..=MAX_PER_NAME as u64 {
             p.sign_in("ana", "h", i);
         }
-        assert_eq!(p.count(), 4);
-        assert!(p.touch(&first, 5).is_none(), "the oldest made room");
+        assert_eq!(p.count(), MAX_PER_NAME);
+        assert!(p.touch(&first, 20).is_none(), "the oldest made room");
         let c = p.changes();
         p.end_name("ANA");
         assert_eq!((p.count(), p.changes()), (0, c + 1));

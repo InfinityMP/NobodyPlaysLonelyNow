@@ -49,6 +49,7 @@ fn idp_at(required: bool, clock: Arc<AtomicU64>) -> (Router, Arc<Registry>) {
         required,
         delete_untied_after_hours: 24,
         custom_message: None,
+        ..DiscordLinks::default()
     };
     let accounts = Accounts::new(Registry::open(None, &[], 365).unwrap(), None, Arc::new(move || clock.load(Ordering::SeqCst)), Arc::new(NoSeats))
         .with_discord(Some(Arc::new(links)));

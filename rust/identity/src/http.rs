@@ -176,6 +176,17 @@ impl Accounts {
         (d.required && id.is_none()).then_some("DISCORD_REQUIRED")
     }
 
+    /// With `[discord] changes_in_discord_only`: `403 DISCORD_ONLY` for whatever takes an account away from its player
+    /// (deleting it, renaming it, signing out another device), whoever asks. The bot's calls are how it is done. Asked
+    /// before a PIN is looked at, so the refusal says nothing about it.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn changes_gate(&self) -> Result<(), Response> {
+        match self.discord.as_ref().and_then(|d| d.changes_refusal()) {
+            Some(message) => Err(error(StatusCode::FORBIDDEN, "DISCORD_ONLY", message)),
+            None => Ok(()),
+        }
+    }
+
     /// Serve this privacy policy (default: the built-in one, not enforced).
     pub fn with_privacy(mut self, policy: Policy) -> Self {
         self.privacy = Arc::new(policy);
@@ -188,8 +199,18 @@ impl Accounts {
         self
     }
 
+    /// The other ids of its games, each with the id it keeps that game under (`[game_aliases]`).
+    pub fn game_aliases(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.game_aliases
+    }
+
+    /// The one game a sign-in bound to `cred` plays, by the id it is kept under; `None`: the player's own sign-in.
+    pub(crate) fn only_game(&self, cred: &str) -> Option<String> {
+        Registry::game_of_cred(cred).map(|g| self.game_id(g.to_string()))
+    }
+
     /// The id a game is kept under: the one sent, unless that is another id of a game.
-    fn game_id(&self, sent: String) -> String {
+    pub(crate) fn game_id(&self, sent: String) -> String {
         self.game_aliases.get(&sent).cloned().unwrap_or(sent)
     }
 
@@ -384,6 +405,7 @@ pub const PUBLIC_PATHS: &[&str] = &[
     "/presence/activity",
     "/friends",
     "/invites",
+    "/invites/waiting",
     "/friends/:name/accept",
     "/friends/:name",
     "/reports",
@@ -412,6 +434,7 @@ pub fn public_router(accounts: Accounts, prefix: &str) -> Router {
         .route(&p("/presence/activity"), put(activity_set).delete(activity_clear))
         .route(&p("/friends"), get(friends_list).post(friend_request))
         .route(&p("/invites"), get(invites_take).post(invite_send))
+        .route(&p("/invites/waiting"), get(invites_waiting))
         .route(&p("/friends/:name/accept"), post(friend_accept))
         .route(&p("/friends/:name"), delete(friend_remove))
         .route(&p("/reports"), get(report_get).post(report_file).delete(report_withdraw))
@@ -515,6 +538,7 @@ pub fn registry_error(e: RegistryError) -> Response {
         }
         RegistryError::Discord(code, _) => (StatusCode::CONFLICT, *code),
         RegistryError::AccountDeleted => (StatusCode::FORBIDDEN, "ACCOUNT_DELETED"),
+        RegistryError::PlayKey => (StatusCode::FORBIDDEN, "KEY_LIMITED"),
         RegistryError::RenameTooSoon(next) => {
             let body = json!({"error": {"code": "RENAME_TOO_SOON", "message": e.to_string(), "nextRenameAt": next}});
             return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
@@ -645,6 +669,9 @@ async fn delete_profile(
     h: HeaderMap,
     Json(b): Json<PinBody>,
 ) -> Response {
+    if let Err(r) = s.changes_gate() {
+        return r;
+    }
     let now = s.now();
     let ip = client_ip(peer, &h);
     if let Err(r) = s.pin_wait(&ip, &name, now) {
@@ -880,7 +907,8 @@ struct PresenceBody {
 }
 
 /// The launcher signs in with name + PIN (never takes a seat). Same PIN
-/// limits as joins; the token then authenticates the friends API.
+/// limits as joins; the token then authenticates the friends API. A device key
+/// or a play key goes where the PIN does; `onlyGame` names a play key's game.
 async fn presence_sign_in(
     State(s): State<Accounts>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -906,14 +934,19 @@ async fn presence_sign_in(
                 return r;
             }
             let token = s.presence.lock().unwrap().sign_in(&display, &hash, now);
-            no_store(json!({
+            let mut answer = json!({
                 "token": token,
                 "name": display,
+                "uid": s.registry.uid(&display),
                 "ttlMs": crate::presence::TTL_MS,
                 "privacyAccepted": s.privacy_accepted(&display),
                 "privacyVersion": s.privacy.version,
                 "privacyEnforced": s.privacy.enforce,
-            }))
+            });
+            if let Some(game) = s.only_game(&hash) {
+                answer["onlyGame"] = json!(game);
+            }
+            no_store(answer)
         }
         Ok((None, _)) => registry_error(RegistryError::NotFound),
         Err(RegistryError::WrongPin) => {
@@ -934,7 +967,7 @@ async fn presence_end(State(s): State<Accounts>, h: HeaderMap) -> StatusCode {
 
 /// What the player is doing: the game, the server and whether friends may join. Friends see "playing".
 async fn activity_set(State(s): State<Accounts>, h: HeaderMap, Json(mut a): Json<Activity>) -> Response {
-    let (token, _) = match member(&s, &h) {
+    let (token, who) = match member(&s, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -945,6 +978,9 @@ async fn activity_set(State(s): State<Accounts>, h: HeaderMap, Json(mut a): Json
         return error(StatusCode::BAD_REQUEST, "ACTIVITY_INVALID", "game: 1-24 of a-z 0-9 -; server: http(s)://host[:port]");
     }
     a.game = s.game_id(a.game);
+    if let Err(r) = plays(&s, &who, Some(&a.game)) {
+        return r;
+    }
     s.presence.lock().unwrap().set_activity(&token, Some(a));
     StatusCode::NO_CONTENT.into_response()
 }
@@ -962,7 +998,7 @@ async fn activity_clear(State(s): State<Accounts>, h: HeaderMap) -> Response {
 /// The devices signed in with Discord (each its own key): `{"devices": [{"id", "label", "created", "lastSeen",
 /// "current"}]}`, the latest used first; `current`: the one asking.
 async fn devices_list(State(s): State<Accounts>, h: HeaderMap) -> Response {
-    let (_, who) = match me(&s, &h) {
+    let (_, who) = match owner(&s, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -976,12 +1012,18 @@ async fn devices_list(State(s): State<Accounts>, h: HeaderMap) -> Response {
     no_store(json!({"devices": list}))
 }
 
-/// A device signs out for good: its key no longer signs in, and its sign-ins end now. 404 `NOT_FOUND`.
+/// A device signs out for good: its key no longer signs in, and its sign-ins end now. 404 `NOT_FOUND`. While changes
+/// are made in the Discord server alone, a device signs out only itself ([`Accounts::changes_gate`]).
 async fn device_remove(State(s): State<Accounts>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    let (_, who) = match me(&s, &h) {
+    let (_, who) = match owner(&s, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
+    if Registry::device_of_cred(&who.pin_hash) != Some(id.as_str()) {
+        if let Err(r) = s.changes_gate() {
+            return r;
+        }
+    }
     match s.registry.remove_device(&who.name, &id) {
         Ok(()) => {
             // its sign-ins fail `me` from now on; the friends long-poll learns at once
@@ -992,6 +1034,27 @@ async fn device_remove(State(s): State<Accounts>, h: HeaderMap, Path(id): Path<S
     }
 }
 
+/// [`me`], and the player themselves: `403 KEY_LIMITED` for a game signed in with a play key.
+#[allow(clippy::result_large_err)]
+pub(crate) fn owner(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Response> {
+    let (token, who) = me(s, h)?;
+    match Registry::game_of_cred(&who.pin_hash) {
+        Some(_) => Err(registry_error(RegistryError::PlayKey)),
+        None => Ok((token, who)),
+    }
+}
+
+/// A play key speaks for its own game alone: `403 KEY_LIMITED` when `game` is another. A client that names none is an
+/// older one, and may.
+#[allow(clippy::result_large_err)]
+pub(crate) fn plays(s: &Accounts, who: &Who, game: Option<&str>) -> Result<(), Response> {
+    match (s.only_game(&who.pin_hash), game) {
+        (Some(only), Some(game)) if only != game => {
+            Err(error(StatusCode::FORBIDDEN, "KEY_LIMITED", format!("this key plays {only} alone, not {game}")))
+        }
+        _ => Ok(()),
+    }
+}
 /// The presence behind the bearer token, still bound to the profile's
 /// current PIN; else 401 (sign in again).
 #[allow(clippy::result_large_err)]
@@ -1019,8 +1082,10 @@ pub(crate) fn member(s: &Accounts, h: &HeaderMap) -> Result<(String, Who), Respo
 }
 
 #[derive(Deserialize)]
-struct Since {
+struct FriendsQuery {
     since: Option<u64>,
+    /// 1: each friend's account id too, as `uid`.
+    accounts: Option<u8>,
 }
 
 /// How long a friends long-poll waits for a change.
@@ -1038,7 +1103,9 @@ fn friends_cursor(answer: &serde_json::Value) -> u64 {
 
 /// Friends with their state, and requests both ways. With `?since=<cursor>`
 /// from the last answer, waits (up to 25 s) until this player's list changes.
-async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: HeaderMap) -> Response {
+/// `?accounts=1` gives each friend's account id (`uid`) too: what a game knows
+/// them by when they meet in it.
+async fn friends_list(State(s): State<Accounts>, Query(q): Query<FriendsQuery>, h: HeaderMap) -> Response {
     let (token, who) = match member(&s, &h) {
         Ok(x) => x,
         Err(r) => return r,
@@ -1047,7 +1114,7 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
         return too_many(w);
     }
     let mut seen = s.epoch();
-    let mut answer = match friends_answer(&s, &who) {
+    let mut answer = match friends_of(&s, &who, q.accounts == Some(1)) {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -1061,7 +1128,7 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
             let epoch = s.epoch();
             if epoch != seen {
                 seen = epoch;
-                answer = match friends_answer(&s, &who) {
+                answer = match friends_of(&s, &who, q.accounts == Some(1)) {
                     Ok(a) => a,
                     Err(r) => return r,
                 };
@@ -1073,6 +1140,23 @@ async fn friends_list(State(s): State<Accounts>, Query(q): Query<Since>, h: Head
     }
     answer["cursor"] = json!(cursor);
     no_store(answer)
+}
+
+/// [`friends_answer`], with the friends' account ids when asked for.
+#[allow(clippy::result_large_err)]
+fn friends_of(s: &Accounts, who: &Who, accounts: bool) -> Result<serde_json::Value, Response> {
+    let mut answer = friends_answer(s, who)?;
+    if accounts {
+        let uid = s.registry.uid_signed_in(&who.name, &who.pin_hash).unwrap_or_default();
+        let ids: std::collections::HashMap<String, String> =
+            s.registry.friends_of_uid(&uid).map_err(registry_error)?.unwrap_or_default().into_iter().collect();
+        for f in answer["friends"].as_array_mut().into_iter().flatten() {
+            if let Some(uid) = f["name"].as_str().and_then(|n| ids.get(n)) {
+                f["uid"] = json!(uid);
+            }
+        }
+    }
+    Ok(answer)
 }
 
 /// What a friends answer shows, without its cursor.
@@ -1171,6 +1255,9 @@ async fn invite_send(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<Invi
         return game_invalid();
     }
     let game = b.game.map(|g| s.game_id(g));
+    if let Err(r) = plays(&s, &who, game.as_deref()) {
+        return r;
+    }
     let friends = match s.registry.friend_lists(&who.name) {
         Ok(l) => l.friends,
         Err(e) => return registry_error(e),
@@ -1209,6 +1296,9 @@ async fn invites_take(State(s): State<Accounts>, Query(q): Query<InvitesQuery>, 
         return game_invalid();
     }
     let game = q.game.map(|g| s.game_id(g));
+    if let Err(r) = plays(&s, &who, game.as_deref()) {
+        return r;
+    }
     let mut inv = s.invites.lock().unwrap();
     let waiting: Vec<Invite> =
         inv.remove(&who.key).unwrap_or_default().into_iter().filter(|i| now.saturating_sub(i.at) < INVITE_TTL_MS).collect();
@@ -1219,6 +1309,34 @@ async fn invites_take(State(s): State<Accounts>, Query(q): Query<InvitesQuery>, 
     drop(inv);
     let list: Vec<_> = mine.into_iter().map(|i| json!({"from": i.from, "data": i.data, "at": i.at})).collect();
     no_store(json!({"invites": list}))
+}
+
+/// Which invitations wait for the caller, in every game: `{"invites": [{"from", "game", "gameName", "at"}]}`, the
+/// latest first. They stay for their games to take, and what they carry is not told: for a launcher that says "Ana
+/// invites you to Star Fox" and starts that game. One sent by a client that names no game is left out.
+async fn invites_waiting(State(s): State<Accounts>, h: HeaderMap) -> Response {
+    let (token, who) = match member(&s, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let now = s.now();
+    if let Err(w) = s.limiter.lock().unwrap().take(&format!("fget:{token}"), limits::FRIENDS_GET_PER_TOKEN, now) {
+        return too_many(w);
+    }
+    let only = s.only_game(&who.pin_hash);
+    let inv = s.invites.lock().unwrap();
+    let mut list: Vec<(u64, serde_json::Value)> = inv
+        .get(&who.key)
+        .into_iter()
+        .flatten()
+        .filter(|i| now.saturating_sub(i.at) < INVITE_TTL_MS)
+        .filter_map(|i| Some((i, i.game.as_ref()?)))
+        .filter(|(_, game)| only.as_ref().is_none_or(|o| o == *game))
+        .map(|(i, game)| (i.at, json!({"from": i.from, "game": game, "gameName": s.games.get(game), "at": i.at})))
+        .collect();
+    drop(inv);
+    list.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    no_store(json!({"invites": list.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}))
 }
 
 /// Ask someone to be friends (or accept, if they asked first).

@@ -9,9 +9,12 @@
 //!   (its public seat endpoint), which it hands that server to take a seat. With `[token] audiences`, only those
 //!   servers: any other gets `403 AUDIENCE_NOT_ALLOWED` and keeps its own accounts.
 //! - `GET /identity/v1/keys`: the keys tokens are signed with, for servers to check them.
+//! - `POST /identity/v1/play-keys {"game"}`: a signed-in launcher asks for a play key, which it hands a game instead of the
+//!   player's own key ([`crate::registry::Registry::add_play_key`]). `GET` lists them, `DELETE .../<id>` ends one.
 //! - `GET /identity/v1/friends/names` with `Authorization: Bearer <identity token>`: the token's player's friends,
 //!   for the server it was addressed to (the lobby gives the game its players' friends): `friends` by name, and
-//!   `friendAccounts` the same with their account ids.
+//!   `friendAccounts` the same with their account ids, for the servers of `[token] friend_ids_for` alone when it is set.
+//! - `POST /identity/v1/friends/here {"token", "among"}`: which of a server's own players are friends of one of them.
 //! - `GET /identity/v1/status`: who this Identity Provider is, for a launcher and a server checking an address
 //!   (`discordSignIn`: the routes of [`crate::oauth`] are on).
 //! - `POST /identity/v1/seats/check {"aud", "tokens"}`: a game server asks which of its seated players no longer play
@@ -21,18 +24,20 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::http::{bearer, client_ip, error, member, no_store, registry_error, too_many, Accounts};
+use crate::http::{bearer, client_ip, error, me, member, no_store, owner, plays, registry_error, too_many, Accounts};
 use crate::limits;
-use crate::registry::RegistryError;
-use crate::token::{valid_audience, Issuer, TokenError};
+use crate::presence::valid_game;
+use crate::registry::{Registry, RegistryError};
+use crate::token::{valid_audience, Issuer, Subject, TokenError};
+use crate::usage::Usage;
 
 /// The prefix the Identity Provider serves everything under.
 pub const PREFIX: &str = "/identity/v1";
@@ -45,13 +50,32 @@ pub struct Provider {
     name: Arc<String>,
     /// The only servers tokens are signed for (empty: any).
     audiences: Arc<Vec<String>>,
+    /// The only servers that learn the account ids of a player's friends (`None`: every server).
+    friend_ids_for: Arc<Option<Vec<String>>>,
+    /// How often it is reached by each of its names (`crate::usage`).
+    usage: Arc<Usage>,
     /// The network's game servers' stats snapshots (`crate::snapshots`); None: nobody uploads.
     snapshots: Option<Arc<crate::snapshots::Snapshots>>,
 }
 
 impl Provider {
     pub fn new(accounts: Accounts, issuer: Issuer, name: impl Into<String>) -> Self {
-        Self { accounts, issuer: Arc::new(issuer), name: Arc::new(name.into()), audiences: Arc::new(Vec::new()), snapshots: None }
+        Self {
+            accounts,
+            issuer: Arc::new(issuer),
+            name: Arc::new(name.into()),
+            audiences: Arc::default(),
+            friend_ids_for: Arc::default(),
+            usage: Arc::default(),
+            snapshots: None,
+        }
+    }
+
+    /// Give the account ids of a player's friends to these servers alone (`[token] friend_ids_for`); `None` keeps every
+    /// server.
+    pub fn with_friend_ids_for(mut self, servers: Option<Vec<String>>) -> Self {
+        self.friend_ids_for = Arc::new(servers);
+        self
     }
 
     /// Sign tokens only for these servers' public seat endpoints (`[token] audiences`); empty keeps any server.
@@ -86,8 +110,12 @@ pub fn router(provider: Provider) -> Router {
         .route(&p("/status"), get(status))
         .route(&p("/keys"), get(keys))
         .route(&p("/tokens"), post(token))
+        .route(&p("/play-keys"), get(play_keys).post(play_key))
+        .route(&p("/play-keys/:id"), delete(play_key_remove))
         .route(&p("/friends/names"), get(friend_names))
+        .route(&p("/friends/here"), post(friends_here))
         .route(&p("/seats/check"), post(seats_check))
+        .route(&p("/admin/usage"), get(usage))
         .with_state(provider.clone());
     let all = crate::http::router(provider.accounts.clone(), PREFIX)
         .merge(own)
@@ -97,11 +125,25 @@ pub fn router(provider: Provider) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         // after the 16 KiB limit: snapshots have their own (`[snapshots] max_bytes`)
         .merge(crate::snapshots::router(provider.snapshots.clone(), PREFIX));
-    crate::http::log_requests(all, "identity")
+    crate::http::log_requests(crate::usage::counted(all, provider), "identity")
+}
+
+/// How often it was reached by each of its names, and by which clients ([`Usage::told`]): loopback, the stats token.
+async fn usage(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    if !crate::http::stats_ok(&s.accounts, peer, &h) {
+        return error(StatusCode::FORBIDDEN, "FORBIDDEN", "stats token only");
+    }
+    no_store(s.usage.told(s.accounts.now()))
+}
+
+impl Provider {
+    pub(crate) fn usage(&self) -> &Usage {
+        &self.usage
+    }
 }
 
 /// The request's Host header: which of its names it was reached by.
-fn host(h: &HeaderMap) -> Option<&str> {
+pub(crate) fn host(h: &HeaderMap) -> Option<&str> {
     h.get(header::HOST).and_then(|v| v.to_str().ok())
 }
 
@@ -129,7 +171,13 @@ async fn status(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<Socket
 async fn keys(State(s): State<Provider>, h: HeaderMap) -> Response {
     let i = &s.issuer;
     let iss = i.name_for_host(host(&h));
-    let mut r = Json(json!({"issuer": iss, "keys": [{"kid": i.kid(), "publicKey": i.public_key_b64()}]})).into_response();
+    let keys: Vec<_> = i.public_keys().into_iter().map(|(kid, key)| json!({"kid": kid, "publicKey": key})).collect();
+    let mut answer = json!({"issuer": iss, "keys": keys});
+    // A token names its game by the id kept here; a server whose game has another id finds out so.
+    if !s.accounts.game_aliases().is_empty() {
+        answer["gameAliases"] = json!(s.accounts.game_aliases());
+    }
+    let mut r = Json(answer).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, "public, max-age=300".parse().unwrap());
     r.headers_mut().insert(header::VARY, "Host".parse().unwrap());
     r
@@ -140,6 +188,9 @@ async fn keys(State(s): State<Provider>, h: HeaderMap) -> Response {
 struct TokenBody {
     /// The public seat endpoint of the server the token is for.
     aud: String,
+    /// The game it is for: the token then says so, and that game's servers alone take it. A play key's is always its own.
+    #[serde(default)]
+    game: Option<String>,
 }
 
 /// A token for one server, for the signed-in launcher's player (consent first, when it is enforced).
@@ -163,6 +214,14 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
             "this Identity Provider's accounts play only on its own servers; this server keeps its own accounts",
         );
     }
+    if b.game.as_deref().is_some_and(|g| !valid_game(g)) {
+        return error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: 1-24 of a-z 0-9 -");
+    }
+    let game = b.game.map(|g| a.game_id(g));
+    if let Err(r) = plays(a, &who, game.as_deref()) {
+        return r;
+    }
+    let game = game.or_else(|| a.only_game(&who.pin_hash));
     if let Err(r) = a.discord_gate(&who.name) {
         return r;
     }
@@ -170,8 +229,71 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
         return error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"); // deleted since `member`
     };
     // Signed as the name it was asked by: a launcher or server that knows only the old name keeps seeing that one.
-    let token = s.issuer.sign_as(s.issuer.name_for_host(host(&h)), &who.key, &uid, &who.name, &b.aud, now / 1000);
+    let subject = Subject { sub: &who.key, uid: &uid, name: &who.name, aud: &b.aud, game: game.as_deref() };
+    let token = s.issuer.issue(s.issuer.name_for_host(host(&h)), &subject, now / 1000);
     no_store(json!({"token": token, "name": who.name, "aud": b.aud, "expiresAt": now / 1000 + s.issuer.ttl_secs()}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlayKeyBody {
+    game: String,
+}
+
+/// `POST /identity/v1/play-keys {"game"}`: a key that plays that game as the player and does nothing to their account:
+/// `{"id", "key", "game"}`, the key shown once. It goes where a PIN goes. The launcher keeps it for the game and hands it
+/// over instead of the key it signed in with itself. 403 `KEY_LIMITED` for one signed in with a play key.
+async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKeyBody>) -> Response {
+    let a = &s.accounts;
+    let (_, who) = match owner(a, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if let Err(r) = a.privacy_gate(&who.name) {
+        return r;
+    }
+    let now = a.now();
+    if let Err(w) = a.limiter().lock().unwrap().take(&format!("playkey:{}", who.key), limits::PLAY_KEYS_PER_NAME, now) {
+        return too_many(w);
+    }
+    if !valid_game(&b.game) {
+        return error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: 1-24 of a-z 0-9 -");
+    }
+    let game = a.game_id(b.game);
+    match a.registry().add_play_key(&who.name, &who.pin_hash, &game, now / 1000) {
+        Ok((id, key)) => (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(json!({"id": id, "key": key, "game": game}))).into_response(),
+        Err(RegistryError::NotFound) => error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"),
+        Err(e) => registry_error(e),
+    }
+}
+
+/// The player's play keys: `{"playKeys": [{"id", "game", "device", "created", "lastSeen"}]}`, the latest used first.
+/// `device`: the id of the device it was made on, null for one signed in with the PIN.
+async fn play_keys(State(s): State<Provider>, h: HeaderMap) -> Response {
+    match owner(&s.accounts, &h) {
+        Ok((_, who)) => no_store(json!({"playKeys": s.accounts.registry().play_keys(&who.name)})),
+        Err(r) => r,
+    }
+}
+
+/// A play key ends, and the sign-ins made with it. A game ends its own alone. 404 `KEY_NOT_FOUND`.
+async fn play_key_remove(State(s): State<Provider>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    let a = &s.accounts;
+    let (_, who) = match me(a, &h) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if Registry::game_of_cred(&who.pin_hash).is_some() && who.pin_hash.split(':').nth(2) != Some(id.as_str()) {
+        return registry_error(RegistryError::PlayKey);
+    }
+    match a.registry().remove_play_key(&who.name, &id) {
+        Ok(()) => {
+            a.friends_changed();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(RegistryError::NotFound) => error(StatusCode::NOT_FOUND, "KEY_NOT_FOUND", "no such key"),
+        Err(e) => registry_error(e),
+    }
 }
 
 /// The friends of the token's player, by name, for the server the token was addressed to.
@@ -192,12 +314,54 @@ async fn friend_names(State(s): State<Provider>, h: HeaderMap) -> Response {
     // By account, not by name: a token outlives its profile by a few minutes, and the name may be someone else's.
     let Some(uid) = claims.uid else { return unauthorized(TokenError::Malformed) };
     match a.registry().friends_of_uid(&uid) {
-        Ok(Some(l)) => no_store(json!({
-            "name": claims.name,
-            "uid": uid,
-            "friends": l.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-            "friendAccounts": l.iter().map(|(name, uid)| json!({"name": name, "uid": uid})).collect::<Vec<_>>(),
-        })),
+        Ok(Some(l)) => {
+            let mut answer = json!({"name": claims.name, "uid": uid, "friends": l.iter().map(|(name, _)| name).collect::<Vec<_>>()});
+            // An account id is for life, and the same on every server: only the servers it was meant for get those of
+            // people who never came to them.
+            if s.friend_ids_for.as_ref().as_ref().is_none_or(|only| only.contains(&claims.aud)) {
+                answer["friendAccounts"] = l.iter().map(|(name, uid)| json!({"name": name, "uid": uid})).collect();
+            }
+            no_store(answer)
+        }
+        Ok(None) => unauthorized(TokenError::Expired),
+        Err(e) => registry_error(e),
+    }
+}
+
+/// Accounts one `friends/here` may ask about (the 16 KiB body limit holds about 430).
+pub const MAX_AMONG: usize = 400;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FriendsHereBody {
+    /// The identity token the player brought, still in date.
+    token: String,
+    /// The account ids of the players the server has: from the tokens they brought.
+    among: Vec<String>,
+}
+
+/// `POST /identity/v1/friends/here {"token", "among"}`: which of a server's own players are friends of the one whose token
+/// it is: `{"uid", "friends": [uid]}`, those of `among` who are. The server names the accounts, from their own tokens, so
+/// it learns nothing of friends who never came. 401 `TOKEN_INVALID`; 400 `TOO_MANY` past [`MAX_AMONG`].
+async fn friends_here(State(s): State<Provider>, Json(b): Json<FriendsHereBody>) -> Response {
+    let a = &s.accounts;
+    let unauthorized = |e: TokenError| error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", e);
+    let claims = match s.issuer.verifier().verify(&b.token, None, a.now() / 1000) {
+        Ok(c) => c,
+        Err(e) => return unauthorized(e),
+    };
+    if let Err(w) = a.limiter().lock().unwrap().take(&format!("fnames:{}", claims.sub), limits::FRIENDS_GET_PER_TOKEN, a.now()) {
+        return too_many(w);
+    }
+    if b.among.len() > MAX_AMONG {
+        return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_AMONG} accounts a call"));
+    }
+    if a.registry().banned_name(&claims.name) {
+        return registry_error(RegistryError::Banned);
+    }
+    let Some(uid) = claims.uid else { return unauthorized(TokenError::Malformed) };
+    match a.registry().friends_here(&uid, &b.among) {
+        Ok(Some(friends)) => no_store(json!({"uid": uid, "friends": friends})),
         Ok(None) => unauthorized(TokenError::Expired),
         Err(e) => registry_error(e),
     }

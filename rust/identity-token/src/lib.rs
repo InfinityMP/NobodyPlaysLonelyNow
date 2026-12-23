@@ -48,8 +48,37 @@ pub struct Claims {
     pub name: String,
     /// The public seat endpoint of the server the token is for.
     pub aud: String,
+    /// The game it is for, by the id the Identity Provider keeps it under. A server takes only its own game's
+    /// ([`Claims::for_game`]), so a key that plays one game takes no seat in another. `None`: the player's software did
+    /// not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<String>,
     pub iat: u64,
     pub exp: u64,
+}
+
+impl Claims {
+    /// These claims at a server of the game with one of these ids: [`TokenError::WrongGame`] when the token is for
+    /// another game. One that names no game is good for any.
+    pub fn for_game(self, ids: &[&str]) -> Result<Claims, TokenError> {
+        match &self.game {
+            Some(g) if !ids.contains(&g.as_str()) => Err(TokenError::WrongGame),
+            _ => Ok(self),
+        }
+    }
+}
+
+/// Who a token is for, and where: what [`Issuer::issue`] signs.
+#[derive(Debug, Clone, Copy)]
+pub struct Subject<'a> {
+    /// The profile's name key.
+    pub sub: &'a str,
+    /// The account id.
+    pub uid: &'a str,
+    pub name: &'a str,
+    /// The server's public seat endpoint.
+    pub aud: &'a str,
+    pub game: Option<&'a str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +90,7 @@ pub enum TokenError {
     BadSignature,
     WrongIssuer,
     WrongAudience,
+    WrongGame,
     Expired,
     WrongVersion,
 }
@@ -74,6 +104,7 @@ impl std::fmt::Display for TokenError {
             TokenError::BadSignature => "bad identity token signature",
             TokenError::WrongIssuer => "identity token from another Identity Provider",
             TokenError::WrongAudience => "identity token for another server",
+            TokenError::WrongGame => "identity token for another game",
             TokenError::Expired => "identity token expired",
             TokenError::WrongVersion => "unsupported identity token version",
         })
@@ -91,6 +122,12 @@ pub fn valid_audience(aud: &str) -> bool {
         && !rest.starts_with(':')
 }
 
+/// An Ed25519 public key in base64url.
+fn public_key(b64: &str) -> Result<VerifyingKey, TokenError> {
+    let b: [u8; 32] = B64.decode(b64.trim()).ok().and_then(|b| b.try_into().ok()).ok_or(TokenError::Malformed)?;
+    VerifyingKey::from_bytes(&b).map_err(|_| TokenError::Malformed)
+}
+
 /// The Identity Provider's signing key, its id and its public URL.
 pub struct Issuer {
     iss: String,
@@ -99,11 +136,13 @@ pub struct Issuer {
     ttl_secs: u64,
     /// Its earlier public URLs: tokens it signed under them still read as its own (`[identity] also_issuer`).
     also: Vec<String>,
+    /// Its other keys, by id: the one it will sign with next, or the one it signed with before.
+    others: Vec<(String, VerifyingKey)>,
 }
 
 impl Issuer {
     pub fn new(iss: impl Into<String>, kid: impl Into<String>, key: SigningKey, ttl_secs: u64) -> Self {
-        Self { iss: iss.into(), kid: kid.into(), key, ttl_secs, also: Vec::new() }
+        Self { iss: iss.into(), kid: kid.into(), key, ttl_secs, also: Vec::new(), others: Vec::new() }
     }
 
     /// From the 32-byte seed encoded as base64url (`server keygen`).
@@ -121,6 +160,28 @@ impl Issuer {
     pub fn also_issuers(mut self, also: &[String]) -> Self {
         self.also = also.iter().filter(|a| **a != self.iss).cloned().collect();
         self
+    }
+
+    /// Whether it has another public URL than the one it signs as.
+    pub fn has_other_names(&self) -> bool {
+        !self.also.is_empty()
+    }
+
+    /// Publish this key too (base64url Ed25519 public key), and read tokens it signed as its own. That is how a signing
+    /// key is replaced with nobody signed out: publish the next one, give the servers time to fetch it, sign with it
+    /// while the old one stays published, then drop the old one.
+    pub fn also_key(mut self, kid: &str, key_b64: &str) -> Result<Self, TokenError> {
+        if kid.is_empty() || kid == self.kid || self.others.iter().any(|(k, _)| k == kid) {
+            return Err(TokenError::Malformed);
+        }
+        self.others.push((kid.into(), public_key(key_b64)?));
+        Ok(self)
+    }
+
+    /// Every key it publishes, as (id, base64url public key): the one it signs with first.
+    pub fn public_keys(&self) -> Vec<(&str, String)> {
+        let others = self.others.iter().map(|(kid, key)| (kid.as_str(), B64.encode(key.as_bytes())));
+        std::iter::once((self.kid.as_str(), self.public_key_b64())).chain(others).collect()
     }
 
     pub fn kid(&self) -> &str {
@@ -153,15 +214,21 @@ impl Issuer {
 
     /// The same, naming `iss` as its issuer: one of its own names (`name_for_host`).
     pub fn sign_as(&self, iss: &str, sub: &str, uid: &str, name: &str, aud: &str, now: u64) -> String {
+        self.issue(iss, &Subject { sub, uid, name, aud, game: None }, now)
+    }
+
+    /// A token for `who`, naming `iss` (one of its own names) as its issuer. `now` in seconds.
+    pub fn issue(&self, iss: &str, who: &Subject, now: u64) -> String {
         let iss = if iss == self.iss || self.also.iter().any(|a| a == iss) { iss } else { &self.iss };
         let claims = Claims {
             v: 1,
             iss: iss.to_string(),
             kid: self.kid.clone(),
-            sub: sub.into(),
-            uid: Some(uid.into()),
-            name: name.into(),
-            aud: aud.into(),
+            sub: who.sub.into(),
+            uid: Some(who.uid.into()),
+            name: who.name.into(),
+            aud: who.aud.into(),
+            game: who.game.map(Into::into),
             iat: now,
             exp: now + self.ttl_secs,
         };
@@ -170,11 +237,11 @@ impl Issuer {
         let sig = self.key.sign(input.as_bytes());
         format!("{input}.{}", B64.encode(sig.to_bytes()))
     }
-
-    /// A verifier that knows this issuer's key.
+    /// A verifier that knows this issuer's keys.
     pub fn verifier(&self) -> Verifier {
         let mut v = Verifier::new(&self.iss).also_issuers(&self.also);
         v.keys.push((self.kid.clone(), self.key.verifying_key()));
+        v.keys.extend(self.others.iter().cloned());
         v
     }
 }
@@ -211,8 +278,7 @@ impl Verifier {
 
     /// Trust `key_b64` (base64url Ed25519 public key) under `kid`.
     pub fn add(&mut self, kid: &str, key_b64: &str) -> Result<(), TokenError> {
-        let b: [u8; 32] = B64.decode(key_b64.trim()).ok().and_then(|b| b.try_into().ok()).ok_or(TokenError::Malformed)?;
-        let key = VerifyingKey::from_bytes(&b).map_err(|_| TokenError::Malformed)?;
+        let key = public_key(key_b64)?;
         self.keys.retain(|(k, _)| k != kid);
         self.keys.push((kid.into(), key));
         Ok(())
@@ -367,6 +433,58 @@ mod tests {
             let input = format!("{PREFIX}.{}", B64.encode(payload));
             let t = format!("{input}.{}", B64.encode(i.key.sign(input.as_bytes()).to_bytes()));
             assert_eq!(i.verifier().verify(&t, Some(AUD), 1000).unwrap().uid.as_deref(), uid);
+        }
+    }
+
+    /// A token that names its game is good only at that game's servers; one that names none is good at any, and has not
+    /// changed by a byte.
+    #[test]
+    fn a_token_for_one_game_is_no_good_in_another() {
+        let i = issuer(1);
+        let who = Subject { sub: "ana", uid: "u1", name: "Ana", aud: AUD, game: None };
+        let plain = i.issue(ISS, &who, 1000);
+        assert_eq!(plain, i.sign("ana", "u1", "Ana", AUD, 1000));
+        assert!(!String::from_utf8(B64.decode(plain.split('.').nth(1).unwrap()).unwrap()).unwrap().contains("game"));
+        let read = |t: &str| i.verifier().verify(t, Some(AUD), 1000).unwrap();
+        assert!(read(&plain).for_game(&["starfoxmp"]).is_ok());
+        let t = i.issue(ISS, &Subject { game: Some("starfoxmp"), ..who }, 1000);
+        assert_eq!(read(&t).game.as_deref(), Some("starfoxmp"));
+        assert!(read(&t).for_game(&["star-fox", "starfoxmp"]).is_ok());
+        assert_eq!(read(&t).for_game(&["mkwmp"]), Err(TokenError::WrongGame));
+        // The longest there can be still fits what servers take.
+        let long = "a".repeat(16);
+        let (aud, uid, game) = (format!("https://{}.example.net:65535", "a".repeat(174)), "f".repeat(32), "g".repeat(24));
+        assert!(aud.len() == 200 && valid_audience(&aud));
+        let t = i.issue(ISS, &Subject { sub: &long, uid: &uid, name: &long, aud: &aud, game: Some(&game) }, 4_000_000_000);
+        assert!(t.len() < MAX_LEN, "{}", t.len());
+    }
+
+    /// The signing key is replaced and nobody has to sign in again: a server reads the old key's tokens and the new
+    /// one's at every step.
+    #[test]
+    fn a_signing_key_is_replaced_step_by_step() {
+        let key = |seed: u8| SigningKey::from_bytes(&[seed; 32]);
+        let public = |seed: u8| B64.encode(key(seed).verifying_key().as_bytes());
+        let before = Issuer::new(ISS, "id1", key(1), 600);
+        let announced = Issuer::new(ISS, "id1", key(1), 600).also_key("id2", &public(2)).unwrap();
+        let after = Issuer::new(ISS, "id2", key(2), 600).also_key("id1", &public(1)).unwrap();
+        let token = |i: &Issuer| i.sign("ana", "u1", "Ana", AUD, 1000);
+        // What each step publishes, as a server fetches it.
+        let server = |i: &Issuer| {
+            let mut v = Verifier::new(ISS);
+            i.public_keys().iter().for_each(|(kid, k)| v.add(kid, k).unwrap());
+            v
+        };
+        assert_eq!(announced.public_keys(), [("id1", public(1)), ("id2", public(2))]);
+        assert_eq!(after.public_keys(), [("id2", public(2)), ("id1", public(1))]);
+        assert_eq!(server(&before).verify(&token(&after), Some(AUD), 1000), Err(TokenError::UnknownKey), "it fetches the keys again then");
+        for v in [server(&announced), server(&after), announced.verifier(), after.verifier()] {
+            for t in [token(&before), token(&announced), token(&after)] {
+                assert!(v.verify(&t, Some(AUD), 1000).is_ok());
+            }
+        }
+        for (kid, k) in [("", public(2)), ("id1", public(2)), ("id2", "no key".to_string())] {
+            assert!(Issuer::new(ISS, "id1", key(1), 600).also_key(kid, &k).is_err(), "{kid}");
         }
     }
 

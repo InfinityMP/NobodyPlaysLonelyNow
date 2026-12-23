@@ -29,6 +29,7 @@
 //! | others' profiles   | profile    | 20 per minute (within the row above) |
 //! | profile settings   | presence   | 10 per minute  |
 //! | identity tokens    | presence   | 30 per minute  |
+//! | play keys made     | profile    | 60 per hour    |
 //! | Discord links      | Discord id | 10 per hour    |
 //! | /link wrong PINs   | Discord id | 3 free, then waits doubling 1 min → 1 h; the 20th in 48 h bans it (guessing.rs) |
 //! | wrong PINs, names  | ip         | 5 different gamertags in 24 h ban the address (guessing.rs) |
@@ -79,6 +80,8 @@ pub const PLAYER_LOOKUPS_PER_NAME: Limit = Limit { max: 20, window_ms: 60_000 };
 /// Profile settings changed (who sees the friends list), per presence.
 pub const SETTINGS_PER_TOKEN: Limit = Limit { max: 10, window_ms: 60_000 };
 pub const ID_TOKENS_PER_TOKEN: Limit = Limit { max: 30, window_ms: 60_000 };
+/// Play keys made: a launcher makes one for each game, once.
+pub const PLAY_KEYS_PER_NAME: Limit = Limit { max: 60, window_ms: 3_600_000 };
 pub const LINK_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
 /// A Discord account's PIN resets (only the resets that happen count): one, then 30 minutes.
 pub const PIN_RESET_PER_DISCORD: Limit = Limit { max: 1, window_ms: 30 * 60_000 };
