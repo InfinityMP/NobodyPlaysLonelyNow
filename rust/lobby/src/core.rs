@@ -20,7 +20,7 @@ use crate::rules::{GameRules, GroupWrite, NoRules};
 use crate::limits::{self, caps, FloodWatch, Flooding, Limiter, Rule};
 use crate::users::{self, Audience, Directory, Tokens, Verified, TOKEN_TTL_SECS};
 use crate::value::{Document, Fields, Value};
-use crate::{ban_message, code, flood_message, kick_message, BanReport, Call, ConnId, CoreConfig, Flood, Out, RosterEntry, StreamId, IP_BAN_SECS};
+use crate::{ban_message, code, flood_message, kick_message, BanReport, Call, ConnId, CoreConfig, Flood, Known, Out, Players, RosterEntry, StreamId, IP_BAN_SECS};
 
 pub const AUTH_SIGN_IN: &str = "/nn.npln.auth.v1.Auth/IssuePrearrangedUserToken";
 /// A signed-in game asks for a new token with its account ticket; an empty answer makes it abort.
@@ -214,6 +214,8 @@ struct State {
     rules: Arc<dyn GameRules>,
     tokens: Tokens,
     verifier: ticket::TicketVerifier,
+    /// The game's own program says who plays, in place of seat tickets.
+    players: Option<Arc<dyn Players>>,
     users: Directory,
     mm: Matchmaker,
     solos: HashMap<String, Lobby>,
@@ -305,9 +307,19 @@ impl Core {
 
     /// Build the core for a game: `rules` is what that game adds to the protocol.
     pub fn with_rules(cfg: CoreConfig, policy: Policy, rules: Arc<dyn GameRules>) -> Self {
-        let core = Self::with_rules_and_clock(cfg, policy, rules, Arc::new(system_clock));
+        Self::build(cfg, policy, rules, None, Arc::new(system_clock)).timed()
+    }
+
+    /// [`Core::with_rules`] for a server program that knows its players without a seat server: see [`crate::players`].
+    /// Nobody plays without signing in, whatever [`CoreConfig::require_ticket`] says.
+    pub fn with_players(cfg: CoreConfig, policy: Policy, rules: Arc<dyn GameRules>, players: Arc<dyn Players>) -> Self {
+        Self::build(cfg, policy, rules, Some(players), Arc::new(system_clock)).timed()
+    }
+
+    /// With its own timer task, inside a tokio runtime.
+    fn timed(self) -> Self {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let weak: Weak<Inner> = Arc::downgrade(&core.inner);
+            let weak: Weak<Inner> = Arc::downgrade(&self.inner);
             rt.spawn(async move {
                 let mut every = tokio::time::interval(Duration::from_millis(500));
                 loop {
@@ -317,7 +329,7 @@ impl Core {
                 }
             });
         }
-        core
+        self
     }
 
     /// Without the timer task; call [`Core::tick`] yourself (tests).
@@ -327,6 +339,16 @@ impl Core {
 
     /// [`Core::with_rules`] without the timer task.
     pub fn with_rules_and_clock(cfg: CoreConfig, policy: Policy, rules: Arc<dyn GameRules>, clock: Clock) -> Self {
+        Self::build(cfg, policy, rules, None, clock)
+    }
+
+    /// [`Core::with_players`] without the timer task.
+    pub fn with_players_and_clock(cfg: CoreConfig, policy: Policy, rules: Arc<dyn GameRules>, players: Arc<dyn Players>, clock: Clock) -> Self {
+        Self::build(cfg, policy, rules, Some(players), clock)
+    }
+
+    fn build(mut cfg: CoreConfig, policy: Policy, rules: Arc<dyn GameRules>, players: Option<Arc<dyn Players>>, clock: Clock) -> Self {
+        cfg.require_ticket |= players.is_some();
         let verifier = ticket::TicketVerifier::from_entries(&cfg.ticket_keys).unwrap_or_else(|e| {
             warn!("ignoring invalid ticket public keys: {e}");
             ticket::TicketVerifier::default()
@@ -335,6 +357,9 @@ impl Core {
         let state = State {
             tokens: Tokens::new(secret, cfg.token_ttl_secs),
             verifier,
+            // Nobody is a friend until the program says so.
+            friends: players.as_ref().map(|_| HashMap::new()),
+            players,
             users: Directory::default(),
             mm: Matchmaker::with_rules(policy, rules.clone()),
             rules,
@@ -351,7 +376,6 @@ impl Core {
             deferred_sends: Sends::new(),
             seat_sessions: HashMap::new(),
             groups: crate::groups::Groups::default(),
-            friends: None,
             limiter: Limiter::default(),
             swept: 0.0,
             quality: HashMap::new(),
@@ -432,11 +456,7 @@ impl Core {
             // back the ticket's name it carries.
             if let Some(v) = verified.filter(|v| v.aud == Audience::Npln) {
                 let uid = users::tail(&v.sub).to_owned();
-                if let Some(name) = &v.name {
-                    if s.users.name(&uid).is_none() {
-                        s.users.set_name(&uid, name);
-                    }
-                }
+                s.recall(&uid, &v);
                 s.prove(&uid, call.peer.ip(), now);
             }
             // The first friend-users answer is the only one the game uses: hold it until the seat
@@ -599,13 +619,13 @@ impl Core {
         })
     }
 
-    /// Gamertags of the players online now whose seat session is not known, to ask the seat roster for it: their game
+    /// Gamertags (or [`crate::Known::key`]s) of the players online now whose seat session is not known, to ask the seat roster for it: their game
     /// outlived a restart of the lobby (it goes on with its token and shows no ticket again), or of the seat server
     /// ([`Core::forget_sessions`]).
     pub fn unknown_sessions(&self) -> Vec<String> {
         self.run(|s, _| {
             let names: std::collections::BTreeSet<&str> =
-                s.online().into_iter().filter(|uid| !s.seat_sessions.contains_key(*uid)).filter_map(|uid| s.users.name(uid)).collect();
+                s.online().into_iter().filter(|uid| !s.seat_sessions.contains_key(*uid)).filter_map(|uid| s.users.key(uid)).collect();
             names.into_iter().map(str::to_owned).collect()
         })
     }
@@ -737,10 +757,12 @@ impl Core {
     /// ticket names, checked exactly like a sign-in's ticket. `None`: refuse the subscribe.
     pub fn voice_user(&self, ticket: &str) -> Option<String> {
         self.run(|s, now| {
-            if !ticket.starts_with(&format!("{}.", ticket::prefix())) {
-                return None;
-            }
-            s.ticket_name(ticket, now).ok().map(|(name, _)| users::ticket_user_id(&name)).filter(|uid| !s.banned.contains(uid))
+            let key = match &s.players {
+                Some(players) => players.sign_in(ticket, None).ok()?.key,
+                None if ticket.starts_with(&format!("{}.", ticket::prefix())) => s.ticket_name(ticket, now).ok()?.0,
+                None => return None,
+            };
+            Some(users::ticket_user_id(&key)).filter(|uid| !s.banned.contains(uid))
         })
     }
 
@@ -958,6 +980,22 @@ impl State {
     /// ticket sign-in (it carries the ticket's name) does; any other was never proven by a ticket.
     fn accepted(&self, v: &Verified) -> bool {
         !self.cfg.require_ticket || v.name.as_deref().is_some_and(|n| !n.trim().is_empty())
+    }
+
+    /// What a token of ours would say of this signed-in player.
+    fn verified(&self, sub: String) -> Verified {
+        let (name, key) = (self.users.name(&sub).map(str::to_owned), self.users.own_key(&sub).map(str::to_owned));
+        Verified { sub, aud: Audience::Npln, name, key }
+    }
+
+    /// What a token of ours says of its player, for a lobby that started since.
+    fn recall(&mut self, uid: &str, v: &Verified) {
+        if let Some(name) = v.name.as_deref().filter(|_| self.users.name(uid).is_none()) {
+            self.users.set_name(uid, name);
+        }
+        if let Some(key) = v.key.as_deref().filter(|_| self.users.own_key(uid).is_none()) {
+            self.users.set_key(uid, key);
+        }
     }
 
     /// `uid` proved itself from `ip` now.
@@ -1253,34 +1291,56 @@ impl State {
         Ok(msgs::issue_token_response(&user, &access, &refresh, self.tokens.ttl()))
     }
 
-    /// Sign the connection in as the player of `token` (a seat ticket), who must be `expected` when given. Answers
+    /// Whose token this is, and its seat session: a seat ticket's, or what the game's own program says. `None`: a local
+    /// test's, where nobody has to prove who it is.
+    fn proven_by(&self, key: StreamKey, token: &str, now: f64) -> Result<Option<(Known, Option<String>)>, Out> {
+        if let Some(players) = &self.players {
+            let peer = self.streams.get(&key).map(|s| s.peer);
+            let known = players.sign_in(token, peer).map_err(|why| {
+                info!(?peer, "sign-in refused: {why}");
+                Out::status(code::UNAUTHENTICATED, why)
+            })?;
+            // The program asks and answers by key: there is no other session.
+            let session = known.key.clone();
+            return Ok(Some((known, Some(session).filter(|k| !k.is_empty()))));
+        }
+        if token.starts_with(&format!("{}.", ticket::prefix())) {
+            let (name, sid) = self.ticket_name(token, now)?;
+            return Ok(Some((Known { key: name.clone(), name }, sid)));
+        }
+        if self.cfg.require_ticket {
+            return Err(Out::status(code::UNAUTHENTICATED, format!("sign in through the {} mod", product::get().name)));
+        }
+        Ok(None)
+    }
+
+    /// Sign the connection in as the player of `token` ([`Self::proven_by`]), who must be `expected` when given. Answers
     /// (user resource, access token, refresh token).
     fn authenticate(&mut self, key: StreamKey, tenant: &str, token: &str, expected: Option<&str>, now: f64) -> Result<(String, String, String), Out> {
-        let (uid, name, sid) = if token.starts_with(&format!("{}.", ticket::prefix())) {
-            let (name, sid) = self.ticket_name(token, now)?;
-            if !visible_name(&name) {
+        let (uid, known, sid) = if let Some((known, sid)) = self.proven_by(key, token, now)? {
+            let name = &known.name;
+            if !visible_name(name) || known.key.is_empty() {
                 warn!(name_len = name.len(), peer = ?self.streams.get(&key).map(|s| s.peer), "sign-in refused: a ticket without a visible name");
                 return Err(Out::status(code::UNAUTHENTICATED, "a profile name is needed"));
             }
             // The game's rules may sign its players in under the short form of the seat-ticket id (a game that
             // keeps fewer characters of a user id): the same player as the seat-ticket id everywhere here.
-            let uid = self.rules.user_id(tenant, &users::ticket_user_id(&name));
+            let uid = self.rules.user_id(tenant, &users::ticket_user_id(&known.key));
             if self.is_banned(&uid) || self.ip_banned(key, now) {
                 warn!(user = %uid, name = %name, peer = ?self.streams.get(&key).map(|s| s.peer), "sign-in refused (banned)");
                 return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
             }
-            (uid, Some(name), sid)
-        } else if self.cfg.require_ticket {
-            return Err(Out::status(code::UNAUTHENTICATED, format!("sign in through the {} mod", product::get().name)));
+            (uid, Some(known), sid)
         } else {
             (users::legacy_user(if token == users::second_local_token() { 2 } else { 1 }), None, None)
         };
+        let name = known.as_ref().map(|k| &k.name);
         if let Some(expected) = expected.filter(|e| *e != uid) {
             warn!(user = %uid, %expected, "token refused: the ticket is another player's");
             // One player's ticket offered as another player's: a client claiming to be someone else.
-            if let Some(name) = name.as_deref().filter(|_| !users::same_user(expected, &uid)) {
+            if let Some(known) = known.as_ref().filter(|_| !users::same_user(expected, &uid)) {
                 let mut sends = Sends::new();
-                self.ban_impersonator(key, Some(name), &uid, expected, "Auth IssueToken", now, &mut sends);
+                self.ban_impersonator(key, Some(&known.key), &uid, expected, "Auth IssueToken", now, &mut sends);
                 self.deferred_sends.extend(sends);
                 return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
             }
@@ -1296,11 +1356,15 @@ impl State {
         }
         let user = format!("{tenant}/users/{uid}");
         let number = self.users.number(&uid);
-        if let Some(name) = &name {
-            self.users.set_name(&uid, name);
+        let own_key = known.as_ref().and_then(Known::own_key);
+        if let Some(known) = &known {
+            self.users.set_name(&uid, &known.name);
         }
-        let access = self.tokens.mint_named(&user, name.as_deref(), Audience::Npln, now as u64);
-        let refresh = self.tokens.mint_named(&user, name.as_deref(), Audience::Npln, now as u64);
+        if let Some(own_key) = own_key {
+            self.users.set_key(&uid, own_key);
+        }
+        let token = || self.tokens.mint_named(&user, name.map(String::as_str), own_key, Audience::Npln, now as u64);
+        let (access, refresh) = (token(), token());
         let new_online = !self.conn_user.values().any(|u| *u == user);
         self.conn_user.insert(key.0, user.clone());
         if let Some(ip) = self.streams.get(&key).map(|s| s.peer) {
@@ -1422,31 +1486,21 @@ impl State {
             .get(&key)
             .filter(|s| s.aud == Some(Audience::Npln))
             .and_then(|s| s.user.clone())
-            .map(|sub| {
-                let name = self.users.name(&sub).map(str::to_owned);
-                Verified { sub, aud: Audience::Npln, name }
-            });
-        let from_sign_in = self.conn_user.get(&key.0).cloned().map(|sub| {
-            let name = self.users.name(&sub).map(str::to_owned);
-            Verified { sub, aud: Audience::Npln, name }
-        });
+            .map(|sub| self.verified(sub));
+        let from_sign_in = self.conn_user.get(&key.0).cloned().map(|sub| self.verified(sub));
         let proof = if from_body.is_some() { "refresh token" } else if from_bearer.is_some() { "bearer" } else { "sign-in" };
         let Some(v) = from_body.or(from_bearer).or(from_sign_in).filter(|v| self.accepted(v)) else {
             warn!(peer = ?self.streams.get(&key).map(|s| s.peer), bytes = body.len(), "token refresh without a valid token: refused");
             return Err(Out::status(code::UNAUTHENTICATED, "sign in again"));
         };
-        let user = v.sub;
+        let user = v.sub.clone();
         let uid = users::tail(&user).to_owned();
         if self.is_banned(&uid) || self.ip_banned(key, now) {
             return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
         }
-        if let Some(name) = &v.name {
-            if self.users.name(&uid).is_none() {
-                self.users.set_name(&uid, name);
-            }
-        }
-        let access = self.tokens.mint_named(&user, v.name.as_deref(), Audience::Npln, now as u64);
-        let refresh = self.tokens.mint_named(&user, v.name.as_deref(), Audience::Npln, now as u64);
+        self.recall(&uid, &v);
+        let token = || self.tokens.mint_named(&user, v.name.as_deref(), v.key.as_deref(), Audience::Npln, now as u64);
+        let (access, refresh) = (token(), token());
         self.conn_user.insert(key.0, user.clone());
         if let Some(ip) = self.streams.get(&key).map(|s| s.peer) {
             self.prove(&uid, ip, now);
@@ -1478,8 +1532,8 @@ impl State {
         let user = match (&caller, &named) {
             (Some(c), Some(id)) if !users::same_user(users::tail(c), id) => {
                 let me = users::tail(c).to_owned();
-                let name = self.users.name(&me).map(str::to_owned);
-                self.ban_impersonator(key, name.as_deref(), &me, id, "Gamesync IssueToken", now, sends);
+                let known_by = self.users.key(&me).map(str::to_owned);
+                self.ban_impersonator(key, known_by.as_deref(), &me, id, "Gamesync IssueToken", now, sends);
                 return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
             }
             (Some(c), _) => Some(c.clone()),
@@ -1498,9 +1552,8 @@ impl State {
             (None, None) => None,
         };
         let subject = crate::wire::str_field(body, 1).ok().flatten().or_else(|| user.clone()).unwrap_or_default();
-        let name = user.as_deref().and_then(|u| self.users.name(u)).map(str::to_owned);
         let access = match &user {
-            Some(u) => self.tokens.mint_named(u, name.as_deref(), Audience::Gamesync, now as u64),
+            Some(u) => self.tokens.mint_named(u, self.users.name(u), self.users.own_key(u), Audience::Gamesync, now as u64),
             None => format!("{}-gamesync-anonymous-{}", product::get().id, now as u64),
         };
         if let Some(u) = &user {
@@ -1540,7 +1593,7 @@ impl State {
                 Some(n) => (n.to_owned(), true),
                 None => (uid.to_owned(), false),
             };
-            let nsa = social::ticket_account_id(&name);
+            let nsa = social::ticket_account_id(self.users.key(uid).unwrap_or(&name));
             info!(asked = %id, user = %uid, name = %name, registered, nsa = %format!("{nsa:016x}"), "external id");
             entries.push((user, nsa));
         }
@@ -1863,8 +1916,8 @@ impl State {
             .find(|u| !users::same_user(u, &me))
             .map(str::to_owned);
         if let Some(other) = claimed {
-            let name = self.users.name(&me).map(str::to_owned);
-            self.ban_impersonator(key, name.as_deref(), &me, &other, "KeepUserSession", now, sends);
+            let known_by = self.users.key(&me).map(str::to_owned);
+            self.ban_impersonator(key, known_by.as_deref(), &me, &other, "KeepUserSession", now, sends);
             return;
         }
         let Some(uid) = self.session_user.get(&key).cloned() else {
@@ -2198,8 +2251,8 @@ impl State {
     /// The seat-ticket id of a player known by its short form ([`users::is_short_id`]): the key of the
     /// seat roster's friend lists and of the bans. Any other id is returned as it is.
     fn full_id(&self, uid: &str) -> String {
-        match self.users.name(uid) {
-            Some(name) if users::is_short_id(uid) => users::ticket_user_id(name),
+        match self.users.key(uid) {
+            Some(key) if users::is_short_id(uid) => users::ticket_user_id(key),
             _ => uid.to_owned(),
         }
     }
@@ -2756,7 +2809,7 @@ impl State {
         warn!(lobby = %lobby, user = %uid, ussid, registered = %registered, claimed = ?shown,
               peer = %peer.map_or_else(|| "-".to_owned(), |p| p.to_string()), "name spoofing: profile and address banned");
         let ban = BanReport {
-            name: registered.to_owned(),
+            name: self.users.key(uid).unwrap_or(registered).to_owned(),
             // Loopback is this machine (a local test, a proxy): never an address to ban.
             ip: peer.filter(|ip| !ip.is_loopback() && !ip.is_unspecified()).map(|ip| ip.to_string()),
             reason: "name spoofing".into(),
@@ -2769,7 +2822,7 @@ impl State {
         self.expel(uid, now, sends);
     }
 
-    /// A client signed in as `me` (its ticket's `name`, if it has one) claimed to be `claimed` in `how`: the
+    /// A client signed in as `me` (known by `name`, if it proved who it is) claimed to be `claimed` in `how`: the
     /// profile and the address are banned, the seat server told, the player dropped. Without a profile name only
     /// the address is banned.
     #[allow(clippy::too_many_arguments)]

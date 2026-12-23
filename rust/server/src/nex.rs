@@ -14,7 +14,8 @@ use serde_json::{json, Value};
 use crate::lobby::Seen;
 use crate::{MatchmakeSession, NexGame, RoomNow};
 
-pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<dyn Error>> {
+/// `own`: the calls the game answers itself.
+pub async fn serve(cfg: &config::ServerConfig, game: NexGame, own: Option<Box<dyn nex::Extension>>) -> Result<(), Box<dyn Error>> {
     let n = cfg.nex.as_ref().ok_or("the config has no [nex]")?;
     if cfg.ticket.public_keys.is_empty() {
         return Err("server nex needs [ticket] public_keys".into());
@@ -27,7 +28,7 @@ pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<
     let token = token.lines().next().unwrap_or("").trim().to_owned();
 
     let seats = Seats::watched(&cfg.ticket.public_keys, game.watch)?;
-    let server = nex::Server::bind(
+    let server = nex::Server::bind_with(
         &nex::Config {
             access_key: n.access_key.clone(),
             address: n.public_host.to_string(),
@@ -46,6 +47,7 @@ pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<
         },
         &nex::Listen { listen: SocketAddr::new(n.host, n.port), certificate: cfg.tls.cert.clone(), key: cfg.tls.key.clone() },
         seats.clone(),
+        own,
     )
     .await?;
     tracing::info!("nex on {}", server.local_addr()?);

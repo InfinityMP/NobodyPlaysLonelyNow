@@ -13,6 +13,9 @@
 
 use crate::value::{Document, Fields};
 
+/// The hosts most of these games ask for ([`GameRules::host_names`]).
+pub const HOST_NAMES: [&str; 2] = ["*.lp1.t.npln.srv.nintendo.net", "gamesync.npln.nintendo.net"];
+
 /// A game's rules. One value serves every lobby; what one session keeps (a match in progress) lives in the
 /// [`SessionRules`] made for it.
 pub trait GameRules: Send + Sync + 'static {
@@ -50,6 +53,12 @@ pub trait GameRules: Send + Sync + 'static {
     /// (Mario Tennis Fever reads the nearest without asking whether there is any). `None`: no region is listed.
     fn latency_region(&self) -> Option<&str> {
         None
+    }
+
+    /// The hosts this game's services are at, as the game asks for them: what the certificate a server makes for itself
+    /// (`server host`) is for. `*` stands for one part of a name.
+    fn host_names(&self) -> Vec<String> {
+        HOST_NAMES.map(str::to_owned).into()
     }
 
     // ---- sessions ---------------------------------------------------------------------------

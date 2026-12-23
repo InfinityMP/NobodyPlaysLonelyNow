@@ -98,6 +98,9 @@ struct Claims {
     /// The seat ticket's profile name of a ticket sign-in: a token without one was never proven by a ticket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// What the player is known by, when that isn't its name ([`crate::Known::key`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
 }
 
 /// What a valid token of ours says.
@@ -108,6 +111,8 @@ pub struct Verified {
     pub aud: Audience,
     /// The seat ticket's profile name (ticket sign-ins only).
     pub name: Option<String>,
+    /// What the player is known by, when that isn't its name.
+    pub key: Option<String>,
 }
 
 /// Mints and checks the lobby's access tokens.
@@ -133,15 +138,15 @@ impl Tokens {
     }
 
     pub fn mint(&self, user: &str, aud: Audience, now: u64) -> String {
-        self.mint_named(user, None, aud, now)
+        self.mint_named(user, None, None, aud, now)
     }
 
     /// A token that also carries the seat ticket's profile name, so a refresh (even after a restart) knows the
-    /// player was proven by a ticket and under which name.
-    pub fn mint_named(&self, user: &str, name: Option<&str>, aud: Audience, now: u64) -> String {
+    /// player was proven by a ticket and under which name; `key` is what it is known by, when that isn't its name.
+    pub fn mint_named(&self, user: &str, name: Option<&str>, key: Option<&str>, aud: Audience, now: u64) -> String {
         let header = B64.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
-        let claims =
-            Claims { sub: user.into(), iss: issuer().into(), aud, iat: now, exp: now + self.ttl, name: name.map(str::to_owned) };
+        let (name, key) = (name.map(str::to_owned), key.map(str::to_owned));
+        let claims = Claims { sub: user.into(), iss: issuer().into(), aud, iat: now, exp: now + self.ttl, name, key };
         let payload = B64.encode(serde_json::to_vec(&claims).expect("claims serialize"));
         let input = format!("{header}.{payload}");
         let sig = self.mac(&input);
@@ -165,7 +170,7 @@ impl Tokens {
         let payload = input.split_once('.')?.1;
         let claims: Claims = serde_json::from_slice(&B64.decode(payload).ok()?).ok()?;
         (claims.iss == issuer() && claims.exp + TOKEN_TTL_SECS > now && claims.sub.contains("/users/"))
-            .then_some(Verified { sub: claims.sub, aud: claims.aud, name: claims.name })
+            .then_some(Verified { sub: claims.sub, aud: claims.aud, name: claims.name, key: claims.key })
     }
 }
 
@@ -182,6 +187,8 @@ pub struct Directory {
     used: HashSet<u32>,
     next: u32,
     names: HashMap<String, String>,
+    /// What players are known by, where that isn't their name.
+    keys: HashMap<String, String>,
 }
 
 impl Directory {
@@ -215,6 +222,21 @@ impl Directory {
     /// Launcher name of a seat-ticket player.
     pub fn name(&self, user: &str) -> Option<&str> {
         self.names.get(tail(user)).map(String::as_str)
+    }
+
+    /// The player is known by `key` and not by its name ([`crate::Known`]).
+    pub fn set_key(&mut self, user: &str, key: &str) {
+        self.keys.insert(tail(user).to_owned(), key.to_owned());
+    }
+
+    /// The key a player was signed in with, when that isn't its name.
+    pub fn own_key(&self, user: &str) -> Option<&str> {
+        self.keys.get(tail(user)).map(String::as_str)
+    }
+
+    /// What the seat server, or the game's own program, knows this player by.
+    pub fn key(&self, user: &str) -> Option<&str> {
+        self.own_key(user).or_else(|| self.name(user))
     }
 }
 

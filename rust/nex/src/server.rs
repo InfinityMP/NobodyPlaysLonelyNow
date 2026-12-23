@@ -183,11 +183,16 @@ fn tls(certificate: &Path, key: &Path) -> Result<TlsAcceptor> {
 
 impl Server {
     pub async fn bind(config: &Config, listen: &Listen, accounts: impl Accounts) -> Result<Self> {
+        Self::bind_with(config, listen, accounts, None).await
+    }
+
+    /// [`Server::bind`] for a game that answers some calls itself: those this crate does not go to `extension`.
+    pub async fn bind_with(config: &Config, listen: &Listen, accounts: impl Accounts, extension: Option<Box<dyn Extension>>) -> Result<Self> {
         let tls = tls(&listen.certificate, &listen.key)?;
         Ok(Self {
             listener: TcpListener::bind(listen.listen).await?,
             tls,
-            hosted: Arc::new(Hosted::new(config, accounts, None).await?),
+            hosted: Arc::new(Hosted::new(config, accounts, extension).await?),
             per_ip: Arc::default(),
         })
     }

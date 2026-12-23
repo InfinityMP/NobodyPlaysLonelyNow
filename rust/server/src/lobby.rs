@@ -213,25 +213,46 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
         relay_ports: l.relay_range()?,
         tls: Some((cfg.tls.cert.clone(), cfg.tls.key.clone())),
     };
-    let voice = if l.voice_port != 0 {
-        let addr = std::net::SocketAddr::new(gw.host, l.voice_port);
-        let sock = tokio::net::UdpSocket::bind(addr).await.map_err(|e| format!("voice relay on {addr}: {e}"))?;
-        gateway::log::line(format!("voice relay on {addr} (udp)"));
-        Some(sock)
-    } else {
-        None
-    };
+    let voice = (l.voice_port != 0).then(|| Voice {
+        listen: std::net::SocketAddr::new(gw.host, l.voice_port),
+        video: l.video,
+        video_budget: l.video_budget,
+    });
+    serve_core(core, gw, voice).await
+}
+
+/// The voice relay beside a lobby.
+#[derive(Clone, Copy, Debug)]
+pub struct Voice {
+    pub listen: std::net::SocketAddr,
+    /// Whether it carries cameras too, and past how many bytes per second of them senders are told to slow down.
+    pub video: bool,
+    pub video_budget: usize,
+}
+
+/// Serves `core` to games until something fails. `server lobby` runs this with what its config says; a server program
+/// that knows its players itself ([`lobby::Core::with_players`]) runs it with a Core and addresses of its own, and
+/// keeps the Core's roster and bans itself ([`lobby::players`]). The TURN credentials the Core tells games are
+/// [`lobby::ice`]'s.
+pub async fn serve_core(core: lobby::Core, games: gateway::GatewayConfig, voice: Option<Voice>) -> Result<(), Box<dyn Error>> {
     let rooms = Arc::new(VoiceRooms(core.clone()));
+    let voice = match voice {
+        Some(v) => {
+            let sock = tokio::net::UdpSocket::bind(v.listen).await.map_err(|e| format!("voice relay on {}: {e}", v.listen))?;
+            gateway::log::line(format!("voice relay on {} (udp)", v.listen));
+            Some((sock, v))
+        }
+        None => None,
+    };
     let stats_secs = std::env::var(product::get().env("VOICE_STATS")).ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    let video = gateway::voice::Options { video: l.video, video_budget: l.video_budget, stats_secs };
     let voice = async move {
         match voice {
-            Some(sock) => gateway::voice::run(sock, rooms, video).await,
+            Some((sock, v)) => gateway::voice::run(sock, rooms, gateway::voice::Options { video: v.video, video_budget: v.video_budget, stats_secs }).await,
             None => std::future::pending().await,
         }
     };
     tokio::select! {
-        r = gateway::serve(gw, Arc::new(Adapter(core))) => r?,
+        r = gateway::serve(games, Arc::new(Adapter(core))) => r?,
         r = voice => r?,
     }
     Ok(())

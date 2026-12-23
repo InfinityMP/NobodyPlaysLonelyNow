@@ -46,6 +46,13 @@ at once, the documents its members may write, the name it shows, its groups, and
 (`SessionRules`). Every method has a default, which is "the game adds nothing". `lobby::testkit` (feature `testkit`)
 is a game-like client for tests of a game's rules.
 
+A server program that knows its players some other way than by the seat server's tickets (accounts of its own, a
+network's) uses the parts by themselves: `lobby::Core::with_players` asks the program who a sign-in token belongs to
+(`lobby::Players`), and `npln_server::serve_lobby` serves that Core to games. Such players are known by a key that never
+changes, so a new name is the same player. `lobby/src/players.rs` says what the program then does in the seat server's
+place; `server/tests/own_players.rs` is a whole one. A game that speaks NEX has the same in `nex::Accounts`, with
+`nex::Server`, and answers calls the server does not speak itself (`nex::Extension`, `npln_server::run_nex_with`).
+
     cd rust
     cargo test
     cargo run -p npln-server -- host --help     # the reference server

@@ -300,20 +300,19 @@ fn random_hex(n: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The host names the game connects to (it still asks for the official names;
-/// the patch redirects the connection). Same profile as the built-in
-/// certificate: RSA 2048, self-signed, its own CA.
-pub const LOBBY_CERT_NAMES: [&str; 3] = ["*.lp1.t.npln.srv.nintendo.net", "gamesync.npln.nintendo.net", "localhost"];
-
-pub fn lobby_cert(server_name: &str) -> Res<(String, String)> {
+/// A certificate and its key (PEM) for the hosts `names` ([`::lobby::GameRules::host_names`]: a game still asks for the
+/// official names, its patch redirects the connection), and for this computer. Same profile as the built-in
+/// certificate: RSA 2048, self-signed, its own CA. `title` is what it is called.
+pub fn certificate(names: &[String], title: &str) -> Res<(String, String)> {
     use rsa::pkcs8::EncodePrivateKey;
     let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?;
     let der = key.to_pkcs8_der()?;
     let pkcs8 = rustls_pki_types::PrivatePkcs8KeyDer::from(der.as_bytes().to_vec());
     let kp = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &rcgen::PKCS_RSA_SHA256)?;
-    let mut p = rcgen::CertificateParams::new(LOBBY_CERT_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>())?;
+    let names: Vec<String> = names.iter().cloned().chain(["localhost".to_owned()]).collect();
+    let mut p = rcgen::CertificateParams::new(names)?;
     p.distinguished_name = rcgen::DistinguishedName::new();
-    p.distinguished_name.push(rcgen::DnType::CommonName, format!("{} lobby ({server_name})", product::get().id));
+    p.distinguished_name.push(rcgen::DnType::CommonName, title);
     p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let now = time::OffsetDateTime::now_utc();
     p.not_before = now - time::Duration::days(1);
@@ -324,7 +323,7 @@ pub fn lobby_cert(server_name: &str) -> Res<(String, String)> {
 
 /// Create whatever is missing in the data folder; return the ticket public
 /// key entry (`kid:base64url`).
-fn ensure_keys(data: &Path, server_name: &str) -> Res<String> {
+fn ensure_keys(data: &Path, server_name: &str, hosts: &[String]) -> Res<String> {
     let keys = data.join("keys");
     let seed_file = keys.join("seat-ed25519.key");
     if !seed_file.exists() {
@@ -348,7 +347,7 @@ fn ensure_keys(data: &Path, server_name: &str) -> Res<String> {
     }
     let (cert, key) = (keys.join("lobby-cert.pem"), keys.join("lobby-key.pem"));
     if !cert.exists() || !key.exists() {
-        let (c, k) = lobby_cert(server_name)?;
+        let (c, k) = certificate(hosts, &format!("{} lobby ({server_name})", product::get().id))?;
         write_secret(&key, k.as_bytes())?;
         std::fs::write(&cert, c)?;
         println!("created the lobby certificate");
@@ -474,11 +473,11 @@ fn with_local(generated: String, local: &Path) -> Res<String> {
 }
 
 /// Prepare the data folder; returns the config path and the settings.
-fn prepare(opts: &mut Opts) -> Res<PathBuf> {
-    prepare_game(opts, None)
-}
-
-fn prepare_game(opts: &mut Opts, nex: Option<&NexGame>) -> Res<PathBuf> {
+fn prepare(opts: &mut Opts, game: &Game) -> Res<PathBuf> {
+    let (nex, hosts) = match game {
+        Game::Npln(rules) => (None, rules.host_names()),
+        Game::Nex(nex, _) => (Some(nex), ::lobby::HOST_NAMES.map(str::to_owned).into()),
+    };
     if opts.host.public_ip.is_none() {
         opts.host.public_ip = Some(ask_public_ip()?);
     }
@@ -486,7 +485,7 @@ fn prepare_game(opts: &mut Opts, nex: Option<&NexGame>) -> Res<PathBuf> {
     opts.host.check_listing(opts.host.public_ip.unwrap())?;
     opts.host.check_privacy(&opts.data)?;
     opts.host.save(&opts.data.join("host.toml"))?;
-    let public_key = ensure_keys(&opts.data, &opts.host.name)?;
+    let public_key = ensure_keys(&opts.data, &opts.host.name, &hosts)?;
     let cfg = opts.data.join("server.toml");
     let toml = with_local(server_toml(&opts.host, opts.host.public_ip.unwrap(), &public_key, nex), &opts.data.join("server.local.toml"))?;
     write_secret(&cfg, toml.as_bytes())?;
@@ -496,10 +495,7 @@ fn prepare_game(opts: &mut Opts, nex: Option<&NexGame>) -> Res<PathBuf> {
 
 pub(crate) async fn run(args: &[String], game: Game) -> Res<()> {
     let mut opts = parse(args)?;
-    let cfg_path = match &game {
-        Game::Npln(_) => prepare(&mut opts)?,
-        Game::Nex(nex) => prepare_game(&mut opts, Some(nex))?,
-    };
+    let cfg_path = prepare(&mut opts, &game)?;
     let h = &opts.host;
     let ip = h.public_ip.unwrap();
     let port = h.port();
@@ -513,7 +509,7 @@ pub(crate) async fn run(args: &[String], game: Game) -> Res<()> {
     }
     let game_ports = match &game {
         Game::Npln(_) => format!("8905, 8906; UDP {}, 8907, 10025, 49152-49407", h.turn_port),
-        Game::Nex(_) => format!("{NEX_PORT}; UDP {NEX_PORT}-{}, {NEX_RELAY_PORT}", NEX_CHECK_PORT + 1),
+        Game::Nex(..) => format!("{NEX_PORT}; UDP {NEX_PORT}-{}, {NEX_RELAY_PORT}", NEX_CHECK_PORT + 1),
     };
     println!("open (and on a home router, forward to this machine): TCP {port}, {game_ports}");
     if opts.init_only {
@@ -525,7 +521,7 @@ pub(crate) async fn run(args: &[String], game: Game) -> Res<()> {
     let serve_game = async {
         match game {
             Game::Npln(rules) => crate::lobby::serve(&cfg, rules).await,
-            Game::Nex(nex) => crate::nex::serve(&cfg, nex).await,
+            Game::Nex(nex, own) => crate::nex::serve(&cfg, nex, own).await,
         }
     };
     tokio::select! {
@@ -537,6 +533,10 @@ pub(crate) async fn run(args: &[String], game: Game) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_rules() -> Game {
+        Game::Npln(std::sync::Arc::new(::lobby::NoRules))
+    }
 
     #[test]
     fn host_settings_round_trip() {
@@ -565,7 +565,7 @@ mod tests {
         let start = |extra: &[&str]| {
             let args = ["--data", dir.to_str().unwrap(), "--public-ip", "198.51.100.4", "--seat-bind", "0.0.0.0:7001"];
             let args: Vec<String> = args.iter().chain(extra).map(|a| a.to_string()).collect();
-            config::ServerConfig::load(prepare(&mut parse(&args).unwrap()).unwrap()).unwrap()
+            config::ServerConfig::load(prepare(&mut parse(&args).unwrap(), &no_rules()).unwrap()).unwrap()
         };
         assert!(!start(&[]).identity.is_remote());
         for extra in [&["--identity", "https://id.example.net/"][..], &[]] {
@@ -597,12 +597,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("keys")).unwrap();
         let mut o = Opts { host: Host { public_ip: Some("198.51.100.4".parse().unwrap()), ..Host::default() }, data: dir.clone(), init_only: true };
-        let cfg_path = prepare(&mut o).unwrap();
+        let cfg_path = prepare(&mut o, &no_rules()).unwrap();
         let cfg = config::ServerConfig::load(&cfg_path).unwrap();
         assert_eq!(cfg.seats.lobby_endpoint, "198.51.100.4:8905");
         assert!(cfg.lobby.require_ticket);
         let cert = std::fs::read(dir.join("keys/lobby-cert.pem")).unwrap();
-        prepare(&mut o).unwrap();
+        prepare(&mut o, &no_rules()).unwrap();
         assert_eq!(std::fs::read(dir.join("keys/lobby-cert.pem")).unwrap(), cert, "a restart keeps the certificate");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -614,7 +614,7 @@ mod tests {
         let host = Host { public_ip: Some("198.51.100.4".parse().unwrap()), identity: "https://id.example.net".into(), ..Host::default() };
         let mut o = Opts { host, data: dir.clone(), init_only: true };
         let game = NexGame { access_key: "0123abcd", game_server: 0x1234_5678, watch: None, kind: |_| "race", rooms: None };
-        let cfg = config::ServerConfig::load(prepare_game(&mut o, Some(&game)).unwrap()).unwrap();
+        let cfg = config::ServerConfig::load(prepare(&mut o, &Game::Nex(game, None)).unwrap()).unwrap();
         assert_eq!(cfg.seats.lobby_endpoint, "198.51.100.4:44300");
         let nex = cfg.nex.unwrap();
         assert_eq!((nex.access_key.as_str(), nex.game_server, nex.public_port), ("0123abcd", 0x1234_5678, 44300));
@@ -630,7 +630,7 @@ mod tests {
         let start = |extra: &[&str]| {
             let args = ["--data", dir.to_str().unwrap(), "--public-ip", "198.51.100.4"];
             let args: Vec<String> = args.iter().chain(extra).map(|a| a.to_string()).collect();
-            prepare(&mut parse(&args).unwrap()).map(|p| config::ServerConfig::load(p).unwrap())
+            prepare(&mut parse(&args).unwrap(), &no_rules()).map(|p| config::ServerConfig::load(p).unwrap())
         };
         assert!(start(&[]).unwrap().lobby.video);
         let own = "[registry]\nreserved_names = [\"admin\"]\n\n[lobby]\nvideo = false\n\n[seats]\ncapacity = 7\n";
@@ -662,7 +662,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let start = |args: &[&str]| {
             let args: Vec<String> = ["--data", dir.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
-            prepare(&mut parse(&args).unwrap()).map(|p| config::ServerConfig::load(p).unwrap())
+            prepare(&mut parse(&args).unwrap(), &no_rules()).map(|p| config::ServerConfig::load(p).unwrap())
         };
         let listed = start(&["--public-ip", "1.2.3.4", "--beholder", "https://beholder.example.net/", "--region", "eu-west"]).unwrap();
         assert_eq!(listed.announce.beholder_url, "https://beholder.example.net");
@@ -693,7 +693,7 @@ mod tests {
         let start = |extra: &[&str]| {
             let args = ["--data", dir.to_str().unwrap(), "--public-ip", "198.51.100.4"];
             let args: Vec<String> = args.iter().chain(extra).map(|a| a.to_string()).collect();
-            prepare(&mut parse(&args).unwrap()).map(|p| config::ServerConfig::load(p).unwrap())
+            prepare(&mut parse(&args).unwrap(), &no_rules()).map(|p| config::ServerConfig::load(p).unwrap())
         };
         std::fs::write(dir.join("privacy.md"), "# Privacy\n").unwrap();
         assert!(start(&[]).unwrap().privacy.file.is_none(), "only when asked");

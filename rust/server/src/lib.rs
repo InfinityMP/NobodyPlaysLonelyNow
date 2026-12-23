@@ -27,6 +27,8 @@ mod nex;
 
 pub use ::nex::seats::Watch;
 pub use ::nex::types::MatchmakeSession;
+pub use host::certificate;
+pub use lobby::{serve_core as serve_lobby, Voice};
 pub use nex::Follow;
 
 /// A game that speaks NEX: `server nex` serves it, and `server host` runs that in place of the lobby.
@@ -71,12 +73,17 @@ pub async fn run(product: product::Product, rules: std::sync::Arc<dyn ::lobby::G
 
 /// [`run`] for a game that speaks NEX.
 pub async fn run_nex(product: product::Product, game: NexGame) {
-    run_game(product, Game::Nex(game)).await
+    run_game(product, Game::Nex(game, None)).await
+}
+
+/// [`run_nex`] for a game that answers some calls itself: those of protocols the server does not speak.
+pub async fn run_nex_with(product: product::Product, game: NexGame, own: Box<dyn ::nex::Extension>) {
+    run_game(product, Game::Nex(game, Some(own))).await
 }
 
 pub(crate) enum Game {
     Npln(std::sync::Arc<dyn ::lobby::GameRules>),
-    Nex(NexGame),
+    Nex(NexGame, Option<Box<dyn ::nex::Extension>>),
 }
 
 async fn run_game(product: product::Product, game: Game) {
@@ -116,7 +123,7 @@ async fn run_game(product: product::Product, game: Game) {
             Ok(cfg) if cmd == Some("nex") => {
                 logging();
                 match game {
-                    Game::Nex(game) => nex::serve(&cfg, game).await,
+                    Game::Nex(game, own) => nex::serve(&cfg, game, own).await,
                     Game::Npln(_) => Err("this game speaks no NEX: server lobby".into()),
                 }
             }
@@ -126,7 +133,7 @@ async fn run_game(product: product::Product, game: Game) {
                     logging();
                     lobby::serve(&cfg, rules).await
                 }
-                Game::Nex(_) => Err("this game has no lobby: server nex".into()),
+                Game::Nex(..) => Err("this game has no lobby: server nex".into()),
             },
             Err(e) => Err(e.into()),
         },

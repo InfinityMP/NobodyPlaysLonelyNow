@@ -13,7 +13,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use crate::value::{Fields, Value};
 use crate::wire::{self, Msg};
-use crate::{Call, Core, CoreConfig, GameRules, NoRules, Out, Policy};
+use crate::{Call, Core, CoreConfig, GameRules, NoRules, Out, Players, Policy};
 
 pub const SIGN_IN: &str = "/nn.npln.auth.v1.Auth/IssuePrearrangedUserToken";
 pub const ISSUE_TOKEN: &str = "/nn.npln.auth.v1.Auth/IssueToken";
@@ -54,6 +54,14 @@ impl World {
         let c = clock.clone();
         let core = Core::with_rules_and_clock(cfg, policy, rules, Arc::new(move || c.load(Ordering::SeqCst) as f64 / 1000.0));
         Self::of(core, clock)
+    }
+
+    /// A game whose own program says who plays ([`Core::with_players`]).
+    pub fn with_players(cfg: CoreConfig, rules: Arc<dyn GameRules>, players: Arc<dyn Players>) -> Self {
+        let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+        let c = clock.clone();
+        let now = Arc::new(move || c.load(Ordering::SeqCst) as f64 / 1000.0);
+        Self::of(Core::with_players_and_clock(cfg, Policy::default(), rules, players, now), clock)
     }
 
     /// Around a Core the test built itself (its own clock).

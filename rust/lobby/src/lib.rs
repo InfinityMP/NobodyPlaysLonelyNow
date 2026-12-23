@@ -20,6 +20,7 @@ pub mod leaderboard;
 pub mod limits;
 pub mod lobbies;
 pub mod msgs;
+pub mod players;
 pub mod quality;
 pub mod rules;
 pub mod social;
@@ -30,7 +31,8 @@ pub mod value;
 pub mod wire;
 
 pub use crate::core::{Core, VoiceRoom, STUBS};
-pub use crate::rules::{GameRules, GroupWrite, NoRules, NoSessionRules, Search, SessionRules, TeamMember};
+pub use crate::players::{Known, Players};
+pub use crate::rules::{GameRules, GroupWrite, HOST_NAMES, NoRules, NoSessionRules, Search, SessionRules, TeamMember};
 pub use crate::social::{account_id, ticket_account_id};
 pub use crate::lobbies::{ListedLobby, ListedMember, Listing, ModeCounts, Policy};
 pub use crate::msgs::ice;
@@ -114,9 +116,10 @@ impl Default for CoreConfig {
 #[derive(Clone, Debug, Default)]
 pub struct RosterEntry {
     pub session_id: String,
+    /// What the player is known by: its gamertag, or its [`Known::key`].
     pub name: String,
     pub alive: bool,
-    /// Names of the mutual friends that are seated now.
+    /// The mutual friends that are seated now, by gamertag or by [`Known::key`].
     pub friends: Vec<String>,
 }
 
@@ -143,7 +146,7 @@ pub const IP_BAN_SECS: f64 = 14.0 * 86_400.0;
 /// to keep: [`Core::pending_bans`]. The Core enforces it from the moment it is made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BanReport {
-    /// The profile name of the seat ticket.
+    /// The profile name of the seat ticket, or the player's [`Known::key`].
     pub name: String,
     /// The address the game was connected from (`None`: loopback, never banned).
     pub ip: Option<String>,
