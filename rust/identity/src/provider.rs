@@ -14,6 +14,8 @@
 //!   for the server it was addressed to (the lobby gives the game its players' friends): `friends` by name, and
 //!   `friendAccounts` the same with their account ids, for the servers of `[token] friend_ids_for` alone when it is set.
 //! - `POST /identity/v1/seats/friends {"token", "among"}`: which of a server's own players are friends of one of them.
+//! - `POST /identity/v1/accounts/gone {"accounts"}`: which of these accounts are no more, for a server or service that
+//!   keeps something about its players and deletes it with their account.
 //! - `GET /identity/v1/status`: who this Identity Provider is, for a launcher and a server checking an address
 //!   (`discordSignIn`: the routes of [`crate::oauth`] are on).
 //! - `POST /identity/v1/seats/check {"aud", "tokens"}`: a game server asks which of its seated players no longer play
@@ -114,6 +116,7 @@ pub fn router(provider: Provider) -> Router {
         .route(&p("/friends/names"), get(friend_names))
         .route(&p("/seats/check"), post(seats_check))
         .route(&p("/seats/friends"), post(seats_friends))
+        .route(&p("/accounts/gone"), post(accounts_gone))
         .route(&p("/admin/usage"), get(usage))
         .with_state(provider.clone());
     let all = crate::http::router(provider.accounts.clone(), PREFIX)
@@ -327,7 +330,7 @@ async fn friend_names(State(s): State<Provider>, h: HeaderMap) -> Response {
     }
 }
 
-/// Accounts one `seats/friends` may ask about (the 16 KiB body limit holds about 430).
+/// Accounts one `seats/friends` or `accounts/gone` may ask about (the 16 KiB body limit holds about 430).
 pub const MAX_AMONG: usize = 400;
 
 #[derive(Deserialize)]
@@ -362,6 +365,31 @@ async fn seats_friends(State(s): State<Provider>, Json(b): Json<SeatsFriendsBody
     match a.registry().which_are_friends(&uid, &b.among) {
         Ok(Some(friends)) => no_store(json!({"uid": uid, "friends": friends})),
         Ok(None) => unauthorized(TokenError::Expired),
+        Err(e) => registry_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountsGoneBody {
+    /// Account ids, from the tokens their players once brought.
+    accounts: Vec<String>,
+}
+
+/// `POST /identity/v1/accounts/gone {"accounts"}`: `{"gone": [uid]}`, those that no account has any more, so that whoever
+/// keeps something about a player can delete it too. It takes no token: a deleted account has none, and nobody guesses an
+/// account id. One that is banned, or whose player is away, is not gone. An account deleted comes back when its player
+/// signs in with the same Discord account again, so wait a day before you delete. 400 `TOO_MANY` past [`MAX_AMONG`].
+async fn accounts_gone(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Json(b): Json<AccountsGoneBody>) -> Response {
+    let a = &s.accounts;
+    if let Err(w) = a.limiter().lock().unwrap().take(&format!("gone:{}", client_ip(peer, &h)), limits::ACCOUNTS_GONE_PER_IP, a.now()) {
+        return too_many(w);
+    }
+    if b.accounts.len() > MAX_AMONG {
+        return error(StatusCode::BAD_REQUEST, "TOO_MANY", format!("at most {MAX_AMONG} accounts a call"));
+    }
+    match a.registry().which_are_gone(&b.accounts) {
+        Ok(gone) => no_store(json!({"gone": gone})),
         Err(e) => registry_error(e),
     }
 }

@@ -288,6 +288,28 @@ async fn a_server_learns_only_of_friends_who_are_there() {
     assert_eq!(r["friends"][0].get("uid"), None);
 }
 
+/// Whoever keeps something about players learns whose account is no more, and of nobody else.
+#[tokio::test]
+async fn a_service_learns_whose_account_is_gone() {
+    let i = idp(false, |p| p);
+    for (n, name) in ["Ana", "Bia", "Cid"].into_iter().enumerate() {
+        i.player(name, &format!("17592884729911720{n}"));
+    }
+    let r = i.accounts.registry();
+    let (ana, bia, cid) = (i.uid("Ana"), i.uid("Bia"), i.uid("Cid"));
+    let gone = async |accounts: Value| i.call("POST", "/accounts/gone", "", json!({"accounts": accounts})).await;
+    assert_eq!(gone(json!([ana, bia, cid])).await, (StatusCode::OK, json!({"gone": []})));
+    r.ban_name("Bia", "cheating", "test", NOW).unwrap();
+    r.rename("Cid", "Cyd", NOW).unwrap();
+    r.delete_discord("175928847299117200", "Ana", NOW).unwrap();
+    assert_eq!(gone(json!([ana, bia, cid])).await.1, json!({"gone": [ana]}), "a ban or a new gamertag ends no account");
+    assert_eq!(gone(json!([])).await.1, json!({"gone": []}));
+    let many = |n: usize| json!(vec!["0".repeat(32); n]);
+    assert_eq!(gone(many(identity::provider::MAX_AMONG)).await.0, StatusCode::OK, "as many as it says fit");
+    let (st, r) = i.call("POST", "/accounts/gone", "", json!({"accounts": vec![""; identity::provider::MAX_AMONG + 1]})).await;
+    assert_eq!((st, code(&r)), (StatusCode::BAD_REQUEST, "TOO_MANY"));
+}
+
 /// Accounts that change in the Discord server alone: refused everywhere else, whatever key asks and before the PIN is
 /// looked at, and done through the bot.
 #[tokio::test]

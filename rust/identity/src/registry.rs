@@ -1622,6 +1622,19 @@ impl Registry {
         Ok(Some(among.iter().filter(|u| friends.contains(*u)).cloned().collect()))
     }
 
+    /// Which of these account ids no account has (any more: deleted, expired, released).
+    pub fn which_are_gone(&self, uids: &[String]) -> Result<Vec<String>, RegistryError> {
+        let db = self.db.lock().unwrap();
+        let mut there = db.prepare("SELECT 1 FROM profiles WHERE uid = ?1")?;
+        let mut gone = Vec::new();
+        for uid in uids {
+            if !there.exists([uid])? {
+                gone.push(uid.clone());
+            }
+        }
+        Ok(gone)
+    }
+
     /// The PIN hash of a profile (tokens are bound to it).
     pub fn pin_hash(&self, name: &str) -> Option<String> {
         self.row(&names::key(name)).ok().flatten().map(|r| r.pin_hash)

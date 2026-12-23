@@ -440,6 +440,8 @@ server. What it then shows (boards, records, profile stats) is read from those f
    - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}], "gameAliases"}`, what servers check tokens with;
    - `GET friends/names` (bearer: an identity token): `{"name", "uid", "friends": [...], "friendAccounts": [...]}`;
    - `POST seats/friends {"token", "among"}`: which of a server's players are friends;
+   - `POST accounts/gone {"accounts": [uid, …]}` (at most 400; 60 a minute per address): `{"gone": [uid, …]}`, those no
+     account has any more. Whoever keeps something about its players asks now and then, and deletes theirs too;
    - `POST seats/check {"aud", "tokens"}` (at most 32 tokens, all for `aud`; 30 a minute per address):
      `{"gone": [{"index", "name", "reason"}], "unread": [index]}`, see "How a game server uses the Identity Provider";
    - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.

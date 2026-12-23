@@ -96,6 +96,8 @@ pub const OAUTH_PAGE_PER_IP: Limit = Limit { max: 30, window_ms: 600_000 };
 pub const SIGN_IN_PER_DISCORD: Limit = Limit { max: 10, window_ms: 3_600_000 };
 /// A game server asking whether its seated players still play (every 30 s, in batches).
 pub const SEAT_CHECKS_PER_IP: Limit = Limit { max: 30, window_ms: 60_000 };
+/// A service asking which of the accounts it keeps something about are gone (now and then, in batches).
+pub const ACCOUNTS_GONE_PER_IP: Limit = Limit { max: 60, window_ms: 60_000 };
 
 #[derive(Default)]
 pub struct Limiter {
