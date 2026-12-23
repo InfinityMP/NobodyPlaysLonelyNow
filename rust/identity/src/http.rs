@@ -556,6 +556,7 @@ pub fn registry_error(e: RegistryError) -> Response {
         RegistryError::Discord(code, _) => (StatusCode::CONFLICT, *code),
         RegistryError::AccountDeleted => (StatusCode::FORBIDDEN, "ACCOUNT_DELETED"),
         RegistryError::PlayKey => (StatusCode::FORBIDDEN, "KEY_LIMITED"),
+        RegistryError::HasApps => (StatusCode::CONFLICT, "HAS_APPS"),
         RegistryError::RenameTooSoon(next) => {
             let body = json!({"error": {"code": "RENAME_TOO_SOON", "message": e.to_string(), "nextRenameAt": next}});
             return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();

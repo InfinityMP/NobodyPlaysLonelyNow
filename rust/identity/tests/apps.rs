@@ -550,6 +550,41 @@ async fn the_network_s_own_games_are_nobody_s_to_take() {
     make(DEV, "mine", "Mine").await.ok();
     assert_eq!(t.site(DEV, "apps/mine", json!({"fields": {"name": "OLD GAME"}})).await.code(), "APP_NAME_TAKEN");
     make(BOSS, "oldgame", "Old Game").await.ok();
+
+    // The games it has already didn't all come in at start: nobody else takes an id meanwhile.
+    let waiting = apps();
+    waiting.incomplete.store(true, Ordering::SeqCst);
+    let t = idp(Some(waiting), &[]);
+    let make = |who: &'static str| t.site(who, "apps", json!({"id": "early", "kind": "game", "fields": fields("Early")}));
+    assert_eq!(make(DEV).await.code(), "APPS_NOT_READY");
+    make(BOSS).await.ok();
+}
+
+/// An app doesn't stop because somebody had its developer's PIN, or because its developer plays nothing.
+#[tokio::test]
+async fn a_developer_s_account_goes_only_when_they_say_so() {
+    let t = idp(Some(apps()), &[]);
+    let pin = t.registry.reset_pin("Dev").unwrap();
+    t.star_blazer().await;
+    assert_eq!(t.send("DELETE", "/identity/v1/profiles/Dev", "", json!({"pin": pin}).to_string()).await.code(), "HAS_APPS");
+    t.publish().await;
+    let year = NOW_MS / 1000 + 366 * 86_400;
+    assert_eq!(t.registry.sweep(year), 3, "the others are gone");
+    assert!(t.registry.exists("Dev", year) && !t.registry.exists("Ana", year));
+    assert_eq!(t.registry.register("dev", year, false), Err(identity::registry::RegistryError::Taken));
+    // Nor because they left the Discord server.
+    t.registry.unlink_discord("Dev", year).unwrap();
+    assert!(t.registry.sweep_untied(year + 86_400, 3600).is_empty() && t.registry.exists("Dev", year));
+
+    // In test it has no players: its developer stays by working on it.
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    t.clock.fetch_add(200 * 86_400_000, Ordering::SeqCst);
+    t.site(DEV, "apps/starblazer", json!({"fields": {"description": "Fast races."}})).await.ok();
+    t.registry.sweep(year);
+    assert!(t.registry.exists("Dev", year));
+    t.registry.sweep(year + 200 * 86_400);
+    assert!(!t.registry.exists("Dev", year + 200 * 86_400));
 }
 
 /// A Discord that stops answering takes nobody's role away at once, and is not asked again with every page.

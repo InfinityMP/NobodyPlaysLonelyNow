@@ -72,6 +72,8 @@ pub enum RegistryError {
     AccountDeleted,
     /// Asked with a play key, which plays its game and does nothing to the account ([`Registry::add_play_key`]).
     PlayKey,
+    /// The account of an app's developer: deleted on the site alone, by a Discord sign-in just made, as everything about an app.
+    HasApps,
     /// Renamed less than [`RENAME_EVERY`] ago: the next rename is allowed from then (seconds).
     RenameTooSoon(u64),
     Io(String),
@@ -89,6 +91,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::Friend(_, m) | RegistryError::Report(_, m) | RegistryError::Discord(_, m) => f.write_str(m),
             RegistryError::AccountDeleted => f.write_str("this account was deleted; sign in with Discord to bring it back"),
             RegistryError::PlayKey => f.write_str("a game can't change your account: its key only plays"),
+            RegistryError::HasApps => f.write_str("this account has apps: delete it on the site, which says what becomes of them"),
             RegistryError::RenameTooSoon(_) => f.write_str("a gamertag can be renamed once every 60 days"),
             RegistryError::Io(m) => write!(f, "registry: {m}"),
         }
@@ -218,7 +221,13 @@ struct Row {
     name: String,
     pin_hash: String,
     last_seen: u64,
+    /// [`STAYS`].
+    stays: bool,
 }
+
+/// What a row of `profiles` is when it never lapses: the account of a public app's developer. Players would lose the app with it,
+/// while whoever made it may not play for years.
+const STAYS: &str = "EXISTS (SELECT 1 FROM apps WHERE apps.owner = profiles.uid AND apps.public IS NOT NULL)";
 
 #[derive(Deserialize)]
 struct JsonProfile {
@@ -584,15 +593,36 @@ impl Registry {
         self.reserved.contains(&names::key(name))
     }
 
-    fn expired_at(&self, key: &str, last_seen: u64, now: u64) -> bool {
-        self.expire_secs > 0 && !self.reserved.iter().any(|r| r == key) && now.saturating_sub(last_seen) > self.expire_secs
+    /// The operator reserved it: it never lapses.
+    fn keeps(&self, key: &str) -> bool {
+        self.reserved.iter().any(|r| r == key)
     }
 
-    fn row(&self, key: &str) -> Result<Option<Row>, RegistryError> {
-        let db = self.db.lock().unwrap();
+    fn expired_at(&self, key: &str, row: &Row, now: u64) -> bool {
+        self.expire_secs > 0 && !row.stays && !self.keeps(key) && now.saturating_sub(row.last_seen) > self.expire_secs
+    }
+
+    /// Puts the account of this gamertag away if it is unused past the expiry: somebody else wants the name.
+    fn retire_expired(&self, db: &Connection, key: &str, now: u64) -> Result<(), RegistryError> {
+        let cutoff = now.saturating_sub(self.expire_secs) as i64;
+        let expired = format!("SELECT EXISTS (SELECT 1 FROM profiles WHERE key = ?1 AND last_seen < ?2 AND NOT {STAYS})");
+        if self.expire_secs > 0 && !self.keeps(key) && db.query_row(&expired, params![key, cutoff], |r| r.get(0))? {
+            Self::retire(db, key, now, "inactive")?;
+        }
+        Ok(())
+    }
+
+    /// This account was used.
+    pub(crate) fn seen(&self, uid: &str, now: u64) {
+        if let Err(e) = self.db.lock().unwrap().execute("UPDATE profiles SET last_seen = MAX(last_seen, ?2) WHERE uid = ?1", params![uid, now as i64]) {
+            eprintln!("identity: when {uid} was last seen: {e}");
+        }
+    }
+
+    fn row(db: &Connection, key: &str) -> Result<Option<Row>, RegistryError> {
         Ok(db
-            .query_row("SELECT name, pin_hash, last_seen FROM profiles WHERE key = ?1", [key], |r| {
-                Ok(Row { name: r.get(0)?, pin_hash: r.get(1)?, last_seen: r.get::<_, i64>(2)? as u64 })
+            .query_row(&format!("SELECT name, pin_hash, last_seen, {STAYS} FROM profiles WHERE key = ?1"), [key], |r| {
+                Ok(Row { name: r.get(0)?, pin_hash: r.get(1)?, last_seen: r.get::<_, i64>(2)? as u64, stays: r.get(3)? })
             })
             .optional()?)
     }
@@ -600,7 +630,8 @@ impl Registry {
     /// The live (unexpired) row for `name`.
     fn live(&self, name: &str, now: u64) -> Result<Option<Row>, RegistryError> {
         let key = names::key(name);
-        Ok(self.row(&key)?.filter(|r| !self.expired_at(&key, r.last_seen, now)))
+        let row = Self::row(&self.db.lock().unwrap(), &key)?;
+        Ok(row.filter(|r| !self.expired_at(&key, r, now)))
     }
 
     pub fn exists(&self, name: &str, now: u64) -> bool {
@@ -709,14 +740,7 @@ impl Registry {
         let tx = db.transaction()?;
         // Take over an expired row: put it away first (its friendships and requests go with it; an in-place update
         // wouldn't cascade).
-        if self.expire_secs > 0 && !self.is_reserved(name) {
-            let cutoff = now.saturating_sub(self.expire_secs) as i64;
-            let expired: bool =
-                tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1 AND last_seen < ?2", params![key, cutoff], |r| r.get::<_, i64>(0))? > 0;
-            if expired {
-                Self::retire(&tx, &key, now, "inactive")?;
-            }
-        }
+        self.retire_expired(&tx, &key, now)?;
         // A Discord account whose account was put away gets that account back (its id, so its record follows it).
         let restore = discord.and_then(|d| Self::deleted_of_discord(&tx, d));
         // A name another account gave up lately is still theirs (its own account may take it back).
@@ -846,6 +870,9 @@ impl Registry {
         // Only the row whose secret was checked (not a re-registration since).
         let db = self.db.lock().unwrap();
         if Self::cred_row(&db, &key, &cred).is_some() {
+            if db.query_row("SELECT EXISTS (SELECT 1 FROM apps a JOIN profiles p ON p.uid = a.owner WHERE p.key = ?1)", [&key], |r| r.get(0))? {
+                return Err(RegistryError::HasApps);
+            }
             Self::retire(&db, &key, now, "deleted")?;
         }
         Ok(())
@@ -1028,7 +1055,7 @@ impl Registry {
 
     /// Admin: a new PIN for an existing name. The play keys made by the old one end with it.
     pub fn reset_pin(&self, name: &str) -> Result<String, RegistryError> {
-        if self.row(&names::key(name))?.is_none() {
+        if Self::row(&self.db.lock().unwrap(), &names::key(name))?.is_none() {
             return Err(RegistryError::NotFound);
         }
         let pin = new_pin();
@@ -1227,10 +1254,10 @@ impl Registry {
         Ok(spelling)
     }
 
-    /// The gamertags no Discord account has had for `after_secs` (`[discord] delete_untied_after_hours`), reserved names
-    /// kept: one never tied is erased (its name free, the reports it filed gone); one that was tied (its player left the
-    /// Discord server or lost the role) is put away like a deleted account, so leaving is no way out of a record. Returns
-    /// their spellings. A name ban stays (its own table), so a banned name is still refused.
+    /// The gamertags no Discord account has had for `after_secs` (`[discord] delete_untied_after_hours`), but for
+    /// reserved names and [`STAYS`]: one never tied is erased (its name free, the reports it filed gone); one that was tied (its
+    /// player left the Discord server or lost the role) is put away like a deleted account, so leaving is no way out of a record.
+    /// Returns their spellings. A name ban stays (its own table), so a banned name is still refused.
     pub fn sweep_untied(&self, now: u64, after_secs: u64) -> Vec<String> {
         if after_secs == 0 {
             return Vec::new();
@@ -1239,8 +1266,10 @@ impl Registry {
         let db = self.db.lock().unwrap();
         let rows: Vec<(String, String, i64, bool)> = db
             .prepare(
-                "SELECT key, name, created, discord_ever IS NOT NULL FROM profiles
-                 WHERE discord_id IS NULL AND untied_since IS NOT NULL AND untied_since < ?1",
+                &format!(
+                    "SELECT key, name, created, discord_ever IS NOT NULL FROM profiles
+                     WHERE discord_id IS NULL AND untied_since IS NOT NULL AND untied_since < ?1 AND NOT {STAYS}"
+                ),
             )
             .and_then(|mut st| st.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
             .unwrap_or_default();
@@ -1301,7 +1330,7 @@ impl Registry {
         let cutoff = now.saturating_sub(self.expire_secs) as i64;
         let db = self.db.lock().unwrap();
         let keys: Vec<String> = db
-            .prepare("SELECT key FROM profiles WHERE last_seen < ?1")
+            .prepare(&format!("SELECT key FROM profiles WHERE last_seen < ?1 AND NOT {STAYS}"))
             .and_then(|mut st| st.query_map([cutoff], |r| r.get(0))?.collect())
             .unwrap_or_default();
         keys.iter().filter(|k| !self.reserved.contains(k)).filter(|k| Self::retire(&db, k, now, "inactive").unwrap_or(false)).count()
@@ -1339,14 +1368,7 @@ impl Registry {
         }
         if newk != old {
             // An expired profile on the new name is put away first, as a registration would.
-            if self.expire_secs > 0 {
-                let cutoff = now.saturating_sub(self.expire_secs) as i64;
-                let expired: bool =
-                    tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1 AND last_seen < ?2", params![newk, cutoff], |r| r.get::<_, i64>(0))? > 0;
-                if expired {
-                    Self::retire(&tx, &newk, now, "inactive")?;
-                }
-            }
+            self.retire_expired(&tx, &newk, now)?;
             let taken: bool = tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&newk], |r| r.get::<_, i64>(0))? > 0;
             if taken || Self::holder(&tx, &newk, now).is_some_and(|h| h != uid) {
                 return Err(RegistryError::Taken);
@@ -1414,10 +1436,7 @@ impl Registry {
 impl Registry {
     /// The display name of a live profile, with the lock held.
     fn live_name(&self, db: &Connection, key: &str, now: u64) -> Result<Option<String>, RegistryError> {
-        let row: Option<(String, i64)> = db
-            .query_row("SELECT name, last_seen FROM profiles WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        Ok(row.filter(|(_, seen)| !self.expired_at(key, *seen as u64, now)).map(|(n, _)| n))
+        Ok(Self::row(db, key)?.filter(|r| !self.expired_at(key, r, now)).map(|r| r.name))
     }
 
     fn count_where(db: &Connection, sql: &str, key: &str) -> Result<usize, RegistryError> {
@@ -1677,7 +1696,7 @@ impl Registry {
 
     /// The PIN hash of a profile (tokens are bound to it).
     pub fn pin_hash(&self, name: &str) -> Option<String> {
-        self.row(&names::key(name)).ok().flatten().map(|r| r.pin_hash)
+        Self::row(&self.db.lock().unwrap(), &names::key(name)).ok().flatten().map(|r| r.pin_hash)
     }
 }
 
@@ -1735,14 +1754,8 @@ impl Registry {
         let tx = db.transaction()?;
         let me_name = self.live_name(&tx, &mk, now)?.ok_or(RegistryError::NotFound)?;
         let me_created: i64 = tx.query_row("SELECT created FROM profiles WHERE key = ?1", [&mk], |r| r.get(0))?;
-        let (other_name, other_created): (String, i64) = tx
-            .query_row("SELECT name, created, last_seen FROM profiles WHERE key = ?1", [&ok], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-            })
-            .optional()?
-            .filter(|(_, _, seen)| !self.expired_at(&ok, *seen as u64, now))
-            .map(|(n, c, _)| (n, c))
-            .ok_or_else(|| report_err("REPORT_UNKNOWN", format!("no player has the gamertag {other}")))?;
+        let other_name = self.live_name(&tx, &ok, now)?.ok_or_else(|| report_err("REPORT_UNKNOWN", format!("no player has the gamertag {other}")))?;
+        let other_created: i64 = tx.query_row("SELECT created FROM profiles WHERE key = ?1", [&ok], |r| r.get(0))?;
         let open: Option<String> = tx
             .query_row(
                 "SELECT reported_name FROM reports WHERE reporter = ?1 AND reporter_created = ?2 AND status = 'open'",

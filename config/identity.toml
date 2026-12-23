@@ -79,6 +79,7 @@ spaceanimalsmp = "starfoxmp"
 # unnamed_sign_in = true                                       # sign-ins that name no app (the same mods); false: refused
 # testers = 25                                                 # who may play an app before it is approved
 # per_developer = 10
+# first_apps = "first-apps.toml"                               # the games you have already, entered at start (the docs show one)
 
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.

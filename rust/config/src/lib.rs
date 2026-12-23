@@ -203,7 +203,72 @@ pub struct AppsCfg {
     /// Apps one developer may have.
     #[serde(default = "d_apps_each")]
     pub per_developer: usize,
+    /// The games the network has already when it turns this on ([`FirstApps`]): entered at start, unless their id is taken.
+    #[serde(default)]
+    pub first_apps: Option<PathBuf>,
 }
+
+/// `[apps] first_apps`: apps of one developer (docs/identity-provider.md, "Apps").
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstApps {
+    /// A gamertag tied to a Discord account.
+    pub owner: String,
+    pub app: Vec<FirstApp>,
+}
+
+/// `[[app]]`: as on the site (identity::apps).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstApp {
+    pub id: String,
+    #[serde(default = "d_app_kind")]
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub contact: String,
+    #[serde(default)]
+    pub rooms: bool,
+    #[serde(default = "d_app_servers")]
+    pub servers: String,
+    #[serde(default)]
+    pub game_source: String,
+    #[serde(default)]
+    pub server_source: String,
+    #[serde(default)]
+    pub records: String,
+    /// Its picture, relative to the file.
+    #[serde(default)]
+    pub image: Option<PathBuf>,
+    /// Public at once; else in test.
+    #[serde(default)]
+    pub approved: bool,
+    #[serde(default)]
+    pub server: Vec<FirstServer>,
+}
+
+/// `[[app.server]]`: one that has its key already.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstServer {
+    pub name: String,
+    pub address: String,
+    pub public_key: String,
+}
+
+impl FirstApps {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let mut file: FirstApps = parse(path)?;
+        for a in &mut file.app {
+            a.image = a.image.take().map(|p| resolve(path.parent().unwrap_or(Path::new(".")), &p));
+        }
+        Ok(file)
+    }
+}
+
+fn d_app_kind() -> String { "game".into() }
+fn d_app_servers() -> String { "none".into() }
 
 fn yes() -> bool { true }
 fn d_app_testers() -> usize { 25 }
@@ -438,6 +503,7 @@ impl IdentityConfig {
         }
         if let Some(p) = cfg.apps.as_mut() {
             p.site_token_file = resolve(base, &p.site_token_file);
+            p.first_apps = p.first_apps.take().map(|f| resolve(base, &f));
             p.site_url = p.site_url.trim().trim_end_matches('/').to_string();
             if !base_url(&p.site_url) {
                 return Err(ConfigError::Invalid("apps.site_url must be http(s)://host[:port], no path"));

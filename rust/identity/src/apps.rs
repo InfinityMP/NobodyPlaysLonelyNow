@@ -180,7 +180,7 @@ fn no(status: u16, code: &'static str, message: impl Into<String>) -> Refused {
     Refused { status: StatusCode::from_u16(status).expect("a status"), code, message: message.into() }
 }
 
-type Done<T> = Result<T, Refused>;
+pub(crate) type Done<T> = Result<T, Refused>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -231,6 +231,9 @@ pub struct Apps {
     pub sign_in_needs_key: bool,
     pub testers: usize,
     pub per_developer: usize,
+    /// The games the network has already ([`crate::first_apps`]) aren't in: until they are, nobody else makes an app, or one of
+    /// their ids would be gone.
+    pub incomplete: std::sync::atomic::AtomicBool,
     /// The sign-ins that named no app, by client.
     pub(crate) keyless: crate::usage::Usage,
     /// Who has the moderators' role.
@@ -838,7 +841,7 @@ fn reason(sent: &str, needed: bool) -> Done<String> {
 
 impl Registry {
     /// `f`, all of it or nothing.
-    fn apps_tx<T>(&self, f: impl FnOnce(&Transaction) -> Done<T>) -> Done<T> {
+    pub(crate) fn apps_tx<T>(&self, f: impl FnOnce(&Transaction) -> Done<T>) -> Done<T> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let out = f(&tx)?;
@@ -872,6 +875,11 @@ impl Registry {
     /// A new app in test, and its first app key.
     #[allow(clippy::too_many_arguments)]
     pub fn make_app(&self, id: &str, kind: &str, fields: &Fields, by: &Actor, most: usize, now: u64) -> Done<(App, String)> {
+        self.apps_tx(|tx| Self::make_app_in(tx, id, kind, fields, by, most, now))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_app_in(tx: &Transaction, id: &str, kind: &str, fields: &Fields, by: &Actor, most: usize, now: u64) -> Done<(App, String)> {
         if !valid_id(id) {
             return Err(no(400, "APP_ID_INVALID", "an app's id has 3 to 24 small letters and digits"));
         }
@@ -886,30 +894,28 @@ impl Registry {
         }
         let mut app = App { id: id.into(), kind: kind.into(), servers: "none".into(), owner: by.uid.clone(), created: now, changed: now, ..App::default() };
         fields.write(&mut app, by.role)?;
-        self.apps_tx(|tx| {
-            if banned(tx, &by.uid)?.is_some() {
-                return Err(no(403, "DEVELOPER_BANNED", "this account may not make apps"));
-            }
-            name_free(tx, &app)?;
-            let mine: i64 = tx.query_row("SELECT COUNT(*) FROM apps WHERE owner = ?1", [&by.uid], |r| r.get(0))?;
-            if mine as usize >= most && by.role != Role::Operator {
-                return Err(no(409, "TOO_MANY_APPS", format!("one developer has at most {most} apps")));
-            }
-            let made = tx.execute(
-                "INSERT OR IGNORE INTO apps (id, name, kind, description, owner, contact, rooms, servers, game_source, server_source, records, created, changed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
-                params![
-                    app.id, app.name, app.kind, app.description, app.owner, app.contact, app.rooms, app.servers, app.game_source, app.server_source,
-                    app.records, now as i64
-                ],
-            )?;
-            if made == 0 {
-                return Err(no(409, "APP_ID_TAKEN", format!("the id {id} is taken")));
-            }
-            note(tx, &app, by, "made", &app.name, now)?;
-            let key = new_app_key(tx, &app, now)?;
-            Ok((find(tx, id)?, key))
-        })
+        if banned(tx, &by.uid)?.is_some() {
+            return Err(no(403, "DEVELOPER_BANNED", "this account may not make apps"));
+        }
+        name_free(tx, &app)?;
+        let mine: i64 = tx.query_row("SELECT COUNT(*) FROM apps WHERE owner = ?1", [&by.uid], |r| r.get(0))?;
+        if mine as usize >= most && by.role != Role::Operator {
+            return Err(no(409, "TOO_MANY_APPS", format!("one developer has at most {most} apps")));
+        }
+        let made = tx.execute(
+            "INSERT OR IGNORE INTO apps (id, name, kind, description, owner, contact, rooms, servers, game_source, server_source, records, created, changed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            params![
+                app.id, app.name, app.kind, app.description, app.owner, app.contact, app.rooms, app.servers, app.game_source, app.server_source,
+                app.records, now as i64
+            ],
+        )?;
+        if made == 0 {
+            return Err(no(409, "APP_ID_TAKEN", format!("the id {id} is taken")));
+        }
+        note(tx, &app, by, "made", &app.name, now)?;
+        let key = new_app_key(tx, &app, now)?;
+        Ok((find(tx, id)?, key))
     }
 
     /// What its developer writes about it, changed.
@@ -931,24 +937,26 @@ impl Registry {
     }
 
     pub fn set_app_image(&self, id: &str, bytes: &[u8], by: &Actor, now: u64) -> Done<App> {
+        self.apps_tx(|tx| Self::set_app_image_in(tx, id, bytes, by, now))
+    }
+
+    pub(crate) fn set_app_image_in(tx: &Transaction, id: &str, bytes: &[u8], by: &Actor, now: u64) -> Done<App> {
         let wrong = || no(400, "IMAGE_INVALID", format!("an image is a square PNG, JPEG or WebP of {} to {} pixels", IMAGE_SIDE.start(), IMAGE_SIDE.end()));
         let (kind, w, h) = picture(bytes).ok_or_else(wrong)?;
         if w != h || !IMAGE_SIDE.contains(&w) || bytes.len() > MAX_IMAGE {
             return Err(wrong());
         }
         let hash: String = { use sha2::Digest; sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect() };
-        self.apps_tx(|tx| {
-            let mut app = owned(tx, id, by)?;
-            if app.image != hash {
-                tx.execute("INSERT OR IGNORE INTO app_images (app, hash, type, bytes) VALUES (?1, ?2, ?3, ?4)", params![id, hash, kind, bytes])?;
-                app.image = hash;
-                app.changes(now);
-                app.drop_images(tx)?;
-                save(tx, &app)?;
-                note(tx, &app, by, "changed", "image", now)?;
-            }
-            Ok(app)
-        })
+        let mut app = owned(tx, id, by)?;
+        if app.image != hash {
+            tx.execute("INSERT OR IGNORE INTO app_images (app, hash, type, bytes) VALUES (?1, ?2, ?3, ?4)", params![id, hash, kind, bytes])?;
+            app.image = hash;
+            app.changes(now);
+            app.drop_images(tx)?;
+            save(tx, &app)?;
+            note(tx, &app, by, "changed", "image", now)?;
+        }
+        Ok(app)
     }
 
     /// An app's image by its hash: its type, its bytes.
@@ -1026,6 +1034,10 @@ impl Registry {
 
     /// A server of this app: with a public key it has, or with a new secret key, which is told once.
     pub fn add_app_server(&self, id: &str, name: &str, address: &str, key: Option<&str>, by: &Actor, now: u64) -> Done<(Server, Option<String>)> {
+        self.apps_tx(|tx| Self::add_app_server_in(tx, id, name, address, key, by, now))
+    }
+
+    pub(crate) fn add_app_server_in(tx: &Transaction, id: &str, name: &str, address: &str, key: Option<&str>, by: &Actor, now: u64) -> Done<(Server, Option<String>)> {
         let name = clean_text(name, 100).replace('\n', " ");
         let address = address.trim().trim_end_matches('/').to_ascii_lowercase();
         if !(1..=40).contains(&name.chars().count()) {
@@ -1041,26 +1053,24 @@ impl Registry {
                 (Some(secret), public)
             }
         };
-        self.apps_tx(|tx| {
-            let app = owned(tx, id, by)?;
-            if app.servers == "none" && app.records.is_empty() {
-                return Err(no(409, "APP_HAS_NO_SERVERS", "say first that this app has servers"));
-            }
-            let n: i64 = tx.query_row("SELECT COUNT(*) FROM app_servers WHERE app = ?1 AND ended IS NULL", [id], |r| r.get(0))?;
-            if n as usize >= MAX_SERVERS {
-                return Err(no(409, "TOO_MANY_SERVERS", format!("an app has at most {MAX_SERVERS} servers: end one first")));
-            }
-            let row = tx.execute(
-                "INSERT OR IGNORE INTO app_servers (app, public_key, name, address, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, public, name, address, now as i64],
-            )?;
-            if row == 0 {
-                return Err(no(409, "KEY_TAKEN", "this app has a server with that key already, or once had"));
-            }
-            let server = Server { id: tx.last_insert_rowid(), public_key: public.clone(), name: name.clone(), address: address.clone(), created: now, ended: None };
-            note(tx, &app, by, "server added", &format!("{name}, {address}"), now)?;
-            Ok((server, secret))
-        })
+        let app = owned(tx, id, by)?;
+        if app.servers == "none" && app.records.is_empty() {
+            return Err(no(409, "APP_HAS_NO_SERVERS", "say first that this app has servers"));
+        }
+        let n: i64 = tx.query_row("SELECT COUNT(*) FROM app_servers WHERE app = ?1 AND ended IS NULL", [id], |r| r.get(0))?;
+        if n as usize >= MAX_SERVERS {
+            return Err(no(409, "TOO_MANY_SERVERS", format!("an app has at most {MAX_SERVERS} servers: end one first")));
+        }
+        let row = tx.execute(
+            "INSERT OR IGNORE INTO app_servers (app, public_key, name, address, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, public, name, address, now as i64],
+        )?;
+        if row == 0 {
+            return Err(no(409, "KEY_TAKEN", "this app has a server with that key already, or once had"));
+        }
+        let server = Server { id: tx.last_insert_rowid(), public_key: public.clone(), name: name.clone(), address: address.clone(), created: now, ended: None };
+        note(tx, &app, by, "server added", &format!("{name}, {address}"), now)?;
+        Ok((server, secret))
     }
 
     /// A server is this app's no longer, and its key never again: for a replaced one, or one that leaked.
@@ -1140,117 +1150,119 @@ impl Registry {
 
     /// `as_of`: when it had last changed for whoever approves it or looks at it. It is not what they saw if it changed since.
     pub fn act_on_app(&self, id: &str, act: Act, why: &str, by: &Actor, as_of: Option<u64>, now: u64) -> Done<App> {
+        self.apps_tx(|tx| Self::act_on_app_in(tx, id, act, why, by, as_of, now))
+    }
+
+    pub(crate) fn act_on_app_in(tx: &Transaction, id: &str, act: Act, why: &str, by: &Actor, as_of: Option<u64>, now: u64) -> Done<App> {
         let may = |roles: &[Role]| if roles.contains(&by.role) { Ok(()) } else { Err(no(403, "NOT_YOURS_TO_DO", "that is not yours to do")) };
-        self.apps_tx(|tx| {
-            let mut app = match by.role {
-                Role::Developer => owned(tx, id, by)?,
-                _ => find(tx, id)?,
-            };
-            let hold = |app: &mut App, what: &str, why: String| {
-                (app.hold, app.hold_reason, app.hold_at) = (what.into(), why, now);
-                (app.hold_role, app.hold_who) = (by.role.word().into(), by.discord.clone());
-                app.asked = None;
-            };
-            let wrong = |what: &str| Err(no(409, "APP_STATE", format!("{} is {}: {what}", app.id, app.state())));
-            if matches!(act, Act::Approve | Act::Looked) && as_of.is_some_and(|at| at != app.changed) {
-                return Err(no(409, "APP_CHANGED", format!("{} changed since you opened it: look at it again", app.id)));
+        let mut app = match by.role {
+            Role::Developer => owned(tx, id, by)?,
+            _ => find(tx, id)?,
+        };
+        let hold = |app: &mut App, what: &str, why: String| {
+            (app.hold, app.hold_reason, app.hold_at) = (what.into(), why, now);
+            (app.hold_role, app.hold_who) = (by.role.word().into(), by.discord.clone());
+            app.asked = None;
+        };
+        let wrong = |what: &str| Err(no(409, "APP_STATE", format!("{} is {}: {what}", app.id, app.state())));
+        if matches!(act, Act::Approve | Act::Looked) && as_of.is_some_and(|at| at != app.changed) {
+            return Err(no(409, "APP_CHANGED", format!("{} changed since you opened it: look at it again", app.id)));
+        }
+        let word = match act {
+            Act::Ask => {
+                may(&[Role::Developer])?;
+                if app.state() != "test" {
+                    return wrong("only one in test asks for approval");
+                }
+                app.ready()?;
+                app.asked = Some(app.asked.unwrap_or(now));
+                "asked for approval"
             }
-            let word = match act {
-                Act::Ask => {
-                    may(&[Role::Developer])?;
-                    if app.state() != "test" {
-                        return wrong("only one in test asks for approval");
-                    }
-                    app.ready()?;
-                    app.asked = Some(app.asked.unwrap_or(now));
-                    "asked for approval"
+            Act::TakeBack => {
+                may(&[Role::Developer])?;
+                app.asked = None;
+                "took the question back"
+            }
+            Act::Pause => {
+                let taken_over = by.role != Role::Developer && app.hold_role == "developer";
+                if !(app.hold.is_empty() || (app.hold == "paused" && taken_over)) {
+                    return wrong("there is nothing to pause");
                 }
-                Act::TakeBack => {
-                    may(&[Role::Developer])?;
-                    app.asked = None;
-                    "took the question back"
+                let why = reason(why, by.role != Role::Developer)?;
+                hold(&mut app, "paused", why);
+                "paused"
+            }
+            Act::Resume => {
+                let own = app.hold_role == by.role.word() && (by.role == Role::Developer || app.hold_who == by.discord);
+                if app.hold != "paused" {
+                    return wrong("it isn't paused");
                 }
-                Act::Pause => {
-                    let taken_over = by.role != Role::Developer && app.hold_role == "developer";
-                    if !(app.hold.is_empty() || (app.hold == "paused" && taken_over)) {
-                        return wrong("there is nothing to pause");
-                    }
-                    let why = reason(why, by.role != Role::Developer)?;
-                    hold(&mut app, "paused", why);
-                    "paused"
+                if !own && by.role != Role::Operator {
+                    return Err(no(403, "NOT_YOURS_TO_DO", "whoever paused it, or an appeal, lets it go on"));
                 }
-                Act::Resume => {
-                    let own = app.hold_role == by.role.word() && (by.role == Role::Developer || app.hold_who == by.discord);
-                    if app.hold != "paused" {
-                        return wrong("it isn't paused");
-                    }
-                    if !own && by.role != Role::Operator {
-                        return Err(no(403, "NOT_YOURS_TO_DO", "whoever paused it, or an appeal, lets it go on"));
-                    }
-                    app.hold.clear();
-                    settled(tx, id, &app.owner, why, now)?;
-                    "goes on"
+                app.hold.clear();
+                settled(tx, id, &app.owner, why, now)?;
+                "goes on"
+            }
+            Act::Approve => {
+                may(&[Role::Operator])?;
+                if app.state() != "test" {
+                    return wrong("only one in test is approved");
                 }
-                Act::Approve => {
-                    may(&[Role::Operator])?;
-                    if app.state() != "test" {
-                        return wrong("only one in test is approved");
-                    }
-                    app.ready()?;
-                    name_free(tx, &app)?;
-                    (app.public, app.asked) = (Some(now), None);
-                    app.seen(tx, now)?;
-                    "approved"
+                app.ready()?;
+                name_free(tx, &app)?;
+                (app.public, app.asked) = (Some(now), None);
+                app.seen(tx, now)?;
+                "approved"
+            }
+            Act::Refuse => {
+                may(&[Role::Operator])?;
+                if app.asked.is_none() {
+                    return wrong("it didn't ask for approval");
                 }
-                Act::Refuse => {
-                    may(&[Role::Operator])?;
-                    if app.asked.is_none() {
-                        return wrong("it didn't ask for approval");
-                    }
-                    app.asked = None;
-                    "not approved"
+                app.asked = None;
+                "not approved"
+            }
+            Act::Ban => {
+                may(&[Role::Operator])?;
+                if app.hold == "banned" {
+                    return wrong("it is banned already");
                 }
-                Act::Ban => {
-                    may(&[Role::Operator])?;
-                    if app.hold == "banned" {
-                        return wrong("it is banned already");
-                    }
-                    let why = reason(why, true)?;
-                    hold(&mut app, "banned", why);
-                    "banned"
+                let why = reason(why, true)?;
+                hold(&mut app, "banned", why);
+                "banned"
+            }
+            Act::Unban => {
+                may(&[Role::Operator])?;
+                if app.hold != "banned" {
+                    return wrong("it isn't banned itself");
                 }
-                Act::Unban => {
-                    may(&[Role::Operator])?;
-                    if app.hold != "banned" {
-                        return wrong("it isn't banned itself");
-                    }
-                    app.hold.clear();
-                    settled(tx, id, &app.owner, why, now)?;
-                    "ban lifted"
+                app.hold.clear();
+                settled(tx, id, &app.owner, why, now)?;
+                "ban lifted"
+            }
+            Act::Looked => {
+                may(&[Role::Operator])?;
+                if app.public.is_none() {
+                    return wrong("only a public one's changes wait for you");
                 }
-                Act::Looked => {
-                    may(&[Role::Operator])?;
-                    if app.public.is_none() {
-                        return wrong("only a public one's changes wait for you");
-                    }
-                    app.seen(tx, now)?;
-                    "changes seen"
+                app.seen(tx, now)?;
+                "changes seen"
+            }
+            Act::Delete => {
+                may(&[Role::Developer, Role::Operator])?;
+                if app.public.is_some() || !app.hold.is_empty() && app.hold_role != "developer" {
+                    return Err(no(409, "APP_STATE", "an app that was public, or that we paused, stays: pause it instead"));
                 }
-                Act::Delete => {
-                    may(&[Role::Developer, Role::Operator])?;
-                    if app.public.is_some() || !app.hold.is_empty() && app.hold_role != "developer" {
-                        return Err(no(409, "APP_STATE", "an app that was public, or that we paused, stays: pause it instead"));
-                    }
-                    note(tx, &app, by, "deleted", &app.name, now)?;
-                    tx.execute("DELETE FROM apps WHERE id = ?1", [id])?;
-                    return Ok(app);
-                }
-            };
-            let why = reason(why, act == Act::Refuse)?;
-            save(tx, &app)?;
-            note(tx, &app, by, word, &why, now)?;
-            Ok(app)
-        })
+                note(tx, &app, by, "deleted", &app.name, now)?;
+                tx.execute("DELETE FROM apps WHERE id = ?1", [id])?;
+                return Ok(app);
+            }
+        };
+        let why = reason(why, act == Act::Refuse)?;
+        save(tx, &app)?;
+        note(tx, &app, by, word, &why, now)?;
+        Ok(app)
     }
 
     /// Bans a developer: all their apps, and any new one, whatever account their Discord account has next.
@@ -1525,7 +1537,7 @@ impl From<RegistryError> for Refused {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A picture of this size, as far as anybody looks.

@@ -11,6 +11,7 @@
 
 pub mod apps;
 pub mod discord;
+pub mod first_apps;
 pub mod guessing;
 pub mod http;
 pub mod limits;

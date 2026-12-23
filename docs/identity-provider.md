@@ -401,6 +401,35 @@ or lets an app play as them needs the access token of a Discord sign-in made at 
 Provider checks with Discord. So whoever stole the site's token reads what is there, and can sign players out of apps, put them
 among an app's testers, write an appeal, or ask for an approval, pause and end a pause as the app's developer. They approve
 nothing, change no app, get no key and play as nobody.
+
+**The games a network has already.** `first_apps` names a file of them, so that turning `[apps]` on doesn't start with a form for
+each. They are entered at start, as an operator would, all of them or none, and the log tells each one's app key. One whose id is
+taken is left as it is, and the log says `LOOK` if it is somebody else's or was never approved. A mistake in the file is logged and
+keeps nobody from playing; until it is mended only an operator makes an app (`503 APPS_NOT_READY`), so nobody else takes one of
+those ids. Once they are in they change on the site, and the setting goes: an app in test that is deleted there would come back.
+
+```toml
+owner = "Dev"                                  # their developer: a gamertag tied to a Discord account
+
+[[app]]
+id = "starblazer"
+name = "Star Blazer"
+description = "Races for up to eight players."
+contact = "dev@example.net"                    # or a link; players don't see it
+rooms = false
+servers = "listed"                             # none, listed or anyone
+game_source = "https://git.example.net/game"
+server_source = "https://git.example.net/server"
+records = ""                                   # its records server, if it has one
+image = "starblazer.png"                       # beside this file
+approved = true                                # false: in test
+
+[[app.server]]                                 # a server that has its key already: the public half
+name = "Europe"
+address = "https://eu.starblazer.example"
+public_key = "..."                             # as this server's log says it
+```
+
 ## Who still uses the old address
 
 An Identity Provider that moved (`also_issuer`) counts, by day and in memory, how often each of its addresses is asked and
@@ -433,14 +462,16 @@ A gamertag can't be deleted on its own: a player renames it, or deletes the whol
 - **Delete** (`DELETE /profiles/<name>` with the PIN or a device key, or the bot's `POST /discord/delete`) puts the
   account away: friends, requests, device keys, the Discord tie, avatar and acceptances go; the account id, its names,
   its last Discord account, its bans and the reports by or about it stay, for moderation. Signing in to it then
-  answers 403 `ACCOUNT_DELETED`. Signing in with the same Discord account and choosing a gamertag brings the same account
+  answers 403 `ACCOUNT_DELETED`. The account of an app's developer is deleted by the bot's route alone (409 `HAS_APPS` with a PIN or
+  a key): its apps stop with it, and a change of an app always takes a fresh Discord sign-in. Signing in with the same Discord account and choosing a gamertag brings the same account
   back (its id and record; its old gamertag if still free).
 - **Names given up** by a rename or a delete stay the account's for 60 days (`NAME_REGISTERED` for anyone else), then
   are free. Every one is kept in the account's history (`name_history`). Until then a renamed account signs in under the
   old name too (`POST /presence`), and the answer's `name` is the new one: a computer that has not heard of it hears.
 - **Automatic**: an account unused past `[registry] expire_days` is put away the same way, its name free at once. A
   gamertag untied from Discord past `[discord] delete_untied_after_hours` is put away if it was ever tied (leaving the
-  Discord server is no way out of a record) and erased only if it never was.
+  Discord server is no way out of a record) and erased only if it never was. Neither happens to the developer of
+  a public app, whose players would lose it (your privacy policy should say so).
 
 ## Stats snapshots (`[snapshots]`)
 

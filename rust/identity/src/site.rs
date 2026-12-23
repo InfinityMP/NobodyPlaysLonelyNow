@@ -124,6 +124,7 @@ async fn editor(a: &Accounts, h: &HeaderMap, discord: &str, access: Option<&str>
     from_site(a, h, discord)?;
     let by = actor(a, discord, if apps_of(a).operates(discord) { Role::Operator } else { Role::Developer }).await?;
     proven(a, discord, access).await?;
+    a.registry().seen(&by.uid, a.now() / 1000); // whoever works on an app uses the account
     Ok(by)
 }
 
@@ -557,6 +558,9 @@ struct MakeBody {
 fn ours(a: &Accounts, by: &Actor, id: &str, name: Option<&str>) -> Result<(), Response> {
     if by.role == Role::Operator {
         return Ok(());
+    }
+    if apps_of(a).incomplete.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "APPS_NOT_READY", "new names can't be taken at the moment: try again later"));
     }
     if a.games().contains_key(id) || a.game_aliases().contains_key(id) {
         return Err(error(StatusCode::CONFLICT, "APP_ID_TAKEN", format!("the id {id} is taken")));
