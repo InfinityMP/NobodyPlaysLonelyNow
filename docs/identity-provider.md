@@ -370,7 +370,8 @@ A gamertag can't be deleted on its own: a player renames it, or deletes the whol
   answers 403 `ACCOUNT_DELETED`. Signing in with the same Discord account and choosing a gamertag brings the same account
   back (its id and record; its old gamertag if still free).
 - **Names given up** by a rename or a delete stay the account's for 60 days (`NAME_REGISTERED` for anyone else), then
-  are free. Every one is kept in the account's history (`name_history`).
+  are free. Every one is kept in the account's history (`name_history`). Until then a renamed account signs in under the
+  old name too (`POST /presence`), and the answer's `name` is the new one: a computer that has not heard of it hears.
 - **Automatic**: an account unused past `[registry] expire_days` is put away the same way, its name free at once. A
   gamertag untied from Discord past `[discord] delete_untied_after_hours` is put away if it was ever tied (leaving the
   Discord server is no way out of a record) and erased only if it never was.

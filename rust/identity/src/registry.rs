@@ -647,6 +647,18 @@ impl Registry {
         .flatten()
     }
 
+    /// What the account is called now that gave up `name` by a rename and still holds it ([`NAME_HOLD`]): who signs in
+    /// under it may not have heard. `None`: nobody's old name.
+    pub fn renamed_to(&self, name: &str, now: u64) -> Option<String> {
+        let key = names::key(name);
+        let db = self.db.lock().unwrap();
+        let live = |by: &str, v: &str| db.query_row(&format!("SELECT name FROM profiles WHERE {by} = ?1"), [v], |r| r.get(0)).optional().ok().flatten();
+        match live("key", &key) {
+            Some(_) => None,
+            None => live("uid", &Self::holder(&db, &key, now)?),
+        }
+    }
+
     /// Put an account away for good, keeping what moderation needs ([`Registry::open`]'s `deleted_accounts`): its
     /// friendships and device keys go, the reports and bans stay. `why`: deleted | inactive | untied.
     fn retire(db: &Connection, key: &str, now: u64, why: &str) -> Result<bool, RegistryError> {

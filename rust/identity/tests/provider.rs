@@ -273,8 +273,14 @@ async fn a_rename_moves_the_account_and_waits_60_days_for_the_next() {
     let next = r["nextRenameAt"].as_u64().unwrap();
     assert_eq!(next, NOW_MS / 1000 + 60 * 86_400);
     assert_eq!(call(&app, "GET", "/identity/v1/players/me", Some(&ana), None).await.0, StatusCode::UNAUTHORIZED, "signed out");
-    let (_, r) = call(&app, "POST", "/identity/v1/presence", None, Some(json!({"name": "Anna", "pin": pin}))).await;
+    // A computer that has not heard signs in by the old name, and hears. No other account's secret does.
+    let (st, r) = call(&app, "POST", "/identity/v1/presence", None, Some(json!({"name": "ana", "pin": pin}))).await;
+    assert_eq!((st, r["name"].as_str()), (StatusCode::OK, Some("Anna")), "{r}");
     let anna = r["token"].as_str().unwrap().to_string();
+    let (st, r) = call(&app, "POST", "/identity/v1/presence", None, Some(json!({"name": "Ana", "pin": "not it"}))).await;
+    assert_eq!((st, r["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("PIN_WRONG")), "{r}");
+    let (_, r) = call(&app, "POST", "/identity/v1/presence", None, Some(json!({"name": "Anna", "pin": pin}))).await;
+    assert_eq!(r["name"].as_str(), Some("Anna"));
     let (_, r) = call(&app, "GET", "/identity/v1/players/me", Some(&anna), None).await;
     assert_eq!(r["nextRenameAt"].as_u64(), Some(next));
     let (_, r) = call(&app, "GET", "/identity/v1/players/me", Some(&bia), None).await;

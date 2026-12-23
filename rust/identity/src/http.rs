@@ -908,14 +908,19 @@ struct PresenceBody {
 
 /// The launcher signs in with name + PIN (never takes a seat). Same PIN
 /// limits as joins; the token then authenticates the friends API. A device key
-/// or a play key goes where the PIN does; `onlyGame` names a play key's game.
+/// or a play key goes where the PIN does; `onlyGame` names a play key's game. The
+/// name before a rename signs in too, and `name` is what it is now.
 async fn presence_sign_in(
     State(s): State<Accounts>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     h: HeaderMap,
-    Json(b): Json<PresenceBody>,
+    Json(mut b): Json<PresenceBody>,
 ) -> Response {
     let now = s.now();
+    // Before the limits: they count for the account, by whichever name it is tried.
+    if let Some(name) = s.registry.renamed_to(&b.name, now / 1000) {
+        b.name = name;
+    }
     let ip = client_ip(peer, &h);
     if let Err(w) = s.limiter.lock().unwrap().take(&format!("presence:{ip}"), limits::PRESENCE_PER_IP, now) {
         return too_many(w);
