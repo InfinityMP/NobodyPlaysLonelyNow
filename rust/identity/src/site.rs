@@ -473,16 +473,19 @@ fn player(a: &Accounts, discord: &str) -> Result<(String, String), Response> {
 }
 
 /// The apps a player signed in to on the site, and those they test: `{"apps": [{"key", "app", "name", "device", "created",
-/// "lastSeen"}], "tests": [{"app", "name", "code"}]}`.
+/// "lastSeen"}], "tests": [{"app", "name", "code"}]}`. The keys a launcher made for its games are that launcher's: they end with it,
+/// and it was seen when one of them was.
 async fn connected(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<WhoQuery>) -> Answer {
     from_site(&a, &h, &q.discord_id)?;
     let (name, uid) = player(&a, &q.discord_id)?;
     let r = a.registry();
     let mut list = Vec::new();
-    for k in r.play_keys(&name) {
+    let keys = r.play_keys(&name);
+    for k in keys.iter().filter(|k| k.parent.is_none()) {
         if let Some(id) = &k.app {
             let title = r.app(id)?.map_or_else(|| id.clone(), |a| a.title().to_string());
-            list.push(json!({"key": k.id, "app": id, "name": title, "device": k.label, "created": k.created, "lastSeen": k.last_seen}));
+            let seen = keys.iter().filter(|c| c.parent.as_ref() == Some(&k.id)).map(|c| c.last_seen).fold(k.last_seen, u64::max);
+            list.push(json!({"key": k.id, "app": id, "name": title, "device": k.label, "created": k.created, "lastSeen": seen}));
         }
     }
     let tests: Vec<Value> = r.apps_tested_by(&uid)?.iter().map(|t| json!({"app": t.id, "name": t.title()})).collect();

@@ -275,13 +275,23 @@ struct PlayKeyBody {
 
 /// `POST /identity/v1/play-keys {"game"?}`: a key that plays that game (none named: every game) as the player and does
 /// nothing to their account: `{"id", "key", "game"}`, the key shown once. It goes where a PIN goes. The launcher hands it
-/// over instead of the key it signed in with itself. 403 `KEY_LIMITED` for one signed in with a play key.
+/// over instead of the key it signed in with itself. One that its player signed in to on the network's site has a play key
+/// itself: it asks for one game each time (400 `GAME_INVALID` without), and 403 with an `APP_` code while it is paused.
+/// 403 `KEY_LIMITED` for anyone else signed in with a play key.
 async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKeyBody>) -> Response {
     let a = &s.accounts;
-    let (_, who) = match owner(a, &h) {
+    let (_, who) = match me(a, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
+    if Registry::plays_only(&who.pin_hash) {
+        if let Err(r) = crate::apps::launcher_gate(a, &who.name, &who.pin_hash) {
+            return r;
+        }
+        if b.game.is_none() {
+            return error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: the one this key is for");
+        }
+    }
     if let Err(r) = a.privacy_gate(&who.name) {
         return r;
     }
@@ -300,7 +310,8 @@ async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKey
     }
 }
 
-/// The player's play keys: `{"playKeys": [{"id", "game", "device", "created", "lastSeen"}]}`, the latest used first.
+/// The player's play keys: `{"playKeys": [{"id", "game", "device", "app"?, "label"?, "parent"?, "created", "lastSeen"}]}`, the
+/// latest used first. `parent`: the id of the launcher's key that made it.
 /// `game`: null for one that plays every game. `device`: the id of the device it was made on, null for one signed in with the PIN.
 async fn play_keys(State(s): State<Provider>, h: HeaderMap) -> Response {
     match owner(&s.accounts, &h) {
@@ -309,14 +320,15 @@ async fn play_keys(State(s): State<Provider>, h: HeaderMap) -> Response {
     }
 }
 
-/// A play key ends, and the sign-ins made with it. A game ends its own alone. 404 `KEY_NOT_FOUND`.
+/// A play key ends, and the sign-ins made with it. A game ends its own alone, an app that is a launcher those it made as well,
+/// which end with its own too. 404 `KEY_NOT_FOUND`.
 async fn play_key_remove(State(s): State<Provider>, h: HeaderMap, Path(id): Path<String>) -> Response {
     let a = &s.accounts;
     let (_, who) = match me(a, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
-    if Registry::plays_only(&who.pin_hash) && who.pin_hash.split(':').nth(2) != Some(id.as_str()) {
+    if Registry::plays_only(&who.pin_hash) && !a.registry().may_end(&who.name, &who.pin_hash, &id) {
         return registry_error(RegistryError::PlayKey);
     }
     match a.registry().remove_play_key(&who.name, &id) {

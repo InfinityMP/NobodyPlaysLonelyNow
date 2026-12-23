@@ -544,6 +544,68 @@ async fn a_launcher_plays_every_game_that_is_registered() {
     assert_eq!(t.pass(&here, OURS, Some("starblazer")).await, "APP_PAUSED");
 }
 
+/// A launcher gives each game a key that plays that game alone, so none holds the one that plays them all.
+#[tokio::test]
+async fn a_launcher_gives_each_game_a_key_of_its_own() {
+    let t = idp(Some(apps()), &[]);
+    let game_app = t.star_blazer().await;
+    t.publish().await;
+    let fields = json!({"name": "Dock", "contact": "https://dock.example"});
+    let v = t.site(DEV, "apps", json!({"id": "dock", "kind": "launcher", "fields": fields})).await.ok();
+    let v = t.post("discord/oauth/begin", "", json!({"device": "Handheld", "appKey": v["appKey"]})).await.ok();
+    t.site(DEV, "authorize", json!({"code": v["code"], "allow": true})).await.ok();
+    let dock = t.poll(v["pollToken"].as_str().unwrap()).await["playKey"].as_str().unwrap().to_string();
+    let here = t.here("Dev", &dock).await;
+    let ask = async |here: &str, game: Value| t.post("play-keys", here, if game.is_null() { json!({}) } else { json!({"game": game}) }).await;
+    assert_eq!(ask(&here, Value::Null).await.code(), "GAME_INVALID", "not another that plays them all");
+    let made = ask(&here, json!("starblazer")).await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    let made = made.json();
+    let (id, key) = (made["id"].as_str().unwrap(), made["key"].as_str().unwrap());
+
+    // It plays that game, as signed in to through the launcher, and does nothing else: no other game, no launcher's own
+    // business, no key for somebody else.
+    let signed = t.post("presence", "", json!({"name": "Dev", "pin": key})).await.ok();
+    assert_eq!((&signed["onlyPlays"], &signed["onlyGame"]), (&json!(true), &json!("starblazer")));
+    let game = signed["token"].as_str().unwrap().to_string();
+    let r = t.post("tokens", &game, json!({"aud": OURS})).await.ok();
+    let pass = Issuer::new(ISS, "id1", SigningKey::from_bytes(&[7; 32]), 600).verifier().verify(r["token"].as_str().unwrap(), Some(OURS), NOW_MS / 1000).unwrap();
+    assert_eq!((pass.game.as_deref(), pass.app.as_deref()), (Some("starblazer"), Some("dock")));
+    assert_eq!(t.pass(&here, ISS, None).await, "ok", "the launcher itself may");
+    assert_eq!(t.pass(&game, ISS, None).await, "SERVER_NOT_REGISTERED");
+    assert_eq!(t.pass(&game, OURS, Some("oldgame")).await, "KEY_LIMITED");
+    assert_eq!(ask(&game, json!("starblazer")).await.code(), "KEY_LIMITED");
+    // Nor does a game make any that its player signed in to by itself.
+    let alone = t.here("Dev", &t.sign_in(&game_app, DEV).await).await;
+    assert_eq!(ask(&alone, json!("starblazer")).await.code(), "KEY_LIMITED");
+
+    // The player sees one launcher, seen when its game was.
+    t.clock.fetch_add(2 * 86_400_000, Ordering::SeqCst);
+    t.here("Dev", key).await;
+    let list = t.site_get(DEV, "connected").await.ok();
+    let docks: Vec<&Value> = list["apps"].as_array().unwrap().iter().filter(|a| a["app"] == "dock").collect();
+    assert_eq!(docks.len(), 1, "{list}");
+    assert_eq!((docks[0]["device"].as_str(), docks[0]["lastSeen"].as_u64()), (Some("Handheld"), Some(NOW_MS / 1000 + 2 * 86_400)));
+
+    // The launcher ends what it made, a game only itself; and with the launcher's own, all of them end.
+    let end = async |here: &str, id: &str| t.send("DELETE", &format!("/identity/v1/play-keys/{id}"), here, Body::empty()).await;
+    let (here, game) = (t.here("Dev", &dock).await, t.here("Dev", key).await);
+    let own = docks[0]["key"].as_str().unwrap();
+    assert_eq!(end(&game, own).await.code(), "KEY_LIMITED");
+    assert_eq!(end(&here, id).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(t.pass(&game, OURS, None).await, "PRESENCE_NOT_FOUND");
+    let second = ask(&here, json!("starblazer")).await.json()["key"].as_str().unwrap().to_string();
+    let game = t.here("Dev", &second).await;
+    assert_eq!(t.pass(&game, OURS, None).await, "ok");
+    // Paused, the launcher gets no more of them, and those it got play nothing.
+    t.site(MODERATOR, "apps/dock/act", json!({"as": "moderator", "what": "pause", "reason": "It keeps passwords."})).await.ok();
+    assert_eq!(ask(&here, json!("starblazer")).await.code(), "APP_PAUSED");
+    assert_eq!(t.pass(&game, OURS, None).await, "APP_PAUSED");
+    t.site(DEV, "connected/end", json!({"key": own})).await;
+    assert_eq!(t.post("presence", "", json!({"name": "Dev", "pin": second})).await.code(), "PIN_WRONG");
+    assert_eq!(t.site_get(DEV, "connected").await.ok()["apps"].as_array().unwrap().len(), 1, "the game's own stays");
+}
+
 #[tokio::test]
 async fn a_gamertag_without_an_app() {
     let t = idp(Some(apps()), &["I am 13 or older."]);

@@ -202,6 +202,9 @@ pub struct PlayKey {
     /// What that app called the device then.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// The id of the launcher's play key that made it, and ends it too; `None`: none did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub created: u64,
     pub last_seen: u64,
 }
@@ -566,6 +569,14 @@ impl Registry {
         if !has_col("play_keys", "app")? {
             conn.execute_batch("ALTER TABLE play_keys ADD COLUMN app TEXT NOT NULL DEFAULT ''; ALTER TABLE play_keys ADD COLUMN label TEXT NOT NULL DEFAULT '';")?;
         }
+        // The play key it was made with ('': none), and goes with, whatever ends that one.
+        if !has_col("play_keys", "parent")? {
+            conn.execute_batch("ALTER TABLE play_keys ADD COLUMN parent TEXT NOT NULL DEFAULT '';")?;
+        }
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS play_keys_end_together AFTER DELETE ON play_keys
+             BEGIN DELETE FROM play_keys WHERE key = OLD.key AND parent = OLD.id; END;",
+        )?;
         conn.execute_batch(crate::apps::SCHEMA)?;
         let r = Self {
             db: Mutex::new(conn),
@@ -930,19 +941,28 @@ impl Registry {
     /// A new key that plays `game` (`None`: every game) as `name` and does nothing to the account: what a launcher gives
     /// a game, or all of them, instead of the player's own key. It has the form of a device key, so every game that takes one takes it. It belongs to
     /// the device whose sign-in (`cred`) asked, and ends with that: with the device's key, or, for a device signed in
-    /// with the PIN, when the PIN changes. `NotFound`: that sign-in is over. `PlayKey`: it is a play key itself.
-    /// Answers the key's id and the key, shown once.
+    /// with the PIN, when the PIN changes.
+    ///
+    /// The play key that a player gave a launcher on the network's site ([`Self::add_app_key`]) makes them too, for one game
+    /// each: they are that launcher's as well, and end with its key. Any other play key makes none (`PlayKey`).
+    /// `NotFound`: that sign-in is over. Answers the key's id and the key, shown once.
     pub fn add_play_key(&self, name: &str, cred: &str, game: Option<&str>, now: u64) -> Result<(String, String), RegistryError> {
-        if Self::plays_only(cred) {
-            return Err(RegistryError::PlayKey);
-        }
         let key = names::key(name);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         if Self::cred_row(&tx, &key, cred).is_none() {
             return Err(RegistryError::NotFound);
         }
-        let made = Self::insert_play_key(&tx, &key, game, Self::device_of_cred(cred).unwrap_or(""), ("", ""), now)?;
+        let (mut app, mut label, mut parent) = (String::new(), String::new(), "");
+        if let Some(id) = Self::play_key_of_cred(cred) {
+            let of: Option<(String, String)> =
+                tx.query_row("SELECT app, label FROM play_keys WHERE key = ?1 AND id = ?2 AND app <> ''", params![key, id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let (Some(of), Some(_), None) = (of, game, Self::game_of_cred(cred)) else { return Err(RegistryError::PlayKey) };
+            // It is in use now, so the room that is made for the new one is never its own.
+            tx.execute("UPDATE play_keys SET last_seen = MAX(last_seen, ?3) WHERE key = ?1 AND id = ?2", params![key, id, now as i64])?;
+            ((app, label), parent) = (of, id);
+        }
+        let made = Self::insert_play_key(&tx, &key, game, Self::device_of_cred(cred).unwrap_or(""), parent, (&app, &label), now)?;
         tx.commit()?;
         Ok(made)
     }
@@ -957,19 +977,19 @@ impl Registry {
             return Err(RegistryError::NotFound);
         }
         let label = clean_text(label, 40).replace('\n', " ");
-        let made = Self::insert_play_key(&tx, &key, game, "", (app, &label), now)?;
+        let made = Self::insert_play_key(&tx, &key, game, "", "", (app, &label), now)?;
         tx.commit()?;
         Ok(made)
     }
 
     /// The app that the player gave the play key behind `cred` to; `None`: none did.
     pub fn app_of_cred(&self, name: &str, cred: &str) -> Option<String> {
-        let id = cred.strip_prefix("play:")?.split(':').nth(1)?;
+        let id = Self::play_key_of_cred(cred)?;
         let db = self.db.lock().unwrap();
         db.query_row("SELECT app FROM play_keys WHERE key = ?1 AND id = ?2 AND app <> ''", params![names::key(name), id], |r| r.get(0)).optional().ok().flatten()
     }
 
-    fn insert_play_key(tx: &Connection, key: &str, game: Option<&str>, device: &str, (app, label): (&str, &str), now: u64) -> Result<(String, String), RegistryError> {
+    fn insert_play_key(tx: &Connection, key: &str, game: Option<&str>, device: &str, parent: &str, (app, label): (&str, &str), now: u64) -> Result<(String, String), RegistryError> {
         let game = game.unwrap_or(EVERY_GAME);
         let (id, secret, play_key) = new_key();
         for (same, keep) in [("game = ?3", MAX_PLAY_KEYS_PER_GAME), ("?3 = ?3", MAX_PLAY_KEYS)] {
@@ -982,8 +1002,8 @@ impl Registry {
             )?;
         }
         tx.execute(
-            "INSERT INTO play_keys (key, id, hash, game, device, app, label, created, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-            params![key, id, sha_hex(&secret), game, device, app, label, now as i64],
+            "INSERT INTO play_keys (key, id, hash, game, device, app, label, created, last_seen, parent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+            params![key, id, sha_hex(&secret), game, device, app, label, now as i64, parent],
         )?;
         Ok((id, play_key))
     }
@@ -991,7 +1011,7 @@ impl Registry {
     /// The play keys of `name`, the latest used first.
     pub fn play_keys(&self, name: &str) -> Vec<PlayKey> {
         let db = self.db.lock().unwrap();
-        let Ok(mut st) = db.prepare("SELECT id, game, device, created, last_seen, app, label FROM play_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC, id") else {
+        let Ok(mut st) = db.prepare("SELECT id, game, device, created, last_seen, app, label, parent FROM play_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC, id") else {
             return vec![];
         };
         st.query_map([names::key(name)], |r| {
@@ -1001,6 +1021,7 @@ impl Registry {
                 device: Some(r.get::<_, String>(2)?).filter(|d| !d.is_empty()),
                 app: Some(r.get::<_, String>(5)?).filter(|a| !a.is_empty()),
                 label: r.get(6)?,
+                parent: Some(r.get::<_, String>(7)?).filter(|p| !p.is_empty()),
                 created: r.get::<_, i64>(3)? as u64,
                 last_seen: r.get::<_, i64>(4)? as u64,
             })
@@ -1009,7 +1030,13 @@ impl Registry {
         .unwrap_or_default()
     }
 
-    /// A play key of `name` ends. `NotFound`: no such key.
+    /// Whether a sign-in by a play key (`cred`) may end the play key `id`: its own, or one that it made.
+    pub fn may_end(&self, name: &str, cred: &str, id: &str) -> bool {
+        let Some(own) = Self::play_key_of_cred(cred) else { return false };
+        own == id || self.play_keys(name).iter().any(|k| k.id == id && k.parent.as_deref() == Some(own))
+    }
+
+    /// A play key of `name` ends, and those that it made. `NotFound`: no such key.
     pub fn remove_play_key(&self, name: &str, id: &str) -> Result<(), RegistryError> {
         let db = self.db.lock().unwrap();
         match db.execute("DELETE FROM play_keys WHERE key = ?1 AND id = ?2", params![names::key(name), id])? {
@@ -1056,6 +1083,11 @@ impl Registry {
     /// The device id a sign-in bound to `cred` came from (`None`: the PIN, or a play key).
     pub fn device_of_cred(cred: &str) -> Option<&str> {
         cred.strip_prefix("device:").and_then(|r| r.split(':').next())
+    }
+
+    /// The id of the play key a sign-in bound to `cred` came from (`None`: the PIN, or a device key).
+    pub fn play_key_of_cred(cred: &str) -> Option<&str> {
+        cred.strip_prefix("play:").and_then(|r| r.split(':').nth(1))
     }
 
     /// Whether a sign-in bound to `cred` came from a play key; else it is the player's own, by PIN or device key.
@@ -2688,6 +2720,54 @@ mod tests {
         let r2 = Registry::open(None, &[], 0).unwrap();
         r2.register("Annika", 4, false).unwrap();
         assert_eq!(r2.login_cred("Annika", &made[0], 4), Err(RegistryError::WrongPin));
+    }
+
+    /// A launcher's key makes keys for one game each, and whatever ends it ends them.
+    #[test]
+    fn the_keys_a_launcher_made_end_with_its_own() {
+        let r = Registry::open(None, &[], 0).unwrap();
+        let pin = r.register("Ana", 1, false).unwrap();
+        let cred = |secret: &str| r.login_cred("Ana", secret, 1).map(|(_, cred)| cred);
+        let launcher = |now: u64| r.add_app_key("Ana", "dock", None, "Handheld", now).unwrap();
+        let give = |key: &str, game: Option<&str>, now: u64| cred(key).and_then(|c| r.add_play_key("Ana", &c, game, now));
+
+        let (_, own) = r.add_play_key("Ana", &cred(&pin).unwrap(), None, 1).unwrap();
+        let (_, game) = r.add_app_key("Ana", "starblazer", Some("starblazer"), "PC", 1).unwrap();
+        for (what, key) in [("the player's own launcher's", &own), ("a game's", &game)] {
+            assert_eq!(give(key, Some("starblazer"), 2), Err(RegistryError::PlayKey), "{what}");
+        }
+        let (id, dock) = launcher(2);
+        assert_eq!(give(&dock, None, 3), Err(RegistryError::PlayKey), "for every game");
+        let (child, made) = give(&dock, Some("starblazer"), 3).unwrap();
+        assert_eq!(give(&made, Some("starblazer"), 4), Err(RegistryError::PlayKey), "one that was made makes none");
+        let k = r.play_keys("Ana").into_iter().find(|k| k.id == child).unwrap();
+        assert_eq!((k.game.as_deref(), k.app.as_deref(), k.label.as_str(), k.parent.as_deref(), k.device), (Some("starblazer"), Some("dock"), "Handheld", Some(id.as_str()), None));
+        let (by, other) = (cred(&dock).unwrap(), cred(&game).unwrap());
+        assert!(r.may_end("Ana", &by, &child) && r.may_end("Ana", &by, &id) && !r.may_end("Ana", &other, &child) && !r.may_end("Ana", &cred(&made).unwrap(), &id));
+
+        // It ends by itself, and they with it: also when another key pushes it out, and with a new PIN.
+        r.remove_play_key("Ana", &id).unwrap();
+        assert_eq!(cred(&made), Err(RegistryError::WrongPin));
+        assert_eq!(r.add_play_key("Ana", &by, Some("starblazer"), 5), Err(RegistryError::NotFound), "its sign-in is over");
+        let (_, old) = launcher(10);
+        let (_, made) = give(&old, Some("starblazer"), 10).unwrap();
+        for n in 0..MAX_PLAY_KEYS_PER_GAME as u64 {
+            launcher(100_000 + n);
+        }
+        assert!(cred(&old).is_err() && cred(&made).is_err());
+        let (_, dock) = launcher(200_000);
+        let (_, made) = give(&dock, Some("starblazer"), 200_000).unwrap();
+        r.reset_pin("Ana").unwrap();
+        assert!(cred(&dock).is_err() && cred(&made).is_err());
+        assert!(r.play_keys("Ana").iter().all(|k| k.parent.is_none()));
+
+        // It makes more than fit: the ones it made longest ago go, never itself.
+        let (id, dock) = launcher(300_000);
+        for n in 0..MAX_PLAY_KEYS as u64 + 5 {
+            give(&dock, Some(&format!("game-{n}")), 300_001 + n).unwrap();
+        }
+        let left = r.play_keys("Ana");
+        assert!(left.len() == MAX_PLAY_KEYS && left.iter().any(|k| k.id == id) && cred(&dock).is_ok());
     }
 
     /// One game can't push another's keys out, and the one unused the longest goes first.

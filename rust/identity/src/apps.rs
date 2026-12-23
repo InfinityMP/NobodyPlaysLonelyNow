@@ -1512,6 +1512,22 @@ pub(crate) fn tests_only(app: &App) -> Refused {
     no(403, "APP_TEST_ONLY", format!("{} is still being tested. Its developer can give you a test link.", app.title()))
 }
 
+/// A play key that may ask for more of them: the one its player gave a launcher, while that app is open to them. What it gives
+/// each game plays that one alone, so a game never holds the key that plays them all.
+#[allow(clippy::result_large_err)]
+pub(crate) fn launcher_gate(a: &Accounts, name: &str, cred: &str) -> Result<(), Response> {
+    let r = a.registry();
+    let id = a.apps().and_then(|_| r.app_of_cred(name, cred)).filter(|_| Registry::game_of_cred(cred).is_none());
+    let app = match id {
+        Some(id) => r.app(&id)?.filter(App::is_launcher),
+        None => None,
+    };
+    let (Some(app), Some(uid)) = (app, r.uid(name)) else {
+        return Err(crate::http::registry_error(RegistryError::PlayKey));
+    };
+    app.open_to(r, &uid).map_err(Into::into)
+}
+
 /// A key its player gave an app works while that app is not banned.
 #[allow(clippy::result_large_err)]
 pub(crate) fn key_gate(a: &Accounts, name: &str, cred: &str) -> Result<(), Response> {

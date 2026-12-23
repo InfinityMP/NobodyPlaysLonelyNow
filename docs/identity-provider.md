@@ -336,9 +336,14 @@ signed its player in asks for a **play key**, and hands the games that one:
   privacy policy (not with a key that the player gave an app on the site: there they accept it themselves).
 - **It does nothing to the account.** `403 KEY_LIMITED` for deleting or renaming it, who sees its friends, its devices, a
   play key of its own, or another game's tokens, invitations and activity. It ties no gamertag to a Discord account.
+- **A launcher that its player signed in to on the site** ("Apps") has a play key itself, for every game, and never the
+  player's own. With that one it asks for a key for each game it starts, `game` named every time (`400 GAME_INVALID`), and gives
+  the game that. So whatever runs inside a game, a mod from somewhere else too, holds a key that plays this game alone. Those
+  keys are the launcher's: their tokens say so in `app`, they play nothing while it is paused, and they end when the player
+  signs it out. It may end them itself. They are for playing: no token for the network's own services comes from one.
 - **It ends with what made it:** with the device that asked for it, or, asked for by a device signed in with the PIN, when
-  the PIN changes. `GET /identity/v1/play-keys` lists them, `DELETE /identity/v1/play-keys/{id}` ends one; a game may end its
-  own. A gamertag holds 8 for one game and 128 in all, and one more drops the one unused the longest.
+  the PIN changes. `GET /identity/v1/play-keys` lists them (`parent`: the launcher's key that made it), `DELETE /identity/v1/play-keys/{id}`
+  ends one, and those it made; a game may end its own. A gamertag holds 8 for one game and 128 in all, and one more drops the one unused the longest.
 
 `GET /identity/v1/invites/waiting` is for that launcher too: `{"invites": [{"from", "game", "gameName", "at"}]}`, who
 invites the player to which game. It takes none of them, and says nothing of what they carry: the game does that. The
