@@ -492,9 +492,15 @@ impl App {
         self.face()[0]
     }
 
+    /// It changed `now`: later than its last change and the last look at it, also within the same second, so that whoever
+    /// approves it approves what they saw.
+    fn changes(&mut self, now: u64) {
+        self.changed = now.max(self.changed + 1).max(self.looked + 1);
+    }
+
     /// An operator looked at it as it is.
     fn seen(&mut self, tx: &Transaction, now: u64) -> Done<()> {
-        self.looked = now;
+        self.looked = now.max(self.changed);
         (self.seen_name, self.seen_description, self.seen_image) = (self.name.clone(), self.description.clone(), self.image.clone());
         self.drop_images(tx)
     }
@@ -916,7 +922,7 @@ impl Registry {
                 name_free(tx, &app)?;
             }
             if !changed.is_empty() {
-                app.changed = now;
+                app.changes(now);
                 save(tx, &app)?;
                 note(tx, &app, by, "changed", &changed.join("; "), now)?;
             }
@@ -935,7 +941,8 @@ impl Registry {
             let mut app = owned(tx, id, by)?;
             if app.image != hash {
                 tx.execute("INSERT OR IGNORE INTO app_images (app, hash, type, bytes) VALUES (?1, ?2, ?3, ?4)", params![id, hash, kind, bytes])?;
-                (app.image, app.changed) = (hash, now);
+                app.image = hash;
+                app.changes(now);
                 app.drop_images(tx)?;
                 save(tx, &app)?;
                 note(tx, &app, by, "changed", "image", now)?;
@@ -1181,6 +1188,7 @@ impl Registry {
                         return Err(no(403, "NOT_YOURS_TO_DO", "whoever paused it, or an appeal, lets it go on"));
                     }
                     app.hold.clear();
+                    settled(tx, id, &app.owner, why, now)?;
                     "goes on"
                 }
                 Act::Approve => {
@@ -1217,6 +1225,7 @@ impl Registry {
                         return wrong("it isn't banned itself");
                     }
                     app.hold.clear();
+                    settled(tx, id, &app.owner, why, now)?;
                     "ban lifted"
                 }
                 Act::Looked => {
@@ -1267,7 +1276,16 @@ impl Registry {
             if !lift_ban(tx, uid)? {
                 return Err(no(404, "DEVELOPER_NOT_BANNED", "this developer isn't banned"));
             }
-            line(tx, "", uid, by, "developer's ban lifted", &reason(why, false)?, now)
+            let why = reason(why, false)?;
+            // Whichever account of theirs appealed: nobody has to decide about a ban that is gone.
+            tx.execute(
+                concat!(
+                    "UPDATE app_appeals SET decided = ?1, lifted = 1, answer = ?2 WHERE app = '' AND decided IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM developers d WHERE ", ban_of!("app_appeals.developer"), ")"
+                ),
+                params![now as i64, why],
+            )?;
+            line(tx, "", uid, by, "developer's ban lifted", &why, now)
         })
     }
 
@@ -1400,6 +1418,16 @@ impl Registry {
 fn banned(tx: &Transaction, uid: &str) -> Done<Option<(u64, String, String)>> {
     let row = |r: &Row| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?));
     Ok(tx.query_row(concat!("SELECT d.banned, d.who, d.reason FROM developers d WHERE ", ban_of!("?1")), [uid], row).optional()?)
+}
+
+/// The app goes on already: nobody has to decide its developer's appeal any more.
+fn settled(tx: &Transaction, app: &str, developer: &str, why: &str, now: u64) -> Done<()> {
+    let why = clean_text(why, 1000);
+    tx.execute(
+        "UPDATE app_appeals SET decided = ?3, lifted = 1, answer = ?4 WHERE app = ?1 AND developer = ?2 AND decided IS NULL",
+        params![app, developer, now as i64, why],
+    )?;
+    Ok(())
 }
 
 fn lift_ban(tx: &Transaction, uid: &str) -> Done<bool> {
@@ -1663,10 +1691,15 @@ mod tests {
         let told = changed.told(&[]);
         assert_eq!((told["name"].as_str(), told["image"].as_str()), (Some("Eve's Game"), Some(first.image.as_str())));
         assert!(t.r.app_image("eves", &first.image).is_some() && t.r.app_image("eves", &changed.image).is_some());
-        // It changed again after the operator opened it.
-        t.r.set_app_image("eves", &png(300), &t.other, 22).unwrap();
-        assert_eq!(code(t.r.act_on_app("eves", Act::Looked, "", &t.boss, Some(21), 23)), "APP_CHANGED");
-        let seen = t.r.act_on_app("eves", Act::Looked, "", &t.boss, Some(22), 23).unwrap();
+        // It changed again after the operator opened it, within the same second.
+        let opened = changed.changed;
+        let again = t.r.set_app_image("eves", &png(300), &t.other, opened).unwrap();
+        assert_eq!(code(t.r.act_on_app("eves", Act::Looked, "", &t.boss, Some(opened), opened)), "APP_CHANGED");
+        let seen = t.r.act_on_app("eves", Act::Looked, "", &t.boss, Some(again.changed), opened).unwrap();
+        assert!(seen.looked >= seen.changed, "nothing waits any more");
+        let later = t.r.set_app_image("eves", &png(280), &t.other, opened).unwrap();
+        assert!(later.changed > later.looked, "a change in the second of the look waits too");
+        let seen = t.r.act_on_app("eves", Act::Looked, "", &t.boss, Some(later.changed), 23).unwrap();
         assert_eq!((seen.title(), seen.face()[2]), ("Eve's Other Game", seen.image.as_str()));
         assert!(t.r.app_image("eves", &first.image).is_none() && t.r.app_image("eves", &changed.image).is_none(), "nobody sees those any more");
         assert_eq!(t.r.app_history("eves", "").unwrap()[0].what, "changes seen");
@@ -1712,9 +1745,15 @@ mod tests {
         assert_eq!(code(act(Act::Pause, "", &t.dev, 31)), "APP_BANNED");
         assert_eq!(code(t.r.appeal("starblazer", sorry, &t.dev, 31 + APPEAL_SECS)), "APPEAL_LATE");
         t.r.appeal("starblazer", sorry, &t.dev, 31).unwrap();
-        act(Act::Unban, "", &t.boss, 32).unwrap();
-        act(Act::Ban, "And again.", &t.boss, 33).unwrap();
-        t.r.decide(t.r.appeals(None).unwrap()[0].id, true, "That one was wrong.", &t.moderator, 34).unwrap();
+        // Lifted by hand: nobody has to decide that appeal any more.
+        act(Act::Unban, "The server is the published one again.", &t.boss, 32).unwrap();
+        assert!(t.r.appeals(None).unwrap().is_empty());
+        let mine = t.r.appeals(Some(&t.dev.uid)).unwrap().pop().unwrap();
+        assert_eq!((mine.lifted, mine.answer.as_str()), (true, "The server is the published one again."));
+        act(Act::Pause, "It asks for PINs again.", &t.moderator, 33).unwrap();
+        t.r.appeal("starblazer", sorry, &t.dev, 34).unwrap();
+        act(Act::Ban, "And again.", &t.boss, 35).unwrap();
+        t.r.decide(t.r.appeals(None).unwrap()[0].id, true, "That one was wrong.", &t.boss, 36).unwrap();
         assert_eq!(t.r.app("starblazer").unwrap().unwrap().state(), "banned");
     }
 
@@ -1758,8 +1797,13 @@ mod tests {
         assert_eq!(code(t.r.ban_developer(&new.uid, "Again.", &t.boss, 62)), "DEVELOPER_BANNED");
         assert_eq!(t.r.banned_developers().unwrap()[0].developer.as_deref(), Some("Newcomer"));
         t.r.appeal("", "Nobody ever paid for a seat, and here is why.", &new, 63).unwrap();
+        // Another developer's ban stays, and so does their appeal.
+        t.r.ban_developer(&t.other.uid, "Sells seats too.", &t.boss, 63).unwrap();
+        t.r.appeal("", "Nobody ever paid for a seat here either.", &t.other, 63).unwrap();
         t.r.unban_developer(&new.uid, "", &t.boss, 64).unwrap();
-        assert!(t.r.banned_developers().unwrap().is_empty());
+        assert_eq!(t.r.banned_developers().unwrap().len(), 1);
+        assert_eq!(t.r.appeals(None).unwrap().len(), 1);
+        assert!(t.r.appeals(Some(&new.uid)).unwrap()[0].lifted);
         t.r.make_app("another", "game", &fields("Another"), &new, 5, 65).unwrap();
     }
 

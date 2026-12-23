@@ -321,7 +321,8 @@ signed its player in asks for a **play key**, and hands the games that one:
 - It has the form of a device key (`d.<8 hex>.<32 hex>`) and goes wherever a PIN goes, so every released mod takes it
   unchanged. The sign-in's answer then has `"onlyPlays": true`, and in `"onlyGame"` the game it is for (null: every game).
 - **It does what playing takes, one made for a game for that game alone:** signing in, tokens (each then names that game,
-  so no other game's server takes one), friends and requests, invitations, what is being played, accepting the privacy policy, reports.
+  so no other game's server takes one), friends and requests, invitations, what is being played, reports, and accepting the
+  privacy policy (not with a key that the player gave an app on the site: there they accept it themselves).
 - **It does nothing to the account.** `403 KEY_LIMITED` for deleting or renaming it, who sees its friends, its devices, a
   play key of its own, or another game's tokens, invitations and activity. It ties no gamertag to a Discord account.
 - **It ends with what made it:** with the device that asked for it, or, asked for by a device signed in with the PIN, when

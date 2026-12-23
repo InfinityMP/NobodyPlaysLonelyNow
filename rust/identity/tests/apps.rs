@@ -264,6 +264,13 @@ async fn a_player_says_yes_to_an_app_on_the_site() {
     assert_eq!(t.pass(&here, "https://other.example:8000", Some("starblazer")).await, "SERVER_NOT_REGISTERED");
     assert_eq!(t.pass(&here, OURS, Some("othergame")).await, "KEY_LIMITED");
     assert_eq!(t.get("devices", &here).await.code(), "KEY_LIMITED");
+    // Nor does it accept anything for them. The player does, on the site: without a new name, and proven by Discord.
+    let v = t.site_get(PLAYER, "gamertag").await.ok();
+    let version = v["privacy"]["version"].clone();
+    assert_eq!(t.send("PUT", "/identity/v1/privacy", &here, json!({"accepted": true, "version": version}).to_string()).await.code(), "KEY_LIMITED");
+    let v = t.site(PLAYER, "gamertag", json!({"privacy": version, "agree": true})).await.ok();
+    assert_eq!((v["player"].as_str(), v["pin"].is_null()), (Some("Ana"), true), "{v}");
+    assert_eq!(t.site(PLAYER, "gamertag", json!({"name": "Other", "privacy": version, "agree": true})).await.code(), "DISCORD_HAS_GAMERTAG");
 
     // The player sees it on their page, and ends it there.
     let v = t.site_get(PLAYER, "connected").await.ok();

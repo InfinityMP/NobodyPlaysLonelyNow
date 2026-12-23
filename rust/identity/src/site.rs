@@ -437,20 +437,23 @@ async fn gamertag_asked(State(a): State<Accounts>, h: HeaderMap, Query(q): Query
 }
 
 /// `201 {"player", "pin"}`: the PIN, for games that ask for one, is told once. 409 `DISCORD_HAS_GAMERTAG`.
+/// Without a `name`, somebody who has a gamertag accepts what is new since: `200 {"player", "pin": null}`.
 async fn gamertag_made(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<Yes>) -> Answer {
     from_site(&a, &h, &b.discord_id)?;
     let o = a.oauth().ok_or_else(over)?.clone();
     if let Some((code, message)) = refusal(&a, None, &b.discord_id, &b.ip) {
         return Err(error(StatusCode::FORBIDDEN, code, message));
     }
-    if let Some(name) = a.registry().name_of_discord(&b.discord_id) {
+    if let (Some(name), Some(_)) = (a.registry().name_of_discord(&b.discord_id), &b.name) {
         return Err(error(StatusCode::CONFLICT, "DISCORD_HAS_GAMERTAG", format!("you have a gamertag already: {name}")));
     }
     let now = a.now();
     let made = tokio::spawn(async move { welcome(&a, &o, &b, now).await });
     let (player, pin) = made.await.unwrap_or_else(|_| Err(error(StatusCode::INTERNAL_SERVER_ERROR, "REGISTRY_ERROR", "that didn't work; try again")))?;
-    Ok((StatusCode::CREATED, no_store(json!({"player": player, "pin": pin}))).into_response())
+    let status = if pin.is_some() { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, no_store(json!({"player": player, "pin": pin}))).into_response())
 }
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WhoQuery {

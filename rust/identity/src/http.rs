@@ -600,12 +600,16 @@ struct PrivacyBody {
     version: Option<String>,
 }
 
-/// Accept the policy version the launcher showed, or withdraw consent.
+/// Accept the policy version the launcher showed, or withdraw consent. Not for an app its player signed in to on the
+/// network's site: there they accept it themselves ([`crate::site`]).
 async fn privacy_answer(State(s): State<Accounts>, h: HeaderMap, Json(b): Json<PrivacyBody>) -> Response {
     let (token, who) = match me(&s, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
+    if s.registry.app_of_cred(&who.name, &who.pin_hash).is_some() {
+        return error(StatusCode::FORBIDDEN, "KEY_LIMITED", "an app accepts nothing for its player: they do, on the network's site");
+    }
     let now = s.now();
     if let Err(w) = s.limiter.lock().unwrap().take(&format!("privacy:{token}"), limits::PRIVACY_PER_TOKEN, now) {
         return too_many(w);
