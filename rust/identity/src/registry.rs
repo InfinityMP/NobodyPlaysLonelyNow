@@ -1595,7 +1595,7 @@ impl Registry {
     }
 
     /// Which of the accounts `among` are friends of the account `uid`. `None`: no such account (any more).
-    pub fn friends_here(&self, uid: &str, among: &[String]) -> Result<Option<Vec<String>>, RegistryError> {
+    pub fn which_are_friends(&self, uid: &str, among: &[String]) -> Result<Option<Vec<String>>, RegistryError> {
         let Some(friends) = self.friends_of_uid(uid)? else { return Ok(None) };
         let friends: std::collections::HashSet<String> = friends.into_iter().map(|(_, uid)| uid).collect();
         Ok(Some(among.iter().filter(|u| friends.contains(*u)).cloned().collect()))

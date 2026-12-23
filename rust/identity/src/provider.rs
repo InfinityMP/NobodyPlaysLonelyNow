@@ -14,7 +14,7 @@
 //! - `GET /identity/v1/friends/names` with `Authorization: Bearer <identity token>`: the token's player's friends,
 //!   for the server it was addressed to (the lobby gives the game its players' friends): `friends` by name, and
 //!   `friendAccounts` the same with their account ids, for the servers of `[token] friend_ids_for` alone when it is set.
-//! - `POST /identity/v1/friends/here {"token", "among"}`: which of a server's own players are friends of one of them.
+//! - `POST /identity/v1/seats/friends {"token", "among"}`: which of a server's own players are friends of one of them.
 //! - `GET /identity/v1/status`: who this Identity Provider is, for a launcher and a server checking an address
 //!   (`discordSignIn`: the routes of [`crate::oauth`] are on).
 //! - `POST /identity/v1/seats/check {"aud", "tokens"}`: a game server asks which of its seated players no longer play
@@ -113,8 +113,8 @@ pub fn router(provider: Provider) -> Router {
         .route(&p("/play-keys"), get(play_keys).post(play_key))
         .route(&p("/play-keys/:id"), delete(play_key_remove))
         .route(&p("/friends/names"), get(friend_names))
-        .route(&p("/friends/here"), post(friends_here))
         .route(&p("/seats/check"), post(seats_check))
+        .route(&p("/seats/friends"), post(seats_friends))
         .route(&p("/admin/usage"), get(usage))
         .with_state(provider.clone());
     let all = crate::http::router(provider.accounts.clone(), PREFIX)
@@ -328,22 +328,22 @@ async fn friend_names(State(s): State<Provider>, h: HeaderMap) -> Response {
     }
 }
 
-/// Accounts one `friends/here` may ask about (the 16 KiB body limit holds about 430).
+/// Accounts one `seats/friends` may ask about (the 16 KiB body limit holds about 430).
 pub const MAX_AMONG: usize = 400;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FriendsHereBody {
+struct SeatsFriendsBody {
     /// The identity token the player brought, still in date.
     token: String,
     /// The account ids of the players the server has: from the tokens they brought.
     among: Vec<String>,
 }
 
-/// `POST /identity/v1/friends/here {"token", "among"}`: which of a server's own players are friends of the one whose token
+/// `POST /identity/v1/seats/friends {"token", "among"}`: which of a server's own players are friends of the one whose token
 /// it is: `{"uid", "friends": [uid]}`, those of `among` who are. The server names the accounts, from their own tokens, so
 /// it learns nothing of friends who never came. 401 `TOKEN_INVALID`; 400 `TOO_MANY` past [`MAX_AMONG`].
-async fn friends_here(State(s): State<Provider>, Json(b): Json<FriendsHereBody>) -> Response {
+async fn seats_friends(State(s): State<Provider>, Json(b): Json<SeatsFriendsBody>) -> Response {
     let a = &s.accounts;
     let unauthorized = |e: TokenError| error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", e);
     let claims = match s.issuer.verifier().verify(&b.token, None, a.now() / 1000) {
@@ -360,7 +360,7 @@ async fn friends_here(State(s): State<Provider>, Json(b): Json<FriendsHereBody>)
         return registry_error(RegistryError::Banned);
     }
     let Some(uid) = claims.uid else { return unauthorized(TokenError::Malformed) };
-    match a.registry().friends_here(&uid, &b.among) {
+    match a.registry().which_are_friends(&uid, &b.among) {
         Ok(Some(friends)) => no_store(json!({"uid": uid, "friends": friends})),
         Ok(None) => unauthorized(TokenError::Expired),
         Err(e) => registry_error(e),

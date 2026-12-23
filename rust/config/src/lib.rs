@@ -326,7 +326,7 @@ pub struct IdentityToken {
     pub also_keys: Vec<String>,
     /// The only servers that learn the account ids of a player's friends (`friendAccounts` of `GET friends/names`), by
     /// their public seat endpoint. The others get names, and ask who is a friend of whom among their own players
-    /// (`POST friends/here`). Absent: every server learns them.
+    /// (`POST seats/friends`). Absent: every server learns them.
     #[serde(default)]
     pub friend_ids_for: Option<Vec<String>>,
 }

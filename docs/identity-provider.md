@@ -118,7 +118,7 @@ When a key has leaked, skip step 1 and never list it: every server that asks aga
    Besides `friends` (names), the answer has `friendAccounts`: `[{"name", "uid"}]`. With `[token] friend_ids_for` only
    the servers listed there get those: an account id is for life and the same everywhere, so a server that isn't the
    network's own learns none of people who never came to it.
-   Any server asks about the players it has instead: `POST /identity/v1/friends/here {"token", "among": [uid, …]}` (at most
+   Any server asks about the players it has instead: `POST /identity/v1/seats/friends {"token", "among": [uid, …]}` (at most
    400, from their own tokens) answers `{"uid", "friends": [uid, …]}`, those among them who are friends of the token's
    player. The token must be in date.
    A game server without an NPLN lobby has its launcher carry them instead: `PUT /seat/v1/sessions/:id/presence
@@ -436,7 +436,7 @@ server. What it then shows (boards, records, profile stats) is read from those f
    - `GET|POST play-keys`, `DELETE play-keys/:id`: see "Keys that only play";
    - `GET keys`: `{"issuer", "keys": [{"kid", "publicKey"}], "gameAliases"}`, what servers check tokens with;
    - `GET friends/names` (bearer: an identity token): `{"name", "uid", "friends": [...], "friendAccounts": [...]}`;
-   - `POST friends/here {"token", "among"}`: which of a server's players are friends;
+   - `POST seats/friends {"token", "among"}`: which of a server's players are friends;
    - `POST seats/check {"aud", "tokens"}` (at most 32 tokens, all for `aud`; 30 a minute per address):
      `{"gone": [{"index", "name", "reason"}], "unread": [index]}`, see "How a game server uses the Identity Provider";
    - `GET status`: `{"kind": "identity", "name", "issuer", "version", "tokenTtlSecs", "privacy"}`.

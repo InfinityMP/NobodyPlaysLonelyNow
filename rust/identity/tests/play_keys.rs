@@ -237,14 +237,14 @@ async fn a_server_learns_only_of_friends_who_are_there() {
 
     // Bia and Dee play there. Cid doesn't, and isn't told of.
     let among = json!([i.uid("Bia"), i.uid("Dee"), "0".repeat(32)]);
-    let (st, r) = i.call("POST", "/friends/here", "", json!({"token": there, "among": among})).await;
+    let (st, r) = i.call("POST", "/seats/friends", "", json!({"token": there, "among": among})).await;
     assert_eq!((st, r), (StatusCode::OK, json!({"uid": i.uid("Ana"), "friends": [i.uid("Bia")]})));
-    let (st, r) = i.call("POST", "/friends/here", "", json!({"token": "nplnid1.junk.junk", "among": []})).await;
+    let (st, r) = i.call("POST", "/seats/friends", "", json!({"token": "nplnid1.junk.junk", "among": []})).await;
     assert_eq!((st, code(&r)), (StatusCode::UNAUTHORIZED, "TOKEN_INVALID"));
     let many = vec!["0".repeat(32); identity::provider::MAX_AMONG];
-    assert_eq!(i.call("POST", "/friends/here", "", json!({"token": there, "among": many})).await.0, StatusCode::OK, "as many as it says fit");
+    assert_eq!(i.call("POST", "/seats/friends", "", json!({"token": there, "among": many})).await.0, StatusCode::OK, "as many as it says fit");
     let many = vec![""; identity::provider::MAX_AMONG + 1];
-    assert_eq!(code(&i.call("POST", "/friends/here", "", json!({"token": there, "among": many})).await.1), "TOO_MANY");
+    assert_eq!(code(&i.call("POST", "/seats/friends", "", json!({"token": there, "among": many})).await.1), "TOO_MANY");
 
     // The player's own game knows its friends' accounts, when it asks; one that doesn't ask reads what it always did.
     let (_, r) = i.call("GET", "/friends?accounts=1", &ana, Value::Null).await;
