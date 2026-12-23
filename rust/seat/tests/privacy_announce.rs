@@ -214,7 +214,8 @@ fn old_databases_gain_the_privacy_columns() {
     drop(r);
     let r = Registry::open(Some(&db), &[], 0).unwrap();
     assert_eq!(r.privacy("Ana"), Some(("abc".into(), 5)));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(r); // Windows deletes no file that is open
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]

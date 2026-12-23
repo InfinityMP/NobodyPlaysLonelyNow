@@ -2048,7 +2048,8 @@ mod tests {
         assert!(r.login("ana", &new, 1).is_ok());
         r.release("ana").unwrap();
         assert!(!Registry::open(Some(&path), &[], 180).unwrap().exists("ana", 1));
-        std::fs::remove_dir_all(&dir).ok();
+        drop(r); // Windows deletes no file that is open
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2069,7 +2070,8 @@ mod tests {
         drop(r);
         let r = Registry::open(Some(&dir.join("registry.db")), &[], 180).unwrap();
         assert_eq!(r.list(), vec![("Ana".to_string(), 5, 7, false)]);
-        std::fs::remove_dir_all(&dir).ok();
+        drop(r);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2401,7 +2403,8 @@ mod tests {
         drop(r);
         let r = Registry::open(Some(&path), &[], 0).unwrap(); // and opening again changes nothing
         assert_eq!(r.name_of_discord(DA).as_deref(), Some("Cyd"));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(r);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// While Discord links are required, a gamertag nobody tied for the hours set is deleted: made in the game (untied
