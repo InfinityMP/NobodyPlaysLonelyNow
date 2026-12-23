@@ -340,7 +340,8 @@ signed its player in asks for a **play key**, and hands the games that one:
 - **It does nothing to the account.** `403 KEY_LIMITED` for deleting or renaming it, who sees its friends, its devices, a
   play key of its own, or another game's tokens, invitations and activity. It ties no gamertag to a Discord account.
 - **A launcher that its player signed in to on the site** ("Apps") has a play key itself, for every game, and never the
-  player's own. That one removes friends too, as the launcher is where players see to them. With it, it asks for a key for each game it starts, `game` named every time (`400 GAME_INVALID`) and
+  player's own. That one removes friends too, as the launcher is where players see to them, but not while the launcher
+  is paused. With it, it asks for a key for each game it starts, `game` named every time (`400 GAME_INVALID`) and
   registered here (`403 APP_UNKNOWN`), and gives the game that. So whatever runs inside a game, a mod from somewhere else too,
   holds a key that plays this game alone. Those keys are the launcher's: their tokens say so in `app`, they play nothing while
   it is paused, and they end when the player signs it out. It may end them itself, and has one for each game: a new one ends the
@@ -406,7 +407,9 @@ app has its server or its records. Never the Identity Provider's own names or `s
 `game` of a pass itself** (`Claims::for_game`): a community server is known to nobody here, and a server that answers to several
 addresses is registered by one. An address belongs to the first public app that enters it (`409 ADDRESS_TAKEN` for the next, also
 when an operator approves one); nobody proves that it is theirs, so an operator can enter it for its owner, and end the
-other's. Else `403` with `APP_UNKNOWN`, `APP_PAUSED`, `APP_BANNED`,
+other's. A banned app holds none, and its ban ends (`409 ADDRESS_TAKEN` too) only when nobody else has what it had. This compares the
+text, but for upper and lower case: the same server by another name, port or number is another address, whose passes are no
+good at a server that takes its own address alone. Else `403` with `APP_UNKNOWN`, `APP_PAUSED`, `APP_BANNED`,
 `APP_TEST_ONLY` or `SERVER_NOT_REGISTERED`, and a sentence the game can show. A pause puts nobody out of a match: passes run
 out within minutes. `appKey` in the call, which a game sends when `POST presence` answered `"apps": true`, is the copy's own app
 key: once that has ended, `403 APP_KEY_ENDED`. The app somebody signed in with counts as well: a paused launcher's players play

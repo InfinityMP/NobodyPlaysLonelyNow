@@ -1103,12 +1103,6 @@ impl Registry {
         cred.starts_with("play:")
     }
 
-    /// Whether a sign-in bound to `cred` may end a friendship: the player's own, and a launcher's that they signed in to on the
-    /// network's site. A game's may not, or any mod could empty somebody's list for good.
-    pub fn ends_friendships(&self, name: &str, cred: &str) -> bool {
-        !Self::plays_only(cred) || (Self::game_of_cred(cred).is_none() && self.app_of_cred(name, cred).is_some())
-    }
-
     /// The one game a sign-in bound to `cred` plays (`None`: every game).
     pub fn game_of_cred(cred: &str) -> Option<&str> {
         cred.strip_prefix("play:").and_then(|r| r.split(':').next()).filter(|g| *g != EVERY_GAME)

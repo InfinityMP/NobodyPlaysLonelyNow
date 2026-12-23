@@ -185,20 +185,20 @@ impl Idp {
     }
 
     async fn picture(&self, bytes: Vec<u8>, access: &str) -> Got {
-        self.picture_of("starblazer", bytes, access).await
+        self.picture_of(DEV, "starblazer", bytes, access).await
     }
-    async fn picture_of(&self, app: &str, bytes: Vec<u8>, access: &str) -> Got {
-        let r = Request::builder().method("PUT").uri(format!("/identity/v1/site/apps/{app}/image?discordId={DEV}"));
+    async fn picture_of(&self, who: &str, app: &str, bytes: Vec<u8>, access: &str) -> Got {
+        let r = Request::builder().method("PUT").uri(format!("/identity/v1/site/apps/{app}/image?discordId={who}"));
         let r = r.header("authorization", format!("Bearer {SITE_TOKEN}")).header("x-access-token", access);
         self.answer(r.body(bytes.into()).unwrap()).await
     }
 
     async fn publish(&self) {
-        self.publish_app("starblazer").await;
+        self.publish_app(DEV, "starblazer").await;
     }
-    async fn publish_app(&self, app: &str) {
-        self.picture_of(app, png(256), &format!("access-{DEV}")).await.ok();
-        for (who, role, what) in [(DEV, "developer", "ask"), (BOSS, "operator", "approve")] {
+    async fn publish_app(&self, developer: &str, app: &str) {
+        self.picture_of(developer, app, png(256), &format!("access-{developer}")).await.ok();
+        for (who, role, what) in [(developer, "developer", "ask"), (BOSS, "operator", "approve")] {
             self.site(who, &format!("apps/{app}/act"), json!({"as": role, "what": what, "reason": ""})).await.ok();
         }
     }
@@ -323,8 +323,10 @@ async fn an_app_s_sign_in_never_goes_the_old_way() {
     // Whoever types the code on the old page is sent to where the app's name is shown.
     let r = t.send("GET", &format!("/link?code={code}"), "", Body::empty()).await;
     assert_eq!((r.status, r.location), (StatusCode::FOUND, Some(format!("{SITE}/authorize?code={code}"))));
-    let typed = t.send("GET", "/link", "", Body::empty()).await;
-    assert!(typed.rules.contains(&format!("form-action 'self' https://discord.com {SITE};")), "{}", typed.rules);
+    for page in ["/link", "/link?code=WRNG-CODE"] {
+        let typed = t.send("GET", page, "", Body::empty()).await;
+        assert!(typed.rules.contains(&format!("form-action 'self' https://discord.com {SITE};")), "{page}: {}", typed.rules);
+    }
     // A game from before apps goes on as it did, and its sign-in is none of the site's.
     let v = t.post("discord/oauth/begin", "", json!({"device": "PC"})).await.ok();
     let old = v["code"].as_str().unwrap();
@@ -538,7 +540,7 @@ async fn anyone_s_server_is_not_another_game_s() {
     let added = t.site(DEV, "apps/moonracer/servers", json!({"name": "Europe", "address": server})).await.ok();
     // Until it is public, naming an address takes it from nobody.
     assert_eq!(t.pass(&here, server, Some("starblazer")).await, "ok");
-    t.publish_app("moonracer").await;
+    t.publish_app(DEV, "moonracer").await;
     for (what, aud) in [("its server", server), ("the same", "https://EU.moonracer.example"), ("its records", records), ("the network's own", ISS), ("the site", SITE)] {
         assert_eq!(t.pass(&here, aud, Some("starblazer")).await, "SERVER_NOT_REGISTERED", "{what}");
     }
@@ -552,6 +554,54 @@ async fn anyone_s_server_is_not_another_game_s() {
     assert_eq!(t.pass(&here, SITE, Some("starblazer")).await, "SERVER_NOT_REGISTERED");
     t.site(DEV, "apps/moonracer/servers/end", json!({"server": added["server"]["id"]})).await;
     assert_eq!(t.pass(&here, server, Some("starblazer")).await, "ok", "it has none there any more");
+}
+
+/// What is banned holds no address. Once somebody else has it, the ban ends only after an operator has settled whose it is, or
+/// both would have it.
+#[tokio::test]
+async fn a_ban_that_ends_takes_no_address_back() {
+    let t = idp(Some(apps()), &[]);
+    let key = t.star_blazer().await;
+    t.publish().await;
+    let mine = t.sign_in(&key, PLAYER).await;
+    // What a player of it is told who signs in now and asks for a pass.
+    let play = async || {
+        let r = t.post("presence", "", json!({"name": "Ana", "pin": mine})).await;
+        if r.status != StatusCode::OK { r.code() } else { t.pass(r.json()["token"].as_str().unwrap(), OURS, Some("starblazer")).await }
+    };
+    let act = async |what: &str| t.act(BOSS, "operator", what, "It keeps passwords.").await;
+    let ban = async |ban: bool| t.site(BOSS, "developers", json!({"name": "Dev", "ban": ban, "reason": "Sells seats."})).await;
+    act("ban").await.ok();
+    let fields = json!({"name": "Moon Racer", "contact": "ana@example.net", "description": "Karts.", "servers": "listed",
+        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server"});
+    t.site(PLAYER, "apps", json!({"id": "moonracer", "kind": "game", "fields": fields})).await.ok();
+    let added = t.site(PLAYER, "apps/moonracer/servers", json!({"name": "Europe", "address": OURS})).await.ok();
+    t.publish_app(PLAYER, "moonracer").await;
+    assert_eq!(play().await, "APP_BANNED");
+
+    // Not by an operator, not by an appeal, and not with the ban of its developer.
+    let no = act("unban").await;
+    assert!(no.code() == "ADDRESS_TAKEN" && no.text.contains("Moon Racer"), "{}", no.text);
+    t.site(DEV, "appeals", json!({"app": "starblazer", "text": "The new version keeps nothing at all."})).await;
+    let appeal = format!("appeals/{}", t.site_get(MODERATOR, "review").await.ok()["appeals"][0]["id"]);
+    assert_eq!(t.site(MODERATOR, &appeal, json!({"lift": true, "answer": "So it is."})).await.code(), "ADDRESS_TAKEN");
+    ban(true).await;
+    // The developer's ban alone may end while the app's own goes on: it takes nothing back.
+    assert!(ban(false).await.status.is_success());
+    assert_eq!(play().await, "APP_BANNED");
+
+    t.site(PLAYER, "apps/moonracer/servers/end", json!({"server": added["server"]["id"]})).await;
+    assert!(t.site(MODERATOR, &appeal, json!({"lift": true, "answer": "So it is."})).await.status.is_success());
+    assert_eq!(play().await, "ok");
+
+    // The same by the ban of its developer alone.
+    ban(true).await;
+    let added = t.site(PLAYER, "apps/moonracer/servers", json!({"name": "Again", "address": OURS})).await.ok();
+    assert_eq!(ban(false).await.code(), "ADDRESS_TAKEN");
+    assert_eq!(play().await, "APP_BANNED", "nothing of it was done");
+    t.site(PLAYER, "apps/moonracer/servers/end", json!({"server": added["server"]["id"]})).await;
+    assert!(ban(false).await.status.is_success());
+    assert_eq!(play().await, "ok");
 }
 
 /// A tester who deletes their account leaves their place to somebody else.
@@ -661,6 +711,11 @@ async fn a_launcher_gives_each_game_a_key_of_its_own() {
     t.site(MODERATOR, "apps/dock/act", json!({"as": "moderator", "what": "pause", "reason": "It keeps passwords."})).await.ok();
     assert_eq!(ask(&here, json!("starblazer")).await.code(), "APP_PAUSED");
     assert_eq!(t.pass(&game, OURS, None).await, "APP_PAUSED");
+    // Nor does it remove a friend any more, who came back in the meantime.
+    t.registry.request_friend("Dev", "Ana", NOW_MS / 1000).unwrap();
+    t.registry.accept_friend("Ana", "Dev", NOW_MS / 1000).unwrap();
+    assert_eq!(remove(&here).await.code(), "KEY_LIMITED");
+    assert_eq!(t.post("presence", "", json!({"name": "Dev", "pin": dock})).await.ok()["keepsFriends"], true);
     t.site(DEV, "connected/end", json!({"key": own})).await;
     assert_eq!(t.post("presence", "", json!({"name": "Dev", "pin": second})).await.code(), "PIN_WRONG");
     assert_eq!(t.site_get(DEV, "connected").await.ok()["apps"].as_array().unwrap().len(), 1, "the game's own stays");

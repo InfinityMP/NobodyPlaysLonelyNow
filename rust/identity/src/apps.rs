@@ -820,28 +820,35 @@ fn name_free(tx: &Transaction, app: &App) -> Done<()> {
     }
 }
 
-/// Whether an app that is public, another than `id`, has its server or its records server there. One that is banned holds
-/// nothing.
-fn is_anothers(db: &rusqlite::Connection, id: &str, address: &str) -> Done<bool> {
+/// The app that is public, another than `id`, and has its server or its records server there. One that is banned holds nothing.
+fn whose(db: &rusqlite::Connection, id: &str, address: &str) -> Done<Option<App>> {
     let mut q = db.prepare(&format!(
         "{APP} WHERE a.id <> ?1 AND a.public IS NOT NULL AND (lower(a.records) = lower(?2)
              OR EXISTS (SELECT 1 FROM app_servers s WHERE s.app = a.id AND s.ended IS NULL AND lower(s.address) = lower(?2)))"
     ))?;
     let apps = q.query_map([id, address], app_row)?.collect::<Result<Vec<_>, _>>()?;
-    Ok(apps.iter().any(|a| a.state() != "banned"))
+    Ok(apps.into_iter().find(|a| a.state() != "banned"))
 }
 
 /// Nobody enters the address of another public app's server as their own: its players' passes would be good there. An
 /// operator may, who knows whose it is.
 fn address_free(tx: &Transaction, id: &str, address: &str, by: &Actor) -> Done<()> {
-    if by.role != Role::Operator && !address.is_empty() && is_anothers(tx, id, address)? {
-        return Err(taken(address));
-    }
-    Ok(())
+    if by.role == Role::Operator || address.is_empty() { Ok(()) } else { nobodys(tx, id, address) }
 }
 
-fn taken(address: &str) -> Refused {
-    no(409, "ADDRESS_TAKEN", format!("another app has {address} already. If it is yours, tell the operators"))
+fn nobodys(tx: &Transaction, id: &str, address: &str) -> Done<()> {
+    match whose(tx, id, address)? {
+        Some(other) => Err(no(409, "ADDRESS_TAKEN", format!("{} has {address} already. If that is wrong, an operator can end it there", other.title()))),
+        None => Ok(()),
+    }
+}
+
+/// Before an app is public, or public again: what it has may have become another's since it entered it.
+fn addresses_free(tx: &Transaction, app: &App) -> Done<()> {
+    let mut q = tx.prepare("SELECT address FROM app_servers WHERE app = ?1 AND ended IS NULL")?;
+    let mut at = q.query_map([&app.id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+    at.push(app.records.clone());
+    at.iter().filter(|a| !a.is_empty()).try_for_each(|address| nobodys(tx, &app.id, address))
 }
 
 /// Its developer alone, and not while they are banned.
@@ -1240,15 +1247,7 @@ impl Registry {
                 }
                 app.ready()?;
                 name_free(tx, &app)?;
-                // It may have entered them before the other app was public.
-                let mut q = tx.prepare("SELECT address FROM app_servers WHERE app = ?1 AND ended IS NULL")?;
-                let mut at = q.query_map([id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
-                at.push(app.records.clone());
-                for address in at.iter().filter(|a| !a.is_empty()) {
-                    if is_anothers(tx, id, address)? {
-                        return Err(taken(address));
-                    }
-                }
+                addresses_free(tx, &app)?;
                 (app.public, app.asked) = (Some(now), None);
                 app.seen(tx, now)?;
                 "approved"
@@ -1276,6 +1275,7 @@ impl Registry {
                     return wrong("it isn't banned itself");
                 }
                 app.hold.clear();
+                back(tx, &app)?;
                 settled(tx, id, &app.owner, why, now)?;
                 "ban lifted"
             }
@@ -1443,7 +1443,11 @@ impl Registry {
             if lift && who.is_some() {
                 match app.as_mut() {
                     Some(a) => {
+                        let banned = a.hold == "banned";
                         a.hold.clear();
+                        if banned {
+                            back(tx, a)?;
+                        }
                         save(tx, a)?;
                     }
                     None => _ = lift_ban(tx, &developer)?,
@@ -1480,8 +1484,23 @@ fn settled(tx: &Transaction, app: &str, developer: &str, why: &str, now: u64) ->
     Ok(())
 }
 
+/// An app whose ban ends has its addresses again, if it was public and nobody else has them by now.
+fn back(tx: &Transaction, app: &App) -> Done<()> {
+    if app.public.is_some() && app.state() != "banned" { addresses_free(tx, app) } else { Ok(()) }
+}
+
 fn lift_ban(tx: &Transaction, uid: &str) -> Done<bool> {
-    Ok(tx.execute(concat!("DELETE FROM developers AS d WHERE ", ban_of!("?1")), [uid])? > 0)
+    let banned = |tx: &Transaction| -> Done<Vec<App>> {
+        let all = tx.prepare(APP)?.query_map([], app_row)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(all.into_iter().filter(|a| a.developer_banned).collect())
+    };
+    let before = banned(tx)?;
+    let lifted = tx.execute(concat!("DELETE FROM developers AS d WHERE ", ban_of!("?1")), [uid])? > 0;
+    let still = banned(tx)?;
+    for app in before.iter().filter(|a| !still.iter().any(|s| s.id == a.id)) {
+        back(tx, &find(tx, &app.id)?)?;
+    }
+    Ok(lifted)
 }
 fn new_app_key(tx: &Transaction, app: &App, now: u64) -> Done<String> {
     let key = format!("app_{}_{}", app.id, random_hex(12));
@@ -1545,7 +1564,7 @@ pub(crate) fn pass_gate(a: &Accounts, p: &Pass) -> Done<()> {
             let own = app.records.eq_ignore_ascii_case(p.aud) || r.app_servers(&app.id)?.iter().any(|s| s.ended.is_none() && s.address.eq_ignore_ascii_case(p.aud));
             // Its own once an operator approved it, or whoever's, but never what is another public app's: that one's server may
             // not look at which game a pass is for.
-            (own && app.public.is_some()) || ((own || app.servers == "anyone") && !is_anothers(&r.db.lock().unwrap(), &app.id, p.aud)?)
+            (own && app.public.is_some()) || ((own || app.servers == "anyone") && whose(&r.db.lock().unwrap(), &app.id, p.aud)?.is_none())
         }
     };
     if good { Ok(()) } else { Err(no(403, "SERVER_NOT_REGISTERED", format!("This server isn't one that {} plays on.", app.title()))) }
@@ -1567,20 +1586,32 @@ pub(crate) fn tests_only(app: &App) -> Refused {
 #[allow(clippy::result_large_err)]
 pub(crate) fn launcher_gate(a: &Accounts, name: &str, cred: &str, game: Option<&str>) -> Result<(), Response> {
     let r = a.registry();
-    let id = a.apps().and_then(|_| r.app_of_cred(name, cred)).filter(|_| Registry::game_of_cred(cred).is_none());
-    let app = match id {
-        Some(id) => r.app(&id)?.filter(App::is_launcher),
-        None => None,
-    };
-    let (Some(app), Some(uid)) = (app, r.uid(name)) else {
+    if !launcher_open(a, name, cred)? {
         return Err(crate::http::registry_error(RegistryError::PlayKey));
-    };
-    app.open_to(r, &uid)?;
+    }
     let Some(game) = game else { return Err(error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: the one this key is for")) };
     match r.app(game)? {
         Some(g) if !g.is_launcher() => Ok(()),
         _ => Err(unknown().into()),
     }
+}
+
+/// Whether `cred` is the key that its player gave a launcher on the site. Refused while that app isn't open to them.
+fn launcher_open(a: &Accounts, name: &str, cred: &str) -> Done<bool> {
+    let r = a.registry();
+    let id = a.apps().and_then(|_| r.app_of_cred(name, cred)).filter(|_| Registry::game_of_cred(cred).is_none());
+    let app = match id {
+        Some(id) => r.app(&id)?.filter(App::is_launcher),
+        None => None,
+    };
+    let (Some(app), Some(uid)) = (app, r.uid(name)) else { return Ok(false) };
+    app.open_to(r, &uid).map(|_| true)
+}
+
+/// Whether a sign-in bound to `cred` may end a friendship: the player's own, and that of a launcher they signed in to on the site,
+/// while it may do anything. A game's may not, or any mod could empty somebody's list for good.
+pub(crate) fn ends_friendships(a: &Accounts, name: &str, cred: &str) -> bool {
+    !Registry::plays_only(cred) || launcher_open(a, name, cred).unwrap_or(false)
 }
 
 /// A key its player gave an app works while that app is not banned.
