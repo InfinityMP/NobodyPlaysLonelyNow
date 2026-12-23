@@ -167,6 +167,11 @@ impl Issuer {
         self
     }
 
+    /// Its public URLs, the one it signs as first.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.iss).chain(&self.also).map(String::as_str)
+    }
+
     /// Whether it has another public URL than the one it signs as.
     pub fn has_other_names(&self) -> bool {
         !self.also.is_empty()

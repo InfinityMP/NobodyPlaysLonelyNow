@@ -1032,6 +1032,17 @@ impl Registry {
         Ok(rows)
     }
 
+    /// Whether another app that is public has its server or its records server there.
+    fn is_anothers(&self, id: &str, address: &str) -> Done<bool> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM apps a WHERE a.id <> ?1 AND a.public IS NOT NULL AND (lower(a.records) = lower(?2)
+                 OR EXISTS (SELECT 1 FROM app_servers s WHERE s.app = a.id AND s.ended IS NULL AND lower(s.address) = lower(?2))))",
+            params![id, address],
+            |r| r.get(0),
+        )?)
+    }
+
     /// A server of this app: with a public key it has, or with a new secret key, which is told once.
     pub fn add_app_server(&self, id: &str, name: &str, address: &str, key: Option<&str>, by: &Actor, now: u64) -> Done<(Server, Option<String>)> {
         self.apps_tx(|tx| Self::add_app_server_in(tx, id, name, address, key, by, now))
@@ -1465,6 +1476,8 @@ pub(crate) struct Pass<'a> {
     /// The app key of the copy of the game that asks.
     pub app_key: Option<&'a str>,
     pub aud: &'a str,
+    /// `aud` is this Identity Provider itself, by one of its names.
+    pub ours: bool,
 }
 
 /// Whether the player gets it; every network without `[apps]` says yes. A pass that names no game is for released mods from
@@ -1494,9 +1507,11 @@ pub(crate) fn pass_gate(a: &Accounts, p: &Pass) -> Done<()> {
     app.open_to(r, p.uid)?;
     let good = match p.aud.strip_prefix("https://") {
         Some(room) if room.ends_with(ROOM) => app.rooms,
-        _ if p.aud == SELF || app.servers == "anyone" => true,
-        _ if !app.records.is_empty() && app.records == p.aud => true,
-        _ => r.app_servers(&app.id)?.iter().any(|s| s.ended.is_none() && s.address.eq_ignore_ascii_case(p.aud)),
+        _ if p.aud == SELF || (!app.records.is_empty() && app.records == p.aud) => true,
+        _ if r.app_servers(&app.id)?.iter().any(|s| s.ended.is_none() && s.address.eq_ignore_ascii_case(p.aud)) => true,
+        // Whoever hosts one, but not what is known to be something else: another game's server may not look at which game a
+        // pass is for, and what this network serves its launchers is for no game.
+        _ => app.servers == "anyone" && !p.ours && !p.aud.eq_ignore_ascii_case(&apps.site) && !r.is_anothers(&app.id, p.aud)?,
     };
     if good { Ok(()) } else { Err(no(403, "SERVER_NOT_REGISTERED", format!("This server isn't one that {} plays on.", app.title()))) }
 }
@@ -1512,10 +1527,10 @@ pub(crate) fn tests_only(app: &App) -> Refused {
     no(403, "APP_TEST_ONLY", format!("{} is still being tested. Its developer can give you a test link.", app.title()))
 }
 
-/// A play key that may ask for more of them: the one its player gave a launcher, while that app is open to them. What it gives
-/// each game plays that one alone, so a game never holds the key that plays them all.
+/// A play key that may ask for one that plays `game`: the one its player gave a launcher, while that app is open to them. So a
+/// game that a launcher starts never holds the key that plays them all.
 #[allow(clippy::result_large_err)]
-pub(crate) fn launcher_gate(a: &Accounts, name: &str, cred: &str) -> Result<(), Response> {
+pub(crate) fn launcher_gate(a: &Accounts, name: &str, cred: &str, game: Option<&str>) -> Result<(), Response> {
     let r = a.registry();
     let id = a.apps().and_then(|_| r.app_of_cred(name, cred)).filter(|_| Registry::game_of_cred(cred).is_none());
     let app = match id {
@@ -1525,7 +1540,12 @@ pub(crate) fn launcher_gate(a: &Accounts, name: &str, cred: &str) -> Result<(), 
     let (Some(app), Some(uid)) = (app, r.uid(name)) else {
         return Err(crate::http::registry_error(RegistryError::PlayKey));
     };
-    app.open_to(r, &uid).map_err(Into::into)
+    app.open_to(r, &uid)?;
+    let Some(game) = game else { return Err(error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: the one this key is for")) };
+    match r.app(game)? {
+        Some(g) if !g.is_launcher() => Ok(()),
+        _ => Err(unknown().into()),
+    }
 }
 
 /// A key its player gave an app works while that app is not banned.

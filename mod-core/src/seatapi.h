@@ -185,24 +185,26 @@ SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pi
 
 // ---- apps: an Identity Provider whose games are registered (docs/identity-provider.md, "Apps")
 // An app key as its developer copies it from the network's site: "app_<id>_<24 hex>". It names the game or launcher, and
-// is no secret. 1 when it has that form.
+// is no secret. The id is 3 to 24 of a-z 0-9. 1 when it has that form. Below, NULL is this product's own, NPLN_PRODUCT_APP_KEY.
 enum { SEATAPI_APP_KEY_MAX = 4 + 24 + 1 + 24 };
 int seatapi_app_key_ok(const char *app_key);
 // seatapi_identity_token for whoever signed in as who (seatapi_sign_in): it names the game that the token is for (NULL:
-// the one of a play key, else NPLN_PRODUCT_GAME) and says whose copy asks (app_key; NULL: it has none), where the Identity
-// Provider has apps. 403 with why: APP_UNKNOWN, APP_KEY_ENDED, APP_PAUSED, APP_TEST_ONLY, SERVER_NOT_REGISTERED, KEY_LIMITED.
+// the one of a play key, else NPLN_PRODUCT_GAME) and says whose copy asks (app_key; none when the product has none either),
+// where the Identity Provider has apps. 403 with why: APP_UNKNOWN, APP_KEY_ENDED, APP_PAUSED, APP_TEST_ONLY, SERVER_NOT_REGISTERED, KEY_LIMITED.
 SeatApiResult seatapi_identity_token_as(const char *accounts, const SeatApiPresence *who, const char *game, const char *app_key,
                                         const char *aud, char *token, size_t cap);
 // A play key: it signs the player in where a PIN goes, for one game, and can't change their account. POST
 // /identity/v1/play-keys {game}: a launcher makes one for each game it starts, and gives the game that instead of what it
-// signed in with itself. 201 on success. One signed in with an app's own play key can too, when the app is a launcher:
-// those end with that key. 403 KEY_LIMITED: a game's key makes none.
+// signed in with itself. 201 on success. One signed in with an app's own play key can too, when the app is a launcher: those
+// end with that key, and there is one for each game, so a new one ends the one before. 403 KEY_LIMITED: a game's key makes
+// none; APP_UNKNOWN: a launcher asks for a game that isn't registered.
 typedef struct {
     char id[8 + 1];                        // what seatapi_play_key_end takes
     char key[SEATAPI_DEVICE_KEY_LEN + 1];  // shown once
 } SeatApiPlayKey;
 SeatApiResult seatapi_play_key(const char *accounts, const char *presence_token, const char *game, SeatApiPlayKey *out);
-// DELETE /identity/v1/play-keys/{id}: that key ends, and the sign-ins made with it. 204; 404 KEY_NOT_FOUND: it is over already.
+// DELETE /identity/v1/play-keys/{id}: that key ends, and the sign-ins made with it. 204; 404 KEY_NOT_FOUND: it is over already;
+// 403 KEY_LIMITED: signed in with a play key, and it is neither that one nor one it made.
 SeatApiResult seatapi_play_key_end(const char *accounts, const char *presence_token, const char *id);
 
 // ---- the privacy policy and the consent to it (servers from 1.3.1)
@@ -291,11 +293,13 @@ typedef struct {
 // POST /seat/v1/discord/oauth/begin {device}: a sign-in starts. accounts must be an Identity Provider's accounts address;
 // device (what the game calls this device) may be NULL. 200 on success.
 SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, SeatApiSignin *out);
-// The same as an app: {device, appKey}. Where the Identity Provider has apps, the page is on the network's site, which says
-// whose app asks, and DONE brings a play key (only_plays): a game's plays that game, a launcher's every one. Elsewhere it is
-// the sign-in above. 403 before any page: APP_UNKNOWN, APP_KEY_ENDED, APP_PAUSED, APP_BANNED; 400 APP_KEY_INVALID before any call.
+// The same as an app: {device, appKey}. Where the Identity Provider has apps, the page is on the network's site (wherever it says
+// that is: an https address), which says whose app asks, and DONE brings a play key (only_plays): a game's plays that game, a
+// launcher's every one. Elsewhere it is the sign-in above. 403 before any page: APP_UNKNOWN, APP_KEY_ENDED, APP_PAUSED,
+// APP_BANNED; 400 APP_KEY_INVALID before any call.
 // The overlay's own sign-in (online/signin.h) doesn't use it yet: what it signs in with goes to the store that every game
-// reads (online/store.h), and a key that plays one game is no use to the others.
+// reads (online/store.h), and a key that plays one game is no use to the others. So it gets a device's own key as ever, until
+// the Identity Provider takes no sign-in without an app any more (403 APP_REQUIRED).
 SeatApiResult seatapi_signin_begin_app(const char *accounts, const char *device, const char *app_key, SeatApiSignin *out);
 // Link Discord: the same, {"mode":"link", name, pin} - the gamertag (made with a PIN) is tied to the Discord account
 // that logs in. 401 PIN_WRONG, 409 GAMERTAG_HAS_DISCORD (tied already) before any page.

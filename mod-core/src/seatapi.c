@@ -420,12 +420,17 @@ static int token_ok(const char *t) {
 
 static int game_ok(const char *game);
 
+static SeatApiResult app_key_invalid(void) {
+    SeatApiResult r = {400, 0, "APP_KEY_INVALID", "an app key looks like app_<id>_<24 hex digits>"};
+    return r;
+}
+
 int seatapi_app_key_ok(const char *k) {
     size_t n = k ? strlen(k) : 0;
-    if (n < 4 + 1 + 1 + 24 || n > SEATAPI_APP_KEY_MAX || strncmp(k, "app_", 4) || k[n - 25] != '_' || !lower_hex(k + n - 24, 24)) return 0;
-    char id[SEATAPI_GAME_MAX + 1] = "";
-    memcpy(id, k + 4, n - 4 - 25);
-    return game_ok(id);
+    if (n < 4 + 3 + 1 + 24 || n > SEATAPI_APP_KEY_MAX || strncmp(k, "app_", 4) || k[n - 25] != '_' || !lower_hex(k + n - 24, 24)) return 0;
+    for (size_t i = 4; i < n - 25; i++)
+        if (!(k[i] >= 'a' && k[i] <= 'z') && !(k[i] >= '0' && k[i] <= '9')) return 0;
+    return 1;
 }
 
 // game, app_key: named when not NULL.
@@ -438,10 +443,11 @@ static SeatApiResult identity_token(const char *accounts, const char *presence_t
         SeatApiResult r = {400, 0, "AUDIENCE_INVALID", "an Identity Provider and a server's address"};
         return r;
     }
-    if ((game && !game_ok(game)) || (app_key && !seatapi_app_key_ok(app_key))) {
-        SeatApiResult r = {400, 0, "GAME_INVALID", "a game's id, and an app's key"};
+    if (game && !game_ok(game)) {
+        SeatApiResult r = {400, 0, "GAME_INVALID", "a game's id"};
         return r;
     }
+    if (app_key && !seatapi_app_key_ok(app_key)) return app_key_invalid();
     snprintf(json, sizeof json, "{\"aud\":\"%s\"%s%s%s%s%s%s}", server, game ? ",\"game\":\"" : "", game ? game : "", game ? "\"" : "",
              app_key ? ",\"appKey\":\"" : "", app_key ? app_key : "", app_key ? "\"" : "");
     SeatApiResult r = call("POST", accounts, "/seat/v1/tokens", presence_token, json, out, sizeof out);
@@ -464,11 +470,12 @@ SeatApiResult seatapi_identity_token_as(const char *accounts, const SeatApiPrese
                                         const char *aud, char *token, size_t cap) {
     if (!who->apps) return identity_token(accounts, who->token, aud, NULL, NULL, token, cap);
     if (!game) game = who->only_game[0] ? who->only_game : NPLN_PRODUCT_GAME;
+    if (!app_key && NPLN_PRODUCT_APP_KEY[0]) app_key = NPLN_PRODUCT_APP_KEY;
     return identity_token(accounts, who->token, aud, game, app_key, token, cap);
 }
 
 SeatApiResult seatapi_play_key(const char *accounts, const char *presence_token, const char *game, SeatApiPlayKey *k) {
-    char json[64], out[512];
+    char json[64], out[512], key[SEATAPI_DEVICE_KEY_LEN + 2], id[8 + 2];   // (one too long is seen, not cut)
     memset(k, 0, sizeof *k);
     if (!seatapi_is_identity(accounts) || !game || !game_ok(game)) {
         SeatApiResult r = {400, 0, "GAME_INVALID", "an Identity Provider, and a game's id"};
@@ -476,14 +483,17 @@ SeatApiResult seatapi_play_key(const char *accounts, const char *presence_token,
     }
     snprintf(json, sizeof json, "{\"game\":\"%s\"}", game);
     SeatApiResult r = call("POST", accounts, "/seat/v1/play-keys", presence_token, json, out, sizeof out);
-    if (r.status == 201 && !(seatapi_json_str(out, "key", k->key, sizeof k->key) && seatapi_is_device_key(k->key) &&
-                             seatapi_json_str(out, "id", k->id, sizeof k->id) && strlen(k->id) == 8 && lower_hex(k->id, 8))) {
-        memset(k, 0, sizeof *k);
+    if (r.status != 201) return r;
+    if (seatapi_json_str(out, "key", key, sizeof key) && seatapi_is_device_key(key) && seatapi_json_str(out, "id", id, sizeof id) &&
+        strlen(id) == 8 && lower_hex(id, 8)) {
+        memcpy(k->key, key, sizeof k->key);
+        memcpy(k->id, id, sizeof k->id);
+    } else {
         r.status = 0;
         snprintf(r.code, sizeof r.code, "BAD_ANSWER");
         snprintf(r.message, sizeof r.message, "the Identity Provider's answer has no key");
     }
-    memset(out, 0, sizeof out);
+    memset(out, 0, sizeof out), memset(key, 0, sizeof key);
     return r;
 }
 
@@ -565,7 +575,7 @@ SeatApiResult seatapi_activity(const char *accounts, const char *token, const ch
 }
 
 SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pin, SeatApiPresence *p) {
-    char json[SEATAPI_NAME_MAX + SEATAPI_SECRET_MAX + 96], out[1024];
+    char json[SEATAPI_NAME_MAX + SEATAPI_SECRET_MAX + 96], out[1024], only[SEATAPI_GAME_MAX + 2];
     memset(p, 0, sizeof *p);
     if (!seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
         SeatApiResult r = {400, 0, "NAME_INVALID", "the name or the PIN is not valid"};
@@ -573,6 +583,7 @@ SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pi
     }
     snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"}", name, pin);
     SeatApiResult r = call("POST", base, "/seat/v1/presence", NULL, json, out, sizeof out);
+    memset(json, 0, sizeof json);   // it held the PIN, or a key
     if (r.status != 200 && r.status != 201) return r;
     seatapi_json_str(out, "token", p->token, sizeof p->token);
     if (!seatapi_json_str(out, "name", p->name, sizeof p->name) || !seatapi_name_ok(p->name)) p->name[0] = 0;
@@ -582,7 +593,7 @@ SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pi
     if (!version_ok(p->privacy_version)) p->privacy_version[0] = 0;
     seatapi_json_bool(out, "apps", &p->apps);
     seatapi_json_bool(out, "onlyPlays", &p->only_plays);
-    if (!seatapi_json_str(out, "onlyGame", p->only_game, sizeof p->only_game) || !game_ok(p->only_game)) p->only_game[0] = 0;
+    if (seatapi_json_str(out, "onlyGame", only, sizeof only) && game_ok(only)) memcpy(p->only_game, only, sizeof p->only_game);
     return r;
 }
 
@@ -966,8 +977,9 @@ static int signin_token_ok(const char *t) {
     return n && n <= SEATAPI_SIGNIN_TOKEN_MAX && lower_hex(t, (int)n);
 }
 
-// Whether a sign-in's page may be opened: the Identity Provider's own, or, an app's (site), one on the network's site, which
-// that same answer names. A QR code of anything else would send the player elsewhere.
+// Whether a sign-in's page may be opened: one of the Identity Provider's own. An app's (site) is on the network's site, and
+// where that is only the Identity Provider can say: any https page then (http too when the Identity Provider itself is on
+// http, a test at home), but nothing else that a browser or a QR reader would open.
 static int page_ok(const char *accounts, const char *url, int site) {
     char base[300];
     seatapi_untag(accounts, base, sizeof base);
@@ -975,7 +987,8 @@ static int page_ok(const char *accounts, const char *url, int site) {
     for (const char *c = url; *c; c++)
         if (*c <= ' ' || *c >= 0x7f || strchr("\"\\<>", *c)) return 0;
     if (n && !strncmp(url, base, n) && url[n] == '/') return 1;
-    return site && (!strncmp(url, "https://", 8) || (!strncmp(base, "http://", 7) && !strncmp(url, "http://", 7)));
+    const char *host = !strncmp(url, "https://", 8) ? url + 8 : !strncmp(base, "http://", 7) && !strncmp(url, "http://", 7) ? url + 7 : NULL;
+    return site && host && isalnum((unsigned char)*host) && !memchr(host, '@', strcspn(host, "/?#"));
 }
 
 static SeatApiResult signin_begin(const char *accounts, const char *device, const char *name, const char *pin, const char *app_key,
@@ -994,10 +1007,7 @@ static SeatApiResult signin_begin(const char *accounts, const char *device, cons
         }
         snprintf(json, sizeof json, "{\"device\":\"%s\",\"mode\":\"link\",\"name\":\"%s\",\"pin\":\"%s\"}", label, name, pin);
     } else if (app_key) {
-        if (!seatapi_app_key_ok(app_key)) {
-            SeatApiResult r = {400, 0, "APP_KEY_INVALID", "an app key looks like app_<id>_<24 hex digits>"};
-            return r;
-        }
+        if (!seatapi_app_key_ok(app_key)) return app_key_invalid();
         snprintf(json, sizeof json, "{\"device\":\"%s\",\"appKey\":\"%s\"}", label, app_key);
     } else {
         snprintf(json, sizeof json, "{\"device\":\"%s\"}", label);
@@ -1006,12 +1016,14 @@ static SeatApiResult signin_begin(const char *accounts, const char *device, cons
     memset(json, 0, sizeof json);   // it held the PIN
     if (r.status != 200) return r;
     long long v;
+    const char *app, *app_end;   // an Identity Provider that has apps says which one asks; the page of any other is its own
+    int site = app_key && seatapi_json_span(out, "app", &app, &app_end);
     seatapi_json_str(out, "shownCode", s->code, sizeof s->code);
     seatapi_json_str(out, "url", s->url, sizeof s->url);
     seatapi_json_str(out, "pollToken", s->poll_token, sizeof s->poll_token);
     s->expires_in = seatapi_json_int(out, "expiresIn", &v) && v > 0 && v <= 3600 ? (int)v : 600;
     s->interval = seatapi_json_int(out, "interval", &v) && v >= 1 && v <= 30 ? (int)v : 2;
-    if (!s->code[0] || !page_ok(accounts, s->url, app_key != NULL) || !signin_token_ok(s->poll_token)) {
+    if (!s->code[0] || !page_ok(accounts, s->url, site) || !signin_token_ok(s->poll_token)) {
         memset(s, 0, sizeof *s);
         r.status = 0;
         snprintf(r.code, sizeof r.code, "BAD_ANSWER");
@@ -1025,7 +1037,7 @@ SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, Sea
 }
 
 SeatApiResult seatapi_signin_begin_app(const char *accounts, const char *device, const char *app_key, SeatApiSignin *s) {
-    return signin_begin(accounts, device, NULL, NULL, app_key ? app_key : "", s);
+    return signin_begin(accounts, device, NULL, NULL, app_key ? app_key : NPLN_PRODUCT_APP_KEY, s);
 }
 
 SeatApiResult seatapi_signin_begin_link(const char *accounts, const char *device, const char *name, const char *pin, SeatApiSignin *s) {

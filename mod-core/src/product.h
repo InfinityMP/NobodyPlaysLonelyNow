@@ -18,6 +18,10 @@
 #ifndef NPLN_PRODUCT_GAME
 #define NPLN_PRODUCT_GAME NPLN_PRODUCT_ID
 #endif
+// The app key its developer copied from the network's site ("": it has none): public, and in every copy (seatapi.h).
+#ifndef NPLN_PRODUCT_APP_KEY
+#define NPLN_PRODUCT_APP_KEY ""
+#endif
 // The name players read.
 #ifndef NPLN_PRODUCT_NAME
 #define NPLN_PRODUCT_NAME "NPLN"

@@ -944,7 +944,8 @@ impl Registry {
     /// with the PIN, when the PIN changes.
     ///
     /// The play key that a player gave a launcher on the network's site ([`Self::add_app_key`]) makes them too, for one game
-    /// each: they are that launcher's as well, and end with its key. Any other play key makes none (`PlayKey`).
+    /// each: they are that launcher's as well, and end with its key; one for a game takes the place of the one before. Any
+    /// other play key makes none (`PlayKey`).
     /// `NotFound`: that sign-in is over. Answers the key's id and the key, shown once.
     pub fn add_play_key(&self, name: &str, cred: &str, game: Option<&str>, now: u64) -> Result<(String, String), RegistryError> {
         let key = names::key(name);
@@ -958,8 +959,6 @@ impl Registry {
             let of: Option<(String, String)> =
                 tx.query_row("SELECT app, label FROM play_keys WHERE key = ?1 AND id = ?2 AND app <> ''", params![key, id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (Some(of), Some(_), None) = (of, game, Self::game_of_cred(cred)) else { return Err(RegistryError::PlayKey) };
-            // It is in use now, so the room that is made for the new one is never its own.
-            tx.execute("UPDATE play_keys SET last_seen = MAX(last_seen, ?3) WHERE key = ?1 AND id = ?2", params![key, id, now as i64])?;
             ((app, label), parent) = (of, id);
         }
         let made = Self::insert_play_key(&tx, &key, game, Self::device_of_cred(cred).unwrap_or(""), parent, (&app, &label), now)?;
@@ -992,13 +991,15 @@ impl Registry {
     fn insert_play_key(tx: &Connection, key: &str, game: Option<&str>, device: &str, parent: &str, (app, label): (&str, &str), now: u64) -> Result<(String, String), RegistryError> {
         let game = game.unwrap_or(EVERY_GAME);
         let (id, secret, play_key) = new_key();
-        for (same, keep) in [("game = ?3", MAX_PLAY_KEYS_PER_GAME), ("?3 = ?3", MAX_PLAY_KEYS)] {
+        // Room is made among the player's own, or among those of the same launcher: none pushes out another's.
+        let per_game = if parent.is_empty() { MAX_PLAY_KEYS_PER_GAME } else { 1 };
+        for (same, keep) in [("game = ?3", per_game), ("?3 = ?3", MAX_PLAY_KEYS)] {
             tx.execute(
                 &format!(
                     "DELETE FROM play_keys WHERE key = ?1 AND id IN
-                         (SELECT id FROM play_keys WHERE key = ?1 AND {same} ORDER BY last_seen DESC, created DESC LIMIT -1 OFFSET ?2)"
+                         (SELECT id FROM play_keys WHERE key = ?1 AND parent = ?4 AND {same} ORDER BY last_seen DESC, created DESC LIMIT -1 OFFSET ?2)"
                 ),
-                params![key, (keep - 1) as i64, game],
+                params![key, (keep - 1) as i64, game, parent],
             )?;
         }
         tx.execute(
@@ -1030,10 +1031,15 @@ impl Registry {
         .unwrap_or_default()
     }
 
-    /// Whether a sign-in by a play key (`cred`) may end the play key `id`: its own, or one that it made.
-    pub fn may_end(&self, name: &str, cred: &str, id: &str) -> bool {
-        let Some(own) = Self::play_key_of_cred(cred) else { return false };
-        own == id || self.play_keys(name).iter().any(|k| k.id == id && k.parent.as_deref() == Some(own))
+    /// A play key of `name` ends, and those that it made, for whoever signed in with `cred`: a play key ends itself and those
+    /// that it made, no other (`PlayKey`). `NotFound`: no such key.
+    pub fn end_play_key(&self, name: &str, cred: &str, id: &str) -> Result<(), RegistryError> {
+        let own = Self::play_key_of_cred(cred);
+        match self.play_keys(name).iter().find(|k| k.id == id) {
+            None => Err(RegistryError::NotFound),
+            Some(k) if own.is_some_and(|own| own != id && k.parent.as_deref() != Some(own)) => Err(RegistryError::PlayKey),
+            Some(_) => self.remove_play_key(name, id),
+        }
     }
 
     /// A play key of `name` ends, and those that it made. `NotFound`: no such key.
@@ -1076,6 +1082,8 @@ impl Registry {
         let key = names::key(name);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
+        // A launcher counts once, whatever it made for its games.
+        tx.execute("DELETE FROM play_keys WHERE key = ?1 AND parent <> ''", [&key])?;
         let n = tx.execute("DELETE FROM device_keys WHERE key = ?1", [&key])? + tx.execute("DELETE FROM play_keys WHERE key = ?1", [&key])?;
         tx.commit()?;
         Ok(n)
@@ -2742,8 +2750,11 @@ mod tests {
         assert_eq!(give(&made, Some("starblazer"), 4), Err(RegistryError::PlayKey), "one that was made makes none");
         let k = r.play_keys("Ana").into_iter().find(|k| k.id == child).unwrap();
         assert_eq!((k.game.as_deref(), k.app.as_deref(), k.label.as_str(), k.parent.as_deref(), k.device), (Some("starblazer"), Some("dock"), "Handheld", Some(id.as_str()), None));
-        let (by, other) = (cred(&dock).unwrap(), cred(&game).unwrap());
-        assert!(r.may_end("Ana", &by, &child) && r.may_end("Ana", &by, &id) && !r.may_end("Ana", &other, &child) && !r.may_end("Ana", &cred(&made).unwrap(), &id));
+        let by = cred(&dock).unwrap();
+        for (what, key, of) in [("a game's", &game, &child), ("one that it made", &made, &id)] {
+            assert_eq!(r.end_play_key("Ana", &cred(key).unwrap(), of), Err(RegistryError::PlayKey), "{what}");
+        }
+        assert_eq!(r.end_play_key("Ana", &by, "00000000"), Err(RegistryError::NotFound));
 
         // It ends by itself, and they with it: also when another key pushes it out, and with a new PIN.
         r.remove_play_key("Ana", &id).unwrap();
@@ -2761,13 +2772,21 @@ mod tests {
         assert!(cred(&dock).is_err() && cred(&made).is_err());
         assert!(r.play_keys("Ana").iter().all(|k| k.parent.is_none()));
 
-        // It makes more than fit: the ones it made longest ago go, never itself.
-        let (id, dock) = launcher(300_000);
-        for n in 0..MAX_PLAY_KEYS as u64 + 5 {
-            give(&dock, Some(&format!("game-{n}")), 300_001 + n).unwrap();
+        // It makes one for a game again and again: the last one counts. And however many it makes, only its own make room.
+        r.remove_all_devices("Ana").unwrap();
+        let (_, mine) = r.add_app_key("Ana", "starblazer", Some("starblazer"), "PC", 1).unwrap();
+        let ((_, dock), (_, other)) = (launcher(300_000), launcher(300_000));
+        let (_, theirs) = give(&other, Some("starblazer"), 300_000).unwrap();
+        let (_, before) = give(&dock, Some("starblazer"), 300_000).unwrap();
+        for _ in 0..MAX_PLAY_KEYS_PER_GAME + 1 {
+            give(&dock, Some("starblazer"), 300_000).unwrap();
         }
-        let left = r.play_keys("Ana");
-        assert!(left.len() == MAX_PLAY_KEYS && left.iter().any(|k| k.id == id) && cred(&dock).is_ok());
+        assert!(cred(&before).is_err() && r.play_keys("Ana").len() == 5);
+        for n in 0..MAX_PLAY_KEYS + 5 {
+            give(&dock, Some(&format!("game-{n}")), 300_000).unwrap();
+        }
+        assert_eq!(r.play_keys("Ana").len(), 4 + MAX_PLAY_KEYS);
+        assert!([&mine, &dock, &other, &theirs].into_iter().all(|k| cred(k).is_ok()));
     }
 
     /// One game can't push another's keys out, and the one unused the longest goes first.

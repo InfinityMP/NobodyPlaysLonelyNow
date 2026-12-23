@@ -654,13 +654,14 @@ static void test_apps(void) {
     SeatApiResult r;
 
     static const char *const bad[] = {NULL, "", "app_dock", "app__0123456789abcdef01234567", "app_dock_0123456789ABCDEF01234567", "secret_dock_0123456789abcdef01234567",
-                                      "app_do\"ck_0123456789abcdef01234567", "app_dock_0123456789abcdef012345678", "app_abcdefghijklmnopqrstuvwxy_0123456789abcdef01234567"};
+                                      "app_do\"ck_0123456789abcdef01234567", "app_dock_0123456789abcdef012345678", "app_abcdefghijklmnopqrstuvwxy_0123456789abcdef01234567",
+                                      "app_ab_0123456789abcdef01234567", "app_a-1_0123456789abcdef01234567", "app_Dock_0123456789abcdef01234567"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         assert(!seatapi_app_key_ok(bad[i]));
         r = seatapi_signin_begin_app(id, "PC", bad[i], &b);
         assert(is(&r, 400, "APP_KEY_INVALID"));
     }
-    assert(seatapi_app_key_ok(DOCK) && seatapi_app_key_ok("app_abcdefghijklmnopqrstuvwx_0123456789abcdef01234567") && seatapi_app_key_ok("app_a-1_0123456789abcdef01234567"));
+    assert(seatapi_app_key_ok(DOCK) && seatapi_app_key_ok("app_abcdefghijklmnopqrstuvwx_0123456789abcdef01234567") && seatapi_app_key_ok("app_ab1_0123456789abcdef01234567"));
 
     // no apps there: the key is no matter, the page is its own, the key is the device's; tokens name nothing
     fake("POST", "/test/v1/config", "{\"discord\":true}");
@@ -675,7 +676,8 @@ static void test_apps(void) {
     assert(r.status == 200 && token[0] && calls_say("game", "") && calls_say("appKey", ""));
 
     // with apps, the page is on the network's site, and nowhere that a browser shouldn't go
-    static const char *const nowhere[] = {"file:///C:", "javascript:alert(1)//", "https://a b"};
+    static const char *const nowhere[] = {"file:///C:", "javascript:alert(1)//", "https://a b", "https://", "https:///x", "https://play.example.net@elsewhere.example",
+                                          "HTTPS:play.example.net", "https://a<b"};
     for (size_t i = 0; i < sizeof nowhere / sizeof *nowhere; i++) {
         char json[100];
         snprintf(json, sizeof json, "{\"apps\":\"%s\"}", nowhere[i]);
@@ -688,6 +690,8 @@ static void test_apps(void) {
     assert(is(&r, 403, "APP_KEY_ENDED"));
     r = seatapi_signin_begin(id, "Handheld", &b);
     assert(r.status == 200 && !strncmp(b.url, "http://localhost:", 17));   // no app's: as ever
+    r = seatapi_signin_begin_app(id, "Handheld", NULL, &b);
+    assert(is(&r, 400, "APP_KEY_INVALID"));   // this product has no key
     r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
     assert(r.status == 200 && !strncmp(b.url, "https://play.example.net/authorize?code=", 40) && strlen(b.code) == 9);
     r = seatapi_signin_poll(id, b.poll_token, &st);
@@ -705,23 +709,37 @@ static void test_apps(void) {
     assert(r.status == 200 && token[0] && calls_say("game", "somegame") && calls_say("appKey", DOCK));
     r = seatapi_identity_token_as(id, &dock, "some\"game", DOCK, aud, token, sizeof token);
     assert(is(&r, 400, "GAME_INVALID"));
+    r = seatapi_identity_token_as(id, &dock, "somegame", "app_gone_0123456789abcdef01234567", aud, token, sizeof token);
+    assert(is(&r, 403, "APP_KEY_ENDED") && !token[0]);
+    r = seatapi_identity_token_as(id, &dock, "somegame", "dock", aud, token, sizeof token);
+    assert(is(&r, 400, "APP_KEY_INVALID"));
     r = seatapi_identity_token_for(id, "Rafa", "222222", aud, token, sizeof token);
     assert(r.status == 200 && calls_say("game", NPLN_PRODUCT_GAME) && calls_say("appKey", ""));
 
     // the launcher gives a game a key of its own: it plays that game, and makes none itself
     r = seatapi_play_key(id, dock.token, NULL, &k);
     assert(is(&r, 400, "GAME_INVALID"));
+    SeatApiPlayKey first, none;
+    r = seatapi_play_key(id, dock.token, "nobodys", &none);
+    assert(is(&r, 403, "APP_UNKNOWN") && !none.id[0]);
+    r = seatapi_play_key(id, dock.token, "somegame", &first);
+    assert(r.status == 201);
     r = seatapi_play_key(id, dock.token, "somegame", &k);
     assert(r.status == 201 && seatapi_is_device_key(k.key) && strlen(k.id) == 8 && strcmp(k.key, st.secret));
+    r = seatapi_sign_in(id, "Rafa", first.key, &game);
+    assert(is(&r, 401, "PIN_WRONG"));   // one for each game: the last
     r = seatapi_sign_in(id, "Rafa", k.key, &game);
     assert(r.status == 200 && game.apps && game.only_plays && !strcmp(game.only_game, "somegame"));
     r = seatapi_identity_token_as(id, &game, NULL, NULL, aud, token, sizeof token);
     assert(r.status == 200 && calls_say("game", "somegame"));
     r = seatapi_identity_token_as(id, &game, "othergame", NULL, aud, token, sizeof token);
     assert(is(&r, 403, "KEY_LIMITED"));
-    SeatApiPlayKey none;
     r = seatapi_play_key(id, game.token, "somegame", &none);
     assert(is(&r, 403, "KEY_LIMITED") && !none.key[0]);
+    char own[9] = "";
+    memcpy(own, st.secret + 2, 8);   // the launcher's own
+    r = seatapi_play_key_end(id, game.token, own);
+    assert(is(&r, 403, "KEY_LIMITED"));
     r = seatapi_play_key_end(id, dock.token, "../../x");
     assert(is(&r, 404, "KEY_NOT_FOUND"));
     r = seatapi_play_key_end(id, dock.token, k.id);

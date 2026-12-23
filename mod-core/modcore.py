@@ -69,7 +69,7 @@ def host():
 
 
 def product_defines(id=None, name=None, repo=None, env=None, runtime=None, runtime_key_prefix=None, form_network=None,
-                    default_server=None, retired_server=None, release_key=None, game=None):
+                    default_server=None, retired_server=None, release_key=None, game=None, app_key=None):
     """The -D flags of a product (src/product.h); what is None keeps the header's default. release_key is the public
     half of the key its releases are signed with ("kid:base64url"), for the mod and its updater alike: without one a
     release is the package and SHA256SUMS, with no signature. retired_server: the official server's old addresses,
@@ -77,7 +77,7 @@ def product_defines(id=None, name=None, repo=None, env=None, runtime=None, runti
     names = {"NPLN_PRODUCT_ID": id, "NPLN_PRODUCT_NAME": name, "NPLN_PRODUCT_REPO": repo, "NPLN_PRODUCT_ENV": env,
              "NPLN_RUNTIME_NAME": runtime, "NPLN_RUNTIME_KEY_PREFIX": runtime_key_prefix, "NPLN_FORM_NETWORK": form_network,
              "NPLN_DEFAULT_SERVER": default_server, "NPLN_RETIRED_SERVER": retired_server, "NPLN_RELEASE_KEY": release_key,
-             "NPLN_PRODUCT_GAME": game}
+             "NPLN_PRODUCT_GAME": game, "NPLN_PRODUCT_APP_KEY": app_key}
     out = []
     for macro, value in names.items():
         if value is not None:

@@ -356,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                 if app == ["gone"]:
                     return self.error(403, "APP_KEY_ENDED")
                 SIGNINS[poll] = {"code": code, "device": str(b.get("device", "")), "state": "waiting", "link": link, "app": "".join(app)}
-                answer = {"shownCode": code[:4] + "-" + code[4:], "url": "http://%s/link" % self.headers["Host"],
+                answer = {"code": code, "shownCode": code[:4] + "-" + code[4:], "url": "http://%s/link" % self.headers["Host"],
                           "pollToken": poll, "expiresIn": 600, "interval": 1}
                 if app:
                     answer.update(url="%s/authorize?code=%s" % (POLICY["apps"], code), app={"id": app[0], "name": "An App"})
@@ -465,7 +465,9 @@ class Handler(BaseHTTPRequestHandler):
                 CALLS["game"], CALLS["appKey"] = str(b.get("game", "")), str(b.get("appKey", ""))
                 if set(b) - ({"aud", "game", "appKey"} if POLICY["apps"] else {"aud"}):
                     return self.send(422)   # one from before apps knows no such word
-                if POLICY["apps"] and not b.get("game"):
+                if str(b.get("appKey", "")).startswith("app_gone_"):
+                    return self.error(403, "APP_KEY_ENDED")
+                if POLICY["apps"] and not b.get("game"):   # (one that no longer takes the mods from before apps)
                     return self.error(403, "APP_REQUIRED")
                 if PLAY.get(SIGNED.get(self.bearer()), {}).get("game") not in (None, b.get("game")):
                     return self.error(403, "KEY_LIMITED")
@@ -476,13 +478,17 @@ class Handler(BaseHTTPRequestHandler):
                 me = self.friend_caller()
                 if not me:
                     return
-                own = PLAY.get(SIGNED.get(self.bearer()))
+                own, game = PLAY.get(SIGNED.get(self.bearer())), b.get("game")
                 if own and (own["game"] or own["parent"]):
                     return self.error(403, "KEY_LIMITED")
-                if set(b) != {"game"}:
+                if own and not game:
                     return self.error(400, "GAME_INVALID")
-                kid, key = play_key(me, b["game"], own and own["id"])
-                return self.send(201, {"id": kid, "key": key, "game": b["game"]})
+                if own and game == "nobodys":
+                    return self.error(403, "APP_UNKNOWN")
+                for k in [k for k, v in PLAY.items() if own and v["parent"] == own["id"] and v["game"] == game]:
+                    del DEVICES[k], PLAY[k]   # a launcher has one for each game
+                kid, key = play_key(me, game, own and own["id"])
+                return self.send(201, {"id": kid, "key": key, "game": game})
             if p == "/seat/v1/sessions" and "identityToken" in b:   # a seat on a server that trusts an Identity Provider
                 held = TOKENS.get(b["identityToken"])
                 if not held:
@@ -575,10 +581,13 @@ class Handler(BaseHTTPRequestHandler):
                 me = self.friend_caller()
                 if not me:
                     return
-                ended = [k for k, v in PLAY.items() if DEVICES.get(k) == me and m.group(1) in (v["id"], v["parent"])]
-                if not ended:
+                own, theirs = PLAY.get(SIGNED.get(self.bearer())), {k: v for k, v in PLAY.items() if DEVICES.get(k) == me}
+                it = [v for v in theirs.values() if v["id"] == m.group(1)]
+                if not it:
                     return self.error(404, "KEY_NOT_FOUND")
-                for k in ended:
+                if own and own["id"] not in (it[0]["id"], it[0]["parent"]):
+                    return self.error(403, "KEY_LIMITED")
+                for k in [k for k, v in theirs.items() if m.group(1) in (v["id"], v["parent"])]:
                     del DEVICES[k], PLAY[k]
                 return self.send(204)
             m = re.match(r"^/seat/v1/sessions/([^/]+)$", p)

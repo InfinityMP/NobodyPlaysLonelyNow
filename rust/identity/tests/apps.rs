@@ -183,15 +183,22 @@ impl Idp {
     }
 
     async fn picture(&self, bytes: Vec<u8>, access: &str) -> Got {
-        let r = Request::builder().method("PUT").uri(format!("/identity/v1/site/apps/starblazer/image?discordId={DEV}"));
+        self.picture_of("starblazer", bytes, access).await
+    }
+    async fn picture_of(&self, app: &str, bytes: Vec<u8>, access: &str) -> Got {
+        let r = Request::builder().method("PUT").uri(format!("/identity/v1/site/apps/{app}/image?discordId={DEV}"));
         let r = r.header("authorization", format!("Bearer {SITE_TOKEN}")).header("x-access-token", access);
         self.answer(r.body(bytes.into()).unwrap()).await
     }
 
     async fn publish(&self) {
-        self.picture(png(256), &format!("access-{DEV}")).await.ok();
-        self.act(DEV, "developer", "ask", "").await.ok();
-        self.act(BOSS, "operator", "approve", "").await.ok();
+        self.publish_app("starblazer").await;
+    }
+    async fn publish_app(&self, app: &str) {
+        self.picture_of(app, png(256), &format!("access-{DEV}")).await.ok();
+        for (who, role, what) in [(DEV, "developer", "ask"), (BOSS, "operator", "approve")] {
+            self.site(who, &format!("apps/{app}/act"), json!({"as": role, "what": what, "reason": ""})).await.ok();
+        }
     }
 
     /// A game begins a sign-in: (its code, its poll token).
@@ -504,6 +511,31 @@ async fn keys_are_replaced_while_players_update() {
     assert_eq!(t.pass(&here, "https://somebody.example", Some("starblazer")).await, "ok");
 }
 
+/// Whoever may host a server of a game: its passes are still for no server of another one, nor for the network itself.
+#[tokio::test]
+async fn anyone_s_server_is_not_another_game_s() {
+    let t = idp(Some(apps()), &[]);
+    let key = t.star_blazer().await;
+    t.site(DEV, "apps/starblazer", json!({"fields": {"servers": "anyone"}})).await.ok();
+    t.publish().await;
+    let here = t.here("Ana", &t.sign_in(&key, PLAYER).await).await;
+    let (server, records) = ("https://eu.moonracer.example", "https://records.moonracer.example");
+    let fields = json!({"name": "Moon Racer", "contact": "dev@example.net", "description": "Karts.", "servers": "anyone", "records": records,
+        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server"});
+    t.site(DEV, "apps", json!({"id": "moonracer", "kind": "game", "fields": fields})).await.ok();
+    let added = t.site(DEV, "apps/moonracer/servers", json!({"name": "Europe", "address": server})).await.ok();
+    // Until it is public, naming an address takes it from nobody.
+    assert_eq!(t.pass(&here, server, Some("starblazer")).await, "ok");
+    t.publish_app("moonracer").await;
+    for (what, aud) in [("its server", server), ("the same", "https://EU.moonracer.example"), ("its records", records), ("the network's own", ISS), ("the site", SITE)] {
+        assert_eq!(t.pass(&here, aud, Some("starblazer")).await, "SERVER_NOT_REGISTERED", "{what}");
+    }
+    assert_eq!(t.pass(&here, "https://somebody.example", Some("starblazer")).await, "ok");
+    assert_eq!(t.pass(&here, OURS, Some("starblazer")).await, "ok");
+    t.site(DEV, "apps/moonracer/servers/end", json!({"server": added["server"]["id"]})).await;
+    assert_eq!(t.pass(&here, server, Some("starblazer")).await, "ok", "it has none there any more");
+}
+
 /// A tester who deletes their account leaves their place to somebody else.
 #[tokio::test]
 async fn a_tester_who_is_gone_takes_no_place() {
@@ -558,6 +590,9 @@ async fn a_launcher_gives_each_game_a_key_of_its_own() {
     let here = t.here("Dev", &dock).await;
     let ask = async |here: &str, game: Value| t.post("play-keys", here, if game.is_null() { json!({}) } else { json!({"game": game}) }).await;
     assert_eq!(ask(&here, Value::Null).await.code(), "GAME_INVALID", "not another that plays them all");
+    for none in ["nobodys", "dock"] {
+        assert_eq!(ask(&here, json!(none)).await.code(), "APP_UNKNOWN", "{none}");
+    }
     let made = ask(&here, json!("starblazer")).await;
     assert_eq!(made.status, StatusCode::CREATED);
     let made = made.json();
@@ -593,6 +628,7 @@ async fn a_launcher_gives_each_game_a_key_of_its_own() {
     let own = docks[0]["key"].as_str().unwrap();
     assert_eq!(end(&game, own).await.code(), "KEY_LIMITED");
     assert_eq!(end(&here, id).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(end(&here, id).await.code(), "KEY_NOT_FOUND", "it is over already");
     assert_eq!(t.pass(&game, OURS, None).await, "PRESENCE_NOT_FOUND");
     let second = ask(&here, json!("starblazer")).await.json()["key"].as_str().unwrap().to_string();
     let game = t.here("Dev", &second).await;

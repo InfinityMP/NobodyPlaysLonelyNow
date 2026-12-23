@@ -337,13 +337,15 @@ signed its player in asks for a **play key**, and hands the games that one:
 - **It does nothing to the account.** `403 KEY_LIMITED` for deleting or renaming it, who sees its friends, its devices, a
   play key of its own, or another game's tokens, invitations and activity. It ties no gamertag to a Discord account.
 - **A launcher that its player signed in to on the site** ("Apps") has a play key itself, for every game, and never the
-  player's own. With that one it asks for a key for each game it starts, `game` named every time (`400 GAME_INVALID`), and gives
-  the game that. So whatever runs inside a game, a mod from somewhere else too, holds a key that plays this game alone. Those
-  keys are the launcher's: their tokens say so in `app`, they play nothing while it is paused, and they end when the player
-  signs it out. It may end them itself. They are for playing: no token for the network's own services comes from one.
+  player's own. With that one it asks for a key for each game it starts, `game` named every time (`400 GAME_INVALID`) and
+  registered here (`403 APP_UNKNOWN`), and gives the game that. So whatever runs inside a game, a mod from somewhere else too,
+  holds a key that plays this game alone. Those keys are the launcher's: their tokens say so in `app`, they play nothing while
+  it is paused, and they end when the player signs it out. It may end them itself, and has one for each game: a new one ends the
+  one before. Like any game's, they get no token for what the network serves its launchers.
 - **It ends with what made it:** with the device that asked for it, or, asked for by a device signed in with the PIN, when
   the PIN changes. `GET /identity/v1/play-keys` lists them (`parent`: the launcher's key that made it), `DELETE /identity/v1/play-keys/{id}`
-  ends one, and those it made; a game may end its own. A gamertag holds 8 for one game and 128 in all, and one more drops the one unused the longest.
+  ends one, and those it made; a game may end its own. A gamertag holds 8 for one game and 128 in all, and one more drops the
+  one unused the longest. Those that a launcher made count apart, 128 for each launcher: they push out nobody else's.
 
 `GET /identity/v1/invites/waiting` is for that launcher too: `{"invites": [{"from", "game", "gameName", "at"}]}`, who
 invites the player to which game. It takes none of them, and says nothing of what they carry: the game does that. The
@@ -395,8 +397,11 @@ device's own key as it always did, until `unnamed_sign_in = false` (`403 APP_REQ
 `withoutAppKey`.
 
 **Passes.** `POST tokens` signs one for a game when its app is open and the player may play it, for an address that is
-that app's: a registered server's, its records server's, a room's if it has rooms, any at all if `servers` is `anyone`, and
-the Identity Provider's own (`https://me.infinity.invalid`). Else `403` with `APP_UNKNOWN`, `APP_PAUSED`, `APP_BANNED`,
+that app's: a registered server's, its records server's, a room's if it has rooms, and the player's own business with the
+Identity Provider (`https://me.infinity.invalid`). If `servers` is `anyone`, any other address too, except where another public
+app has its server or its records, and this network's own (the Identity Provider's names, the site). **A server still has to
+look at the `game` of a pass itself** (`Claims::for_game`): a community server is known to nobody here, and a server that answers
+to several addresses is registered by one. Else `403` with `APP_UNKNOWN`, `APP_PAUSED`, `APP_BANNED`,
 `APP_TEST_ONLY` or `SERVER_NOT_REGISTERED`, and a sentence the game can show. A pause puts nobody out of a match: passes run
 out within minutes. `appKey` in the call, which a game sends when `POST presence` answered `"apps": true`, is the copy's own app
 key: once that has ended, `403 APP_KEY_ENDED`. The app somebody signed in with counts as well: a paused launcher's players play

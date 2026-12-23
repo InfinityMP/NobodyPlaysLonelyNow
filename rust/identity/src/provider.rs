@@ -253,7 +253,8 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
     let Some(uid) = a.registry().uid_signed_in(&who.name, &who.pin_hash) else {
         return error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"); // deleted since `member`
     };
-    let asked = crate::apps::Pass { name: &who.name, uid: &uid, cred: &who.pin_hash, game: game.as_deref(), app_key: b.app_key.as_deref(), aud: &b.aud };
+    let ours = s.issuer.names().any(|n| n.eq_ignore_ascii_case(&b.aud));
+    let asked = crate::apps::Pass { name: &who.name, uid: &uid, cred: &who.pin_hash, game: game.as_deref(), app_key: b.app_key.as_deref(), aud: &b.aud, ours };
     if let Err(r) = crate::apps::pass_gate(a, &asked) {
         return r.into();
     }
@@ -276,33 +277,34 @@ struct PlayKeyBody {
 /// `POST /identity/v1/play-keys {"game"?}`: a key that plays that game (none named: every game) as the player and does
 /// nothing to their account: `{"id", "key", "game"}`, the key shown once. It goes where a PIN goes. The launcher hands it
 /// over instead of the key it signed in with itself. One that its player signed in to on the network's site has a play key
-/// itself: it asks for one game each time (400 `GAME_INVALID` without), and 403 with an `APP_` code while it is paused.
-/// 403 `KEY_LIMITED` for anyone else signed in with a play key.
+/// itself: it asks for one game each time (400 `GAME_INVALID` without) that is registered here (403 `APP_UNKNOWN`), and has
+/// one key for each, the last it asked for; 403 with an `APP_` code while it is paused. 403 `KEY_LIMITED` for anyone else
+/// signed in with a play key.
 async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKeyBody>) -> Response {
     let a = &s.accounts;
     let (_, who) = match me(a, &h) {
         Ok(x) => x,
         Err(r) => return r,
     };
-    if Registry::plays_only(&who.pin_hash) {
-        if let Err(r) = crate::apps::launcher_gate(a, &who.name, &who.pin_hash) {
+    if b.game.as_deref().is_some_and(|g| !valid_game(g)) {
+        return error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: 1-24 of a-z 0-9 -");
+    }
+    let game = b.game.map(|g| a.game_id(g));
+    // Counted for each launcher: one that asks too often doesn't use up what the player's others may ask.
+    let mut asks = format!("playkey:{}", who.key);
+    if let Some(own) = Registry::play_key_of_cred(&who.pin_hash) {
+        if let Err(r) = crate::apps::launcher_gate(a, &who.name, &who.pin_hash, game.as_deref()) {
             return r;
         }
-        if b.game.is_none() {
-            return error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: the one this key is for");
-        }
+        asks = format!("{asks}:{own}");
     }
     if let Err(r) = a.privacy_gate(&who.name) {
         return r;
     }
     let now = a.now();
-    if let Err(w) = a.limiter().lock().unwrap().take(&format!("playkey:{}", who.key), limits::PLAY_KEYS_PER_NAME, now) {
+    if let Err(w) = a.limiter().lock().unwrap().take(&asks, limits::PLAY_KEYS_PER_NAME, now) {
         return too_many(w);
     }
-    if b.game.as_deref().is_some_and(|g| !valid_game(g)) {
-        return error(StatusCode::BAD_REQUEST, "GAME_INVALID", "game: 1-24 of a-z 0-9 -");
-    }
-    let game = b.game.map(|g| a.game_id(g));
     match a.registry().add_play_key(&who.name, &who.pin_hash, game.as_deref(), now / 1000) {
         Ok((id, key)) => (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(json!({"id": id, "key": key, "game": game}))).into_response(),
         Err(RegistryError::NotFound) => error(StatusCode::UNAUTHORIZED, "PRESENCE_NOT_FOUND", "sign in again"),
@@ -328,10 +330,7 @@ async fn play_key_remove(State(s): State<Provider>, h: HeaderMap, Path(id): Path
         Ok(x) => x,
         Err(r) => return r,
     };
-    if Registry::plays_only(&who.pin_hash) && !a.registry().may_end(&who.name, &who.pin_hash, &id) {
-        return registry_error(RegistryError::PlayKey);
-    }
-    match a.registry().remove_play_key(&who.name, &id) {
+    match a.registry().end_play_key(&who.name, &who.pin_hash, &id) {
         Ok(()) => {
             a.friends_changed();
             StatusCode::NO_CONTENT.into_response()
