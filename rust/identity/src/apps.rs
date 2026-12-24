@@ -473,6 +473,12 @@ impl App {
         if self.public.is_some() { self.seen.clone() } else { self.as_it_is() }
     }
 
+    /// Who made it, for players: its developer when no authors are named.
+    pub fn authors_told(&self) -> Vec<Author> {
+        let named = self.shown().authors;
+        if named.is_empty() { self.developer.iter().map(|d| Author { name: d.clone(), link: String::new() }).collect() } else { named }
+    }
+
     fn as_it_is(&self) -> Shown {
         let (form, authors) = (self.form.clone(), self.authors.clone());
         Shown { form, steamgriddb: self.steamgriddb, authors, game_source: self.game_source.clone(), server_source: self.server_source.clone() }
@@ -549,8 +555,7 @@ impl App {
             v["records"] = json!(self.records);
             let shown = self.shown();
             v["source"] = json!({"game": shown.game_source, "server": shown.server_source});
-            let developer = || self.developer.iter().map(|d| Author { name: d.clone(), link: String::new() }).collect();
-            v["authors"] = json!(if shown.authors.is_empty() { developer() } else { shown.authors });
+            v["authors"] = json!(self.authors_told());
             if !self.is_launcher() {
                 v["form"] = json!(shown.form);
                 v["steamgriddb"] = json!(shown.steamgriddb);

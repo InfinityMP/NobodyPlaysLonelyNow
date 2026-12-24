@@ -584,13 +584,16 @@ What an app has for the PC, such as a mod, takes the same way: its developer add
 the launcher takes no others. The states, the higher version each time, who may do what, and what players read of a withdrawal are
 those of a patch ("Crossplay with a console").
 
-**A version** is a release on GitHub with a file for Windows, one for Linux, or both. The site reads there what GitHub tells of each
-file (its size and SHA-256) and downloads nothing. The Identity Provider takes that word for it and checks the rest:
+**A version** is a release on GitHub with a file for Windows, one for Linux, or both, and its `infinity.json`. The site reads there what GitHub tells of each
+file (its size and SHA-256) and downloads only the last one. The Identity Provider takes that word for it and checks the rest:
 
 - The release's tag is the version, with or without a `v` before it: a semantic version without a `+`. It goes up each time.
-- A file is a `.zip`, `.7z` or `.rar` of at most 4 GB, which the launcher unpacks. It takes no AppImage. Its name has letters, digits, `.`, `-` and `_`.
+- A file is a `.zip`, `.7z` or `.rar` of at most 4 GB, which the launcher unpacks. A whole game for Linux can be an `.AppImage`. Its name has letters, digits, `.`, `-` and `_`.
   One file can be for both systems.
 - A file that players had once never comes again in a later version, so none is good and withdrawn at the same time.
+- **`infinity.json`** is how the launcher knows the app: which game it is for, how it is set up and how it starts, so a game or a mod gets into its library without an update of the
+  launcher. It is a JSON object of at most 128 KB, and `game` in it is the game's id in the launcher (`a-z 0-9 - _`, at most 40). The rest is the launcher's to
+  define and to check. It is kept here whole, approved with the version, and can be the same in the next one.
 
 If somebody puts another file into the release later, its hash is another one, and nobody gets it. An operator is told when another
 developer's app has files of the same repository, but nothing here proves whose a repository is. Whoever decides gets each file through the
@@ -602,9 +605,11 @@ site, which asks GitHub first whether the release still has it, and keeps the en
 {"format": 1, "platform": "pc", "builds": [
   {"state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "Races for up to eight players.",
    "developer": "Dev", "verified": true, "picture": "<SHA-256>", "version": "0.3.0",
+   "form": "mod", "steamgriddb": 5269, "authors": [{"name": "Ann", "link": "https://github.com/ann"}],
    "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 1798070400, "seal": "<the network's>", "files": [
      {"system": "windows-x64", "name": "starblazer-0.3.0-windows.zip", "size": 52428800, "sha256": "<of the file>"},
-     {"system": "linux-x64", "name": "starblazer-0.3.0-linux.zip", "size": 62914560, "sha256": "<of the file>"}]},
+     {"system": "linux-x64", "name": "starblazer-0.3.0-linux.zip", "size": 62914560, "sha256": "<of the file>"},
+     {"system": "manifest", "name": "infinity.json", "size": 2048, "sha256": "<of the file>"}]},
   {"state": "withdrawn", "scope": "version", "app": "spaceracer", "name": "Space Racer",
    "sha256": ["<of each file of each version>"], "reason": "It breaks saved games."},
   {"state": "paused", "scope": "app", "app": "moonwalker", "name": "Moonwalker", "reason": "…"}
@@ -614,13 +619,15 @@ site, which asks GitHub first whether the release still has it, and keeps the en
 - A file is at `https://github.com/<repo>/releases/download/<tag>/<name>`. A reader uses it only with exactly this `size` and `sha256`,
   whatever GitHub says of it by then, and never takes a newer release by itself: the next version is the one that is listed. If the file
   isn't there any more, or is another one, it says so and leaves what is installed as it is.
+- The file of the system `manifest` is the version's `infinity.json`. A reader gets it at `GET /identity/v1/builds/pc/<app>/<its SHA-256>.json`, where it stays while that version is on the
+  list, and uses it only if it has that hash. Because the seal is about it too, nobody who only has the server can change how something is started. A `withdrawn` entry doesn't name it.
+- `form`, `steamgriddb` and `authors` are those of `GET /identity/v1/apps`. They are for show: the seal is not about them.
 - A reader that is built with the network's public key takes only an entry whose `seal` is good (below): one with an empty, missing or bad seal is skipped.
 - An entry with a system that a reader doesn't know is still good for the others, and the seal is about all of its files.
 - What `keep` lists in the mod's own `mod.json` stays from the version before, over the files of the new one. So it is part of what is approved, and
   should name settings and saves, never code.
 - It keeps the hash of what it installed. What a file says of its own version is its developer's word, and `withdrawn` goes by the hash.
-- It ignores a field that it doesn't know: more will come, such as the game an entry belongs to and how it is installed. The links to an
-  app's source code are in `GET /identity/v1/apps`.
+- It ignores a field that it doesn't know: more will come. The links to an app's source code are in `GET /identity/v1/apps`.
 - `withdrawn`, `paused` and `scope` mean the same as for a patch, and so do `picture`, the length of the texts and of the list, and the
   entries a reader doesn't know.
 
@@ -643,7 +650,7 @@ infinity seal 1
 ```
 
 The platform is `pc` or `switch`. There is a line for each file, sorted by its bytes, with two spaces between its parts. The size is in plain decimal digits. The
-target is what the file is for: for the PC its system (`windows-x64`, `linux-x64`), and a file for both has two lines; for a console the game, as in
+target is what the file is for: for the PC its system (`windows-x64`, `linux-x64`, and `manifest` for `infinity.json`), and a file for both has two lines; for a console the game, as in
 `gameId`, so there is one line. Every other field is copied from the entry as it stands, in the same letters.
 
 A reader makes the text from the entry itself. It refuses an id that isn't 3 to 24 of `a-z 0-9`, a version with more than 47 characters or anything but letters, digits, `.` and

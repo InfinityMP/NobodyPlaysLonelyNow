@@ -14,7 +14,8 @@
 //! such as the same game in another region.
 //!
 //! What an app has for the PC, such as a mod, goes the same way: the files of one release on GitHub ([`Build`]), approved
-//! by their hashes and listed for the launcher (`GET /identity/v1/builds/pc`).
+//! by their hashes and listed for the launcher (`GET /identity/v1/builds/pc`). One of them is its `infinity.json`, which tells the
+//! launcher what game it is for and how it is set up and started: it is approved and sealed like the rest, and kept here whole.
 //!
 //! On a network with a seal ([`crate::seal`]) what was approved waits for that too: an operator reads `GET /identity/v1/seals`
 //! with a program of their own and sends what it signed.
@@ -66,8 +67,12 @@ const LOGIN: &str = "romfs/infinity/login.txt";
 const SERVER: &str = "romfs/infinity/server.txt";
 /// The systems a file for the PC is for, as the launcher calls them. A Steam Deck is the second.
 const SYSTEMS: [&str; 2] = ["windows-x64", "linux-x64"];
-/// What the launcher unpacks, or runs on Linux alone.
+/// What the launcher unpacks. A whole program for Linux can be an AppImage too.
 const PACKED: [&str; 3] = [".zip", ".7z", ".rar"];
+/// What `infinity.json` is for, where a file has its system, and the most it can have: the longest there is has half of that.
+const MANIFEST: &str = "manifest";
+const MANIFEST_NAME: &str = "infinity.json";
+const MAX_MANIFEST: usize = 128 << 10;
 /// The largest file for the PC.
 const MAX_BUILD: u64 = 4 << 30;
 /// The side of the pictures the console gets.
@@ -111,7 +116,7 @@ pub struct Facts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildFile {
-    /// One of [`SYSTEMS`].
+    /// One of [`SYSTEMS`], or [`MANIFEST`].
     pub system: String,
     /// As the release has it.
     pub name: String,
@@ -120,7 +125,7 @@ pub struct BuildFile {
 }
 
 /// What an app has for the PC in one version: files of a release on GitHub, which tells the size and the hash of each. The same
-/// file can be for both systems.
+/// file can be for both systems. One more is its `infinity.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Build {
@@ -130,6 +135,9 @@ pub struct Build {
     /// The tag's, without a `v` before it.
     pub version: String,
     pub files: Vec<BuildFile>,
+    /// The very text of its `infinity.json`. Empty in what [`Registry::patches`] tells of a version that is over.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manifest: String,
 }
 
 /// What the site read: a patch for the console, or files for the PC.
@@ -176,11 +184,18 @@ impl Content {
         }
     }
 
-    /// Of every file that a player downloads.
+    /// Of every file that a player gets. The manifest isn't one: it can be the same in every version.
     fn hashes(&self) -> BTreeSet<&str> {
         match self {
             Content::Console(f) => BTreeSet::from([f.sha256.as_str()]),
-            Content::Pc(b) => b.files.iter().map(|f| f.sha256.as_str()).collect(),
+            Content::Pc(b) => b.files.iter().filter(|f| f.system != MANIFEST).map(|f| f.sha256.as_str()).collect(),
+        }
+    }
+
+    fn manifest(&self) -> Option<&BuildFile> {
+        match self {
+            Content::Console(_) => None,
+            Content::Pc(b) => b.files.iter().find(|f| f.system == MANIFEST),
         }
     }
 
@@ -331,18 +346,22 @@ impl Build {
         if version_of(&self.version).is_none() || (self.tag != self.version && self.tag.strip_prefix('v') != Some(&self.version)) {
             return invalid("the release's tag is its version, like v1.2.0, 1.2.0 or 1.2.0-rc.1");
         }
-        let systems: BTreeSet<&str> = self.files.iter().map(|f| f.system.as_str()).collect();
-        if systems.is_empty() || systems.len() != self.files.len() || !systems.iter().all(|s| SYSTEMS.contains(s)) {
+        let (manifest, files): (Vec<&BuildFile>, Vec<&BuildFile>) = self.files.iter().partition(|f| f.system == MANIFEST);
+        let systems: BTreeSet<&str> = files.iter().map(|f| f.system.as_str()).collect();
+        if systems.is_empty() || systems.len() != files.len() || !systems.iter().all(|s| SYSTEMS.contains(s)) {
             return invalid("a version has one file for Windows, one for Linux, or both");
         }
-        for f in &self.files {
+        let [manifest] = manifest[..] else { return invalid("a version has one infinity.json, which tells the launcher what to do with it") };
+        let is_mod = self.read_manifest(manifest)?;
+        for f in files {
             let name: String = f.name.chars().take(80).collect();
             let low = f.name.to_ascii_lowercase();
             if !github_name(&f.name, 150) {
                 return invalid(format!("{name} isn't a plain name: letters, digits, dots, hyphens and underscores"));
             }
-            if !PACKED.iter().any(|end| low.ends_with(end)) {
-                return invalid(format!("{name}: the launcher takes a .zip, .7z or .rar"));
+            let program = low.ends_with(".appimage") && f.system == SYSTEMS[1] && !is_mod;
+            if !program && !PACKED.iter().any(|end| low.ends_with(end)) {
+                return invalid(format!("{name}: the launcher takes a .zip, .7z or .rar, and for a whole game on Linux an .AppImage"));
             }
             if !(1..=MAX_BUILD).contains(&f.size) || !is_hash(&f.sha256) {
                 return invalid(format!("{name} has at most 4 GB, and a SHA-256"));
@@ -353,6 +372,25 @@ impl Build {
             return invalid("one file can't have two hashes");
         }
         Ok(self)
+    }
+
+    /// Whether its `infinity.json` is one that a launcher could read, and the very file the release has. What it says is the
+    /// launcher's to understand, and an operator's to look at. `true`: it is about a mod.
+    fn read_manifest(&self, file: &BuildFile) -> Done<bool> {
+        if file.name != MANIFEST_NAME || self.manifest.len() > MAX_MANIFEST {
+            return invalid(format!("the file for the launcher is called {MANIFEST_NAME} and has at most {} KB", MAX_MANIFEST >> 10));
+        }
+        if file.size != self.manifest.len() as u64 || file.sha256 != hex(&Sha256::digest(&self.manifest)) {
+            return invalid(format!("the text of {MANIFEST_NAME} isn't the file in the release"));
+        }
+        let Ok(Value::Object(said)) = serde_json::from_str(&self.manifest) else {
+            return invalid(format!("{MANIFEST_NAME} isn't JSON that begins with a brace"));
+        };
+        let game = said.get("game").and_then(Value::as_str).unwrap_or_default();
+        if !(1..=40).contains(&game.len()) || !game.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b)) {
+            return invalid(format!("\"game\" in {MANIFEST_NAME} is the game's id in the launcher: at most 40 of a-z, 0-9, - and _"));
+        }
+        Ok(said.contains_key("mod"))
     }
 }
 
@@ -443,8 +481,27 @@ fn decide(tx: &Transaction, patch: i64, state: &str, why: &str, now: u64) -> Don
 
 
 impl Registry {
+    /// An app's versions. Those that are over come without the text of their manifest.
     pub fn patches(&self, app: &str) -> Done<Vec<Patch>> {
-        patches_of(&self.db.lock().unwrap(), app)
+        let mut all = patches_of(&self.db.lock().unwrap(), app)?;
+        for p in all.iter_mut().filter(|p| p.is("replaced") || p.is("withdrawn")) {
+            if let Content::Pc(b) = &mut p.facts {
+                b.manifest.clear();
+            }
+        }
+        Ok(all)
+    }
+
+    /// The `infinity.json` that a version on the list has, by its hash.
+    fn manifest(&self, app: &str, hash: &str) -> Done<Option<String>> {
+        if self.app(app)?.is_none_or(|a| a.public.is_none() || a.state() == "banned") {
+            return Ok(None);
+        }
+        let mut found = patches_of(&self.db.lock().unwrap(), app)?.into_iter().filter(|p| p.is("approved") && p.facts.manifest().is_some_and(|m| m.sha256 == hash));
+        Ok(found.find_map(|p| match p.facts {
+            Content::Pc(b) => Some(b.manifest),
+            Content::Console(_) => None,
+        }))
     }
 
     /// The platforms this app's developer offers it on.
@@ -486,7 +543,7 @@ impl Registry {
             let all: Vec<Patch> = patches_of(tx, id)?.into_iter().filter(|p| p.platform == platform).collect();
             // Of what players had, no file comes again: the list could name one as good and as withdrawn.
             let hashes = facts.hashes();
-            let there = |p: &&Patch| if p.was_out() { !p.facts.hashes().is_disjoint(&hashes) } else { p.is("waiting") && p.facts.hashes() == hashes };
+            let there = |p: &&Patch| if p.was_out() { !p.facts.hashes().is_disjoint(&hashes) } else { p.is("waiting") && p.facts.hashes() == hashes && p.facts.manifest() == facts.manifest() };
             if let Some(p) = all.iter().find(there) {
                 let state = match p.state.as_str() {
                     "waiting" => "waits for us already",
@@ -697,7 +754,10 @@ impl Registry {
                             "gameId": f.game_id, "gameVersions": f.game_versions, "patchFormat": f.format,
                             "url": f.url, "size": f.size, "sha256": f.sha256, "signer": f.signer, "login": f.login, "servers": f.servers,
                         }),
-                        Content::Pc(b) => json!({"repo": b.repo, "tag": b.tag, "files": b.files}),
+                        Content::Pc(b) => {
+                            let shown = app.shown();
+                            json!({"repo": b.repo, "tag": b.tag, "files": b.files, "form": shown.form, "steamgriddb": shown.steamgriddb, "authors": app.authors_told()})
+                        }
                     };
                     if let (Value::Object(entry), Value::Object(own)) = (&mut entry, own) {
                         entry.extend(own);
@@ -789,6 +849,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
     Router::new()
         .route(&format!("{prefix}/crossplay/{SWITCH}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(SWITCH, s, c, h)))
         .route(&format!("{prefix}/builds/{PC}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(PC, s, c, h)))
+        .route(&format!("{prefix}/builds/{PC}/:app/:file"), get(manifest))
         .route(&format!("{prefix}/{SEALS}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(SEALS, s, c, h)).post(seal_put))
         .route(&format!("{prefix}/crossplay/pictures/:file"), get(picture))
         .with_state(accounts)
@@ -854,6 +915,23 @@ async fn seal_put(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Sock
     a.apps().expect("routed only with apps").changed();
     eprintln!("identity: app {}: version {} for {} has its seal", b.app, b.version, b.platform);
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `builds/pc/<app>/<SHA-256>.json`: the `infinity.json` that a version on the list has.
+async fn manifest(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path((app, file)): Path<(String, String)>, h: HeaderMap) -> Result<Response, Response> {
+    a.limiter().lock().unwrap().take(&format!("picture:{}", client_ip(peer, &h)), limits::PICTURES_PER_IP, a.now()).map_err(too_many)?;
+    let text = match file.strip_suffix(".json").filter(|hash| is_hash(hash)) {
+        Some(hash) => a.registry().manifest(&app, hash)?,
+        None => None,
+    };
+    let text = text.ok_or_else(|| error(StatusCode::NOT_FOUND, "MANIFEST_NOT_FOUND", "no version on the list has such a file"))?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/json"),
+        (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+    ];
+    Ok((headers, text).into_response())
 }
 
 /// `crossplay/pictures/<SHA-256>.png`: a picture the list names.
@@ -1135,12 +1213,16 @@ mod tests {
 
     fn build(version: &str) -> Build {
         let file = |system: &str, name: String| BuildFile { system: system.into(), size: 9000, sha256: hex(&Sha256::digest(&name)), name };
-        Build {
-            repo: "dev/starblazer".into(),
-            tag: format!("v{version}"),
-            version: version.into(),
-            files: vec![file("windows-x64", format!("starblazer-{version}-windows.zip")), file("linux-x64", format!("starblazer-{version}-linux.7z"))],
-        }
+        let files = vec![file("windows-x64", format!("starblazer-{version}-windows.zip")), file("linux-x64", format!("starblazer-{version}-linux.7z"))];
+        let b = Build { repo: "dev/starblazer".into(), tag: format!("v{version}"), version: version.into(), files, manifest: String::new() };
+        saying(b, r#"{"game": "blazer", "mod": {"id": "starblazer"}}"#)
+    }
+
+    /// It with this `infinity.json`.
+    fn saying(b: Build, manifest: &str) -> Build {
+        let said = BuildFile { system: MANIFEST.into(), name: MANIFEST_NAME.into(), size: manifest.len() as u64, sha256: hex(&Sha256::digest(manifest)) };
+        let files = b.files.into_iter().filter(|f| f.system != MANIFEST).chain([said]).collect();
+        Build { files, manifest: manifest.into(), ..b }
     }
 
     #[test]
@@ -1158,7 +1240,8 @@ mod tests {
         let want = json!({
             "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
             "version": "0.3.0", "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 21, "seal": "",
-            "files": [file("windows-x64", "starblazer-0.3.0-windows.zip"), file("linux-x64", "starblazer-0.3.0-linux.7z")],
+            "files": [file("windows-x64", "starblazer-0.3.0-windows.zip"), file("linux-x64", "starblazer-0.3.0-linux.7z"), first.facts.manifest().unwrap()],
+            "form": "mod", "steamgriddb": 1234, "authors": [{"name": "Dev", "link": ""}],
         });
         assert_eq!(t.told_on(PC).1, json!([want]));
 
@@ -1172,13 +1255,23 @@ mod tests {
         // The release got another file: that is no version of its own, and nothing players had comes again.
         let mut swapped = build("0.3.0");
         swapped.files[0].sha256 = hex(&Sha256::digest("other"));
-        assert_eq!(code(add(Build { files: vec![swapped.files[0].clone()], ..swapped })), "PATCH_VERSION");
+        assert_eq!(code(add(Build { files: vec![swapped.files[0].clone(), swapped.files[2].clone()], ..swapped })), "PATCH_VERSION");
         assert_eq!(code(add(build("0.2.0"))), "PATCH_VERSION");
-        assert_eq!(code(add(Build { files: vec![build("0.4.0").files[0].clone(), build("0.3.0").files[1].clone()], ..build("0.4.0") })), "PATCH_THERE");
-        let second = add(build("0.4.0")).unwrap();
+        let (new, old) = (build("0.4.0"), build("0.3.0"));
+        assert_eq!(code(add(Build { files: vec![new.files[0].clone(), old.files[1].clone(), new.files[2].clone()], ..new })), "PATCH_THERE");
+        // The same infinity.json may come with every version, and be put right while it waits.
+        assert!(add(build("0.4.0")).is_ok());
+        assert_eq!(code(add(build("0.4.0"))), "PATCH_THERE");
+        let second = add(saying(build("0.4.0"), r#"{"game": "blazer2"}"#)).unwrap();
         assert_eq!(t.told_on(PC).0, ["ok - 0.3.0"]);
+        let text = |p: &Patch| t.r.manifest("starblazer", &p.facts.manifest().unwrap().sha256).unwrap();
+        assert_eq!((text(&first), text(&second)), (Some(build("0.3.0").manifest), None), "what nobody approved isn't handed out");
+        assert_eq!(t.r.manifest("eves", &first.facts.manifest().unwrap().sha256).unwrap(), None);
         act(&second, Act::Approve, &t.boss).unwrap();
+        assert_eq!((text(&first), text(&second).as_deref()), (None, Some(r#"{"game": "blazer2"}"#)));
         act(&second, Act::Withdraw, &t.moderator).unwrap();
+        let has_text = |p: &Patch| matches!(&p.facts, Content::Pc(b) if !b.manifest.is_empty());
+        assert!(!t.r.patches("starblazer").unwrap().iter().any(has_text) && text(&second).is_none());
         let (states, v) = t.told_on(PC);
         assert_eq!((states, &v[0]["reason"], &v[0]["gameId"]), (vec!["withdrawn version -".to_string()], &json!("It crashes on start."), &Value::Null));
         assert_eq!(v[0]["sha256"].as_array().unwrap().len(), 2);
@@ -1296,7 +1389,18 @@ mod tests {
             ("two for one system", one(&|f| f.system = "linux-x64".into())),
             ("a system of no launcher", one(&|f| f.system = "toaster".into())),
             ("an installer", one(&|f| f.name = "setup.exe".into())),
-            ("an AppImage, which the launcher can't install", one(&|f| (f.system, f.name) = ("linux-x64".into(), "a.AppImage".into()))),
+            ("a mod as an AppImage, which the launcher can't install", Build { files: vec![BuildFile { name: "a.AppImage".into(), ..good().files[1].clone() }, good().files[2].clone()], ..good() }),
+            ("an AppImage for Windows", saying(one(&|f| f.name = "a.AppImage".into()), r#"{"game": "blazer"}"#)),
+            ("no infinity.json", Build { files: good().files[..2].to_vec(), ..good() }),
+            ("nothing but it", Build { files: good().files[2..].to_vec(), ..good() }),
+            ("two of them", Build { files: [good().files, good().files[2..].to_vec()].concat(), ..good() }),
+            ("another name for it", { let mut b = good(); b.files[2].name = "Infinity.json".into(); b }),
+            ("another text than the file", Build { manifest: r#"{"game": "blazer", "mod": {"id": "starblazeR"}}"#.into(), ..good() }),
+            ("no JSON", saying(good(), "game = blazer")),
+            ("a list", saying(good(), "[]")),
+            ("no game", saying(good(), r#"{"mod": {}}"#)),
+            ("a game with a path", saying(good(), r#"{"game": "../blazer"}"#)),
+            ("a very long one", saying(good(), &format!(r#"{{"game": "blazer", "x": "{}"}}"#, "y".repeat(MAX_MANIFEST)))),
             ("a name with a path", one(&|f| f.name = "../a.zip".into())),
             ("an empty file", one(&|f| f.size = 0)),
             ("a very large one", one(&|f| f.size = MAX_BUILD + 1)),
@@ -1308,7 +1412,11 @@ mod tests {
         }
         // One archive for both, and a tag without a v.
         let both = |system: &str| BuildFile { system: system.into(), name: "mod-0.3.0.zip".into(), size: 5, sha256: "a".repeat(64) };
-        Build { tag: "0.3.0".into(), files: SYSTEMS.map(both).into(), ..good() }.checked().unwrap();
+        saying(Build { tag: "0.3.0".into(), files: SYSTEMS.map(both).into(), ..good() }, &good().manifest).checked().unwrap();
+        // A whole program for Linux as it often comes.
+        let mut whole = saying(good(), r#"{"game": "blazer"}"#);
+        whole.files[1].name = "blazer-0.3.0.AppImage".into();
+        whole.checked().unwrap();
     }
 
     #[test]

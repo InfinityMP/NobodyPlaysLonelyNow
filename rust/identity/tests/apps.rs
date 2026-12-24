@@ -1096,6 +1096,13 @@ async fn the_site_alone_puts_nothing_on_a_list_under_a_seal() {
     assert_eq!(t.post("seals", "", json!({"platform": "switch", "app": "nobody", "version": "0.3.0", "seal": "x"})).await.code(), "APP_NOT_FOUND");
 }
 
+const MANIFEST: &str = r#"{"game": "blazer", "mod": {"id": "starblazer"}}"#;
+
+fn sha256(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Files for the PC take the same way, from the form to the launcher's list.
 #[tokio::test]
 async fn a_launcher_reads_the_files_that_were_approved() {
@@ -1106,7 +1113,9 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!(list().await, json!({"format": 1, "platform": "pc", "builds": []}));
     let build = |version: &str, hash: &str| {
         let file = |system: &str, name: &str, hash: &str| json!({"system": system, "name": name, "size": 4000, "sha256": hash.repeat(64)});
-        json!({"repo": "dev/blazer", "tag": format!("v{version}"), "version": version, "files": [file("windows-x64", "blazer.zip", hash), file("linux-x64", "blazer-linux.zip", "e")]})
+        let said = json!({"system": "manifest", "name": "infinity.json", "size": MANIFEST.len(), "sha256": sha256(MANIFEST)});
+        let files = [said, file("windows-x64", "blazer.zip", hash), file("linux-x64", "blazer-linux.zip", "e")];
+        json!({"repo": "dev/blazer", "tag": format!("v{version}"), "version": version, "files": files, "manifest": MANIFEST})
     };
     let add = async |platform: &str, content: Value| t.site(DEV, "apps/starblazer/patches", json!({"platform": platform, "patch": content})).await;
     assert_eq!(add("switch", build("0.3.0", "a")).await.code(), "PATCH_INVALID", "each to its own platform");
@@ -1118,6 +1127,8 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!((made["patch"]["state"].as_str(), made["patch"]["repo"].as_str()), (Some("waiting"), Some("dev/blazer")));
     assert_eq!(t.site_get(BOSS, "review").await.ok()["apps"][0]["patchesWaiting"], 1);
     assert_eq!(list().await["builds"], json!([]));
+    let said = format!("builds/pc/starblazer/{}.json", sha256(MANIFEST));
+    assert_eq!(t.get(&said, "").await.code(), "MANIFEST_NOT_FOUND", "nobody has looked at it");
 
     // An operator approves, and nobody else.
     let act = async |who: &str, role: &str, what: &str| t.site(who, "apps/starblazer/patches/act", json!({"as": role, "patch": made["patch"]["id"], "what": what, "reason": "It loses saves."})).await;
@@ -1128,13 +1139,18 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     let v = list().await;
     let b = &v["builds"][0];
     assert_eq!((b["state"].as_str(), b["app"].as_str(), b["tag"].as_str(), &b["files"]), (Some("ok"), Some("starblazer"), Some("v0.3.0"), &build("0.3.0", "a")["files"]));
+    assert_eq!(b["files"][0]["system"], "manifest");
+    assert_eq!(t.get(&said, "").await.ok(), serde_json::from_str::<Value>(MANIFEST).unwrap());
+    for odd in ["builds/pc/starblazer/x.json".to_string(), said.replace(".json", ""), said.replace("starblazer", "nobody"), format!("builds/pc/starblazer/{}.json", "a".repeat(64))] {
+        assert_eq!(t.get(&odd, "").await.code(), "MANIFEST_NOT_FOUND", "{odd}");
+    }
     assert_eq!(t.get("apps", "").await.ok()["apps"][0]["platforms"], json!(["pc"]));
     assert_eq!(t.get("crossplay/switch", "").await.ok()["patches"], json!([]), "a console hears nothing of it");
 
     // Others in their place are another version, which waits; and the same release is none.
     assert_eq!(add("pc", build("0.3.0", "b")).await.code(), "PATCH_THERE", "one of its files players have");
     let mut other = build("0.3.0", "b");
-    other["files"].as_array_mut().unwrap().truncate(1);
+    other["files"].as_array_mut().unwrap().truncate(2);
     assert_eq!(add("pc", other.clone()).await.code(), "PATCH_VERSION");
     other["version"] = json!("0.4.0");
     other["tag"] = json!("0.4.0");
@@ -1142,6 +1158,7 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!(list().await, v, "players keep the approved ones");
 
     assert_eq!(act(MODERATOR, "moderator", "withdraw").await.status, StatusCode::NO_CONTENT);
+    assert_eq!(t.get(&said, "").await.code(), "MANIFEST_NOT_FOUND");
     let v = list().await;
     assert_eq!((v["builds"][0]["state"].as_str(), &v["builds"][0]["sha256"]), (Some("withdrawn"), &json!(["a".repeat(64), "e".repeat(64)])));
     let whole = t.site_get(DEV, "apps/starblazer").await.ok();
