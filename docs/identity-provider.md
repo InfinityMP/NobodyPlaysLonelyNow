@@ -508,9 +508,9 @@ A reader refuses any other, so a changed file behind the same link reaches nobod
 version; players keep the one before until it is approved. If it is signed with another key, the operator is told, and so they are
 when a patch of another developer's app has the same key.
 
-**Its states**: `waiting`; `approved`, or `refused` with a reason; `replaced` by the next version; and `withdrawn`, with a
-reason that players read, by its developer, a moderator or an operator, alone or with every version before it. Turning crossplay
-off takes them all from the list, and nothing is lost by it.
+**Its states**: `waiting`; `approved`, or `refused` with a reason; `replaced` by the next version; and `withdrawn`, by
+its developer, a moderator or an operator, alone or with every version before it. Players read a moderator's or an operator's reason; a
+developer's is for the app's history, since nobody looked at it. Turning crossplay off takes them all from the list, and nothing is lost by it.
 
 **What a reader of the list checks**, before it installs anything:
 
@@ -525,6 +525,7 @@ off takes them all from the list, and nothing is lost by it.
 And for what is installed already, each time it reads the list: `withdrawn` with `scope` `version` and this zip's hash is for good: turn it off and
 say why. `withdrawn` or `paused` with `scope` `app` can end, for its developer may turn crossplay on again: turn it off, say why, and offer it again
 once the app is back. An app that isn't in the list at all says nothing. Without the list (no connection), what is installed stays as it is.
+
 **The list**: `GET /identity/v1/crossplay/switch`, for anybody, with an `ETag` and good for a minute.
 
 ```json
@@ -543,14 +544,15 @@ once the app is back. An app that isn't in the list at all says nothing. Without
 - `ok`: one entry per app and game, and only of public apps. `app` is the id to ask a key for (`POST play-keys {"game"}`, "Keys that only play")
   when `login` is true. `size` is the zip's as it is downloaded. Several apps can have the same `gameId`.
 - `withdrawn` or `paused`: for whoever has it installed. With `scope` `version` it is about the zips in `sha256`; with `app`, about everything
-  this app ever had there. 
-- Texts are plain, without line breaks, and at most 300 characters. A developer's own reason for a withdrawal isn't in the list: it says that they did it.
+  this app ever had there.
+- Texts are plain, without line breaks, and at most 300 characters.
 - The list may grow to 4 MB. A reader that gets a longer one tells the player that it needs an update, and reads none of it.
 - `GET /identity/v1/crossplay/pictures/<picture>.png` is the app's picture, made anew here: 256 by 256, 8 bits, without anything else in the
   file, and always under 270 KB. `picture` is its SHA-256, and `""` if there is none.
 
 **A verified developer** (`verified`) is one that an operator knows. It is set by hand, on a gamertag, and goes with a ban. It says who
 somebody is, not that what they make is safe.
+
 ## Who still uses the old address
 
 An Identity Provider that moved (`also_issuer`) counts, by day and in memory, how often each of its addresses is asked and
