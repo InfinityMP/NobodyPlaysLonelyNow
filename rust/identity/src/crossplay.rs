@@ -66,7 +66,6 @@ const LOGIN: &str = "romfs/infinity/login.txt";
 const SYSTEMS: [&str; 2] = ["windows-x64", "linux-x64"];
 /// What the launcher unpacks, or runs on Linux alone.
 const PACKED: [&str; 3] = [".zip", ".7z", ".rar"];
-const APP_IMAGE: &str = ".appimage";
 /// The largest file for the PC.
 const MAX_BUILD: u64 = 4 << 30;
 /// The side of the pictures the console gets.
@@ -363,8 +362,8 @@ impl Build {
             if !github_name(&f.name, 150) {
                 return invalid(format!("{name} isn't a plain name: letters, digits, dots, hyphens and underscores"));
             }
-            if !PACKED.iter().any(|end| low.ends_with(end)) && !(low.ends_with(APP_IMAGE) && f.system == "linux-x64") {
-                return invalid(format!("{name}: the launcher takes a .zip, .7z or .rar, and for Linux an .AppImage too"));
+            if !PACKED.iter().any(|end| low.ends_with(end)) {
+                return invalid(format!("{name}: the launcher takes a .zip, .7z or .rar"));
             }
             if !(1..=MAX_BUILD).contains(&f.size) || !is_hash(&f.sha256) {
                 return invalid(format!("{name} has at most 4 GB, and a SHA-256"));
@@ -584,7 +583,7 @@ impl Registry {
                     }
                     // Under a seal, players keep the one before until this one has it.
                     let state = if self.seal_key().is_some() { "unsealed" } else { "approved" };
-                    for old in same(state) {
+                    for old in same("unsealed").chain(same("approved").filter(|_| state == "approved")) {
                         decide(tx, old.id, "replaced", "", old.decided.unwrap_or(now))?;
                     }
                     decide(tx, patch, state, "", now)?;
@@ -1151,7 +1150,7 @@ mod tests {
             repo: "dev/starblazer".into(),
             tag: format!("v{version}"),
             version: version.into(),
-            files: vec![file("windows-x64", format!("starblazer-{version}-windows.zip")), file("linux-x64", format!("starblazer-{version}.AppImage"))],
+            files: vec![file("windows-x64", format!("starblazer-{version}-windows.zip")), file("linux-x64", format!("starblazer-{version}-linux.7z"))],
         }
     }
 
@@ -1170,7 +1169,7 @@ mod tests {
         let want = json!({
             "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
             "version": "0.3.0", "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 21, "seal": "",
-            "files": [file("windows-x64", "starblazer-0.3.0-windows.zip"), file("linux-x64", "starblazer-0.3.0.AppImage")],
+            "files": [file("windows-x64", "starblazer-0.3.0-windows.zip"), file("linux-x64", "starblazer-0.3.0-linux.7z")],
         });
         assert_eq!(t.told_on(PC).1, json!([want]));
 
@@ -1256,9 +1255,24 @@ mod tests {
         assert_eq!((last.what.as_str(), last.detail.as_str()), ("version sealed", "0.2.0 for the PC"));
 
         // An app that is banned waits for nothing.
-        t.out("0.5.0");
+        let five = t.out("0.5.0");
+        assert_eq!(waits(), ["switch 0.5.0"]);
         t.r.act_on_app("starblazer", AppAct::Ban, "It asks for PINs.", &t.boss, None, 34).unwrap();
         assert!(waits().is_empty());
+        assert_eq!(five.state, "waiting", "as it was sent");
+    }
+
+    #[test]
+    fn a_network_that_gives_its_seal_up_goes_on_with_the_next_version() {
+        let mut t = public();
+        t.r.seal_key.set(seal::tests::key(5).public()).unwrap();
+        t.out("0.1.0");
+        assert!(t.told().0.is_empty());
+        t.r.seal_key = std::sync::OnceLock::new();
+        assert!(t.told().0.is_empty(), "nobody signed it, and nothing says that it may go without");
+        t.out("0.2.0");
+        assert_eq!(t.told().0, ["ok - 0.2.0"]);
+        assert_eq!(t.r.patches("starblazer").unwrap()[1].state, "replaced");
     }
 
     #[test]
@@ -1281,12 +1295,12 @@ mod tests {
             ("two for one system", one(&|f| f.system = "linux-x64".into())),
             ("a system of no launcher", one(&|f| f.system = "toaster".into())),
             ("an installer", one(&|f| f.name = "setup.exe".into())),
-            ("an AppImage for Windows", one(&|f| f.name = "a.AppImage".into())),
+            ("an AppImage, which the launcher can't install", one(&|f| (f.system, f.name) = ("linux-x64".into(), "a.AppImage".into()))),
             ("a name with a path", one(&|f| f.name = "../a.zip".into())),
             ("an empty file", one(&|f| f.size = 0)),
             ("a very large one", one(&|f| f.size = MAX_BUILD + 1)),
             ("no hash", one(&|f| f.sha256 = String::new())),
-            ("one name, two hashes", one(&|f| f.name = "starblazer-0.3.0.AppImage".into())),
+            ("one name, two hashes", one(&|f| f.name = "starblazer-0.3.0-linux.7z".into())),
         ] {
             let no = b.checked().unwrap_err();
             assert!(no.code == "PATCH_INVALID" && no.message.chars().count() <= 200, "{what}: {no:?}");

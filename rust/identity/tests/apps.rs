@@ -1106,7 +1106,7 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!(list().await, json!({"format": 1, "platform": "pc", "builds": []}));
     let build = |version: &str, hash: &str| {
         let file = |system: &str, name: &str, hash: &str| json!({"system": system, "name": name, "size": 4000, "sha256": hash.repeat(64)});
-        json!({"repo": "dev/blazer", "tag": format!("v{version}"), "version": version, "files": [file("windows-x64", "blazer.zip", hash), file("linux-x64", "blazer.AppImage", "e")]})
+        json!({"repo": "dev/blazer", "tag": format!("v{version}"), "version": version, "files": [file("windows-x64", "blazer.zip", hash), file("linux-x64", "blazer-linux.zip", "e")]})
     };
     let add = async |platform: &str, content: Value| t.site(DEV, "apps/starblazer/patches", json!({"platform": platform, "patch": content})).await;
     assert_eq!(add("switch", build("0.3.0", "a")).await.code(), "PATCH_INVALID", "each to its own platform");

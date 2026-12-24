@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use identity::seal::{file_hash, text, File, Key};
+use identity::seal::{file_hash, newer, text, File, Key};
 use serde_json::Value;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -23,7 +23,8 @@ usage: server seal new-key [--key FILE]
   --files      where the files are that you looked at (default: your Downloads folder)
 
 Without new-key: shows what was approved on the site and waits for a seal, says of each file whether you have that very one,
-asks about each version, and sends the seals. Never run it on a server, and keep the key off every server.";
+asks about each version, and sends the seals. What it sealed is written down beside the key (seal.log), and it tells you when
+a file or a version is one from before. Never run it on a server, and keep the key off every server.";
 
 /// A version that waits, as the Identity Provider tells of it.
 struct Item {
@@ -58,8 +59,9 @@ fn waiting(answer: &Value) -> Res<(Vec<Item>, usize)> {
         let text = text(platform, app, version, &files)?;
         Some(Item { platform: platform.into(), app: app.into(), version: version.into(), name: plain(&v["name"]), developer, approved: v["approved"].as_u64(), from: plain(&v["from"]), files, text })
     };
-    let items: Vec<Item> = list.iter().filter_map(read).collect();
+    let mut items: Vec<Item> = list.iter().filter_map(read).collect();
     let odd = list.len() - items.len();
+    items.sort_by_key(|i| i.approved); // an app's older version first, or the newer one would have taken its place
     Ok((items, odd))
 }
 
@@ -71,6 +73,36 @@ fn have(folder: &Path, items: &[Item]) -> HashMap<String, PathBuf> {
         .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && sizes.contains(&m.len())))
         .filter_map(|p| Some((file_hash(&p).ok()?, p)))
         .collect()
+}
+
+/// What was sealed here before, a line for each file: when, its hash, and what it was sealed as.
+struct Log(PathBuf);
+
+impl Log {
+    /// What its operator should know before they seal this one: a server that was broken into can offer an old file under a new
+    /// name, or an old version again, and they do have those files.
+    fn odd(&self, item: &Item) -> Vec<String> {
+        let text = std::fs::read_to_string(&self.0).unwrap_or_default();
+        let mut said = Vec::new();
+        for l in text.lines() {
+            let [_, hash, platform, app, version, target] = l.split(' ').collect::<Vec<_>>()[..] else { continue };
+            let same = platform == item.platform && app == item.app;
+            if item.files.iter().any(|f| f.sha256 == hash) && !(same && version == item.version) {
+                said.push(format!("You sealed one of these very files before, as {app} {version} ({platform})."));
+            }
+            if same && newer(version, &item.version) && item.files.iter().any(|f| f.target == target) {
+                said.push(format!("You sealed a newer version of it before: {version}."));
+            }
+        }
+        said.sort();
+        said.dedup();
+        said
+    }
+
+    fn add(&self, item: &Item, now: u64) -> std::io::Result<()> {
+        let lines: String = item.files.iter().map(|f| format!("{now} {} {} {} {} {}\n", f.sha256, item.platform, item.app, item.version, f.target)).collect();
+        std::fs::OpenOptions::new().create(true).append(true).open(&self.0)?.write_all(lines.as_bytes())
+    }
 }
 
 /// `path` in the user's own folder.
@@ -210,13 +242,19 @@ pub async fn run(args: &[String]) -> Res<()> {
     }
     println!("Seal only what you looked at yourself. A seal can't be taken back, though a version can be withdrawn on the site.\n");
     let have = have(&folder, &items);
+    let log = Log(file.with_extension("log"));
     let mut chosen = Vec::new();
     for (n, item) in items.iter().enumerate() {
         println!("{} of {}", n + 1, items.len());
-        let yes = if show(item, &folder, &have) {
+        let there = show(item, &folder, &have);
+        if !there {
+            println!("  Its files on the site may be others than those you looked at. Get them from its page there first, and run this again.");
+        }
+        let odd = log.odd(item);
+        odd.iter().for_each(|o| println!("  CAREFUL: {o}"));
+        let yes = if there && odd.is_empty() {
             ["y", "yes"].contains(&line("  Seal it? (y/n) ")?.trim().to_lowercase().as_str())
         } else {
-            println!("  Its files on the site may be others than those you looked at. Get them from its page there first, and run this again.");
             line(&format!("  To seal it all the same, write {}: ", item.app))?.trim() == item.app
         };
         println!("{}\n", if yes { "  To be sealed." } else { "  Left as it is." });
@@ -228,20 +266,29 @@ pub async fn run(args: &[String]) -> Res<()> {
         return Ok(());
     }
     let key = Key::open(&kept, &secret(&format!("Passphrase of {}: ", file.display()))?)?;
-    let mut failed = 0;
+    let (mut failed, mut wrong_key) = (0, false);
     for item in chosen {
         let body = serde_json::json!({"platform": item.platform, "app": item.app, "version": item.version, "seal": key.seal(&item.text)});
         let res = http.post(&seals).json(&body).send().await?;
         if res.status().is_success() {
-            println!("{} {} for {} is sealed: players get it from now on.", item.app, item.version, item.platform);
+            println!("{} {} for {} is sealed.", item.app, item.version, item.platform);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            if let Err(e) = log.add(item, now) {
+                println!("  It could not be written down in {}: {e}", log.0.display());
+            }
         } else {
             let status = res.status();
             let why: Value = res.json().await.unwrap_or_default();
             println!("{} {} for {} was not taken: {status} {}", item.app, item.version, item.platform, plain(&why["error"]["message"]));
+            wrong_key |= why["error"]["code"] == "SEAL_INVALID";
             failed += 1;
         }
     }
-    if failed > 0 { Err(format!("{failed} not sealed. Is this key the network's seal_key? It is {}", key.public()).into()) } else { Ok(()) }
+    match failed {
+        0 => Ok(()),
+        _ if wrong_key => Err(format!("{failed} not sealed. Is it still approved, and is this key the network's seal_key? It is {}", key.public()).into()),
+        _ => Err(format!("{failed} not sealed").into()),
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +311,26 @@ mod tests {
         for bad in [json!({}), json!({"format": 2, "waiting": []}), json!({"format": 1})] {
             assert!(waiting(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn a_file_or_a_version_from_before_is_told() {
+        let log = Log(std::env::temp_dir().join(format!("npln-seal-{}.log", std::process::id())));
+        let _ = std::fs::remove_file(&log.0);
+        let item = |app: &str, version: &str, two: &str| {
+            let v = json!({"format": 1, "waiting": [{"platform": "pc", "app": app, "version": version, "files": [{"target": "linux-x64", "size": 5, "sha256": two.repeat(32)}]}]});
+            waiting(&v).unwrap().0.remove(0)
+        };
+        let first = item("starblazer", "1.2.0", "ab");
+        assert!(log.odd(&first).is_empty());
+        log.add(&first, 1).unwrap();
+        log.add(&item("starblazer", "1.10.0", "cd"), 2).unwrap();
+        assert!(log.odd(&item("starblazer", "1.11.0", "ef")).is_empty());
+        assert!(log.odd(&item("starblazer", "1.10.0", "cd")).is_empty(), "the same again, for a new key");
+        assert_eq!(log.odd(&item("starblazer", "1.12.0", "ab")), ["You sealed one of these very files before, as starblazer 1.2.0 (pc)."]);
+        assert_eq!(log.odd(&item("eves", "1.0.0", "cd")).len(), 1);
+        assert_eq!(log.odd(&item("starblazer", "1.3.0", "ef")), ["You sealed a newer version of it before: 1.10.0."]);
+        std::fs::remove_file(&log.0).unwrap();
     }
 
     #[test]

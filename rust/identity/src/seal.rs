@@ -45,6 +45,11 @@ pub fn good(key: &str, text: &str, seal: &str) -> bool {
     matches!((key, seal), (Some(k), Some(s)) if k.verify_strict(text.as_bytes(), &s).is_ok())
 }
 
+/// Whether version `a` comes after `b`.
+pub fn newer(a: &str, b: &str) -> bool {
+    matches!((version_of(a), version_of(b)), (Some(a), Some(b)) if a > b)
+}
+
 /// The SHA-256 of a file, as the lists have it.
 pub fn file_hash(path: &std::path::Path) -> std::io::Result<String> {
     let mut sum = Sha256::new();
