@@ -17,3 +17,9 @@ pub mod serve;
 pub use identity::{limits, names, presence, privacy, registry};
 
 pub use serve::{keygen, serve, serve_with, Options};
+
+/// What Identity's code tells players, it tells them under this game's name.
+pub fn name_identity() {
+    let p = product::get();
+    identity::program::install(identity::program::Program { name: p.name.into(), env_prefix: p.env_prefix.into(), version: p.version.into() });
+}

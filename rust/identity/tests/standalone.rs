@@ -66,7 +66,7 @@ async fn accounts_and_friends_work_without_seats() {
     assert_eq!(call(&app, "GET", "/seat/v1/friends", Some(&ana), None).await.0, StatusCode::NOT_FOUND);
 }
 
-/// The request log (`<PRODUCT>_LOG_REQUESTS=1`) only watches: what is answered stays the same.
+/// The request log (`<PREFIX>_LOG_REQUESTS=1`) only watches: what is answered stays the same.
 #[tokio::test]
 async fn the_request_log_changes_no_answer() {
     let app = identity::http::with_request_log(app(), "identity");

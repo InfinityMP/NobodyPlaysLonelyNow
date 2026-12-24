@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-product.workspace = true
-config.workspace = true
+# Nothing here is of the game servers' crates, which use this one: it has to stand without them.
+config = { package = "identity-config", path = "../identity-config" }
 identity-token.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

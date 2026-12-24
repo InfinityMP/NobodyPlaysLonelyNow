@@ -313,7 +313,7 @@ fn discord_has(name: &str) -> RegistryError {
 
 /// What a banned profile or address is told (the launcher shows it as is).
 pub fn ban_message() -> String {
-    format!("This profile is banned from {} servers.", product::get().name)
+    format!("This profile is banned from {} servers.", crate::program::get().name)
 }
 /// An address ban ends this long after it was made (addresses change hands); a name ban never ends.
 pub const IP_BAN_DAYS: u64 = 14;

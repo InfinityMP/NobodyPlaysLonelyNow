@@ -3,7 +3,7 @@
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! The seal (docs/identity-provider.md "The seal"): an Ed25519 signature of what an operator approved, by a key that is on
 //! no server. The launcher and the console's app know its public half and take nothing without it, so whoever gets into
-//! this server can still give players no file that nobody looked at. `server seal` makes the key and the seals.
+//! this server can still give players no file that nobody looked at. `identity-server seal` makes the key and the seals.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -90,7 +90,7 @@ impl Key {
         let key = Key(SigningKey::from_bytes(&seed));
         let kept = xor(seed, pad(passphrase, &salt, cost)?);
         let file = format!(
-            "# The key that seals what this network approves (`server seal`). It opens with its passphrase alone. Keep a copy in\n\
+            "# The key that seals what this network approves (`identity-server seal`). It opens with its passphrase alone. Keep a copy in\n\
              # another place, and never put it on a server.\n\
              {HEAD}\npublic {}\ncost {} {}\nsalt {}\nkept {}\n",
             key.public(), cost.0, cost.1, B64.encode(salt), B64.encode(kept)

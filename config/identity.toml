@@ -1,4 +1,4 @@
-## Example Identity Provider config (`server identity config/identity.toml`).
+## Example Identity Provider config (`identity-server serve config/identity.toml`).
 ## The one home of a network's gamertags, PINs, consent and friends. Game servers that trust it
 ## (their [identity] url) take seats with the identity tokens it signs, addressed to them alone.
 ## See docs/identity-provider.md.
@@ -14,7 +14,7 @@ public_url = "http://127.0.0.1:7999"  # what players and game servers reach it a
 
 [token]
 kid = "id1"
-private_key_file = "../scratch/keys/identity-ed25519.key"   # `server keygen`; never share it
+private_key_file = "../scratch/keys/identity-ed25519.key"   # `identity-server keygen`; never share it
 ttl_secs = 600                        # a token's life; the launcher asks for another as needed
 # audiences = ["https://play.example.net:8000"]   # only these servers (their seat endpoints) get tokens; absent: any
 # friend_ids_for = ["https://play.example.net:8000"]  # only these servers read the account ids of a player's friends;
@@ -26,9 +26,9 @@ ttl_secs = 600                        # a token's life; the launcher asks for an
 # Gamertags, PINs (hashed), consent, friends, reports and bans: SQLite. A seat server's
 # registry file opens here unchanged (the same tables).
 file = "../scratch/identity.db"
-reserved_names = []                   # names only `server admin register <name>` can take
+reserved_names = []                   # names only `identity-server admin register <name>` can take
 expire_days = 365                     # unused gamertags (and their friends) are deleted after this (0 = never)
-# admin_token_file = "../scratch/keys/identity-admin-token.txt"  # enables `server admin --config identity.toml`
+# admin_token_file = "../scratch/keys/identity-admin-token.txt"  # enables `identity-server admin`
 
 [games]
 # The names of the network's games, as friends read them ("Playing MKW"), by game id. The friends list carries
@@ -83,7 +83,7 @@ spaceanimalsmp = "starfoxmp"
 # testers = 25                                                 # who may play an app before it is approved
 # per_developer = 10
 # seal_key = "..."                                            # what operators approve reaches players once it is signed by
-                                                               # this key too, which is on no server: `server seal new-key`
+                                                               # this key too, which is on no server: `identity-server seal new-key`
                                                                # shows it (the docs, "The seal")
 # first_apps = "first-apps.toml"                               # the games you have already, entered at start (the docs show one)
 

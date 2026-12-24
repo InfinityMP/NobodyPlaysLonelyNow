@@ -481,12 +481,12 @@ pub fn admin_router(accounts: Accounts, prefix: &str) -> Router {
         .with_state(accounts)
 }
 
-/// `<PRODUCT>_LOG_REQUESTS=1`: one line per request, `<who>: GET /path -> 200 (3 ms)` (the path without its query;
+/// `<PREFIX>_LOG_REQUESTS=1` ([`crate::program`]): one line per request, `<who>: GET /path -> 200 (3 ms)` (the path without its query;
 /// `/ping` left out), for a server being set up. Off when unset: a public server's log keeps to its own events, and the
 /// gamertags in paths stay out of it.
 pub fn log_requests(router: Router, who: &'static str) -> Router {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var(product::get().env("LOG_REQUESTS")).is_ok_and(|v| v == "1"));
+    let on = *ON.get_or_init(|| std::env::var(format!("{}_LOG_REQUESTS", crate::program::get().env_prefix)).is_ok_and(|v| v == "1"));
     if on { with_request_log(router, who) } else { router }
 }
 

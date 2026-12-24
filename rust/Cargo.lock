@@ -265,6 +265,7 @@ dependencies = [
 name = "config"
 version = "0.1.0"
 dependencies = [
+ "identity-config",
  "serde",
  "toml",
 ]
@@ -887,13 +888,12 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
- "config",
  "ed25519-dalek",
  "flate2",
  "http-body-util",
+ "identity-config",
  "identity-token",
  "image",
- "product",
  "rand 0.8.8",
  "reqwest",
  "rusqlite",
@@ -903,6 +903,30 @@ dependencies = [
  "sha2",
  "tokio",
  "tower 0.5.3",
+]
+
+[[package]]
+name = "identity-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "identity-server"
+version = "0.1.1"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "identity",
+ "identity-config",
+ "identity-token",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1232,7 +1256,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

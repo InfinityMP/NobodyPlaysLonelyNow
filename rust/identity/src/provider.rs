@@ -175,7 +175,7 @@ async fn status(State(s): State<Provider>, ConnectInfo(peer): ConnectInfo<Socket
         "kind": "identity",
         "name": s.name.as_str(),
         "issuer": s.issuer.name_for_host(host(&h)),
-        "version": product::get().version,
+        "version": crate::program::get().version,
         "tokenTtlSecs": s.issuer.ttl_secs(),
         "privacy": {"version": privacy.version, "enforced": privacy.enforce},
         // players can make and recover a gamertag with a Discord login (`crate::oauth`)

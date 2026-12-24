@@ -12,11 +12,10 @@
 //!                                       on first run (also: no arguments)
 //!   server beholder [config/beholder.toml] the public server directory
 //!   server identity [config/identity.toml] the Identity Provider: the gamertags,
-//!                                       PINs and friends game servers trust
+//!                                       PINs and friends game servers trust; its own program
+//!                                       (`identity-server serve`) does the same
 //!   server keygen [kid]                 print a new ticket (or identity token)
 //!                                       signing key
-//!   server seal [new-key] ...           on an operator's own computer: seals what they approved
-//!                                       (`server seal --help`)
 //!   server admin <list|register|reset-pin|release|unlink-discord> [name] [--config config.toml]
 //!   server admin reports [open|closed|all] | close-report <id> [outcome...] | delete-report <id>
 //!   server admin bans | unban <name|ip> | ban <name|ip> [reason...]
@@ -26,7 +25,6 @@
 mod host;
 mod lobby;
 mod nex;
-mod seal;
 
 pub use ::nex::seats::Watch;
 pub use ::nex::types::MatchmakeSession;
@@ -66,7 +64,7 @@ pub const ATTRIBUTION: &str = "Built on NobodyPlaysLonelyNow by anarqz, https://
 pub const LICENSE_NOTICE: &str =
     "Free software under the GNU AGPL, version 3 or later, with additional terms (ADDITIONAL-TERMS.md); no warranty.";
 
-const USAGE: &str = "usage: server --version | server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server seal [new-key] [options] (see server seal --help) | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
+const USAGE: &str = "usage: server --version | server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
 
 /// Run the server program for `product`, with the game's `rules`, on the process's arguments. Returns when the
 /// command is done; exits the process on a usage error or a failure.
@@ -91,6 +89,7 @@ pub(crate) enum Game {
 
 async fn run_game(product: product::Product, game: Game) {
     product::install(product);
+    seat::name_identity();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str);
     let arg = args.get(1).map(String::as_str);
@@ -102,7 +101,7 @@ async fn run_game(product: product::Product, game: Game) {
         return;
     }
     // Every command that serves says what it is built on.
-    if !matches!(cmd, Some("admin") | Some("keygen") | Some("seal")) {
+    if !matches!(cmd, Some("admin") | Some("keygen")) {
         eprintln!("{ATTRIBUTION}\n{LICENSE_NOTICE}");
     }
     let result: Result<(), Box<dyn std::error::Error>> = match cmd {
@@ -113,11 +112,6 @@ async fn run_game(product: product::Product, game: Game) {
             seat::keygen(arg.unwrap_or("k1"));
             Ok(())
         }
-        Some("seal") if matches!(arg, Some("--help") | Some("-h")) => {
-            println!("{}", seal::USAGE);
-            Ok(())
-        }
-        Some("seal") => seal::run(&args[1..]).await,
         Some("admin") => admin(&args[1..]).await,
         Some("beholder") => match config::BeholderConfig::load(arg.unwrap_or("config/beholder.toml")) {
             Ok(b) => beholder::http::serve(&b.bind, b.trust_cf_connecting_ip).await,
@@ -163,148 +157,15 @@ async fn run_game(product: product::Product, game: Game) {
 
 /// Profile admin over the server's loopback admin API.
 async fn admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut cfg_path = "config/server.toml".to_string();
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--config" {
-            cfg_path = it.next().ok_or("--config needs a file")?.clone();
-        } else {
-            rest.push(a.as_str());
-        }
-    }
+    let (file, rest) = identity::admin::args(args, "config/server.toml")?;
     // A seat server's config, or an Identity Provider's: the same admin calls under its own prefix.
-    let (registry, bind, prefix) = match config::ServerConfig::load(&cfg_path) {
-        Ok(cfg) => (cfg.registry, cfg.seats.bind, "/seat/v1"),
-        Err(seat_err) => match config::IdentityConfig::load(&cfg_path) {
-            Ok(cfg) => (cfg.registry, cfg.identity.bind, identity::provider::PREFIX),
-            Err(_) => return Err(seat_err.into()),
+    match config::ServerConfig::load(&file) {
+        Ok(cfg) => identity::admin::run(&cfg.registry, &cfg.seats.bind, "/seat/v1", &rest, USAGE).await,
+        Err(seat_err) => match config::IdentityConfig::load(&file) {
+            Ok(cfg) => identity::admin::run(&cfg.registry, &cfg.identity.bind, identity::provider::PREFIX, &rest, USAGE).await,
+            Err(_) => Err(seat_err.into()),
         },
-    };
-    let token_file = registry.admin_token_file.as_ref().ok_or("set [registry] admin_token_file in the config")?;
-    let token = std::fs::read_to_string(token_file)?.trim().to_string();
-    // The admin API answers loopback only; a 0.0.0.0 bind is reached on
-    // 127.0.0.1 (Windows can't connect to 0.0.0.0).
-    let mut addr: std::net::SocketAddr = bind.parse().map_err(|_| "bad bind address in the config")?;
-    if addr.ip().is_unspecified() {
-        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
     }
-    let base = format!("http://{addr}{prefix}/admin/profiles");
-    let reports = format!("http://{addr}{prefix}/admin/reports");
-    let bans = format!("http://{addr}{prefix}/admin/bans");
-    let http = reqwest::Client::new();
-    let id = |s: &str| s.parse::<i64>().map_err(|_| format!("not a report id: {s}"));
-    let res = match rest.as_slice() {
-        ["list"] => http.get(&base).bearer_auth(&token).send().await?,
-        ["bans"] => http.get(&bans).bearer_auth(&token).send().await?,
-        ["unban", target] => {
-            http.post(&bans).bearer_auth(&token).json(&serde_json::json!({"action": "unban", "target": target})).send().await?
-        }
-        ["ban", target, reason @ ..] => {
-            let body = serde_json::json!({"action": "ban", "target": target, "reason": reason.join(" ")});
-            http.post(&bans).bearer_auth(&token).json(&body).send().await?
-        }
-        ["reports"] => http.get(&reports).bearer_auth(&token).send().await?,
-        ["reports", status] => http.get(&reports).query(&[("status", status)]).bearer_auth(&token).send().await?,
-        ["close-report", n, outcome @ ..] => {
-            let body = serde_json::json!({"action": "close", "id": id(n)?, "outcome": outcome.join(" ")});
-            http.post(&reports).bearer_auth(&token).json(&body).send().await?
-        }
-        ["delete-report", n] => {
-            http.post(&reports).bearer_auth(&token).json(&serde_json::json!({"action": "delete", "id": id(n)?})).send().await?
-        }
-        [action @ ("register" | "reset-pin" | "release" | "unlink-discord"), name] => {
-            http.post(&base).bearer_auth(&token).json(&serde_json::json!({"action": action, "name": name})).send().await?
-        }
-        _ => return Err(USAGE.into()),
-    };
-    let status = res.status();
-    let body: serde_json::Value = res.json().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("{status}: {}", body["error"]["message"].as_str().unwrap_or("error")).into());
-    }
-    if let Some(list) = body["bans"].as_array() {
-        if list.is_empty() {
-            println!("no bans");
-        }
-        for b in list {
-            let when = |k: &str| b[k].as_u64().map(utc).unwrap_or_default();
-            let (kind, value, name) = (b["kind"].as_str().unwrap_or(""), b["value"].as_str().unwrap_or(""), b["name"].as_str().unwrap_or(""));
-            let what = match kind {
-                "ip" if name.is_empty() => format!("ip   {value}"),
-                "ip" => format!("ip   {value} (with {name})"),
-                _ => format!("name {name}"),
-            };
-            let ends = if b["expires"].is_null() { "permanent".to_string() } else { format!("until {}", when("expires")) };
-            println!("{what}  banned {}  {ends}  {}", when("created"), b["reason"].as_str().unwrap_or(""));
-            if let Some(d) = b["detail"].as_str().filter(|d| !d.is_empty()) {
-                println!("    {d}");
-            }
-        }
-    } else if let Some(list) = body["reports"].as_array() {
-        if list.is_empty() {
-            println!("no reports");
-        }
-        for r in list {
-            let when = |k: &str| r[k].as_u64().map(utc).unwrap_or_default();
-            println!(
-                "#{} {} [{}] {} reported {} (registered {}) for {} ({})",
-                r["id"],
-                when("created"),
-                r["status"].as_str().unwrap_or(""),
-                r["reporter"].as_str().unwrap_or(""),
-                r["reported"].as_str().unwrap_or(""),
-                when("reportedCreated"),
-                r["reason"].as_str().unwrap_or(""),
-                r["kind"].as_str().unwrap_or("voice"),
-            );
-            if let Some(d) = r["details"].as_str().filter(|d| !d.is_empty()) {
-                println!("    \"{}\"", d.replace('\n', "\n    "));
-            }
-            if let Some(o) = r["outcome"].as_str() {
-                println!("    closed {}: {o}", when("closed"));
-            }
-        }
-    } else if let Some(list) = body["profiles"].as_array() {
-        for p in list {
-            println!(
-                "{:<16} last seen {}{}",
-                p["name"].as_str().unwrap_or(""),
-                p["lastSeen"],
-                if p["reserved"].as_bool() == Some(true) { "  (reserved)" } else { "" }
-            );
-        }
-    } else if let Some(pin) = body["pin"].as_str() {
-        println!("{}: PIN {pin}  (give it to the player; it is not shown again)", body["name"].as_str().unwrap_or(""));
-    } else {
-        println!("done");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn utc_dates() {
-        assert_eq!(super::utc(0), "1970-01-01 00:00 UTC");
-        assert_eq!(super::utc(1_795_478_400 + 3_660), "2026-11-24 01:01 UTC");
-    }
-}
-
-/// Seconds since 1970 as `YYYY-MM-DD HH:MM UTC`.
-fn utc(secs: u64) -> String {
-    let (days, rem) = (secs / 86_400, secs % 86_400);
-    // Civil from days (Howard Hinnant's algorithm).
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
 }
 
 /// The lobby Core logs through `tracing`; RUST_LOG overrides (e.g. lobby=debug).

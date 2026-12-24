@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
-//! `server seal`: on an operator's own computer, the seal of what they approved on the site (docs/identity-provider.md
+//! `identity-server seal`: on an operator's own computer, the seal of what they approved on the site (docs/identity-provider.md
 //! "The seal"). The site is not believed here: it says what waits, and its operator says what they looked at.
 
 use std::collections::HashMap;
@@ -14,8 +14,8 @@ use serde_json::Value;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub const USAGE: &str = "\
-usage: server seal new-key [--key FILE]
-       server seal --identity URL [--key FILE] [--files FOLDER]
+usage: identity-server seal new-key [--key FILE]
+       identity-server seal --identity URL [--key FILE] [--files FOLDER]
 
   new-key      makes the key that seals what you approve, kept in FILE under a passphrase
   --identity   your network's Identity Provider, e.g. https://id.example.net
@@ -189,7 +189,7 @@ fn show(item: &Item, folder: &Path, have: &HashMap<String, PathBuf>) -> bool {
     println!("{} ({}), version {}, {}", item.name, item.app, item.version, if item.platform == "pc" { "files for the PC" } else { "a patch for the console" });
     println!("  by {}", item.developer);
     if let Some(at) = item.approved {
-        println!("  approved on the site {}", crate::utc(at));
+        println!("  approved on the site {}", identity::admin::utc(at));
     }
     println!("  {}", item.from);
     for f in &item.files {
@@ -227,7 +227,7 @@ pub async fn run(args: &[String]) -> Res<()> {
     if !config::base_url(&identity) || !(here || identity.starts_with("https://")) {
         return Err("--identity is like https://id.example.net, without a path".into());
     }
-    let kept = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e} (server seal new-key makes one)", file.display()))?;
+    let kept = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e} (identity-server seal new-key makes one)", file.display()))?;
     let folder = files.map_or_else(|| own("Downloads"), |f| Ok(f.into()))?;
 
     let seals = format!("{identity}{}/seals", identity::provider::PREFIX);

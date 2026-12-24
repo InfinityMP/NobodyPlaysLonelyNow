@@ -35,10 +35,6 @@ rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"]
 rustls-pki-types = "1"
 time = "0.3"
 
-[target.'cfg(windows)'.dependencies]
-# `server seal`: a passphrase isn't shown while it is typed
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
-
 [dev-dependencies]
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }

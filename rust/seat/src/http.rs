@@ -74,6 +74,7 @@ impl AppState {
         admin_token: Option<String>,
         clock: Clock,
     ) -> Self {
+        crate::name_identity();
         let roster = Arc::new(Mutex::new(roster));
         let accounts = Accounts::new(registry, admin_token, clock, Arc::new(RosterSeats(roster.clone())));
         Self { roster, accounts, lobby_tokens: Arc::new(lobby_tokens), remote: None, mods: Arc::new(ModGate::default()) }

@@ -277,7 +277,7 @@ impl Apps {
             moderator_role: cfg.moderator_role.clone(),
             unnamed_for: cfg.unnamed_for.clone(),
             sign_in_needs_key: !cfg.unnamed_sign_in,
-            seal_key: cfg.seal_key.as_deref().map(public_key).transpose().map_err(|_| "apps.seal_key is the public key that `server seal new-key` showed")?,
+            seal_key: cfg.seal_key.as_deref().map(public_key).transpose().map_err(|_| "apps.seal_key is the public key that `identity-server seal new-key` showed")?,
             testers: cfg.testers,
             per_developer: cfg.per_developer,
             ..Self::default()

@@ -664,12 +664,12 @@ starblazer
 d94eb9f79a2767e1c3807bd53373f9f7defbd7dcd84fff87fa4877c0700c72fa  612  0123456789ABCDEF
 ```
 
-**How it is given.** An operator makes the key once, on their own computer: `server seal new-key`. It is kept in a file that opens with a
+**How it is given.** An operator makes the key once, on their own computer: `identity-server seal new-key`. It is kept in a file that opens with a
 passphrase, and shows its public half. That file needs a copy in another place: a launcher takes a new key only with an update of
-its own. To change the key, first give players a launcher that knows both, then set `seal_key` to the new one and seal everything again: `server seal` lists it all.
+its own. To change the key, first give players a launcher that knows both, then set `seal_key` to the new one and seal everything again: `identity-server seal` lists it all.
 Players with an older launcher keep what they have and get nothing new until they update. After approving on the site they run
 
-    server seal --identity https://id.example.net
+    identity-server seal --identity https://id.example.net
 
 It shows what waits, looks in their Downloads folder (or `--files`) for the files they got from the site, says of each whether they have that very
 one, asks about each version, and sends the seals. What was sealed is written down beside the key (`seal.log`), which belongs in the copy too. It takes more than a yes when a version's files aren't there, for then
@@ -781,9 +781,9 @@ server. What it then shows (boards, records, profile stats) is read from those f
 1. **Split the code, nothing visible changes.** *Done.* A new crate `identity` takes `registry`, `names`, `presence`,
    `privacy`, friends, invitations and reports out of `seat`. The `seat` server embeds it for local identity, serving
    the same routes. Every existing test passes unchanged.
-2. **The Identity Provider program:** *Done.* `server identity [config/identity.toml]` serves under `/identity/v1`:
+2. **The Identity Provider program:** *Done.* `identity-server serve [config/identity.toml]` (or `server identity`, in a game server's program) serves under `/identity/v1`:
    - the accounts, as a seat server serves them under `/seat/v1`: `profiles`, `presence`, `privacy`, `friends`,
-     `invites`, `reports` and their admin calls (`server admin ... --config identity.toml`);
+     `invites`, `reports` and their admin calls (`identity-server admin ...`);
    - `GET admin/stats` `{"registered", "online", "playing", "games": {id: {"playing", "initials"}}, "otherGames"}`:
      counts for a public status page, with one or two initials of each gamertag playing, never a name. Loopback only,
      with its own token (`[identity] stats_token_file`), which opens nothing else;

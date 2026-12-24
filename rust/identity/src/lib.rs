@@ -10,6 +10,7 @@
 //! A seat server with its own accounts embeds this crate; an Identity Provider serves it to the game servers that
 //! trust it (docs/identity-provider.md).
 
+pub mod admin;
 pub mod apps;
 pub mod crossplay;
 pub mod discord;
@@ -23,6 +24,7 @@ pub mod pictures;
 pub mod presence;
 pub mod players;
 pub mod privacy;
+pub mod program;
 pub mod provider;
 pub mod registry;
 pub mod seal;
