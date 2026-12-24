@@ -47,6 +47,7 @@ pub const SERVERS: [&str; 3] = ["none", "listed", "anyone"];
 pub const MAX_KEYS: usize = 3;
 pub const MAX_SERVERS: usize = 64;
 pub const MAX_IMAGE: usize = 256 * 1024;
+const MAX_LINK: usize = 200;
 /// The sides of an app's image, in pixels: it is square.
 pub const IMAGE_SIDE: std::ops::RangeInclusive<u32> = 128..=1024;
 /// What a developer may change in a day: the history keeps all of it.
@@ -128,6 +129,11 @@ pub(crate) const SCHEMA: &str = "
         who     TEXT NOT NULL,
         reason  TEXT NOT NULL
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS verified_developers ( -- an operator knows who they are
+        uid TEXT PRIMARY KEY,
+        at  INTEGER NOT NULL,
+        who TEXT NOT NULL
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS app_appeals (
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
         app       TEXT NOT NULL,                  -- '': of the developer's ban
@@ -176,7 +182,7 @@ impl From<Refused> for Response {
     }
 }
 
-fn no(status: u16, code: &'static str, message: impl Into<String>) -> Refused {
+pub(crate) fn no(status: u16, code: &'static str, message: impl Into<String>) -> Refused {
     Refused { status: StatusCode::from_u16(status).expect("a status"), code, message: message.into() }
 }
 
@@ -242,6 +248,9 @@ pub struct Apps {
     names: Mutex<Option<Arc<BTreeMap<String, String>>>>,
     /// What everybody may read ([`crate::site`]), and when it was made.
     pub(crate) list: Mutex<Option<(u64, axum::body::Bytes)>>,
+    /// What a console reads ([`crate::crossplay`]), and how often anything changed: what is made meanwhile is old already.
+    pub(crate) crossplay: Mutex<Option<crate::crossplay::Kept>>,
+    changes: std::sync::atomic::AtomicU64,
 }
 
 /// How old Discord's word on a role may be for something to be done with it, and for a page to go by it.
@@ -312,6 +321,21 @@ impl Apps {
     pub(crate) fn changed(&self) {
         *self.names.lock().unwrap() = None;
         *self.list.lock().unwrap() = None;
+        let mut kept = self.crossplay.lock().unwrap();
+        self.changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *kept = None;
+    }
+
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Keeps the console's list, unless something changed since it was begun: `changes` then.
+    pub(crate) fn keep_crossplay(&self, list: crate::crossplay::Kept, changes: u64) {
+        let mut kept = self.crossplay.lock().unwrap();
+        if self.changes() == changes {
+            *kept = Some(list);
+        }
     }
 }
 
@@ -330,13 +354,13 @@ pub(crate) fn alike(name: &str) -> String {
 }
 
 /// Whether it sounds like the network's own.
-fn sounds_like_ours(name: &str) -> bool {
+pub(crate) fn sounds_like_ours(name: &str) -> bool {
     let name = alike(name);
     OURS.iter().any(|w| name.contains(&alike(w)))
 }
 
 /// What a name is written with: Latin letters, digits and plain signs. A letter of another script can pass for one of these.
-fn plain_name(name: &str) -> bool {
+pub(crate) fn plain_name(name: &str) -> bool {
     name.chars().all(|c| matches!(c, ' '..='~' | '\u{c0}'..='\u{17f}' | '\u{2013}' | '\u{2014}' | '\u{2019}' | '\u{2122}' | '\u{ae}') && !matches!(c, '"' | '\\' | '{' | '}' | '\u{d7}' | '\u{f7}'))
 }
 
@@ -352,7 +376,7 @@ fn random_hex(bytes: usize) -> String {
 }
 
 /// A server's public key as it is kept: base64url without padding, from that or from plain base64.
-fn public_key(sent: &str) -> Done<String> {
+pub(crate) fn public_key(sent: &str) -> Done<String> {
     let plain: String = sent.trim().trim_end_matches('=').chars().map(|c| if c == '+' { '-' } else if c == '/' { '_' } else { c }).collect();
     let bytes: Option<[u8; 32]> = B64.decode(&plain).ok().and_then(|b| b.try_into().ok());
     let good = bytes.is_some_and(|b| ed25519_dalek::VerifyingKey::from_bytes(&b).is_ok_and(|k| !k.is_weak()));
@@ -406,6 +430,11 @@ pub struct App {
     pub changed: u64,
     /// Its developer is banned, with all their apps.
     pub developer_banned: bool,
+    /// An operator knows who its developer is.
+    pub developer_verified: bool,
+    /// The consoles it has a patch for that players can get ([`crate::crossplay`]), and how many wait for approval.
+    pub crossplay: Vec<String>,
+    pub patches_waiting: u64,
     /// What players see of it once it is public: what an operator last looked at.
     pub seen_name: String,
     pub seen_description: String,
@@ -428,7 +457,10 @@ const APP: &str = concat!(
     a.rooms, a.servers, a.game_source, a.server_source, a.records, a.public, a.asked, a.looked, a.hold, a.hold_role, a.hold_who, a.hold_reason,
     a.hold_at, a.test_code, a.created, a.changed, EXISTS (SELECT 1 FROM developers d WHERE ",
     ban_of!("a.owner"),
-    "), a.seen_name, a.seen_description, a.seen_image FROM apps a"
+    "), a.seen_name, a.seen_description, a.seen_image, EXISTS (SELECT 1 FROM verified_developers v WHERE v.uid = a.owner),
+    (SELECT group_concat(c.platform) FROM app_crossplay c WHERE c.app = a.id
+         AND EXISTS (SELECT 1 FROM app_patches p WHERE p.app = c.app AND p.platform = c.platform AND p.state = 'approved')),
+    (SELECT COUNT(*) FROM app_patches p WHERE p.app = a.id AND p.state = 'waiting') FROM apps a"
 );
 
 fn app_row(r: &Row) -> rusqlite::Result<App> {
@@ -463,6 +495,9 @@ fn app_row(r: &Row) -> rusqlite::Result<App> {
         seen_name: r.get(25)?,
         seen_description: r.get(26)?,
         seen_image: r.get(27)?,
+        developer_verified: r.get(28)?,
+        crossplay: r.get::<_, Option<String>>(29)?.map(|c| c.split(',').map(String::from).collect()).unwrap_or_default(),
+        patches_waiting: n(30)?,
     })
 }
 
@@ -491,6 +526,11 @@ impl App {
         }
     }
 
+    /// Players may read that we know who its developer is.
+    pub fn verified(&self) -> bool {
+        self.developer_verified && self.developer.is_some() && !self.developer_banned
+    }
+
     pub fn title(&self) -> &str {
         self.face()[0]
     }
@@ -514,7 +554,7 @@ impl App {
     }
 
     /// Why nobody signs in to it or plays it now, for the player; a test app's players are looked at elsewhere.
-    fn closed(&self) -> Done<()> {
+    pub(crate) fn closed(&self) -> Done<()> {
         match self.state() {
             "banned" => Err(no(403, "APP_BANNED", format!("{} can't be played online any more.", self.title()))),
             "paused" => Err(no(403, "APP_PAUSED", format!("Online play for {} is paused for now.", self.title()))),
@@ -550,6 +590,8 @@ impl App {
             v["description"] = json!(description);
             v["image"] = json!(image);
             v["developer"] = json!(self.developer);
+            v["verified"] = json!(self.verified());
+            v["crossplay"] = json!(self.crossplay);
             v["records"] = json!(self.records);
             v["source"] = json!({"game": self.game_source, "server": self.server_source});
         }
@@ -582,14 +624,15 @@ pub struct Fields {
     pub records: Option<String>,
 }
 
-fn link(sent: &str, what: &str) -> Done<String> {
+/// A link that somebody typed, or nothing.
+pub(crate) fn link(sent: &str, what: &str, most: usize) -> Done<String> {
     let l = sent.trim();
     let plain = l.bytes().all(|b| b.is_ascii_graphic() && !b"\"'<>\\{}`".contains(&b));
     let host = l.strip_prefix("https://").is_some_and(|r| r.split('/').next().is_some_and(|h| h.contains('.') && !h.contains('@')));
-    if l.is_empty() || (host && plain && l.len() <= 200) {
+    if l.is_empty() || (host && plain && l.len() <= most) {
         return Ok(l.to_string());
     }
-    Err(no(400, "APP_INVALID", format!("{what} is a link that starts with https://, of at most 200 characters")))
+    Err(no(400, "APP_INVALID", format!("{what} is a link that starts with https://, of at most {most} characters")))
 }
 
 impl Fields {
@@ -617,16 +660,16 @@ impl Fields {
         if let Some(c) = &self.contact {
             let c = clean_text(c, 200).replace('\n', " ");
             let mail = c.split_once('@').is_some_and(|(who, host)| !who.is_empty() && host.contains('.') && !c.contains(' '));
-            if c.len() > 120 || !(mail || (c.starts_with("https://") && link(&c, "").is_ok())) {
+            if c.len() > 120 || !(mail || (c.starts_with("https://") && link(&c, "", MAX_LINK).is_ok())) {
                 return Err(no(400, "APP_INVALID", "a contact is an e-mail address, or a link that starts with https://"));
             }
             app.contact = c;
         }
         if let Some(l) = &self.game_source {
-            app.game_source = link(l, "the source of the game")?;
+            app.game_source = link(l, "the source of the game", MAX_LINK)?;
         }
         if let Some(l) = &self.server_source {
-            app.server_source = link(l, "the source of the server")?;
+            app.server_source = link(l, "the source of the server", MAX_LINK)?;
         }
         if let Some(r) = &self.records {
             let r = r.trim().trim_end_matches('/').to_ascii_lowercase();
@@ -771,7 +814,7 @@ impl Act {
     }
 }
 
-fn note(tx: &Transaction, app: &App, by: &Actor, what: &str, detail: &str, now: u64) -> Done<()> {
+pub(crate) fn note(tx: &Transaction, app: &App, by: &Actor, what: &str, detail: &str, now: u64) -> Done<()> {
     line(tx, &app.id, &app.owner, by, what, detail, now)
 }
 
@@ -805,8 +848,14 @@ fn save(tx: &Transaction, a: &App) -> Done<()> {
     Ok(())
 }
 
-fn find(tx: &Transaction, id: &str) -> Done<App> {
+pub(crate) fn find(tx: &Transaction, id: &str) -> Done<App> {
     tx.query_row(&format!("{APP} WHERE a.id = ?1"), [id], app_row).optional()?.ok_or_else(|| no(404, "APP_NOT_FOUND", "there is no such app"))
+}
+
+pub(crate) fn app_where(db: &rusqlite::Connection, clause: &str, p: impl rusqlite::Params) -> Done<Vec<App>> {
+    let mut q = db.prepare(&format!("{APP} {clause}"))?;
+    let rows = q.query_map(p, app_row)?.collect::<Result<_, _>>()?;
+    Ok(rows)
 }
 
 /// No public app has a name that reads like this one's.
@@ -852,7 +901,7 @@ fn addresses_free(tx: &Transaction, app: &App) -> Done<()> {
 }
 
 /// Its developer alone, and not while they are banned.
-fn owned(tx: &Transaction, id: &str, by: &Actor) -> Done<App> {
+pub(crate) fn owned(tx: &Transaction, id: &str, by: &Actor) -> Done<App> {
     let app = find(tx, id)?;
     match () {
         // As if there were none: whose app it is, is not for others.
@@ -862,7 +911,7 @@ fn owned(tx: &Transaction, id: &str, by: &Actor) -> Done<App> {
     }
 }
 
-fn reason(sent: &str, needed: bool) -> Done<String> {
+pub(crate) fn reason(sent: &str, needed: bool) -> Done<String> {
     let r = clean_text(sent, 500);
     if needed && r.chars().count() < 5 {
         return Err(no(400, "REASON_NEEDED", "say why, in a sentence: the developer reads it"));
@@ -881,10 +930,7 @@ impl Registry {
     }
 
     fn apps_where(&self, clause: &str, p: impl rusqlite::Params) -> Done<Vec<App>> {
-        let db = self.db.lock().unwrap();
-        let mut q = db.prepare(&format!("{APP} {clause}"))?;
-        let rows = q.query_map(p, app_row)?.collect::<Result<_, _>>()?;
-        Ok(rows)
+        app_where(&self.db.lock().unwrap(), clause, p)
     }
 
     pub fn app(&self, id: &str) -> Done<Option<App>> {
@@ -1317,6 +1363,7 @@ impl Registry {
                 params![uid, now as i64, by.discord, why],
             )?;
             tx.execute("UPDATE apps SET asked = NULL WHERE owner = ?1", [uid])?;
+            tx.execute("DELETE FROM verified_developers WHERE uid = ?1", [uid])?;
             line(tx, "", uid, by, "developer banned", &why, now)
         })
     }
@@ -1336,6 +1383,27 @@ impl Registry {
                 params![now as i64, why],
             )?;
             line(tx, "", uid, by, "developer's ban lifted", &why, now)
+        })
+    }
+
+    /// An operator knows who this developer is, or no longer says so. It is a mark for players and gives no right to anything.
+    pub fn verify_developer(&self, uid: &str, yes: bool, by: &Actor, now: u64) -> Done<()> {
+        self.apps_tx(|tx| {
+            if by.role != Role::Operator {
+                return Err(no(403, "NOT_YOURS_TO_DO", "that is not yours to do"));
+            }
+            if yes && banned(tx, uid)?.is_some() {
+                return Err(no(409, "DEVELOPER_BANNED", "this developer is banned"));
+            }
+            let done = if yes {
+                tx.execute("INSERT OR IGNORE INTO verified_developers (uid, at, who) VALUES (?1, ?2, ?3)", params![uid, now as i64, by.discord])?
+            } else {
+                tx.execute("DELETE FROM verified_developers WHERE uid = ?1", [uid])?
+            };
+            if done > 0 {
+                line(tx, "", uid, by, if yes { "developer verified" } else { "developer no longer verified" }, "", now)?;
+            }
+            Ok(())
         })
     }
 
@@ -1651,15 +1719,15 @@ pub(crate) mod tests {
         b
     }
 
-    struct T {
-        r: Registry,
-        dev: Actor,
-        other: Actor,
-        boss: Actor,
-        moderator: Actor,
+    pub(crate) struct T {
+        pub r: Registry,
+        pub dev: Actor,
+        pub other: Actor,
+        pub boss: Actor,
+        pub moderator: Actor,
     }
 
-    fn start() -> T {
+    pub(crate) fn start() -> T {
         let r = Registry::open(None, &[], 365).unwrap();
         let who = |n: &str, discord: &str, role: Role| {
             r.register_discord(n, discord, 1).unwrap();
@@ -1670,16 +1738,16 @@ pub(crate) mod tests {
         T { r, dev, other, boss, moderator }
     }
 
-    fn fields(name: &str) -> Fields {
+    pub(crate) fn fields(name: &str) -> Fields {
         Fields { name: Some(name.into()), contact: Some("dev@example.net".into()), servers: Some("listed".into()), rooms: Some(true), ..Fields::default() }
     }
 
-    fn sources() -> Fields {
+    pub(crate) fn sources() -> Fields {
         let at = |s: &str| Some(format!("https://git.example.net/{s}"));
         Fields { description: Some("A game.".into()), game_source: at("game"), server_source: at("server"), ..Fields::default() }
     }
 
-    fn code<T: std::fmt::Debug>(r: Done<T>) -> &'static str {
+    pub(crate) fn code<T: std::fmt::Debug>(r: Done<T>) -> &'static str {
         r.unwrap_err().code
     }
 

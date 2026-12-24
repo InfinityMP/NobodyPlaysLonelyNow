@@ -130,6 +130,7 @@ pub fn router(provider: Provider) -> Router {
         .merge(crate::pictures::router(provider.accounts.clone(), PREFIX))
         .merge(crate::web::router(provider.accounts.clone(), PREFIX))
         .merge(crate::site::router(provider.accounts.clone(), PREFIX))
+        .merge(crate::crossplay::router(provider.accounts.clone(), PREFIX))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         // after the 16 KiB limit: an app's image has its own, and so have snapshots (`[snapshots] max_bytes`)
         .merge(crate::site::upload_router(provider.accounts.clone(), PREFIX))

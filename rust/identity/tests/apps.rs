@@ -986,3 +986,79 @@ async fn pictures_are_public_once_somebody_looked() {
     assert_eq!(t.get("apps", "").await.ok()["apps"][0]["name"], "Star Blazer 2");
     assert_eq!(t.site_get(BOSS, "review").await.ok()["apps"][0]["changedSince"], false);
 }
+
+fn patch(version: &str) -> Value {
+    let signer = SigningKey::from_bytes(&[5; 32]).verifying_key();
+    let signer = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, signer.as_bytes());
+    json!({
+        "url": format!("https://files.example.net/{version}.zip"), "size": 4000, "sha256": format!("{:0>64}", version.replace('.', "")), "signer": signer,
+        "format": 1, "name": "Star Blazer", "version": version, "gameId": "0123456789abcdef", "gameVersions": ["4.0.1"], "login": true,
+        "files": [{"name": "patch.json", "size": 200}, {"name": "exefs/subsdk4", "size": 9000}],
+    })
+}
+
+/// A developer's patch, from its form on the site to the console's list.
+#[tokio::test]
+async fn a_console_reads_the_patches_that_were_approved() {
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    t.publish().await;
+    let list = async || t.get("crossplay/switch", "").await.ok();
+    assert_eq!(list().await, json!({"format": 1, "platform": "switch", "patches": []}));
+    let add = async |who: &str, version: &str| t.site(who, "apps/starblazer/patches", json!({"platform": "switch", "patch": patch(version)})).await;
+    assert_eq!(add(PLAYER, "0.3.0").await.code(), "APP_NOT_FOUND");
+    let sent = json!({"platform": "switch", "patch": patch("0.3.0")});
+    assert_eq!(t.site_alone(DEV, "apps/starblazer/patches", sent).await.code(), "SIGN_IN_AGAIN", "not with the site's word alone");
+    let made = add(DEV, "0.3.0").await.ok();
+    assert_eq!((made["patch"]["state"].as_str(), made["patch"]["gameId"].as_str()), (Some("waiting"), Some("0123456789ABCDEF")));
+    let id = made["patch"]["id"].clone();
+    assert_eq!(t.site_get(BOSS, "review").await.ok()["apps"][0]["patchesWaiting"], 1);
+
+    let act = async |who: &str, role: &str, what: &str| t.site(who, "apps/starblazer/patches/act", json!({"as": role, "patch": id, "what": what, "reason": "It loses saves."})).await;
+    assert_eq!(act(DEV, "operator", "approve").await.code(), "NOT_YOURS_TO_DO");
+    assert_eq!(act(DEV, "developer", "approve").await.code(), "NOT_YOURS_TO_DO");
+    assert_eq!(act(BOSS, "operator", "publish").await.code(), "BAD_ACTION");
+    assert_eq!(act(BOSS, "operator", "approve").await.status, StatusCode::NO_CONTENT);
+    let v = list().await;
+    let p = &v["patches"][0];
+    assert_eq!((p["state"].as_str(), p["app"].as_str(), p["version"].as_str(), p["verified"].as_bool()), (Some("ok"), Some("starblazer"), Some("0.3.0"), Some(false)));
+    assert_eq!(t.get("apps", "").await.ok()["apps"][0]["crossplay"], json!(["switch"]));
+
+    // The mark is an operator's to give, and says nothing else about anybody.
+    let verify = async |who: &str, yes: bool| t.site(who, "developers", json!({"app": "starblazer", "verified": yes})).await;
+    assert_eq!(verify(MODERATOR, true).await.code(), "NOT_YOURS_TO_DO");
+    assert_eq!(verify(DEV, true).await.code(), "NOT_YOURS_TO_DO");
+    assert_eq!(verify(BOSS, true).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(list().await["patches"][0]["verified"], true);
+    assert_eq!(t.get("apps", "").await.ok()["apps"][0]["verified"], true);
+    assert_eq!(t.site(BOSS, "developers", json!({"app": "starblazer"})).await.code(), "BAD_ACTION");
+
+    // Whoever has the list already is told that nothing changed.
+    let ask = async |tag: &str| {
+        let r = Request::builder().uri("/identity/v1/crossplay/switch").header("if-none-match", tag).body(Body::empty()).unwrap();
+        let r = t.app.clone().oneshot(r).await.unwrap();
+        (r.status(), r.headers()["etag"].to_str().unwrap().to_string())
+    };
+    let (status, tag) = ask("").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ask(&format!("\"x\", W/{tag}")).await, (StatusCode::NOT_MODIFIED, tag.clone()));
+    assert_eq!(act(MODERATOR, "moderator", "withdraw").await.status, StatusCode::NO_CONTENT);
+    let (status, new) = ask(&tag).await;
+    assert!(status == StatusCode::OK && new != tag);
+    let v = list().await;
+    assert_eq!((v["patches"][0]["state"].as_str(), v["patches"][0]["reason"].as_str()), (Some("withdrawn"), Some("It loses saves.")));
+
+    // Its developer turns it off: with a sign-in, too.
+    let off = json!({"platform": "switch", "on": false});
+    assert_eq!(t.site_alone(DEV, "apps/starblazer/crossplay", off.clone()).await.code(), "SIGN_IN_AGAIN");
+    assert_eq!(t.site(DEV, "apps/starblazer/crossplay", off).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(list().await["patches"][0]["scope"], "app");
+    let whole = t.site_get(DEV, "apps/starblazer").await.ok();
+    assert_eq!((&whole["crossplayOn"], whole["patches"][0]["state"].as_str(), &whole["signedElsewhere"]), (&json!([]), Some("withdrawn"), &Value::Null));
+    assert_eq!(t.site_get(MODERATOR, "apps/starblazer").await.ok()["signedElsewhere"], json!([]));
+    assert_eq!(t.get("crossplay/pictures/abc.png", "").await.status, StatusCode::NOT_FOUND);
+    // A ban takes the mark away for good.
+    t.site(BOSS, "developers", json!({"name": "Dev", "ban": true, "reason": "Sells seats."})).await;
+    t.site(BOSS, "developers", json!({"name": "Dev", "ban": false})).await;
+    assert_eq!(t.get("apps", "").await.ok()["apps"][0]["verified"], false);
+}

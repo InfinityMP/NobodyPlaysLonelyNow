@@ -4,12 +4,14 @@
 //! The player's identity: gamertags and their PINs, consent to the privacy policy, friends, reports and bans
 //! (`registry`), the launcher's sign-ins (`presence`), the policy itself (`privacy`), what a name may be (`names`) and
 //! the rate limits that guard all of it (`limits`), the network's game servers' stats snapshots (`snapshots`), and the
-//! games registered with the network (`apps`), which its site shows and changes (`site`).
+//! games registered with the network (`apps`), which its site shows and changes (`site`), with their patches for a console
+//! (`crossplay`).
 //!
 //! A seat server with its own accounts embeds this crate; an Identity Provider serves it to the game servers that
 //! trust it (docs/identity-provider.md).
 
 pub mod apps;
+pub mod crossplay;
 pub mod discord;
 pub mod first_apps;
 pub mod guessing;

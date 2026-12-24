@@ -578,6 +578,7 @@ impl Registry {
              BEGIN DELETE FROM play_keys WHERE key = OLD.key AND parent = OLD.id; END;",
         )?;
         conn.execute_batch(crate::apps::SCHEMA)?;
+        conn.execute_batch(crate::crossplay::SCHEMA)?;
         let r = Self {
             db: Mutex::new(conn),
             path: db_path,

@@ -16,13 +16,15 @@
 //! them, a developer who makes or changes one, a moderator, an operator. So with the site's token alone somebody reads what
 //! is there, signs a player out of an app, puts them among an app's testers, appeals, and asks for an app's approval,
 //! pauses it or ends such a pause as its developer. Nothing more.
-//!//! - `GET|POST authorize`: an app's sign-in ([`crate::oauth`]) as its player reads it, and their answer.
+//!
+//! - `GET|POST authorize`: an app's sign-in ([`crate::oauth`]) as its player reads it, and their answer.
 //! - `GET|POST gamertag`: a gamertag for a Discord account that has none, with no app about.
 //! - `GET connected`, `POST connected/end`: the apps a player signed in to, and those they test.
 //! - `GET|POST apps`, `GET|POST apps/<id>`, `PUT apps/<id>/image`, `POST apps/<id>/{keys, keys/end, servers, servers/end,
 //!   test-link, testers/end, act}`: a developer's apps.
+//! - `POST apps/<id>/{patches, patches/act, crossplay}`: its patches for a console ([`crate::crossplay`]).
 //! - `GET|POST test/<code>`: a test link.
-//! - `POST appeals`, `POST appeals/<id>`, `GET review`, `POST developers`: appeals and moderation.
+//! - `POST appeals`, `POST appeals/<id>`, `GET review`, `POST developers`: appeals and moderation, and who is verified.
 
 #![allow(clippy::result_large_err)]
 
@@ -41,7 +43,7 @@ use crate::apps::{alike, tests_only, Act, Actor, App, Apps, Fields, Role, MAX_IM
 use crate::http::{client_ip, error, no_store, registry_error, too_many, Accounts};
 use crate::oauth::{make_gamertag, shown_code, suggest, Asking, DiscordUser, OAuth, Stage};
 use crate::registry::{clean_text, RegistryError};
-use crate::{discord, limits};
+use crate::{crossplay, discord, limits};
 
 type Answer = Result<Response, Response>;
 
@@ -67,6 +69,9 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&s("apps/:id/test-link"), post(test_link))
         .route(&s("apps/:id/testers/end"), post(tester_end))
         .route(&s("apps/:id/act"), post(act))
+        .route(&s("apps/:id/patches"), post(patch_add))
+        .route(&s("apps/:id/patches/act"), post(patch_act))
+        .route(&s("apps/:id/crossplay"), post(crossplay_set))
         .route(&s("test/:code"), get(test_shown).post(test_join))
         .route(&s("appeals"), post(appeal))
         .route(&s("appeals/:id"), post(decide))
@@ -286,7 +291,7 @@ async fn asked(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<AskedQue
     let mut v = terms(&a, o, player.as_deref(), &q.discord_id, &q.username);
     v["app"] = json!({
         "id": app.id, "name": name, "kind": app.kind, "description": description, "image": image, "developer": app.developer,
-        "state": app.state(), "source": app.game_source,
+        "verified": app.verified(), "state": app.state(), "source": app.game_source,
     });
     v["device"] = json!(clean_text(&asking.device, 40));
     v["shownCode"] = json!(shown_code(&asking.code));
@@ -586,8 +591,9 @@ async fn make(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<MakeBody>) 
 }
 
 /// One app whole, for its developer, a moderator or an operator: `{"app", "mine", "keys": [{"key", "created"}], "serverList",
-/// "testers": [{"name", "added"}], "most", "testCode", "history", "appeals"}`; keys and test link for its developer and
-/// operators alone.
+/// "testers": [{"name", "added"}], "most", "testCode", "history", "appeals", "patches", "crossplayOn", "signedElsewhere"}`; keys
+/// and test link for its developer and operators alone, and `signedElsewhere`, the apps of others with a patch by the same
+/// signer, for whoever looks after it.
 async fn whole(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<WhoQuery>) -> Answer {
     from_site(&a, &h, &q.discord_id)?;
     let (r, apps) = (a.registry(), apps_of(&a));
@@ -602,8 +608,11 @@ async fn whole(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, 
     let appeals: Vec<_> = r.appeals(Some(&app.owner))?.into_iter().filter(|x| x.app.as_deref() == Some(id.as_str())).collect();
     let mut v = json!({
         "app": shown(&app), "mine": mine, "serverList": r.app_servers(&id)?, "testers": testers, "most": apps.testers,
-        "history": r.app_history(&id, "")?, "appeals": appeals,
+        "history": r.app_history(&id, "")?, "appeals": appeals, "patches": r.patches(&id)?, "crossplayOn": r.crossplay_of(&id)?,
     });
+    if !mine || operator {
+        v["signedElsewhere"] = json!(r.signed_elsewhere(&app)?);
+    }
     if mine || operator {
         v["keys"] = r.app_keys(&id)?.into_iter().map(|(key, created)| json!({"key": key, "created": created})).collect();
         v["testCode"] = json!(app.test_code);
@@ -755,6 +764,75 @@ async fn act(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Js
     Ok(no_store(json!({"app": shown(&app)})))
 }
 
+// ---- its patches for a console
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PatchBody {
+    discord_id: String,
+    #[serde(default)]
+    access_token: Option<String>,
+    platform: String,
+    /// What the site read in the zip.
+    patch: crossplay::Facts,
+}
+
+/// `201 {"patch"}`: it waits for an operator.
+async fn patch_add(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<PatchBody>) -> Answer {
+    let by = editor(&a, &h, &b.discord_id, b.access_token.as_deref()).await?;
+    let patch = a.registry().add_patch(&id, &b.platform, b.patch, &by, a.now() / 1000)?;
+    apps_of(&a).changed();
+    eprintln!("identity: app {id}: a patch waits, version {}", patch.facts.version);
+    Ok((StatusCode::CREATED, no_store(json!({"patch": patch}))).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PatchActBody {
+    discord_id: String,
+    #[serde(default)]
+    access_token: Option<String>,
+    /// As what: developer | moderator | operator.
+    r#as: Role,
+    patch: i64,
+    /// approve | refuse | take-back | withdraw.
+    what: String,
+    /// Of a withdrawn one, for players.
+    #[serde(default)]
+    reason: String,
+    /// With the one that is withdrawn also every version before it.
+    #[serde(default)]
+    earlier: bool,
+}
+
+async fn patch_act(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<PatchActBody>) -> Answer {
+    from_site(&a, &h, &b.discord_id)?;
+    let what = crossplay::Act::read(&b.what).ok_or_else(|| error(StatusCode::BAD_REQUEST, "BAD_ACTION", "there is no such thing to do"))?;
+    let by = actor(&a, &b.discord_id, b.r#as).await?;
+    proven(&a, &b.discord_id, b.access_token.as_deref()).await?;
+    a.registry().act_on_patch(&id, b.patch, what, &b.reason, b.earlier, &by, a.now() / 1000)?;
+    apps_of(&a).changed();
+    eprintln!("identity: app {id}: patch {}: {} by its {}", b.patch, b.what, by.role.word());
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CrossplayBody {
+    discord_id: String,
+    #[serde(default)]
+    access_token: Option<String>,
+    platform: String,
+    on: bool,
+}
+
+async fn crossplay_set(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<CrossplayBody>) -> Answer {
+    let by = editor(&a, &h, &b.discord_id, b.access_token.as_deref()).await?;
+    a.registry().set_crossplay(&id, &b.platform, b.on, &by, a.now() / 1000)?;
+    apps_of(&a).changed();
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 // ---- a test link
 
 async fn test_shown(State(a): State<Accounts>, h: HeaderMap, Path(code): Path<String>, Query(q): Query<WhoQuery>) -> Answer {
@@ -845,7 +923,12 @@ struct DeveloperBody {
     /// an app of theirs, whether they still have an account or not.
     #[serde(default)]
     app: Option<String>,
-    ban: bool,
+    /// Banned, or no longer; or
+    #[serde(default)]
+    ban: Option<bool>,
+    /// verified, or no longer.
+    #[serde(default)]
+    verified: Option<bool>,
     #[serde(default)]
     reason: String,
 }
@@ -860,13 +943,15 @@ async fn developer(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<Develo
     };
     let uid = uid.ok_or_else(|| registry_error(RegistryError::NotFound))?;
     let now = a.now() / 1000;
-    match b.ban {
-        true => a.registry().ban_developer(&uid, &b.reason, &by, now)?,
-        false => a.registry().unban_developer(&uid, &b.reason, &by, now)?,
-    }
+    let done = match (b.ban, b.verified) {
+        (Some(true), None) => a.registry().ban_developer(&uid, &b.reason, &by, now).map(|_| "banned")?,
+        (Some(false), None) => a.registry().unban_developer(&uid, &b.reason, &by, now).map(|_| "no longer banned")?,
+        (None, Some(yes)) => a.registry().verify_developer(&uid, yes, &by, now).map(|_| if yes { "verified" } else { "no longer verified" })?,
+        _ => return Err(error(StatusCode::BAD_REQUEST, "BAD_ACTION", "ban or verified, one of them")),
+    };
     apps_of(&a).changed();
     let who = b.name.as_deref().or(b.app.as_deref()).unwrap_or_default();
-    eprintln!("identity: developer {who} {}", if b.ban { "banned" } else { "no longer banned" });
+    eprintln!("identity: developer {who} {done}");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

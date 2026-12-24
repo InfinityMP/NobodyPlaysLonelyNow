@@ -423,7 +423,8 @@ asks of the Identity Provider and of `site_url` itself is for no game, and alway
 every address they ask a token for.
 
 **What anybody may read.** `GET /identity/v1/apps` lists them: id, kind, state, rooms, servers and their public keys; for those
-approved also the name, description, picture, developer, records server, source links and servers' addresses.
+approved also the name, description, picture, developer and whether they are verified, records server, source links, servers' addresses
+and the consoles it has crossplay with ("Crossplay with a console").
 `GET /identity/v1/apps/<id>/image` is the picture.
 
 **What the site may do** is under `/identity/v1/site/*` (`identity::site` lists the calls), with a token of its own
@@ -462,6 +463,53 @@ address = "https://eu.starblazer.example"
 public_key = "..."                             # as this server's log says it
 ```
 
+## Crossplay with a console
+
+An app can have crossplay with a console, for now `switch`. Its developer makes a **patch** for the console's own copy of the
+game, puts it on any website and gives the site its link. An operator approves it. The console's app loads the list of all
+patches and shows whoever has a game the apps that have one for it: nothing is built into that app. A launcher has none, and an
+app has patches for 8 games at most.
+
+**A patch** is one zip of at most 64 MB, also unpacked: `patch.json`, `patch.sig` (an Ed25519 key and its signature of every other
+file), and 1 to 48 files that are installed: `exefs/subsdk0` to `exefs/subsdk9` and nothing else of `exefs/`, or anything in
+`romfs/` but programs (`.nro`, `.nrr`, `.nso`) and `romfs/infinity/login.txt`, where the console's app puts the player's key.
+Names are plain ASCII that every reader and the console's file system take in one way. `README.txt` and `LICENSE.txt` may be in it.
+
+The site fetches the file, checks the signature and every checksum, and tells what it read. The Identity Provider takes that word
+for it, checks everything else, and never fetches anything itself. **What an operator approves is that file, by its SHA-256.**
+The console refuses any other, so a changed file behind the same link reaches nobody. A new version has a new link and a higher
+version; players keep the one before until it is approved. If it is signed with another key, the operator is told, and so they are
+when a patch of another developer's app has the same key.
+
+**Its states**: `waiting`; `approved`, or `refused` with a reason; `replaced` by the next version; and `withdrawn`, with a
+reason that players read, by its developer, a moderator or an operator, alone or with every version before it. Turning crossplay
+off takes them all from the list, and nothing is lost by it.
+
+**The list**: `GET /identity/v1/crossplay/switch`, for anybody, with an `ETag` and good for a minute.
+
+```json
+{"format": 1, "platform": "switch", "patches": [
+  {"state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "Races for up to eight players.",
+   "developer": "Dev", "verified": true, "picture": "<SHA-256>",
+   "gameId": "0123456789ABCDEF", "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1,
+   "url": "https://files.example.net/starblazer-0.3.0.zip", "size": 1048576, "sha256": "<of the zip>",
+   "signer": "<public key>", "login": true, "approved": 1798070400},
+  {"state": "withdrawn", "scope": "version", "app": "spaceracer", "name": "Space Racer", "gameId": "0123456789ABCDEF",
+   "sha256": ["<of each version>"], "reason": "It breaks saved games."},
+  {"state": "paused", "scope": "app", "app": "moonwalker", "name": "Moonwalker", "reason": "…"}
+]}
+```
+
+- `ok`: one entry per app and game, and only of public apps. `app` is the id to ask a key for (`POST play-keys {"game"}`, "Keys that only play")
+  when `login` is true. `size` is the zip's as it is downloaded. Several apps can have the same `gameId`.
+- `withdrawn` or `paused`: for whoever has it installed. With `scope` `version` it is about the zips in `sha256`; with `app`, about everything
+  this app ever had there. The reason has at most 300 characters.
+- A reader skips an entry whose `state` or `patchFormat` it doesn't know. Texts are plain, without line breaks.
+- `GET /identity/v1/crossplay/pictures/<picture>.png` is the app's picture, made anew here: 256 by 256, 8 bits, without anything else in the
+  file, and always under 270 KB. `picture` is its SHA-256, and `""` if there is none.
+
+**A verified developer** (`verified`) is one that an operator knows. It is set by hand, on a gamertag, and goes with a ban. It says who
+somebody is, not that what they make is safe.
 ## Who still uses the old address
 
 An Identity Provider that moved (`also_issuer`) counts, by day and in memory, how often each of its addresses is asked and
