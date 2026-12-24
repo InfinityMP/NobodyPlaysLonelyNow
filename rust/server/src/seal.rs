@@ -269,13 +269,24 @@ pub async fn run(args: &[String]) -> Res<()> {
     let (mut failed, mut wrong_key) = (0, false);
     for item in chosen {
         let body = serde_json::json!({"platform": item.platform, "app": item.app, "version": item.version, "seal": key.seal(&item.text)});
-        let res = http.post(&seals).json(&body).send().await?;
-        if res.status().is_success() {
-            println!("{} {} for {} is sealed.", item.app, item.version, item.platform);
+        let res = http.post(&seals).json(&body).send().await;
+        // The seal may have arrived though no answer came: written down too, or that file could come back later without a word.
+        if res.as_ref().map_or(true, |r| r.status().is_success()) {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             if let Err(e) = log.add(item, now) {
                 println!("  It could not be written down in {}: {e}", log.0.display());
             }
+        }
+        let res = match res {
+            Ok(res) => res,
+            Err(e) => {
+                println!("{} {} for {}: no answer ({e}). Run this again to see whether it still waits.", item.app, item.version, item.platform);
+                failed += 1;
+                continue;
+            }
+        };
+        if res.status().is_success() {
+            println!("{} {} for {} is sealed.", item.app, item.version, item.platform);
         } else {
             let status = res.status();
             let why: Value = res.json().await.unwrap_or_default();

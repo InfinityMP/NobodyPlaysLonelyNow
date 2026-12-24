@@ -672,7 +672,7 @@ Players with an older launcher keep what they have and get nothing new until the
     server seal --identity https://id.example.net
 
 It shows what waits, looks in their Downloads folder (or `--files`) for the files they got from the site, says of each whether they have that very
-one, asks about each version, and sends the seals. What was sealed is written down beside the key. It takes more than a yes when a version's files aren't there, for then
+one, asks about each version, and sends the seals. What was sealed is written down beside the key (`seal.log`), which belongs in the copy too. It takes more than a yes when a version's files aren't there, for then
 nothing but the server says that these are the ones they looked at; when one of the files was sealed before as something else; and when a newer version was sealed already.
 Until a version has its seal, players keep the one before.
 
