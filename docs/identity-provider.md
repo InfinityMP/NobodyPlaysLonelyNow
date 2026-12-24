@@ -477,21 +477,35 @@ app has patches for 8 games at most.
 | `patch.json` | Which game it is for, below. At most 16 KB |
 | `patch.sig` | Its developer's signature, below |
 | `exefs/subsdk0` to `exefs/subsdk9` | Its code. Nothing else of `exefs/`: that is the game's own |
-| `romfs/…` | Files it needs. No programs (`.nro`, `.nrr`, `.nso`), and not `romfs/infinity/login.txt` |
+| `romfs/…` | Files it needs. No programs (`.nro`, `.nrr`, `.nso`), and not `romfs/infinity/login.txt` or `romfs/infinity/server.txt` |
 | `README.txt`, `LICENSE.txt` | Optional, not installed |
 
-It installs 1 to 48 files in at most 16 folders, with `exefs` and `romfs` themselves counted, and with `login` also `romfs/infinity`. A name has at most 122 characters of ASCII, without `\ : * ? " < > |`, no part of it
+It installs 1 to 48 files in at most 16 folders, with `exefs` and `romfs` themselves counted, and with `login` or `servers` also `romfs/infinity`. A name has at most 122 characters of ASCII, without `\ : * ? " < > |`, no part of it
 begins or ends with a space or ends with a dot, and no two differ by capitals alone: every reader and the console's file system take
 such a name in one way.
 
 ```json
 {"infinity_patch": 1, "name": "Star Blazer", "version": "0.3.0", "game_id": "0123456789ABCDEF",
- "game_versions": ["4.0.1"], "login": true}
+ "game_versions": ["4.0.1"], "login": true, "servers": "starblazer"}
 ```
 
 `infinity_patch` is the format. `name` has at most 63 bytes in UTF-8, where an accented letter takes two. `version` is a semantic version without a `+`, at most 47 characters,
 and higher each time. `game_id` is the game's 16 digits; another number in another region needs another zip. `game_versions` are 1 to 8, each as
-the console shows it, at most 16 characters of ASCII. `login`: it plays as the player (absent: no). The site takes no other field.
+the console shows it, at most 16 characters of ASCII. `login`: it plays as the player (absent: no). `servers`: the
+app's own id, for a patch that lets the player choose among the app's servers (absent: its server is built in). The site takes no other field.
+
+**The server a player chose.** The console's app lists the servers of `servers` from the directory (Beholder: `GET /v2/<id>/listings`) and leaves the choice in
+`romfs/infinity/server.txt`, which the patch reads once, when the game starts:
+
+```text
+v=1
+address=https://eu.starblazer.example
+name=Europe
+#end
+```
+
+`address` is the listing's `endpoint` as it was announced, so it is also whom a pass is for. Without the file, or if it doesn't end in `#end`, the patch uses its built-in server. A patch sends
+the key of `login.txt` to the Identity Provider alone, never to `address`, which gets a pass. So with `login` a player can choose only servers whose `identity` is this one.
 
 `patch.sig` is text: an Ed25519 public key on the first line, and on the second its signature of the text below, both base64url
 without padding. The text has a line for each file in the zip but `patch.sig`, with `patch.json` and without folders, sorted by the bytes of the
@@ -518,7 +532,7 @@ developer's is for the app's history, since nobody looked at it. Turning crosspl
    ("The seal"). It skips every other entry.
 2. The download has exactly `size` bytes and the hash `sha256`. Otherwise it is another file: say so, install nothing.
 3. The signature in the zip is good, and its key is `signer`. A patch that isn't signed is never one from the list.
-4. `game_id`, `version` and `game_versions` in `patch.json` are those of the entry. The version of the game on the console is one of them.
+4. `game_id`, `version`, `game_versions`, `login` and `servers` in `patch.json` are those of the entry. The version of the game on the console is one of them.
 5. The rules for files above, as if nobody had looked before.
 6. For an update: the key is that of the version that is installed, also when the new one is approved. Otherwise the player removes the old one first.
 7. With `login`: it asks for a key for `app` alone and leaves that to the patch, never the player's own ("Keys that only play").
@@ -538,7 +552,7 @@ A reader skips an entry that it doesn't know: one with another `state`, or witho
    "developer": "Dev", "verified": true, "picture": "<SHA-256>",
    "gameId": "0123456789ABCDEF", "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1,
    "url": "https://files.example.net/starblazer-0.3.0.zip", "size": 1048576, "sha256": "<of the zip>",
-   "signer": "<public key>", "login": true, "approved": 1798070400, "seal": "<the network's>"},
+   "signer": "<public key>", "login": true, "servers": "starblazer", "approved": 1798070400, "seal": "<the network's>"},
   {"state": "withdrawn", "scope": "version", "app": "spaceracer", "name": "Space Racer", "gameId": "0123456789ABCDEF",
    "sha256": ["<of each version>"], "reason": "It breaks saved games."},
   {"state": "paused", "scope": "app", "app": "moonwalker", "name": "Moonwalker", "reason": "…"}
@@ -546,7 +560,7 @@ A reader skips an entry that it doesn't know: one with another `state`, or witho
 ```
 
 - `ok`: one entry per app and game, and only of public apps. `app` is the id to ask a key for (`POST play-keys {"game"}`, "Keys that only play")
-  when `login` is true. `size` is the zip's as it is downloaded. Several apps can have the same `gameId`.
+  when `login` is true. `servers` is that id or `""`. `size` is the zip's as it is downloaded. Several apps can have the same `gameId`.
 - `withdrawn` or `paused`: for whoever has it installed. With `scope` `version` it is about the zips in `sha256`; with `app`, about everything
   this app ever had there.
 - Texts are plain, without line breaks, and at most 300 characters.

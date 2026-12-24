@@ -62,6 +62,8 @@ const MAX_GAMES: usize = 8;
 const PAPERS: [&str; 4] = ["patch.json", "patch.sig", "README.txt", "LICENSE.txt"];
 /// Where the console's app leaves the player's sign-in for the patch.
 const LOGIN: &str = "romfs/infinity/login.txt";
+/// And the server the player chose.
+const SERVER: &str = "romfs/infinity/server.txt";
 /// The systems a file for the PC is for, as the launcher calls them. A Steam Deck is the second.
 const SYSTEMS: [&str; 2] = ["windows-x64", "linux-x64"];
 /// What the launcher unpacks, or runs on Linux alone.
@@ -127,6 +129,9 @@ pub struct Facts {
     pub game_versions: Vec<String>,
     /// It plays as the player: the console's app gets a key for this app from its own sign-in and leaves it to the patch.
     pub login: bool,
+    /// The app's id, for a patch that plays on the server the player chose among this app's. Empty: it has its own built in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub servers: String,
     pub files: Vec<File>,
 }
 
@@ -323,6 +328,7 @@ fn no_place(name: &str) -> Option<&'static str> {
     match () {
         _ if !name.starts_with("romfs/") => Some("has no place in a patch"),
         _ if low == LOGIN => Some("is where the player's sign-in goes, so no zip has it"),
+        _ if low == SERVER => Some("is where the player's choice of a server goes, so no zip has it"),
         _ if [".nro", ".nrr", ".nso"].iter().any(|end| low.ends_with(end)) => Some("is code, which goes to exefs/"),
         _ => None,
     }
@@ -427,7 +433,7 @@ impl Facts {
             return invalid(format!("a patch installs 1 to {MAX_FILES} files"));
         }
         let mut folders: BTreeSet<&str> = there.iter().flat_map(|f| f.match_indices('/').map(|(i, _)| &f[..i])).collect();
-        if self.login {
+        if self.login || !self.servers.is_empty() {
             folders.extend(["romfs", "romfs/infinity"]);
         }
         if folders.len() > MAX_FOLDERS {
@@ -505,6 +511,9 @@ impl Registry {
             let app = owned(tx, id, by)?;
             if app.is_launcher() {
                 return Err(no(409, "APP_IS_LAUNCHER", "that belongs to a game's app, not to a launcher"));
+            }
+            if matches!(&facts, Content::Console(f) if !f.servers.is_empty() && f.servers != id) {
+                return invalid(format!("servers in patch.json names whose servers it plays on: this app's, \"{id}\""));
             }
             let all: Vec<Patch> = patches_of(tx, id)?.into_iter().filter(|p| p.platform == platform).collect();
             // Of what players had, no file comes again: the list could name one as good and as withdrawn.
@@ -719,7 +728,7 @@ impl Registry {
                     let own = match &p.facts {
                         Content::Console(f) => json!({
                             "gameId": f.game_id, "gameVersions": f.game_versions, "patchFormat": f.format,
-                            "url": f.url, "size": f.size, "sha256": f.sha256, "signer": f.signer, "login": f.login,
+                            "url": f.url, "size": f.size, "sha256": f.sha256, "signer": f.signer, "login": f.login, "servers": f.servers,
                         }),
                         Content::Pc(b) => json!({"repo": b.repo, "tag": b.tag, "files": b.files}),
                     };
@@ -914,6 +923,7 @@ mod tests {
             game_id: GAME.into(),
             game_versions: vec!["4.0.1".into()],
             login: true,
+            servers: String::new(),
             files: ["patch.json", "patch.sig", "exefs/subsdk4", "romfs/infinity/words.txt"].map(file).into(),
         }
     }
@@ -969,7 +979,7 @@ mod tests {
         let want = json!({
             "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
             "gameId": GAME, "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1, "url": "https://files.example.net/starblazer-0.3.0.zip",
-            "size": 4000, "sha256": facts("0.3.0").sha256, "signer": signer(7), "login": true, "approved": 21, "seal": "",
+            "size": 4000, "sha256": facts("0.3.0").sha256, "signer": signer(7), "login": true, "servers": "", "approved": 21, "seal": "",
         });
         assert_eq!(v, json!([want]));
 
@@ -1082,6 +1092,15 @@ mod tests {
     }
 
     #[test]
+    fn a_patch_plays_on_the_servers_of_its_own_app() {
+        let t = public();
+        assert_eq!(code(t.add(Facts { servers: "eves".into(), ..facts("0.1.0") })), "PATCH_INVALID");
+        let p = t.add(Facts { servers: "starblazer".into(), ..facts("0.1.0") }).unwrap();
+        t.r.act_on_patch("starblazer", p.id, Act::Approve, "", false, &t.boss, 21).unwrap();
+        assert_eq!(t.told().1[0]["servers"], "starblazer");
+    }
+
+    #[test]
     fn a_patch_changes_nothing_of_the_game_s_own() {
         for good in ["patch.json", "patch.sig", "README.txt", "LICENSE.txt", "exefs/subsdk0", "exefs/subsdk9", "romfs/infinity/words.txt", "romfs/ui/a b.szs"] {
             assert_eq!(no_place(good), None, "{good}");
@@ -1089,6 +1108,7 @@ mod tests {
         for bad in [
             "exefs/main", "exefs/main.npdm", "exefs/rtld", "exefs/sdk", "exefs/subsdk", "exefs/subsdk10", "exefs/Subsdk4", "exefs/a/subsdk4", "exefs/",
             "romfs/infinity/login.txt", "romfs/Infinity/LOGIN.txt", "romfs/infinity/login.txt.", "romfs/infinity/login.txt ", "romfs/infinity /login.txt",
+            "romfs/infinity/server.txt", "romfs/Infinity/Server.TXT",
             "romfs/a.nro", "romfs/a.NSO", "romfs/x/a.nrr", "romfs/a.nro.", "romfs/", "romfs//a", "romfs/../exefs/main", "romfs/./a", "/romfs/a", "romfs/a\\b", "romfs/a:b",
             "romfs/a\u{e9}", "romfs/a\nb", "ROMFS/a", "readme.txt", "atmosphere/config/a.ini", "",
         ] {
@@ -1141,6 +1161,7 @@ mod tests {
         many(MAX_FILES).checked(Role::Developer).unwrap();
         deep(13).checked(Role::Developer).unwrap();
         Facts { login: false, ..deep(14) }.checked(Role::Developer).unwrap();
+        assert_eq!(code(Facts { login: false, servers: "starblazer".into(), ..deep(14) }.checked(Role::Developer)), "PATCH_INVALID", "the choice of a server has that folder too");
         Facts { name: "Infinity Kart".into(), ..good() }.checked(Role::Operator).unwrap();
     }
 
