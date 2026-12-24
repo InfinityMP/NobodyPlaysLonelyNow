@@ -154,7 +154,7 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
     }
     match (&cfg.apps, provider.accounts().registry().apps()) {
         (Some(p), Ok(apps)) => println!(
-            "apps: {} registered; players sign in to them at {}; {} operator(s), {}; passes that name no game {}; sign-ins that name no app {}",
+            "apps: {} registered; players sign in to them at {}; {} operator(s), {}; passes that name no game {}; sign-ins that name no app {}; what is approved {}",
             apps.len(),
             p.site_url,
             p.operators.len(),
@@ -164,7 +164,8 @@ pub async fn serve(cfg: &config::IdentityConfig) -> Result<(), Box<dyn std::erro
                 Some([]) => "refused".to_string(),
                 Some(only) => format!("only for {}", only.join(", ")),
             },
-            if p.unnamed_sign_in { "still taken" } else { "refused" }
+            if p.unnamed_sign_in { "still taken" } else { "refused" },
+            if p.seal_key.is_some() { "needs its seal" } else { "on the lists at once (no seal_key)" }
         ),
         _ => println!("apps: off (passes for any game)"),
     }

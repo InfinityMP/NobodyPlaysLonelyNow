@@ -1063,6 +1063,39 @@ async fn a_console_reads_the_patches_that_were_approved() {
     assert_eq!(t.get("apps", "").await.ok()["apps"][0]["verified"], false);
 }
 
+/// On a network with a seal, what an operator approved is on the list once whoever has the key signed it.
+#[tokio::test]
+async fn the_site_alone_puts_nothing_on_a_list_under_a_seal() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use ed25519_dalek::Signer;
+    let key = |n: u8| SigningKey::from_bytes(&[n; 32]);
+    let seal = |n: u8, text: &str| B64.encode(key(n).sign(text.as_bytes()).to_bytes());
+    let mut a = apps();
+    a.seal_key = Some(B64.encode(key(5).verifying_key().as_bytes()));
+    let t = idp(Some(a), &[]);
+    t.star_blazer().await;
+    t.publish().await;
+    let made = t.site(DEV, "apps/starblazer/patches", json!({"platform": "switch", "patch": patch("0.3.0")})).await.ok();
+    let act = t.site(BOSS, "apps/starblazer/patches/act", json!({"as": "operator", "patch": made["patch"]["id"], "what": "approve"})).await;
+    assert_eq!(act.status, StatusCode::NO_CONTENT);
+    let list = async || t.get("crossplay/switch", "").await.ok()["patches"].clone();
+    assert_eq!(list().await, json!([]));
+    assert_eq!(t.site_get(DEV, "apps/starblazer").await.ok()["patches"][0]["state"], "unsealed");
+
+    let waiting = t.get("seals", "").await.ok();
+    let w = &waiting["waiting"][0];
+    assert_eq!((waiting["waiting"].as_array().unwrap().len(), w["app"].as_str(), w["developer"].as_str()), (1, Some("starblazer"), Some("Dev")));
+    let files: Vec<identity::seal::File> = serde_json::from_value(w["files"].clone()).unwrap();
+    let text = identity::seal::text("switch", "starblazer", "0.3.0", &files).unwrap();
+    let send = async |seal: &str| t.post("seals", "", json!({"platform": "switch", "app": "starblazer", "version": "0.3.0", "seal": seal})).await;
+    assert_eq!(send(&seal(6, &text)).await.code(), "SEAL_INVALID");
+    assert_eq!(send(&seal(5, &text)).await.status, StatusCode::NO_CONTENT);
+    let v = list().await;
+    assert_eq!((v[0]["state"].as_str(), v[0]["version"].as_str(), v[0]["seal"].as_str()), (Some("ok"), Some("0.3.0"), Some(seal(5, &text).as_str())));
+    assert_eq!(t.get("seals", "").await.ok(), json!({"format": 1, "waiting": []}));
+    assert_eq!(t.post("seals", "", json!({"platform": "switch", "app": "nobody", "version": "0.3.0", "seal": "x"})).await.code(), "APP_NOT_FOUND");
+}
+
 /// Files for the PC take the same way, from the form to the launcher's list.
 #[tokio::test]
 async fn a_launcher_reads_the_files_that_were_approved() {

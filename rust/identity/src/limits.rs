@@ -36,6 +36,7 @@
 //! | PIN resets (bot)   | Discord id | 1 per 30 min   |
 //! | the site's calls   | Discord id | 120 per minute |
 //! | apps' pictures     | ip         | 120 per minute |
+//! | seals sent         | ip         | 60 per minute  |
 //! | gamertags made (bot) | Discord id | 10 tries per hour; none for 30 min after deleting or untying one |
 //!
 //! Every refusal is a 429 with Retry-After.
@@ -67,6 +68,8 @@ pub const FRIENDS_GET_PER_TOKEN: Limit = Limit { max: 120, window_ms: 60_000 };
 pub const POLL_PER_SESSION: Limit = Limit { max: 60, window_ms: 60_000 };
 pub const ROSTER_PER_TOKEN: Limit = Limit { max: 120, window_ms: 60_000 };
 pub const READS_PER_IP: Limit = Limit { max: 120, window_ms: 60_000 };
+/// Seals (`crate::seal`): an operator sends one for each version they approved.
+pub const SEALS_PER_IP: Limit = Limit { max: 60, window_ms: 60_000 };
 /// Players' pictures: a friends list has up to a hundred, and a house one address.
 pub const PICTURES_PER_IP: Limit = Limit { max: 600, window_ms: 60_000 };
 const DAY_MS: u64 = 86_400_000;

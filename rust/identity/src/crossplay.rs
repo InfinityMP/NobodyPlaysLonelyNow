@@ -15,6 +15,9 @@
 //!
 //! What an app has for the PC, such as a mod, goes the same way: the files of one release on GitHub ([`Build`]), approved
 //! by their hashes and listed for the launcher (`GET /identity/v1/builds/pc`).
+//!
+//! On a network with a seal ([`crate::seal`]) what was approved waits for that too: an operator reads `GET /identity/v1/seals`
+//! with a program of their own and sends what it signed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
@@ -25,7 +28,7 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{Json, Router};
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,11 +38,14 @@ use crate::apps::{app_where, find, link, no, note, owned, plain_name, public_key
 use crate::http::{client_ip, error, too_many, Accounts};
 use crate::limits;
 use crate::registry::Registry;
+use crate::seal;
 
 /// The one console there is an app for.
 pub const SWITCH: &str = "switch";
 /// The PC, where the launcher sets a game up.
 pub const PC: &str = "pc";
+/// What the third list is called: what was approved and has no seal yet.
+const SEALS: &str = "seals";
 /// The form of a patch's `patch.json` that the console's app knows.
 const FORMAT: u32 = 1;
 /// What the console's app takes: a link, a zip (as it is and unpacked), files in it, and the length of their names.
@@ -82,8 +88,9 @@ pub(crate) const SCHEMA: &str = "
         app      TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
         platform TEXT NOT NULL,
         facts    TEXT NOT NULL,                   -- JSON: what the site read in the zip
-        state    TEXT NOT NULL,                   -- waiting | refused | approved | replaced | withdrawn
+        state    TEXT NOT NULL,                   -- waiting | refused | unsealed | approved | replaced | withdrawn
         reason   TEXT NOT NULL DEFAULT '',
+        seal     TEXT NOT NULL DEFAULT '',        -- of what was approved, by the network's key
         made     INTEGER NOT NULL,
         decided  INTEGER
     );
@@ -208,6 +215,20 @@ impl Content {
         }
     }
 
+    /// What a seal of it is about.
+    fn sealed(&self) -> (&'static str, Vec<seal::File>) {
+        let file = |target: &str, size: u64, sha256: &str| seal::File { target: target.into(), size, sha256: sha256.into() };
+        match self {
+            Content::Console(f) => (SWITCH, vec![file(&f.game_id, f.size, &f.sha256)]),
+            Content::Pc(b) => (PC, b.files.iter().map(|f| file(&f.system, f.size, &f.sha256)).collect()),
+        }
+    }
+
+    fn has_seal(&self, id: &str, key: &str, seal: &str) -> bool {
+        let (platform, files) = self.sealed();
+        seal::text(platform, id, self.version(), &files).is_some_and(|text| seal::good(key, &text, seal))
+    }
+
     /// How the history calls it.
     fn called(&self) -> String {
         match self {
@@ -235,17 +256,20 @@ pub struct Patch {
     pub platform: String,
     #[serde(flatten)]
     pub facts: Content,
-    /// `waiting`, `refused`, `approved`, `replaced` (by a newer one) or `withdrawn`.
+    /// `waiting`, `refused`, `unsealed` (approved, and not on the list before it has the seal), `approved`, `replaced` (by a
+    /// newer one) or `withdrawn`.
     pub state: String,
     pub reason: String,
     pub made: u64,
     pub decided: Option<u64>,
+    #[serde(skip)]
+    seal: String,
 }
 
 impl Patch {
-    /// Players may have it.
+    /// It was approved, so players may have it.
     fn was_out(&self) -> bool {
-        ["approved", "replaced", "withdrawn"].contains(&self.state.as_str())
+        ["unsealed", "approved", "replaced", "withdrawn"].contains(&self.state.as_str())
     }
 
     fn is(&self, state: &str) -> bool {
@@ -305,13 +329,13 @@ fn no_place(name: &str) -> Option<&'static str> {
     }
 }
 
-fn version_of(text: &str) -> Option<semver::Version> {
+pub(crate) fn version_of(text: &str) -> Option<semver::Version> {
     let v = semver::Version::parse(text).ok().filter(|_| text.len() <= 47)?;
     // What follows a plus sign makes no newer version for the console.
     (v.build.is_empty() && [v.major, v.minor, v.patch].iter().all(|n| *n < 1_000_000_000)).then_some(v)
 }
 
-fn is_hash(text: &str) -> bool {
+pub(crate) fn is_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -424,12 +448,13 @@ fn patch_row(r: &Row) -> rusqlite::Result<Patch> {
         reason: r.get(4)?,
         made: r.get::<_, i64>(5)? as u64,
         decided: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+        seal: r.get(7)?,
     })
 }
 
 /// An app's patches, the latest first.
 fn patches_of(db: &rusqlite::Connection, app: &str) -> Done<Vec<Patch>> {
-    let mut q = db.prepare("SELECT id, platform, facts, state, reason, made, decided FROM app_patches WHERE app = ?1 ORDER BY id DESC")?;
+    let mut q = db.prepare("SELECT id, platform, facts, state, reason, made, decided, seal FROM app_patches WHERE app = ?1 ORDER BY id DESC")?;
     let rows = q.query_map([app], patch_row)?.collect::<Result<_, _>>()?;
     Ok(rows)
 }
@@ -489,6 +514,7 @@ impl Registry {
             if let Some(p) = all.iter().find(there) {
                 let state = match p.state.as_str() {
                     "waiting" => "waits for us already",
+                    "unsealed" => "is approved already",
                     "approved" => "is on the list already",
                     _ => "was on the list before: make a new version",
                 };
@@ -519,7 +545,7 @@ impl Registry {
                 tx.execute("INSERT OR IGNORE INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3)", params![id, platform, now as i64])?;
             }
             note(tx, &app, by, "version added", &format!("{}, {}", facts.called(), facts.proof()), now)?;
-            Ok(Patch { id: made, platform: platform.into(), facts, state: "waiting".into(), reason: String::new(), made: now, decided: None })
+            Ok(Patch { id: made, platform: platform.into(), facts, state: "waiting".into(), reason: String::new(), made: now, decided: None, seal: String::new() })
         })
     }
 
@@ -542,7 +568,7 @@ impl Registry {
                 return Err(no(403, "NOT_YOURS_TO_DO", "that is not yours to do"));
             }
             let fits = match act {
-                Act::Withdraw => p.is("approved") || p.is("replaced"),
+                Act::Withdraw => ["unsealed", "approved", "replaced"].contains(&p.state.as_str()),
                 Act::TakeBack => p.is("waiting") || p.is("refused"),
                 _ => p.is("waiting"),
             };
@@ -556,10 +582,12 @@ impl Registry {
                     if app.state() == "banned" {
                         return Err(no(409, "APP_STATE", format!("{} is banned", app.id)));
                     }
-                    for old in same("approved") {
+                    // Under a seal, players keep the one before until this one has it.
+                    let state = if self.seal_key().is_some() { "unsealed" } else { "approved" };
+                    for old in same(state) {
                         decide(tx, old.id, "replaced", "", old.decided.unwrap_or(now))?;
                     }
-                    decide(tx, patch, "approved", "", now)?;
+                    decide(tx, patch, state, "", now)?;
                     "version approved"
                 }
                 Act::Refuse => {
@@ -582,6 +610,55 @@ impl Registry {
             let detail = if why.is_empty() { p.facts.called() } else { format!("{}: {why}", p.facts.called()) };
             note(tx, &app, by, word, &detail, now)
         })
+    }
+
+    pub(crate) fn seal_key(&self) -> Option<&str> {
+        self.seal_key.get().map(String::as_str)
+    }
+
+    /// The seal of a version that was approved: with it, that version is on the list. Whoever sends it needs no other right, for
+    /// nobody else can make one.
+    pub fn seal_patch(&self, id: &str, platform: &str, version: &str, seal: &str, now: u64) -> Done<()> {
+        let bad = || no(400, "SEAL_INVALID", "that is no seal of a version that was approved here");
+        let key = self.seal_key().ok_or_else(bad)?;
+        self.apps_tx(|tx| {
+            let app = find(tx, id)?;
+            let all = patches_of(tx, id)?;
+            let fits = |p: &&Patch| p.platform == platform && p.facts.version() == version && (p.is("unsealed") || p.is("approved")) && p.facts.has_seal(id, key, seal);
+            let p = all.iter().find(fits).ok_or_else(bad)?;
+            if p.is("approved") && p.seal == seal {
+                return Ok(());
+            }
+            for old in all.iter().filter(|o| o.id != p.id && o.platform == platform && o.facts.game() == p.facts.game() && o.is("approved")) {
+                decide(tx, old.id, "replaced", "", old.decided.unwrap_or(now))?;
+            }
+            tx.execute("UPDATE app_patches SET state = 'approved', seal = ?2 WHERE id = ?1", params![p.id, seal])?;
+            let by = Actor { discord: String::new(), uid: String::new(), role: Role::Operator };
+            note(tx, &app, &by, "version sealed", &p.facts.called(), now)
+        })
+    }
+
+    /// What was approved of public apps and has no good seal yet, for whoever has the key.
+    fn unsealed(&self) -> Done<Vec<Value>> {
+        let Some(key) = self.seal_key() else { return Ok(vec![]) };
+        let db = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p WHERE p.state IN ('unsealed', 'approved')) ORDER BY a.id", [])? {
+            if app.state() == "banned" {
+                continue;
+            }
+            for p in patches_of(&db, &app.id)?.iter().filter(|p| p.is("unsealed") || (p.is("approved") && !p.facts.has_seal(&app.id, key, &p.seal))) {
+                let from = match &p.facts {
+                    Content::Console(f) => f.url.clone(),
+                    Content::Pc(b) => format!("https://github.com/{}/releases/tag/{}", b.repo, b.tag),
+                };
+                out.push(json!({
+                    "platform": p.platform, "app": app.id, "name": app.title(), "developer": app.developer, "verified": app.verified(),
+                    "version": p.facts.version(), "approved": p.decided, "from": from, "files": p.facts.sealed().1,
+                }));
+            }
+        }
+        Ok(out)
     }
 
     /// Its developer turns a platform on or off: without it none of its patches there is on the list, however many are approved.
@@ -609,7 +686,7 @@ impl Registry {
             let db = self.db.lock().unwrap();
             let mut apps = Vec::new();
             for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", [])? {
-                let patches: Vec<Patch> = patches_of(&db, &app.id)?.into_iter().filter(|p| p.platform == platform && p.was_out()).collect();
+                let patches: Vec<Patch> = patches_of(&db, &app.id)?.into_iter().filter(|p| p.platform == platform && p.was_out() && !p.is("unsealed")).collect();
                 if !patches.is_empty() {
                     apps.push((app, patches));
                 }
@@ -634,10 +711,11 @@ impl Registry {
                 out.push(whole("paused", no.message));
             } else {
                 let picture = self.icon(&app);
-                out.extend(patches.iter().filter(|p| p.is("approved")).map(|p| {
+                let sealed = |p: &&Patch| self.seal_key().is_none_or(|key| p.facts.has_seal(&app.id, key, &p.seal));
+                out.extend(patches.iter().filter(|p| p.is("approved")).filter(sealed).map(|p| {
                     let mut entry = json!({
                         "state": "ok", "app": app.id, "name": app.title(), "about": app.face()[1], "developer": app.developer, "verified": app.verified(),
-                        "picture": picture, "version": p.facts.version(), "approved": p.decided,
+                        "picture": picture, "version": p.facts.version(), "approved": p.decided, "seal": p.seal,
                     });
                     let own = match &p.facts {
                         Content::Console(f) => json!({
@@ -735,6 +813,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
     Router::new()
         .route(&format!("{prefix}/crossplay/{SWITCH}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(SWITCH, s, c, h)))
         .route(&format!("{prefix}/builds/{PC}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(PC, s, c, h)))
+        .route(&format!("{prefix}/{SEALS}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(SEALS, s, c, h)).post(seal_put))
         .route(&format!("{prefix}/crossplay/pictures/:file"), get(picture))
         .with_state(accounts)
 }
@@ -745,7 +824,8 @@ const LIST_MS: u64 = 30_000;
 /// A list as it was last made: when, its text, its hash.
 pub(crate) type Kept = (u64, Bytes, String);
 
-/// `{"format": 1, "platform": "switch", "patches": [...]}`, with an `ETag`; for the PC it is `builds`.
+/// `{"format": 1, "platform": "switch", "patches": [...]}`, with an `ETag`; for the PC it is `builds`, and of what has no seal
+/// yet, on any platform, `waiting`.
 async fn list(platform: &'static str, State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Result<Response, Response> {
     let now = a.now();
     a.limiter().lock().unwrap().take(&format!("read:{}", client_ip(peer, &h)), limits::READS_PER_IP, now).map_err(too_many)?;
@@ -756,9 +836,14 @@ async fn list(platform: &'static str, State(a): State<Accounts>, ConnectInfo(pee
         None => {
             let (changes, r) = (apps.changes(), a.registry().clone());
             // Off the threads that answer: a new picture is made on the way.
-            let made = tokio::task::spawn_blocking(move || r.crossplay_list(platform)).await;
+            let made = tokio::task::spawn_blocking(move || if platform == SEALS { r.unsealed() } else { r.crossplay_list(platform) }).await;
             let patches = made.unwrap_or_else(|_| Err(no(500, "REGISTRY_ERROR", "that didn't work; try again")))?;
-            let text = json!({"format": 1, "platform": platform, (if platform == PC { "builds" } else { "patches" }): patches}).to_string();
+            let text = match platform {
+                SEALS => json!({"format": 1, "waiting": patches}),
+                PC => json!({"format": 1, "platform": platform, "builds": patches}),
+                _ => json!({"format": 1, "platform": platform, "patches": patches}),
+            };
+            let text = text.to_string();
             if text.len() > LONG_LIST {
                 eprintln!("identity: LOOK: the list for {platform} has {} bytes, and its readers take 4 MB", text.len());
             }
@@ -775,6 +860,24 @@ async fn list(platform: &'static str, State(a): State<Accounts>, ConnectInfo(pee
         (header::ETAG, tag.as_str()),
     ];
     Ok(if same { (StatusCode::NOT_MODIFIED, headers).into_response() } else { (headers, text).into_response() })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealBody {
+    platform: String,
+    app: String,
+    version: String,
+    seal: String,
+}
+
+/// `POST seals`: the seal of a version that waits for it.
+async fn seal_put(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Json(b): Json<SealBody>) -> Result<Response, Response> {
+    a.limiter().lock().unwrap().take(&format!("seal:{}", client_ip(peer, &h)), limits::SEALS_PER_IP, a.now()).map_err(too_many)?;
+    a.registry().seal_patch(&b.app, &b.platform, &b.version, &b.seal, a.now() / 1000)?;
+    a.apps().expect("routed only with apps").changed();
+    eprintln!("identity: app {}: version {} for {} has its seal", b.app, b.version, b.platform);
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `crossplay/pictures/<SHA-256>.png`: a picture the list names.
@@ -867,7 +970,7 @@ mod tests {
         let want = json!({
             "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
             "gameId": GAME, "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1, "url": "https://files.example.net/starblazer-0.3.0.zip",
-            "size": 4000, "sha256": facts("0.3.0").sha256, "signer": signer(7), "login": true, "approved": 21,
+            "size": 4000, "sha256": facts("0.3.0").sha256, "signer": signer(7), "login": true, "approved": 21, "seal": "",
         });
         assert_eq!(v, json!([want]));
 
@@ -1066,7 +1169,7 @@ mod tests {
         let file = |system: &str, name: &str| json!({"system": system, "name": name, "size": 9000, "sha256": hex(&Sha256::digest(name))});
         let want = json!({
             "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
-            "version": "0.3.0", "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 21,
+            "version": "0.3.0", "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 21, "seal": "",
             "files": [file("windows-x64", "starblazer-0.3.0-windows.zip"), file("linux-x64", "starblazer-0.3.0.AppImage")],
         });
         assert_eq!(t.told_on(PC).1, json!([want]));
@@ -1100,6 +1203,62 @@ mod tests {
         t.r.add_patch("eves", PC, build("0.1.0"), &t.other, 20).unwrap();
         let eves = t.r.app("eves").unwrap().unwrap();
         assert_eq!((t.r.released_elsewhere(&eves).unwrap(), t.r.signed_elsewhere(&eves).unwrap()), (vec!["starblazer".to_string()], vec![]));
+    }
+
+    #[test]
+    fn under_a_seal_a_version_waits_for_it_and_players_keep_the_one_before() {
+        let t = public();
+        let old = t.out("0.1.0"); // from before there was a seal
+        let key = seal::tests::key(5);
+        t.r.seal_key.set(key.public()).unwrap();
+        let waits = || -> Vec<String> { t.r.unsealed().unwrap().iter().map(|v| format!("{} {}", v["platform"].as_str().unwrap(), v["version"].as_str().unwrap())).collect() };
+        let sealed = |c: &Content| {
+            let (platform, files) = c.sealed();
+            key.seal(&seal::text(platform, "starblazer", c.version(), &files).unwrap())
+        };
+        let send = |c: &Content, s: &str| t.r.seal_patch("starblazer", c.sealed().0, c.version(), s, 30);
+        assert_eq!((t.told().0.len(), waits()), (0, vec!["switch 0.1.0".to_string()]), "nothing without a seal, and it is asked for");
+        assert_eq!(code(send(&old.facts, &sealed(&facts("0.2.0").into()))), "SEAL_INVALID");
+        send(&old.facts, &sealed(&old.facts)).unwrap();
+        send(&old.facts, &sealed(&old.facts)).unwrap();
+        assert_eq!((t.told().0, waits().len()), (vec!["ok - 0.1.0".to_string()], 0));
+        assert_eq!(t.told().1[0]["seal"], sealed(&old.facts));
+
+        // The next one: approved, and players keep the first until it has its seal too.
+        let two = t.out("0.2.0");
+        assert_eq!((t.told().0, waits()), (vec!["ok - 0.1.0".to_string()], vec!["switch 0.2.0".to_string()]));
+        assert_eq!(t.r.patches("starblazer").unwrap()[0].state, "unsealed");
+        assert_eq!(code(t.add(facts("0.2.0"))), "PATCH_THERE");
+        let waiting = &t.r.unsealed().unwrap()[0];
+        assert_eq!((&waiting["name"], &waiting["from"], &waiting["files"]), (&json!("Star Blazer"), &json!(facts("0.2.0").url), &json!([{"target": GAME, "size": 4000, "sha256": facts("0.2.0").sha256}])));
+        send(&two.facts, &sealed(&two.facts)).unwrap();
+        assert_eq!((t.told().0, waits().len()), (vec!["ok - 0.2.0".to_string()], 0));
+        assert_eq!(code(send(&old.facts, &sealed(&old.facts))), "SEAL_INVALID", "an older one doesn't come back with its seal");
+
+        // One that never got its seal is replaced by the next; a withdrawn one gets none.
+        t.out("0.3.0");
+        let four = t.out("0.4.0");
+        assert_eq!(waits(), ["switch 0.4.0"]);
+        t.r.act_on_patch("starblazer", four.id, Act::Withdraw, "It loses saves.", false, &t.moderator, 31).unwrap();
+        assert_eq!(code(send(&four.facts, &sealed(&four.facts))), "SEAL_INVALID");
+        assert_eq!(t.told().0, ["ok - 0.2.0", "withdrawn version -"]);
+
+        // Files for the PC have seals of their own, whatever version the console's patch has.
+        let pc: Content = build("0.2.0").into();
+        let p = t.r.add_patch("starblazer", PC, build("0.2.0"), &t.dev, 32).unwrap();
+        assert_eq!(code(send(&pc, &sealed(&pc))), "SEAL_INVALID", "nobody approved it");
+        t.r.act_on_patch("starblazer", p.id, Act::Approve, "", false, &t.boss, 33).unwrap();
+        assert_eq!(waits(), ["pc 0.2.0"]);
+        assert_eq!(code(send(&pc, &sealed(&two.facts))), "SEAL_INVALID");
+        send(&pc, &sealed(&pc)).unwrap();
+        assert_eq!((t.told_on(PC).0, t.told().0.len()), (vec!["ok - 0.2.0".to_string()], 2));
+        let last = &t.r.app_history("starblazer", "").unwrap()[0];
+        assert_eq!((last.what.as_str(), last.detail.as_str()), ("version sealed", "0.2.0 for the PC"));
+
+        // An app that is banned waits for nothing.
+        t.out("0.5.0");
+        t.r.act_on_app("starblazer", AppAct::Ban, "It asks for PINs.", &t.boss, None, 34).unwrap();
+        assert!(waits().is_empty());
     }
 
     #[test]

@@ -508,13 +508,13 @@ A reader refuses any other, so a changed file behind the same link reaches nobod
 version; players keep the one before until it is approved. If it is signed with another key, the operator is told, and so they are
 when a patch of another developer's app has the same key.
 
-**Its states**: `waiting`; `approved`, or `refused` with a reason; `replaced` by the next version; and `withdrawn`, by
-its developer, a moderator or an operator, alone or with every version before it. Players read a moderator's or an operator's reason; a
+**Its states**: `waiting`; `approved`, or `refused` with a reason; `unsealed`, when it is approved on a network with a seal and
+doesn't have it yet ("The seal"); `replaced` by the next version; and `withdrawn`, by its developer, a moderator or an operator, alone or with every version before it. Players read a moderator's or an operator's reason; a
 developer's is for the app's history, since nobody looked at it. Turning crossplay off takes them all from the list, and nothing is lost by it.
 
 **What a reader of the list checks**, before it installs anything:
 
-1. The entry's `state` is `ok`, and `patchFormat` is one it knows. It skips every other it doesn't know.
+1. The entry's `state` is `ok`, `patchFormat` is one it knows, and on a network with a seal, `seal` is good ("The seal"). It skips every other.
 2. The download has exactly `size` bytes and the hash `sha256`. Otherwise it is another file: say so, install nothing.
 3. The signature in the zip is good, and its key is `signer`. A patch that isn't signed is never one from the list.
 4. `game_id`, `version` and `game_versions` in `patch.json` are those of the entry. The version of the game on the console is one of them.
@@ -537,7 +537,7 @@ A reader skips an entry that it doesn't know: one with another `state`, or witho
    "developer": "Dev", "verified": true, "picture": "<SHA-256>",
    "gameId": "0123456789ABCDEF", "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1,
    "url": "https://files.example.net/starblazer-0.3.0.zip", "size": 1048576, "sha256": "<of the zip>",
-   "signer": "<public key>", "login": true, "approved": 1798070400},
+   "signer": "<public key>", "login": true, "approved": 1798070400, "seal": "<the network's>"},
   {"state": "withdrawn", "scope": "version", "app": "spaceracer", "name": "Space Racer", "gameId": "0123456789ABCDEF",
    "sha256": ["<of each version>"], "reason": "It breaks saved games."},
   {"state": "paused", "scope": "app", "app": "moonwalker", "name": "Moonwalker", "reason": "…"}
@@ -580,7 +580,7 @@ site, which asks GitHub first whether the release still has it, and keeps the en
 {"format": 1, "platform": "pc", "builds": [
   {"state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "Races for up to eight players.",
    "developer": "Dev", "verified": true, "picture": "<SHA-256>", "version": "0.3.0",
-   "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 1798070400, "files": [
+   "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 1798070400, "seal": "<the network's>", "files": [
      {"system": "windows-x64", "name": "starblazer-0.3.0-windows.zip", "size": 52428800, "sha256": "<of the file>"},
      {"system": "linux-x64", "name": "starblazer-0.3.0.AppImage", "size": 62914560, "sha256": "<of the file>"}]},
   {"state": "withdrawn", "scope": "version", "app": "spaceracer", "name": "Space Racer",
@@ -592,11 +592,67 @@ site, which asks GitHub first whether the release still has it, and keeps the en
 - A file is at `https://github.com/<repo>/releases/download/<tag>/<name>`. A reader uses it only with exactly this `size` and `sha256`,
   whatever GitHub says of it by then, and never takes a newer release by itself: the next version is the one that is listed. If the file
   isn't there any more, or is another one, it says so and leaves what is installed as it is.
+- On a network with a seal it takes only an entry whose `seal` is good (below).
 - It keeps the hash of what it installed. What a file says of its own version is its developer's word, and `withdrawn` goes by the hash.
 - It ignores a field that it doesn't know: more will come, such as the game an entry belongs to and how it is installed. The links to an
   app's source code are in `GET /identity/v1/apps`.
 - `withdrawn`, `paused` and `scope` mean the same as for a patch, and so do `picture`, the length of the texts and of the list, and the
   entries a reader doesn't know.
+
+## The seal
+
+An approval on the site is a row in a database, and whoever gets into that server could write one. So a network can want a second
+yes, from a key that is on no server: `[apps] seal_key` is its public half. The launcher and the console's app are built with the same
+public half and take no entry without its seal, whatever server sends it. Without `seal_key`, what is approved is on the lists at once,
+with an empty `seal`.
+
+**What is signed** is this text, with Ed25519. `seal` is the signature, in base64url without padding. Every line ends with a line feed, the
+last one too:
+
+```text
+infinity seal 1
+<platform>
+<app>
+<version>
+<SHA-256>  <size>  <target>
+```
+
+The platform is `pc` or `switch`. There is a line for each file, sorted by its bytes, with two spaces between its parts. The target is what the
+file is for: for the PC its system (`windows-x64`, `linux-x64`), and a file for both has two lines; for a console the game, as in `gameId`.
+A reader makes the text from the entry itself. It refuses an id that isn't 3 to 24 of `a-z 0-9`, a version that isn't a semantic one, a hash
+that isn't 64 small hexadecimal digits, and a target with anything but letters, digits and `-`, so that no field can pass for another line.
+
+For whoever writes a reader: the public key `ToZRB4exjjEQv6InFciHK6BXNs_kEqNI2jwVNW_rX-A` (its private half is no secret, never use it) made the
+seal `0zVZsxnkaMuPiOl-yvJYjIPtIas3YskmP7Hbg3d15MlFjW0dqV9_t1JRkNWY6EHaGgT2RhFBqJvuhx85da4RDQ` of
+
+```text
+infinity seal 1
+pc
+starblazer
+1.2.0
+0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a  2000  linux-x64
+1111111111111111111111111111111111111111111111111111111111111111  1000  windows-x64
+```
+
+**How it is given.** An operator makes the key once, on their own computer: `server seal new-key`. It is kept in a file that opens with a
+passphrase, and shows its public half. That file needs a copy in another place: a launcher takes a new key only with an update of
+its own. After approving on the site they run
+
+    server seal --identity https://id.example.net
+
+It shows what waits, looks in their Downloads folder (or `--files`) for the files they got from the site, says of each whether they have that very
+one, asks about each version, and sends the seals. A version whose files aren't there takes more than a yes, for then nothing but the server says
+that these are the ones they looked at. Until a version has its seal, players keep the one before.
+
+- `GET /identity/v1/seals`, for anybody: `{"format": 1, "waiting": [{"platform", "app", "name", "developer", "verified", "version", "approved",
+  "from", "files": [{"target", "size", "sha256"}]}]}`. Also what was approved before there was a seal, or sealed by an earlier key: it is off the
+  lists until it has a good one.
+- `POST /identity/v1/seals {"platform", "app", "version", "seal"}`: `204`, or `400 SEAL_INVALID` for anything that isn't a good seal of a version
+  that was approved here. It takes no sign-in, since nobody without the key can make one.
+
+**What it doesn't do.** Names, texts, pictures and links aren't signed; the hash says which bytes they lead to. Neither are `withdrawn` and `paused`:
+whoever has the server can hide one, or offer a sealed version that is no longer the newest. So a reader never goes from a version to an
+older one by itself. And a program that fetches its own updates goes around all of this: operators should approve none that does.
 
 ## Who still uses the old address
 

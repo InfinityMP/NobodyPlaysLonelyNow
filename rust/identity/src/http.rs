@@ -134,6 +134,9 @@ impl Accounts {
 
     /// Let only registered games play (needs [`Self::with_discord`] and [`Self::with_oauth`]).
     pub fn with_apps(mut self, apps: Option<Arc<crate::apps::Apps>>) -> Self {
+        if let Some(key) = apps.as_ref().and_then(|a| a.seal_key.clone()) {
+            let _ = self.registry.seal_key.set(key);
+        }
         self.apps = apps;
         self
     }

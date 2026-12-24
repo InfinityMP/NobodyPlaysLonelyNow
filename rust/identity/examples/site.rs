@@ -9,7 +9,8 @@
 //! ```
 //!
 //! The first argument is where it listens, the second the site that asks players for their yes, the third a file of apps to
-//! begin with (`[apps] first_apps`), whose owner is somebody here. It tells of the accounts and the site's tokens when it
+//! begin with (`[apps] first_apps`), whose owner is somebody here. With `SEAL_KEY` in the environment, what is approved needs a
+//! seal by that key (`[apps] seal_key`). It tells of the accounts and the site's tokens when it
 //! starts. Only for trying: whoever reaches it can be anybody.
 
 use std::net::SocketAddr;
@@ -114,6 +115,7 @@ async fn main() {
     (apps.token, apps.site) = (SITE_TOKEN.into(), site.clone());
     (apps.operators, apps.moderator_role) = (vec![PEOPLE[2].0.into()], Some(MODERATORS.into()));
     (apps.testers, apps.per_developer) = (25, 10);
+    apps.seal_key = std::env::var("SEAL_KEY").ok();
     let accounts = Accounts::new(registry, None, Arc::new(now_ms), Arc::new(NoSeats))
         .with_privacy(Policy::new("Nothing is kept: it all goes when this program ends.", true))
         .with_discord(Some(Arc::new(links)))

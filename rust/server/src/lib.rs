@@ -15,6 +15,8 @@
 //!                                       PINs and friends game servers trust
 //!   server keygen [kid]                 print a new ticket (or identity token)
 //!                                       signing key
+//!   server seal [new-key] ...           on an operator's own computer: seals what they approved
+//!                                       (`server seal --help`)
 //!   server admin <list|register|reset-pin|release|unlink-discord> [name] [--config config.toml]
 //!   server admin reports [open|closed|all] | close-report <id> [outcome...] | delete-report <id>
 //!   server admin bans | unban <name|ip> | ban <name|ip> [reason...]
@@ -24,6 +26,7 @@
 mod host;
 mod lobby;
 mod nex;
+mod seal;
 
 pub use ::nex::seats::Watch;
 pub use ::nex::types::MatchmakeSession;
@@ -63,7 +66,7 @@ pub const ATTRIBUTION: &str = "Built on NobodyPlaysLonelyNow by anarqz, https://
 pub const LICENSE_NOTICE: &str =
     "Free software under the GNU AGPL, version 3 or later, with additional terms (ADDITIONAL-TERMS.md); no warranty.";
 
-const USAGE: &str = "usage: server --version | server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
+const USAGE: &str = "usage: server --version | server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server seal [new-key] [options] (see server seal --help) | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
 
 /// Run the server program for `product`, with the game's `rules`, on the process's arguments. Returns when the
 /// command is done; exits the process on a usage error or a failure.
@@ -99,7 +102,7 @@ async fn run_game(product: product::Product, game: Game) {
         return;
     }
     // Every command that serves says what it is built on.
-    if !matches!(cmd, Some("admin") | Some("keygen")) {
+    if !matches!(cmd, Some("admin") | Some("keygen") | Some("seal")) {
         eprintln!("{ATTRIBUTION}\n{LICENSE_NOTICE}");
     }
     let result: Result<(), Box<dyn std::error::Error>> = match cmd {
@@ -110,6 +113,11 @@ async fn run_game(product: product::Product, game: Game) {
             seat::keygen(arg.unwrap_or("k1"));
             Ok(())
         }
+        Some("seal") if matches!(arg, Some("--help") | Some("-h")) => {
+            println!("{}", seal::USAGE);
+            Ok(())
+        }
+        Some("seal") => seal::run(&args[1..]).await,
         Some("admin") => admin(&args[1..]).await,
         Some("beholder") => match config::BeholderConfig::load(arg.unwrap_or("config/beholder.toml")) {
             Ok(b) => beholder::http::serve(&b.bind, b.trust_cf_connecting_ip).await,

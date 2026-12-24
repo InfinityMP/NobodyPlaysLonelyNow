@@ -197,6 +197,10 @@ pub struct AppsCfg {
     /// app (403 `APP_REQUIRED`). Until then they are counted.
     #[serde(default = "yes")]
     pub unnamed_sign_in: bool,
+    /// The public half of the key that seals what operators approve (docs/identity-provider.md, "The seal"): players get a
+    /// version once it has its seal. Absent: as soon as it is approved.
+    #[serde(default)]
+    pub seal_key: Option<String>,
     /// Players who may play an app that isn't approved yet, beside its developer.
     #[serde(default = "d_app_testers")]
     pub testers: usize,

@@ -237,6 +237,8 @@ pub struct Apps {
     pub sign_in_needs_key: bool,
     pub testers: usize,
     pub per_developer: usize,
+    /// What operators approve needs a seal by this key ([`crate::seal`]).
+    pub seal_key: Option<String>,
     /// The games the network has already ([`crate::first_apps`]) aren't in: until they are, nobody else makes an app, or one of
     /// their ids would be gone.
     pub incomplete: std::sync::atomic::AtomicBool,
@@ -275,6 +277,7 @@ impl Apps {
             moderator_role: cfg.moderator_role.clone(),
             unnamed_for: cfg.unnamed_for.clone(),
             sign_in_needs_key: !cfg.unnamed_sign_in,
+            seal_key: cfg.seal_key.as_deref().map(public_key).transpose().map_err(|_| "apps.seal_key is the public key that `server seal new-key` showed")?,
             testers: cfg.testers,
             per_developer: cfg.per_developer,
             ..Self::default()
