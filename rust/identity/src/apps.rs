@@ -588,8 +588,8 @@ pub struct Fields {
     pub authors: Option<Vec<Author>>,
 }
 
-/// Who made an app, as its developer writes it.
-fn authors(sent: &[Author]) -> Done<Vec<Author>> {
+/// Who made an app, as its developer writes it. `had`: those it names already.
+fn authors(sent: &[Author], had: &[Author], role: Role) -> Done<Vec<Author>> {
     if sent.len() > MAX_AUTHORS {
         return Err(no(400, "APP_INVALID", format!("an app names at most {MAX_AUTHORS} authors")));
     }
@@ -597,6 +597,9 @@ fn authors(sent: &[Author]) -> Done<Vec<Author>> {
         let name = clean_text(&a.name, 200).replace('\n', " ");
         if !(2..=40).contains(&name.chars().count()) || !plain_name(&name) {
             return Err(no(400, "APP_INVALID", "an author's name has 2 to 40 letters, digits and plain signs: no quotes, backslashes or braces"));
+        }
+        if role != Role::Operator && sounds_like_ours(&name) && !had.iter().any(|h| h.name == name) {
+            return Err(no(400, "APP_NAME_OURS", "an author can't sound like the network itself: leave out \"Infinity\" and \"official\""));
         }
         Ok(Author { name, link: link(&a.link, "an author's page", MAX_LINK)? })
     };
@@ -677,7 +680,7 @@ impl Fields {
             app.steamgriddb = n;
         }
         if let Some(a) = &self.authors {
-            app.authors = authors(a)?;
+            app.authors = authors(a, &was.authors, role)?;
         }
         if app.is_launcher() {
             (app.rooms, app.servers, app.records) = (false, "none".into(), String::new());
@@ -1832,6 +1835,11 @@ pub(crate) mod tests {
         ] {
             assert_eq!(code(change(bad.clone(), 12)), "APP_INVALID", "{bad:?}");
         }
+        assert_eq!(code(change(Fields { authors: Some(vec![by("Infinity Official", "")]), ..Fields::default() }, 12)), "APP_NAME_OURS");
+        let ours = || Fields { authors: Some(vec![by("Infinity", "")]), ..Fields::default() };
+        t.r.change_app("starblazer", &ours(), &t.boss, 12).unwrap();
+        change(ours(), 12).unwrap(); // one that an operator put there may stay
+        change(Fields { authors: Some(vec![]), ..Fields::default() }, 12).unwrap();
         change(sources(), 13).unwrap();
         let app = t.r.act_on_app("starblazer", Act::Approve, "", &t.boss, None, 14).unwrap();
         let v = app.told(&[]);

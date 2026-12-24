@@ -7,7 +7,12 @@
 //!
 //! Another database takes: a file like `sqlite.rs`, with its `Driver`, its tables and their triggers, and one line in [`open`].
 //! In PostgreSQL a place is `$1` for `?1`, a column of numbers is a `bigint`, and `app_patches.facts` is `jsonb`, which the search
-//! for equal files looks into. The test at the end keeps words out of the SQL that only one of them knows.
+//! for equal files looks into. The test at the end keeps words out of the SQL that only one of them knows. It can't know the rest,
+//! and none of this has met a real PostgreSQL yet. Expect to look at: a comparison or an `EXISTS` read as a number, `SUM` of a
+//! `bigint` (a `numeric` there), the order of empty values, and a parameter whose type has to be named.
+//!
+//! There is one connection, and whoever asks waits for the answer: right for a file, and slow for a database on another machine.
+//! With one, the accounts want a few connections.
 
 pub(crate) mod sqlite;
 
@@ -44,7 +49,8 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// One database that is open.
+/// One database that is open. Once a statement in a transaction has failed, nobody asks anything more of it but `ROLLBACK`:
+/// PostgreSQL wouldn't answer.
 pub trait Driver: Send {
     /// Runs a statement; how many rows it changed.
     fn execute(&self, sql: &str, with: &[Value]) -> Result<usize>;
@@ -293,6 +299,10 @@ mod tests {
         let tx = c.transaction().unwrap();
         add(&tx, "bob").unwrap();
         assert!(matches!(add(&tx, "bob"), Err(Error::Constraint(_))));
+        drop(tx);
+        assert_eq!(names(&c), ["ann"], "one that failed takes the others with it");
+        let tx = c.transaction().unwrap();
+        add(&tx, "bob").unwrap();
         tx.commit().unwrap();
         assert_eq!(names(&c), ["ann", "bob"]);
     }
