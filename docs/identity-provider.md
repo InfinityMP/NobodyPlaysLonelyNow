@@ -367,7 +367,10 @@ first, as an **app**, on the network's own site. It needs sign-in with Discord, 
 **What an app is.** An id (3 to 24 of `a-z 0-9`, never changed, the `game` its passes name), a name, a description, a square
 picture, a contact, whether it has rooms and which servers it has (`none`, `listed`: those registered, `anyone`: whoever runs
 one), the links to its source code, and its developer. `kind` is `game` or `launcher`: a launcher signs a player in to every
-game and is played on nothing itself.
+game and is played on nothing itself. A game's app also says what it is, `form`: a multiplayer `mod` for a game that is there
+without it, or a whole `recomp` that has multiplayer built in. It has the number of its game on SteamGridDB (`steamgriddb`), from which the
+site takes the game's cover, and up to 8 `authors`, each a name and a page if they have one: whoever made it, when that isn't the
+developer alone.
 
 **Its keys.** They are two things, and only one is a secret:
 
@@ -383,8 +386,8 @@ did it, never the name), and can be appealed once within 30 days; whoever did it
 developer deleted their account is paused. A developer's ban is on their Discord account too, whatever gamertag that has next.
 All of it is in the app's history, a table that takes no change and no deletion; a developer makes 300 changes a day at most.
 
-**What players see of it.** Once it is public: the name, the description and the picture an operator last looked at. A change
-waits to be looked at (`"changedSince"`), and players see the old ones until then. No app takes a name that reads like that of a
+**What players see of it.** Once it is public: the name, the description, the picture, the authors, the game and the source links
+an operator last looked at. A change waits to be looked at (`"changedSince"`), and players see the old ones until then. No app takes a name that reads like that of a
 public one, or of a game in `[games]`; the ids in `[games]` and `[game_aliases]` are the operators' to give.
 
 **A sign-in to an app.** The game sends its key along: `POST discord/oauth/begin {"device", "appKey"}`. The `url` it gets is on
@@ -423,7 +426,8 @@ asks of the Identity Provider and of `site_url` itself is for no game, and alway
 every address they ask a token for.
 
 **What anybody may read.** `GET /identity/v1/apps` lists them: id, kind, state, rooms, servers and their public keys; for those
-approved also the name, description, picture, developer and whether they are verified, records server, source links, servers' addresses
+approved also the name, description, picture, developer and whether they are verified, records server, source links, servers' addresses,
+`authors` (`[{"name", "link"}]`, the developer if they named nobody), a game's `form` and `steamgriddb`,
 and `platforms`, where players can get something of it: `pc` ("Files for the PC") and `switch` ("Crossplay with a console").
 `GET /identity/v1/apps/<id>/image` is the picture.
 
@@ -454,6 +458,9 @@ servers = "listed"                             # none, listed or anyone
 game_source = "https://git.example.net/game"
 server_source = "https://git.example.net/server"
 records = ""                                   # its records server, if it has one
+form = "mod"                                   # or recomp: a whole one with multiplayer built in
+steamgriddb = 1234                             # its game's number on SteamGridDB
+authors = [{ name = "Dev", link = "https://dev.example" }]  # none: its developer
 image = "starblazer.png"                       # beside this file
 approved = true                                # false: in test
 

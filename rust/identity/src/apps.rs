@@ -18,8 +18,8 @@
 //! with its developer and all they have). Whatever is done to an app is in its history, which can only grow. A developer's
 //! ban is on the account and on its Discord account: neither a new gamertag nor a new account is a way around it.
 //!
-//! What players see of an app, its name, its description and its picture, is what an operator last looked at: a public app
-//! that takes another's name shows it to nobody before.
+//! What players see of an app, its name, its description, its picture, its authors and its links, is what an operator last
+//! looked at: a public app that takes another's name shows it to nobody before.
 //!
 //! This file has the rules and the tables; [`crate::site`] the calls the network's site makes.
 
@@ -41,6 +41,11 @@ use crate::token::valid_audience;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 pub const KINDS: [&str; 2] = ["game", "launcher"];
+/// What a game's app is: a multiplayer mod for a game that is there without it, or a whole recomp that has multiplayer built in.
+pub const FORMS: [&str; 2] = ["mod", "recomp"];
+pub const MAX_AUTHORS: usize = 8;
+/// More than any game's number on SteamGridDB.
+const MAX_ART: u64 = 1_000_000_000;
 /// Which servers an app's passes are good for: it has none, those with a registered key, or whoever runs one.
 pub const SERVERS: [&str; 3] = ["none", "listed", "anyone"];
 /// App keys in use at once: one, and the next while players update.
@@ -89,7 +94,11 @@ pub(crate) const SCHEMA: &str = "
         changed       INTEGER NOT NULL,
         seen_name        TEXT NOT NULL DEFAULT '', -- as an operator last looked at it: what players see once it is public
         seen_description TEXT NOT NULL DEFAULT '',
-        seen_image       TEXT NOT NULL DEFAULT ''
+        seen_image       TEXT NOT NULL DEFAULT '',
+        form          TEXT NOT NULL DEFAULT 'mod',
+        steamgriddb   INTEGER NOT NULL DEFAULT 0, -- the game's number there, for its art
+        authors       TEXT NOT NULL DEFAULT '[]', -- Author, as JSON
+        seen_more     TEXT NOT NULL DEFAULT ''    -- Shown, as an operator last looked at it
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS apps_owner ON apps(owner);
     CREATE TABLE IF NOT EXISTS app_images (       -- the one it has, and the one players see
@@ -395,6 +404,36 @@ fn secret_key(app: &str) -> (String, String) {
     (format!("secret_{app}_{}", B64.encode(seed)), B64.encode(public.as_bytes()))
 }
 
+/// The columns that a database from before them lacks.
+pub(crate) const SINCE_FORMS: &str = "
+    ALTER TABLE apps ADD COLUMN form TEXT NOT NULL DEFAULT 'mod';
+    ALTER TABLE apps ADD COLUMN steamgriddb INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE apps ADD COLUMN authors TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE apps ADD COLUMN seen_more TEXT NOT NULL DEFAULT '';
+    UPDATE apps SET form = '' WHERE kind = 'launcher';
+    UPDATE apps SET seen_more = json_object('form', form, 'gameSource', game_source, 'serverSource', server_source) WHERE public IS NOT NULL;
+";
+
+/// Who made an app: a name, and a page of theirs if they want one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Author {
+    pub name: String,
+    #[serde(default)]
+    pub link: String,
+}
+
+/// What players see of an app besides its name, its description and its picture.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Shown {
+    pub form: String,
+    pub steamgriddb: u64,
+    pub authors: Vec<Author>,
+    pub game_source: String,
+    pub server_source: String,
+}
+
 /// One app, as it is kept.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -443,6 +482,14 @@ pub struct App {
     pub seen_name: String,
     pub seen_description: String,
     pub seen_image: String,
+    /// One of [`FORMS`]; empty for a launcher.
+    pub form: String,
+    /// The game's number on SteamGridDB, for its cover on the network's site; 0: none given.
+    pub steamgriddb: u64,
+    /// Who made it; none: its developer.
+    pub authors: Vec<Author>,
+    /// Like `seen_name`: the rest of what players see.
+    pub seen: Shown,
 }
 
 /// The ban of the account $uid, or of its Discord account: `d` in a query of `developers d`.
@@ -464,7 +511,7 @@ const APP: &str = concat!(
     "), a.seen_name, a.seen_description, a.seen_image, EXISTS (SELECT 1 FROM verified_developers v WHERE v.uid = a.owner),
     (SELECT group_concat(c.platform ORDER BY c.platform) FROM app_crossplay c WHERE c.app = a.id
          AND EXISTS (SELECT 1 FROM app_patches p WHERE p.app = c.app AND p.platform = c.platform AND p.state = 'approved')),
-    (SELECT COUNT(*) FROM app_patches p WHERE p.app = a.id AND p.state = 'waiting') FROM apps a"
+    (SELECT COUNT(*) FROM app_patches p WHERE p.app = a.id AND p.state = 'waiting'), a.form, a.steamgriddb, a.authors, a.seen_more FROM apps a"
 );
 
 fn app_row(r: &Row) -> rusqlite::Result<App> {
@@ -502,6 +549,10 @@ fn app_row(r: &Row) -> rusqlite::Result<App> {
         developer_verified: r.get(28)?,
         platforms: r.get::<_, Option<String>>(29)?.map(|c| c.split(',').map(String::from).collect()).unwrap_or_default(),
         patches_waiting: n(30)?,
+        form: r.get(31)?,
+        steamgriddb: n(32)?,
+        authors: serde_json::from_str(&r.get::<_, String>(33)?).unwrap_or_default(),
+        seen: serde_json::from_str(&r.get::<_, String>(34)?).unwrap_or_default(),
     })
 }
 
@@ -530,6 +581,16 @@ impl App {
         }
     }
 
+    /// The rest of what players see of it, like [`App::face`].
+    pub fn shown(&self) -> Shown {
+        if self.public.is_some() { self.seen.clone() } else { self.as_it_is() }
+    }
+
+    fn as_it_is(&self) -> Shown {
+        let (form, authors) = (self.form.clone(), self.authors.clone());
+        Shown { form, steamgriddb: self.steamgriddb, authors, game_source: self.game_source.clone(), server_source: self.server_source.clone() }
+    }
+
     /// Players may read that we know who its developer is.
     pub fn verified(&self) -> bool {
         self.developer_verified && self.developer.is_some() && !self.developer_banned
@@ -549,6 +610,7 @@ impl App {
     fn seen(&mut self, tx: &Transaction, now: u64) -> Done<()> {
         self.looked = now.max(self.changed);
         (self.seen_name, self.seen_description, self.seen_image) = (self.name.clone(), self.description.clone(), self.image.clone());
+        self.seen = self.as_it_is();
         self.drop_images(tx)
     }
 
@@ -573,6 +635,7 @@ impl App {
             _ if self.server_source.is_empty() && (self.servers != "none" || !self.records.is_empty()) => "the link to its server's source code",
             _ if self.description.is_empty() => "a description",
             _ if self.image.is_empty() => "an image",
+            _ if self.steamgriddb == 0 && !self.is_launcher() => "the number of its game on SteamGridDB, for the cover",
             _ => return Ok(()),
         };
         Err(no(409, "APP_NOT_READY", format!("Before {} can be approved, it needs {lacks}.", self.name)))
@@ -597,7 +660,14 @@ impl App {
             v["verified"] = json!(self.verified());
             v["platforms"] = json!(self.platforms);
             v["records"] = json!(self.records);
-            v["source"] = json!({"game": self.game_source, "server": self.server_source});
+            let shown = self.shown();
+            v["source"] = json!({"game": shown.game_source, "server": shown.server_source});
+            let developer = || self.developer.iter().map(|d| Author { name: d.clone(), link: String::new() }).collect();
+            v["authors"] = json!(if shown.authors.is_empty() { developer() } else { shown.authors });
+            if !self.is_launcher() {
+                v["form"] = json!(shown.form);
+                v["steamgriddb"] = json!(shown.steamgriddb);
+            }
         }
         v
     }
@@ -626,6 +696,24 @@ pub struct Fields {
     pub game_source: Option<String>,
     pub server_source: Option<String>,
     pub records: Option<String>,
+    pub form: Option<String>,
+    pub steamgriddb: Option<u64>,
+    pub authors: Option<Vec<Author>>,
+}
+
+/// Who made an app, as its developer writes it.
+fn authors(sent: &[Author]) -> Done<Vec<Author>> {
+    if sent.len() > MAX_AUTHORS {
+        return Err(no(400, "APP_INVALID", format!("an app names at most {MAX_AUTHORS} authors")));
+    }
+    let one = |a: &Author| {
+        let name = clean_text(&a.name, 200).replace('\n', " ");
+        if !(2..=40).contains(&name.chars().count()) || !plain_name(&name) {
+            return Err(no(400, "APP_INVALID", "an author's name has 2 to 40 letters, digits and plain signs: no quotes, backslashes or braces"));
+        }
+        Ok(Author { name, link: link(&a.link, "an author's page", MAX_LINK)? })
+    };
+    sent.iter().map(one).collect()
 }
 
 /// A link that somebody typed, or nothing.
@@ -689,8 +777,24 @@ impl Fields {
             app.servers = s.clone();
         }
         app.rooms = self.rooms.unwrap_or(app.rooms);
+        if let Some(f) = &self.form {
+            if !FORMS.contains(&f.as_str()) {
+                return Err(no(400, "APP_INVALID", format!("form is one of {}", FORMS.join(", "))));
+            }
+            app.form = f.clone();
+        }
+        if let Some(n) = self.steamgriddb {
+            if n > MAX_ART {
+                return Err(no(400, "APP_INVALID", "that is no game's number on SteamGridDB"));
+            }
+            app.steamgriddb = n;
+        }
+        if let Some(a) = &self.authors {
+            app.authors = authors(a)?;
+        }
         if app.is_launcher() {
             (app.rooms, app.servers, app.records) = (false, "none".into(), String::new());
+            (app.form, app.steamgriddb) = (String::new(), 0);
         }
         if app.public.is_some() {
             app.ready()?; // it stays what was approved
@@ -703,11 +807,23 @@ impl Fields {
             ("source of the game", was.game_source, app.game_source.clone()),
             ("source of the server", was.server_source, app.server_source.clone()),
             ("records server", was.records, app.records.clone()),
+            ("what it is", was.form, app.form.clone()),
+            ("game on SteamGridDB", number(was.steamgriddb), number(app.steamgriddb)),
+            ("authors", named(&was.authors), named(&app.authors)),
         ];
         let mut changed: Vec<String> = told.into_iter().filter(|(_, a, b)| a != b).map(|(k, a, b)| format!("{k}: {} -> {}", or_none(&a), or_none(&b))).collect();
         changed.extend([("description", was.description != app.description), ("contact", was.contact != app.contact)].iter().filter(|(_, c)| *c).map(|(k, _)| k.to_string()));
         Ok(changed)
     }
+}
+
+fn number(n: u64) -> String {
+    if n == 0 { String::new() } else { n.to_string() }
+}
+
+fn named(authors: &[Author]) -> String {
+    let one = |a: &Author| if a.link.is_empty() { a.name.clone() } else { format!("{} ({})", a.name, a.link) };
+    authors.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 fn or_none(s: &str) -> &str {
@@ -842,11 +958,12 @@ fn save(tx: &Transaction, a: &App) -> Done<()> {
     tx.execute(
         "UPDATE apps SET name = ?2, description = ?3, image = ?4, contact = ?5, rooms = ?6, servers = ?7, game_source = ?8, server_source = ?9,
              records = ?10, public = ?11, asked = ?12, looked = ?13, hold = ?14, hold_role = ?15, hold_who = ?16, hold_reason = ?17, hold_at = ?18,
-             test_code = ?19, changed = ?20, seen_name = ?21, seen_description = ?22, seen_image = ?23 WHERE id = ?1",
+             test_code = ?19, changed = ?20, seen_name = ?21, seen_description = ?22, seen_image = ?23, form = ?24, steamgriddb = ?25, authors = ?26,
+             seen_more = ?27 WHERE id = ?1",
         params![
             a.id, a.name, a.description, a.image, a.contact, a.rooms, a.servers, a.game_source, a.server_source, a.records, n(a.public), n(a.asked),
             a.looked as i64, a.hold, a.hold_role, a.hold_who, a.hold_reason, a.hold_at as i64, a.test_code, a.changed as i64, a.seen_name,
-            a.seen_description, a.seen_image
+            a.seen_description, a.seen_image, a.form, a.steamgriddb as i64, json!(a.authors).to_string(), json!(a.seen).to_string()
         ],
     )?;
     Ok(())
@@ -973,7 +1090,9 @@ impl Registry {
         if fields.name.is_none() || fields.contact.is_none() {
             return Err(no(400, "APP_INVALID", "an app needs a name and a contact"));
         }
-        let mut app = App { id: id.into(), kind: kind.into(), servers: "none".into(), owner: by.uid.clone(), created: now, changed: now, ..App::default() };
+        let mut app = App {
+            id: id.into(), kind: kind.into(), servers: "none".into(), form: FORMS[0].into(), owner: by.uid.clone(), created: now, changed: now, ..App::default()
+        };
         fields.write(&mut app, by.role)?;
         if banned(tx, &by.uid)?.is_some() {
             return Err(no(403, "DEVELOPER_BANNED", "this account may not make apps"));
@@ -985,11 +1104,12 @@ impl Registry {
             return Err(no(409, "TOO_MANY_APPS", format!("one developer has at most {most} apps")));
         }
         let made = tx.execute(
-            "INSERT OR IGNORE INTO apps (id, name, kind, description, owner, contact, rooms, servers, game_source, server_source, records, created, changed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            "INSERT OR IGNORE INTO apps (id, name, kind, description, owner, contact, rooms, servers, game_source, server_source, records, created, changed,
+                 form, steamgriddb, authors)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
             params![
                 app.id, app.name, app.kind, app.description, app.owner, app.contact, app.rooms, app.servers, app.game_source, app.server_source,
-                app.records, now as i64
+                app.records, now as i64, app.form, app.steamgriddb as i64, json!(app.authors).to_string()
             ],
         )?;
         if made == 0 {
@@ -1748,7 +1868,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sources() -> Fields {
         let at = |s: &str| Some(format!("https://git.example.net/{s}"));
-        Fields { description: Some("A game.".into()), game_source: at("game"), server_source: at("server"), ..Fields::default() }
+        Fields { description: Some("A game.".into()), game_source: at("game"), server_source: at("server"), steamgriddb: Some(1234), ..Fields::default() }
     }
 
     pub(crate) fn code<T: std::fmt::Debug>(r: Done<T>) -> &'static str {
@@ -1817,6 +1937,74 @@ pub(crate) mod tests {
         for sql in ["DELETE FROM app_history", "UPDATE app_history SET what = 'nothing'"] {
             assert!(db.execute(sql, []).unwrap_err().to_string().contains("only grows"), "{sql}");
         }
+    }
+
+    /// Its cover, who made it and where its source is: players see what an operator saw.
+    #[test]
+    fn an_app_names_its_game_and_its_authors() {
+        let t = start();
+        let by = |name: &str, link: &str| Author { name: name.into(), link: link.into() };
+        let change = |f: Fields, at: u64| t.r.change_app("starblazer", &f, &t.dev, at);
+        t.r.make_app("starblazer", "game", &fields("Star Blazer"), &t.dev, 5, 10).unwrap();
+        change(Fields { steamgriddb: None, ..sources() }, 11).unwrap();
+        t.r.set_app_image("starblazer", &png(256), &t.dev, 11).unwrap();
+        let ask = |at: u64| t.r.act_on_app("starblazer", Act::Ask, "", &t.dev, None, at);
+        assert!(ask(12).unwrap_err().message.contains("SteamGridDB"));
+        for bad in [
+            Fields { form: Some("game".into()), ..Fields::default() },
+            Fields { steamgriddb: Some(u64::MAX), ..Fields::default() },
+            Fields { authors: Some(vec![by("x", "")]), ..Fields::default() },
+            Fields { authors: Some(vec![by("Ann", "http://ann.example")]), ..Fields::default() },
+            Fields { authors: Some(vec![by("Ann", ""); MAX_AUTHORS + 1]), ..Fields::default() },
+        ] {
+            assert_eq!(code(change(bad.clone(), 12)), "APP_INVALID", "{bad:?}");
+        }
+        change(sources(), 13).unwrap();
+        let app = t.r.act_on_app("starblazer", Act::Approve, "", &t.boss, None, 14).unwrap();
+        let v = app.told(&[]);
+        assert_eq!((v["form"].as_str(), v["steamgriddb"].as_u64(), &v["authors"]), (Some("mod"), Some(1234), &json!([{"name": "Dev", "link": ""}])));
+
+        let new = Fields {
+            form: Some("recomp".into()),
+            steamgriddb: Some(77),
+            authors: Some(vec![by(" Ann ", "https://ann.example"), by("Bob", "")]),
+            game_source: Some("https://evil.example/game".into()),
+            ..Fields::default()
+        };
+        change(new, 20).unwrap();
+        let app = t.r.app("starblazer").unwrap().unwrap();
+        assert_eq!(app.told(&[]), v, "nobody has looked at it");
+        assert_eq!((app.steamgriddb, app.seen.steamgriddb, app.authors[0].name.as_str()), (77, 1234, "Ann"));
+        let line = &t.r.app_history("starblazer", "").unwrap()[0].detail;
+        assert!(line.contains("game on SteamGridDB: 1234 -> 77") && line.contains("authors: none -> Ann (https://ann.example), Bob"), "{line}");
+        let v = t.r.act_on_app("starblazer", Act::Looked, "", &t.boss, None, 21).unwrap().told(&[]);
+        assert_eq!((v["form"].as_str(), v["steamgriddb"].as_u64(), v["authors"][1]["name"].as_str()), (Some("recomp"), Some(77), Some("Bob")));
+        assert_eq!(v["source"]["game"], "https://evil.example/game");
+        assert_eq!(code(change(Fields { steamgriddb: Some(0), ..Fields::default() }, 22)), "APP_NOT_READY");
+
+        // A launcher is for no game.
+        let (dock, _) = t.r.make_app("dock", "launcher", &Fields { form: Some("recomp".into()), steamgriddb: Some(5), ..fields("Dock") }, &t.dev, 5, 10).unwrap();
+        assert_eq!((dock.form.as_str(), dock.steamgriddb), ("", 0));
+    }
+
+    /// A database from before an app had these: what was public stays as an operator saw it.
+    #[test]
+    fn older_apps_keep_what_players_see() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        let old = SCHEMA.split("        form          TEXT").next().unwrap().trim_end().trim_end_matches(',').to_string() + ") WITHOUT ROWID;";
+        c.execute_batch(&old).unwrap();
+        for (id, kind, public) in [("old", "game", "5"), ("test", "game", "NULL"), ("dock", "launcher", "5")] {
+            c.execute_batch(&format!(
+                "INSERT INTO apps (id, name, kind, description, owner, contact, rooms, servers, game_source, server_source, records, public, created, changed)
+                 VALUES ('{id}', '{id}', '{kind}', '', 'u', 'c', 0, 'none', 'https://git.example.net/{id}', '', '', {public}, 1, 1)"
+            ))
+            .unwrap();
+        }
+        c.execute_batch(SINCE_FORMS).unwrap();
+        let seen = |id: &str| c.query_row("SELECT form, seen_more FROM apps WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        let shown: Shown = serde_json::from_str(&seen("old").1).unwrap();
+        assert_eq!((shown.form.as_str(), shown.game_source.as_str(), shown.steamgriddb), ("mod", "https://git.example.net/old", 0));
+        assert_eq!((seen("test").1.as_str(), seen("dock").0.as_str()), ("", ""));
     }
 
     #[test]

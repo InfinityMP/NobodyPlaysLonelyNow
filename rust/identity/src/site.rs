@@ -291,7 +291,7 @@ async fn asked(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<AskedQue
     let mut v = terms(&a, o, player.as_deref(), &q.discord_id, &q.username);
     v["app"] = json!({
         "id": app.id, "name": name, "kind": app.kind, "description": description, "image": image, "developer": app.developer,
-        "verified": app.verified(), "state": app.state(), "source": app.game_source,
+        "verified": app.verified(), "state": app.state(), "source": app.shown().game_source,
     });
     v["device"] = json!(clean_text(&asking.device, 40));
     v["shownCode"] = json!(shown_code(&asking.code));

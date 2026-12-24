@@ -241,6 +241,15 @@ pub struct FirstApp {
     pub server_source: String,
     #[serde(default)]
     pub records: String,
+    /// `mod` or `recomp`.
+    #[serde(default = "d_app_form")]
+    pub form: String,
+    /// The game's number on SteamGridDB.
+    #[serde(default)]
+    pub steamgriddb: u64,
+    /// Who made it; none: its developer.
+    #[serde(default)]
+    pub authors: Vec<FirstAuthor>,
     /// Its picture, relative to the file.
     #[serde(default)]
     pub image: Option<PathBuf>,
@@ -249,6 +258,14 @@ pub struct FirstApp {
     pub approved: bool,
     #[serde(default)]
     pub server: Vec<FirstServer>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstAuthor {
+    pub name: String,
+    #[serde(default)]
+    pub link: String,
 }
 
 /// `[[app.server]]`: one that has its key already.
@@ -272,6 +289,7 @@ impl FirstApps {
 }
 
 fn d_app_kind() -> String { "game".into() }
+fn d_app_form() -> String { "mod".into() }
 fn d_app_servers() -> String { "none".into() }
 
 fn yes() -> bool { true }

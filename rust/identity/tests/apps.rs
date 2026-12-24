@@ -176,7 +176,7 @@ impl Idp {
     /// The app every test starts from: its app key.
     async fn star_blazer(&self) -> String {
         let fields = json!({"name": "Star Blazer", "contact": "dev@example.net", "description": "Ships.", "rooms": true, "servers": "listed",
-            "gameSource": "https://git.example.net/game", "serverSource": "https://git.example.net/server"});
+            "gameSource": "https://git.example.net/game", "serverSource": "https://git.example.net/server", "steamgriddb": 1234});
         let made = self.site(DEV, "apps", json!({"id": "starblazer", "kind": "game", "fields": fields})).await.ok();
         assert_eq!((made["app"]["state"].as_str(), made["app"]["developer"].as_str()), (Some("test"), Some("Dev")));
         let server = self.site(DEV, "apps/starblazer/servers", json!({"name": "Europe", "address": OURS})).await.ok();
@@ -535,7 +535,7 @@ async fn anyone_s_server_is_not_another_game_s() {
     let here = t.here("Ana", &t.sign_in(&key, PLAYER).await).await;
     let (server, records) = ("https://eu.moonracer.example", "https://records.moonracer.example");
     let fields = json!({"name": "Moon Racer", "contact": "dev@example.net", "description": "Karts.", "servers": "anyone", "records": records,
-        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server"});
+        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server", "steamgriddb": 1234});
     t.site(DEV, "apps", json!({"id": "moonracer", "kind": "game", "fields": fields})).await.ok();
     let added = t.site(DEV, "apps/moonracer/servers", json!({"name": "Europe", "address": server})).await.ok();
     // Until it is public, naming an address takes it from nobody.
@@ -573,7 +573,7 @@ async fn a_ban_that_ends_takes_no_address_back() {
     let ban = async |ban: bool| t.site(BOSS, "developers", json!({"name": "Dev", "ban": ban, "reason": "Sells seats."})).await;
     act("ban").await.ok();
     let fields = json!({"name": "Moon Racer", "contact": "ana@example.net", "description": "Karts.", "servers": "listed",
-        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server"});
+        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server", "steamgriddb": 1234});
     t.site(PLAYER, "apps", json!({"id": "moonracer", "kind": "game", "fields": fields})).await.ok();
     let added = t.site(PLAYER, "apps/moonracer/servers", json!({"name": "Europe", "address": OURS})).await.ok();
     t.publish_app(PLAYER, "moonracer").await;
