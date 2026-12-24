@@ -781,7 +781,8 @@ server. What it then shows (boards, records, profile stats) is read from those f
 1. **Split the code, nothing visible changes.** *Done.* A new crate `identity` takes `registry`, `names`, `presence`,
    `privacy`, friends, invitations and reports out of `seat`. The `seat` server embeds it for local identity, serving
    the same routes. Every existing test passes unchanged.
-2. **The Identity Provider program:** *Done.* `identity-server serve [config/identity.toml]` (or `server identity`, in a game server's program) serves under `/identity/v1`:
+2. **The Identity Provider program:** *Done.* `identity-server serve [config/identity.toml]` (or `server identity`, in a game server's program, which then speaks to players under the
+   game's name, tells the game's version and reads `<GAME>_LOG_REQUESTS`; its own program has `[identity] name`, its own version and `IDENTITY_LOG_REQUESTS`) serves under `/identity/v1`:
    - the accounts, as a seat server serves them under `/seat/v1`: `profiles`, `presence`, `privacy`, `friends`,
      `invites`, `reports` and their admin calls (`identity-server admin ...`);
    - `GET admin/stats` `{"registered", "online", "playing", "games": {id: {"playing", "initials"}}, "otherGames"}`:
