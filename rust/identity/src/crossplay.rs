@@ -1275,6 +1275,18 @@ mod tests {
         let last = &t.r.app_history("starblazer", "").unwrap()[0];
         assert_eq!((last.what.as_str(), last.detail.as_str()), ("version sealed", "0.2.0 for the PC"));
 
+        // Another game's patch with the very same version: each takes its own seal alone, and leaves the other's where it is.
+        let other = Facts { game_id: format!("{:016X}", 7), sha256: facts("other").sha256, url: facts("other").url, ..facts("0.2.0") };
+        let p = t.add(other).unwrap();
+        t.r.act_on_patch("starblazer", p.id, Act::Approve, "", false, &t.boss, 33).unwrap();
+        assert_eq!(waits(), ["switch 0.2.0"]);
+        send(&two.facts, &sealed(&two.facts)).unwrap();
+        assert_eq!(waits(), ["switch 0.2.0"], "the first game's seal is not this one's");
+        send(&p.facts, &sealed(&p.facts)).unwrap();
+        let mut games: Vec<Value> = t.told().1.as_array().unwrap().iter().filter(|v| v["state"] == "ok").map(|v| json!([v["gameId"], v["version"], v["seal"]])).collect();
+        games.sort_by_key(|g| g[0].to_string());
+        assert_eq!(games, [json!([p.facts.game(), "0.2.0", sealed(&p.facts)]), json!([GAME, "0.2.0", sealed(&two.facts)])]);
+
         // An app that is banned waits for nothing.
         let five = t.out("0.5.0");
         assert_eq!(waits(), ["switch 0.5.0"]);

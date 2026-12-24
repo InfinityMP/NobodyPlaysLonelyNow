@@ -685,7 +685,8 @@ Until a version has its seal, players keep the one before.
 **What it doesn't do.** Names, texts, pictures and links aren't signed; the hash says which bytes they lead to. Neither are `withdrawn` and `paused`, nor their reasons:
 whoever has the server can hide or make up either, and can offer a sealed version that is no longer the newest, also one that was withdrawn. So a reader
 
-- never goes from a version to an older one, also not when the newer one is said to be withdrawn: it remembers the highest version it installed of an app, and takes nothing below;
+- never goes from a version to an older one, also not when the newer one is said to be withdrawn: it remembers the highest version it installed of an app (on a console, of an app for each
+  `gameId`, since each game's patch has versions of its own), and takes nothing below;
 - keeps the last list it got, so that what was withdrawn stays so without a connection.
 
 That leaves a player who never had the app: a server that was broken into can give them an old sealed version. And a program that fetches its own updates goes around all of
