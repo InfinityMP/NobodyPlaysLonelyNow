@@ -41,7 +41,9 @@ const FORMAT: u32 = 1;
 const MAX_LINK: usize = 390;
 const MAX_SIZE: u64 = 64 << 20;
 const MAX_FILES: usize = 48;
-const MAX_NAME: usize = 122;
+/// Folders its files are in. The app remembers those it makes on the card, 24 at most over all versions of a patch, and three are
+/// around the patch.
+const MAX_FOLDERS: usize = 16;const MAX_NAME: usize = 122;
 /// Games an app has patches for.
 const MAX_GAMES: usize = 8;
 /// Files that say something about a patch and aren't installed.
@@ -50,8 +52,10 @@ const PAPERS: [&str; 4] = ["patch.json", "patch.sig", "README.txt", "LICENSE.txt
 const LOGIN: &str = "romfs/infinity/login.txt";
 /// The side of the pictures the console gets.
 const ICON: u32 = 256;
-/// A list larger than this is more than the console's app reads. It is said in the log, never cut.
-const MAX_LIST: usize = 256 * 1024;
+/// A reader takes 4 MB. The log says it when the list is past a quarter of that; it is never cut.
+const LONG_LIST: usize = 1 << 20;
+/// What players read when a developer withdraws a version. The developer's own words are for the history: nobody has looked at them.
+const TAKEN_BACK: &str = "Its developer has withdrawn this version.";
 
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS app_crossplay (    -- its developer has it on
@@ -186,7 +190,8 @@ fn no_place(name: &str) -> Option<&'static str> {
 
 fn version_of(text: &str) -> Option<semver::Version> {
     let v = semver::Version::parse(text).ok().filter(|_| text.len() <= 47)?;
-    [v.major, v.minor, v.patch].iter().all(|n| *n < 1_000_000_000).then_some(v)
+    // What follows a plus sign makes no newer version for the console.
+    (v.build.is_empty() && [v.major, v.minor, v.patch].iter().all(|n| *n < 1_000_000_000)).then_some(v)
 }
 
 impl Facts {
@@ -237,6 +242,13 @@ impl Facts {
         let installed = self.files.iter().filter(|f| !PAPERS.contains(&f.name.as_str())).count();
         if !(1..=MAX_FILES).contains(&installed) {
             return invalid(format!("a patch installs 1 to {MAX_FILES} files"));
+        }
+        let mut folders: BTreeSet<&str> = there.iter().flat_map(|f| f.match_indices('/').map(|(i, _)| &f[..i])).collect();
+        if self.login {
+            folders.extend(["romfs", "romfs/infinity"]);
+        }
+        if folders.len() > MAX_FOLDERS {
+            return invalid(format!("a patch has at most {MAX_FOLDERS} folders, each inside another counted too"));
         }
         Ok(self)
     }
@@ -324,7 +336,7 @@ impl Registry {
             if let Some(last) = last.filter(|last| version_of(&facts.version).is_none_or(|v| v <= *last)) {
                 return Err(no(409, "PATCH_VERSION", format!("players had version {last} already: the next one is higher, in patch.json too")));
             }
-            let games: BTreeSet<&str> = others.iter().map(|p| p.facts.game_id.as_str()).collect();
+            let games: BTreeSet<&str> = others.iter().filter(|p| !p.is("refused")).map(|p| p.facts.game_id.as_str()).collect();
             if games.len() >= MAX_GAMES {
                 return Err(no(409, "TOO_MANY_PATCHES", format!("an app has patches for at most {MAX_GAMES} games")));
             }
@@ -364,6 +376,7 @@ impl Registry {
             }
             let fits = match act {
                 Act::Withdraw => p.is("approved") || p.is("replaced"),
+                Act::TakeBack => p.is("waiting") || p.is("refused"),
                 _ => p.is("waiting"),
             };
             if !fits {
@@ -391,9 +404,10 @@ impl Registry {
                     "patch taken back"
                 }
                 Act::Withdraw => {
-                    decide(tx, patch, "withdrawn", &why, now)?;
+                    let told = if by.role == Role::Developer { TAKEN_BACK } else { &why };
+                    decide(tx, patch, "withdrawn", told, now)?;
                     for old in same("replaced").filter(|o| earlier && o.id < patch) {
-                        decide(tx, old.id, "withdrawn", &why, now)?;
+                        decide(tx, old.id, "withdrawn", told, now)?;
                     }
                     if earlier { "patch withdrawn, with those before it" } else { "patch withdrawn" }
                 }
@@ -561,8 +575,8 @@ async fn list(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAd
             let made = tokio::task::spawn_blocking(move || r.crossplay_list(SWITCH)).await;
             let patches = made.unwrap_or_else(|_| Err(no(500, "REGISTRY_ERROR", "that didn't work; try again")))?;
             let text = json!({"format": 1, "platform": SWITCH, "patches": patches}).to_string();
-            if text.len() > MAX_LIST {
-                eprintln!("identity: LOOK: the crossplay list has {} bytes, and the console's app reads {MAX_LIST}", text.len());
+            if text.len() > LONG_LIST {
+                eprintln!("identity: LOOK: the crossplay list has {} bytes, and its readers take 4 MB", text.len());
             }
             let kept = (now, Bytes::from(text.clone()), format!("\"{}\"", hex(&Sha256::digest(&text))));
             apps.keep_crossplay(kept.clone(), changes);
@@ -701,8 +715,17 @@ mod tests {
             let p = t.add(Facts { game_id: id.clone(), sha256: facts(&id).sha256, url: facts(&id).url, ..facts("0.1.0") }).unwrap();
             assert_eq!(p.facts.game_id, id.to_uppercase());
         }
-        assert_eq!(again(Facts { game_id: format!("{:016x}", 99), ..facts("0.1.0") }), "TOO_MANY_PATCHES");
+        let one_more = || Facts { game_id: format!("{:016x}", 99), ..facts("0.1.0") };
+        assert_eq!(again(one_more()), "TOO_MANY_PATCHES");
         t.add(facts("0.10.0")).unwrap();
+        // One that was sent back doesn't count, and its developer can take it away: the game's number may have been wrong.
+        let wrong = t.r.patches("starblazer").unwrap().into_iter().find(|p| p.facts.game_id == format!("{:016X}", 1)).unwrap();
+        let act = |a: Act, by: &Actor| t.r.act_on_patch("starblazer", wrong.id, a, "There is no such game.", false, by, 22);
+        act(Act::Refuse, &t.boss).unwrap();
+        t.add(one_more()).unwrap();
+        assert_eq!(code(act(Act::TakeBack, &t.moderator)), "NOT_YOURS_TO_DO");
+        act(Act::TakeBack, &t.dev).unwrap();
+        assert!(t.r.patches("starblazer").unwrap().iter().all(|p| p.id != wrong.id));
     }
 
     #[test]
@@ -722,7 +745,9 @@ mod tests {
         let four = t.out("0.4.0");
         withdraw(&four, "It gives sign-ins away.", true, &t.dev).unwrap();
         let (_, v) = t.told();
-        let hashes: BTreeSet<&str> = v.as_array().unwrap().iter().find(|p| p["reason"] == "It gives sign-ins away.").unwrap()["sha256"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!v.to_string().contains("sign-ins"), "nobody looked at a developer's words: they are in the history alone");
+        assert!(t.r.app_history("starblazer", "").unwrap()[0].detail.contains("It gives sign-ins away."));
+        let hashes: BTreeSet<&str> = v.as_array().unwrap().iter().find(|p| p["reason"] == TAKEN_BACK).unwrap()["sha256"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(hashes, BTreeSet::from([one.facts.sha256.as_str(), &two.facts.sha256, &four.facts.sha256]), "0.3.0 has its own reason");
         assert_eq!(code(withdraw(&four, "Again, please.", false, &t.boss)), "PATCH_STATE");
     }
@@ -790,12 +815,15 @@ mod tests {
         let file = |name: &str, size: u64| File { name: name.into(), size };
         let versions = |v: &[&str]| Facts { game_versions: v.iter().map(|v| v.to_string()).collect(), ..good() };
         let many = |n: usize| Facts { files: (0..n).map(|i| file(&format!("romfs/{i}"), 1)).collect(), ..good() };
+        // In exefs/, romfs/, romfs/a/ and this many below it; the sign-in has a folder of its own.
+        let deep = |n: usize| Facts { files: (0..n - 1).map(|i| file(&format!("romfs/a/{i}/x"), 1)).chain([file("exefs/subsdk4", 1)]).collect(), ..good() };
         for (what, f) in [
             ("a format of tomorrow", Facts { format: 2, ..good() }),
             ("no link", Facts { url: String::new(), ..good() }),
             ("a name that is ours", Facts { name: "Infinity Kart".into(), ..good() }),
             ("a name of two lines", Facts { name: "Star\nBlazer".into(), ..good() }),
             ("no version", Facts { version: "3".into(), ..good() }),
+            ("a version of the build alone", Facts { version: "0.3.0+2".into(), ..good() }),
             ("a long version", Facts { version: format!("1.0.0-{}", "a".repeat(42)), ..good() }),
             ("no game", Facts { game_id: "0".repeat(16), ..good() }),
             ("half a game", Facts { game_id: "0123".into(), ..good() }),
@@ -811,13 +839,19 @@ mod tests {
             ("one file twice", Facts { files: vec![file("romfs/a", 1), file("romfs/A", 1)], ..good() }),
             ("papers alone", Facts { files: vec![file("patch.json", 1), file("patch.sig", 1)], ..good() }),
             ("many files", many(MAX_FILES + 1)),
+            ("many folders", deep(14)),
         ] {
             let no = f.checked(Role::Developer).unwrap_err();
             assert!(no.code == "PATCH_INVALID" && no.message.chars().count() <= 200, "{what}: {no:?}");
         }
         assert_eq!(code(Facts { url: "http://files.example.net/a.zip".into(), ..good() }.checked(Role::Developer)), "APP_INVALID");
         assert_eq!(code(Facts { url: format!("https://files.example.net/{}", "a".repeat(400)), ..good() }.checked(Role::Developer)), "APP_INVALID");
+        for link in ["https://files.example.net/a^b.zip", "https://files.example.net/a|b.zip", "https://infinity@files.example.net/a.zip"] {
+            assert_eq!(code(Facts { url: link.into(), ..good() }.checked(Role::Developer)), "APP_INVALID", "the console takes no such link: {link}");
+        }
         many(MAX_FILES).checked(Role::Developer).unwrap();
+        deep(13).checked(Role::Developer).unwrap();
+        Facts { login: false, ..deep(14) }.checked(Role::Developer).unwrap();
         Facts { name: "Infinity Kart".into(), ..good() }.checked(Role::Operator).unwrap();
     }
 

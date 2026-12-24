@@ -470,14 +470,41 @@ game, puts it on any website and gives the site its link. An operator approves i
 patches and shows whoever has a game the apps that have one for it: nothing is built into that app. A launcher has none, and an
 app has patches for 8 games at most.
 
-**A patch** is one zip of at most 64 MB, also unpacked: `patch.json`, `patch.sig` (an Ed25519 key and its signature of every other
-file), and 1 to 48 files that are installed: `exefs/subsdk0` to `exefs/subsdk9` and nothing else of `exefs/`, or anything in
-`romfs/` but programs (`.nro`, `.nrr`, `.nso`) and `romfs/infinity/login.txt`, where the console's app puts the player's key.
-Names are plain ASCII that every reader and the console's file system take in one way. `README.txt` and `LICENSE.txt` may be in it.
+**A patch** is one plain zip (stored or deflated; no password, comment, zip64 or second part) of at most 64 MB, also unpacked:
+
+| In the zip | What it is |
+|---|---|
+| `patch.json` | Which game it is for, below. At most 16 KB |
+| `patch.sig` | Its developer's signature, below |
+| `exefs/subsdk0` to `exefs/subsdk9` | Its code. Nothing else of `exefs/`: that is the game's own |
+| `romfs/…` | Files it needs. No programs (`.nro`, `.nrr`, `.nso`), and not `romfs/infinity/login.txt` |
+| `README.txt`, `LICENSE.txt` | Optional, not installed |
+
+It installs 1 to 48 files in at most 16 folders. A name has at most 122 characters of ASCII, without `\ : * ? " < > |`, no part of it
+begins or ends with a space or ends with a dot, and no two differ by capitals alone: every reader and the console's file system take
+such a name in one way.
+
+```json
+{"infinity_patch": 1, "name": "Star Blazer", "version": "0.3.0", "game_id": "0123456789ABCDEF",
+ "game_versions": ["4.0.1"], "login": true}
+```
+
+`infinity_patch` is the format. `name` has at most 63 characters. `version` is a semantic version without a `+`, at most 47 characters,
+and higher each time. `game_id` is the game's 16 digits; another number in another region needs another zip. `game_versions` are 1 to 8, each as
+the console shows it, at most 16 characters. `login`: it plays as the player (absent: no). The site takes no other field.
+
+`patch.sig` is text: an Ed25519 public key on the first line, and on the second its signature of the text below, both base64url
+without padding. The text has a line for each file in the zip but `patch.sig`, with `patch.json` and without folders, sorted by the bytes of the
+names. The hash is in small letters, two spaces follow it, and every line ends with a line feed, the last one too:
+
+```text
+infinity patch 1
+<SHA-256 of the file>  <its name>
+```
 
 The site fetches the file, checks the signature and every checksum, and tells what it read. The Identity Provider takes that word
 for it, checks everything else, and never fetches anything itself. **What an operator approves is that file, by its SHA-256.**
-The console refuses any other, so a changed file behind the same link reaches nobody. A new version has a new link and a higher
+A reader refuses any other, so a changed file behind the same link reaches nobody. A new version has a new link and a higher
 version; players keep the one before until it is approved. If it is signed with another key, the operator is told, and so they are
 when a patch of another developer's app has the same key.
 
@@ -485,6 +512,19 @@ when a patch of another developer's app has the same key.
 reason that players read, by its developer, a moderator or an operator, alone or with every version before it. Turning crossplay
 off takes them all from the list, and nothing is lost by it.
 
+**What a reader of the list checks**, before it installs anything:
+
+1. The entry's `state` is `ok`, and `patchFormat` is one it knows. It skips every other it doesn't know.
+2. The download has exactly `size` bytes and the hash `sha256`. Otherwise it is another file: say so, install nothing.
+3. The signature in the zip is good, and its key is `signer`. A patch that isn't signed is never one from the list.
+4. `game_id`, `version` and `game_versions` in `patch.json` are those of the entry. The version of the game on the console is one of them.
+5. The rules for files above, as if nobody had looked before.
+6. For an update: the key is that of the version that is installed. Otherwise the player removes the old one first.
+7. With `login`: it asks for a key for `app` alone and leaves that to the patch, never the player's own ("Keys that only play").
+
+And for what is installed already, each time it reads the list: `withdrawn` with `scope` `version` and this zip's hash is for good: turn it off and
+say why. `withdrawn` or `paused` with `scope` `app` can end, for its developer may turn crossplay on again: turn it off, say why, and offer it again
+once the app is back. An app that isn't in the list at all says nothing. Without the list (no connection), what is installed stays as it is.
 **The list**: `GET /identity/v1/crossplay/switch`, for anybody, with an `ETag` and good for a minute.
 
 ```json
@@ -503,8 +543,9 @@ off takes them all from the list, and nothing is lost by it.
 - `ok`: one entry per app and game, and only of public apps. `app` is the id to ask a key for (`POST play-keys {"game"}`, "Keys that only play")
   when `login` is true. `size` is the zip's as it is downloaded. Several apps can have the same `gameId`.
 - `withdrawn` or `paused`: for whoever has it installed. With `scope` `version` it is about the zips in `sha256`; with `app`, about everything
-  this app ever had there. The reason has at most 300 characters.
-- A reader skips an entry whose `state` or `patchFormat` it doesn't know. Texts are plain, without line breaks.
+  this app ever had there. 
+- Texts are plain, without line breaks, and at most 300 characters. A developer's own reason for a withdrawal isn't in the list: it says that they did it.
+- The list may grow to 4 MB. A reader that gets a longer one tells the player that it needs an update, and reads none of it.
 - `GET /identity/v1/crossplay/pictures/<picture>.png` is the app's picture, made anew here: 256 by 256, 8 bits, without anything else in the
   file, and always under 270 KB. `picture` is its SHA-256, and `""` if there is none.
 

@@ -627,7 +627,7 @@ pub struct Fields {
 /// A link that somebody typed, or nothing.
 pub(crate) fn link(sent: &str, what: &str, most: usize) -> Done<String> {
     let l = sent.trim();
-    let plain = l.bytes().all(|b| b.is_ascii_graphic() && !b"\"'<>\\{}`".contains(&b));
+    let plain = l.bytes().all(|b| b.is_ascii_graphic() && !b"\"'<>\\{}`^|".contains(&b));
     let host = l.strip_prefix("https://").is_some_and(|r| r.split('/').next().is_some_and(|h| h.contains('.') && !h.contains('@')));
     if l.is_empty() || (host && plain && l.len() <= most) {
         return Ok(l.to_string());
@@ -914,7 +914,7 @@ pub(crate) fn owned(tx: &Transaction, id: &str, by: &Actor) -> Done<App> {
 pub(crate) fn reason(sent: &str, needed: bool) -> Done<String> {
     let r = clean_text(sent, 500);
     if needed && r.chars().count() < 5 {
-        return Err(no(400, "REASON_NEEDED", "say why, in a sentence: the developer reads it"));
+        return Err(no(400, "REASON_NEEDED", "say why, in a sentence"));
     }
     Ok(r)
 }
