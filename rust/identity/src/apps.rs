@@ -248,8 +248,9 @@ pub struct Apps {
     names: Mutex<Option<Arc<BTreeMap<String, String>>>>,
     /// What everybody may read ([`crate::site`]), and when it was made.
     pub(crate) list: Mutex<Option<(u64, axum::body::Bytes)>>,
-    /// What a console reads ([`crate::crossplay`]), and how often anything changed: what is made meanwhile is old already.
-    pub(crate) crossplay: Mutex<Option<crate::crossplay::Kept>>,
+    /// What a console and the launcher read ([`crate::crossplay`]), by platform, and how often anything changed: what is made
+    /// meanwhile is old already.
+    pub(crate) crossplay: Mutex<HashMap<&'static str, crate::crossplay::Kept>>,
     changes: std::sync::atomic::AtomicU64,
 }
 
@@ -323,18 +324,18 @@ impl Apps {
         *self.list.lock().unwrap() = None;
         let mut kept = self.crossplay.lock().unwrap();
         self.changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *kept = None;
+        kept.clear();
     }
 
     pub(crate) fn changes(&self) -> u64 {
         self.changes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Keeps the console's list, unless something changed since it was begun: `changes` then.
-    pub(crate) fn keep_crossplay(&self, list: crate::crossplay::Kept, changes: u64) {
+    /// Keeps a platform's list, unless something changed since it was begun: `changes` then.
+    pub(crate) fn keep_crossplay(&self, platform: &'static str, list: crate::crossplay::Kept, changes: u64) {
         let mut kept = self.crossplay.lock().unwrap();
         if self.changes() == changes {
-            *kept = Some(list);
+            kept.insert(platform, list);
         }
     }
 }
@@ -432,8 +433,8 @@ pub struct App {
     pub developer_banned: bool,
     /// An operator knows who its developer is.
     pub developer_verified: bool,
-    /// The consoles it has a patch for that players can get ([`crate::crossplay`]), and how many wait for approval.
-    pub crossplay: Vec<String>,
+    /// Where players can get something of it ([`crate::crossplay`]): `pc`, `switch`; and how much waits for approval.
+    pub platforms: Vec<String>,
     pub patches_waiting: u64,
     /// What players see of it once it is public: what an operator last looked at.
     pub seen_name: String,
@@ -458,7 +459,7 @@ const APP: &str = concat!(
     a.hold_at, a.test_code, a.created, a.changed, EXISTS (SELECT 1 FROM developers d WHERE ",
     ban_of!("a.owner"),
     "), a.seen_name, a.seen_description, a.seen_image, EXISTS (SELECT 1 FROM verified_developers v WHERE v.uid = a.owner),
-    (SELECT group_concat(c.platform) FROM app_crossplay c WHERE c.app = a.id
+    (SELECT group_concat(c.platform ORDER BY c.platform) FROM app_crossplay c WHERE c.app = a.id
          AND EXISTS (SELECT 1 FROM app_patches p WHERE p.app = c.app AND p.platform = c.platform AND p.state = 'approved')),
     (SELECT COUNT(*) FROM app_patches p WHERE p.app = a.id AND p.state = 'waiting') FROM apps a"
 );
@@ -496,7 +497,7 @@ fn app_row(r: &Row) -> rusqlite::Result<App> {
         seen_description: r.get(26)?,
         seen_image: r.get(27)?,
         developer_verified: r.get(28)?,
-        crossplay: r.get::<_, Option<String>>(29)?.map(|c| c.split(',').map(String::from).collect()).unwrap_or_default(),
+        platforms: r.get::<_, Option<String>>(29)?.map(|c| c.split(',').map(String::from).collect()).unwrap_or_default(),
         patches_waiting: n(30)?,
     })
 }
@@ -591,7 +592,7 @@ impl App {
             v["image"] = json!(image);
             v["developer"] = json!(self.developer);
             v["verified"] = json!(self.verified());
-            v["crossplay"] = json!(self.crossplay);
+            v["platforms"] = json!(self.platforms);
             v["records"] = json!(self.records);
             v["source"] = json!({"game": self.game_source, "server": self.server_source});
         }

@@ -12,6 +12,9 @@
 //!
 //! A patch is for one game of the console, by its id and its exact versions. An app can have one for each of several games,
 //! such as the same game in another region.
+//!
+//! What an app has for the PC, such as a mod, goes the same way: the files of one release on GitHub ([`Build`]), approved
+//! by their hashes and listed for the launcher (`GET /identity/v1/builds/pc`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
@@ -35,6 +38,8 @@ use crate::registry::Registry;
 
 /// The one console there is an app for.
 pub const SWITCH: &str = "switch";
+/// The PC, where the launcher sets a game up.
+pub const PC: &str = "pc";
 /// The form of a patch's `patch.json` that the console's app knows.
 const FORMAT: u32 = 1;
 /// What the console's app takes: a link, a zip (as it is and unpacked), files in it, and the length of their names.
@@ -43,13 +48,21 @@ const MAX_SIZE: u64 = 64 << 20;
 const MAX_FILES: usize = 48;
 /// Folders its files are in. The app remembers those it makes on the card, 24 at most over all versions of a patch, and three are
 /// around the patch.
-const MAX_FOLDERS: usize = 16;const MAX_NAME: usize = 122;
+const MAX_FOLDERS: usize = 16;
+const MAX_NAME: usize = 122;
 /// Games an app has patches for.
 const MAX_GAMES: usize = 8;
 /// Files that say something about a patch and aren't installed.
 const PAPERS: [&str; 4] = ["patch.json", "patch.sig", "README.txt", "LICENSE.txt"];
 /// Where the console's app leaves the player's sign-in for the patch.
 const LOGIN: &str = "romfs/infinity/login.txt";
+/// The systems a file for the PC is for, as the launcher calls them. A Steam Deck is the second.
+const SYSTEMS: [&str; 2] = ["windows-x64", "linux-x64"];
+/// What the launcher unpacks, or runs on Linux alone.
+const PACKED: [&str; 3] = [".zip", ".7z", ".rar"];
+const APP_IMAGE: &str = ".appimage";
+/// The largest file for the PC.
+const MAX_BUILD: u64 = 4 << 30;
 /// The side of the pictures the console gets.
 const ICON: u32 = 256;
 /// A reader takes 4 MB. The log says it when the list is past a quarter of that; it is never cut.
@@ -111,13 +124,117 @@ pub struct Facts {
     pub files: Vec<File>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildFile {
+    /// One of [`SYSTEMS`].
+    pub system: String,
+    /// As the release has it.
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// What an app has for the PC in one version: files of a release on GitHub, which tells the size and the hash of each. The same
+/// file can be for both systems.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    /// `owner/name`.
+    pub repo: String,
+    pub tag: String,
+    /// The tag's, without a `v` before it.
+    pub version: String,
+    pub files: Vec<BuildFile>,
+}
+
+/// What the site read: a patch for the console, or files for the PC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Content {
+    Console(Facts),
+    Pc(Build),
+}
+
+impl From<Facts> for Content {
+    fn from(f: Facts) -> Self {
+        Content::Console(f)
+    }
+}
+
+impl From<Build> for Content {
+    fn from(b: Build) -> Self {
+        Content::Pc(b)
+    }
+}
+
+impl Content {
+    fn checked(self, platform: &str, by: Role) -> Done<Content> {
+        match self {
+            Content::Console(f) if platform == SWITCH => f.checked(by).map(Content::Console),
+            Content::Pc(b) if platform == PC => b.checked().map(Content::Pc),
+            _ => invalid("there is no such platform here, or that isn't for it"),
+        }
+    }
+
+    pub fn version(&self) -> &str {
+        match self {
+            Content::Console(f) => &f.version,
+            Content::Pc(b) => &b.version,
+        }
+    }
+
+    /// The game of the console it is for: each has versions of its own. What is for the PC is one thing.
+    fn game(&self) -> &str {
+        match self {
+            Content::Console(f) => &f.game_id,
+            Content::Pc(_) => "",
+        }
+    }
+
+    /// Of every file that a player downloads.
+    fn hashes(&self) -> BTreeSet<&str> {
+        match self {
+            Content::Console(f) => BTreeSet::from([f.sha256.as_str()]),
+            Content::Pc(b) => b.files.iter().map(|f| f.sha256.as_str()).collect(),
+        }
+    }
+
+    /// The link that belongs to one version. A release has its tag, which says the version.
+    fn link(&self) -> Option<&str> {
+        match self {
+            Content::Console(f) => Some(&f.url),
+            Content::Pc(_) => None,
+        }
+    }
+
+    /// How the history calls it.
+    fn called(&self) -> String {
+        match self {
+            Content::Console(f) => format!("{} for {}", f.version, f.game_id),
+            Content::Pc(b) => format!("{} for the PC", b.version),
+        }
+    }
+
+    /// Which files those were, for the history.
+    fn proof(&self) -> String {
+        match self {
+            Content::Console(f) => format!("SHA-256 {}, signed by {}", f.sha256, f.signer),
+            Content::Pc(b) => {
+                let files: Vec<String> = b.files.iter().map(|f| format!("{} for {}, SHA-256 {}", f.name, f.system, f.sha256)).collect();
+                format!("release {} of {}: {}", b.tag, b.repo, files.join("; "))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Patch {
     pub id: i64,
     pub platform: String,
     #[serde(flatten)]
-    pub facts: Facts,
+    pub facts: Content,
     /// `waiting`, `refused`, `approved`, `replaced` (by a newer one) or `withdrawn`.
     pub state: String,
     pub reason: String,
@@ -194,6 +311,49 @@ fn version_of(text: &str) -> Option<semver::Version> {
     (v.build.is_empty() && [v.major, v.minor, v.patch].iter().all(|n| *n < 1_000_000_000)).then_some(v)
 }
 
+fn is_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A name of GitHub's, which goes into an address as it is.
+fn github_name(text: &str, most: usize) -> bool {
+    (1..=most).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) && !text.bytes().all(|b| b == b'.')
+}
+
+impl Build {
+    /// It as it is kept, if the launcher would take such files.
+    fn checked(self) -> Done<Build> {
+        if !self.repo.split_once('/').is_some_and(|(owner, name)| github_name(owner, 39) && github_name(name, 100)) {
+            return invalid("the files are those of a release on GitHub");
+        }
+        if version_of(&self.version).is_none() || (self.tag != self.version && self.tag.strip_prefix('v') != Some(&self.version)) {
+            return invalid("the release's tag is its version, like v1.2.0, 1.2.0 or 1.2.0-rc.1");
+        }
+        let systems: BTreeSet<&str> = self.files.iter().map(|f| f.system.as_str()).collect();
+        if systems.is_empty() || systems.len() != self.files.len() || !systems.iter().all(|s| SYSTEMS.contains(s)) {
+            return invalid("a version has one file for Windows, one for Linux, or both");
+        }
+        for f in &self.files {
+            let name: String = f.name.chars().take(80).collect();
+            let low = f.name.to_ascii_lowercase();
+            if !github_name(&f.name, 150) {
+                return invalid(format!("{name} isn't a plain name: letters, digits, dots, hyphens and underscores"));
+            }
+            if !PACKED.iter().any(|end| low.ends_with(end)) && !(low.ends_with(APP_IMAGE) && f.system == "linux-x64") {
+                return invalid(format!("{name}: the launcher takes a .zip, .7z or .rar, and for Linux an .AppImage too"));
+            }
+            if !(1..=MAX_BUILD).contains(&f.size) || !is_hash(&f.sha256) {
+                return invalid(format!("{name} has at most 4 GB, and a SHA-256"));
+            }
+        }
+        // One name in a release is one file.
+        if self.files.iter().any(|f| self.files.iter().any(|o| o.name == f.name && (o.size, &o.sha256) != (f.size, &f.sha256))) {
+            return invalid("one file can't have two hashes");
+        }
+        Ok(self)
+    }
+}
+
 impl Facts {
     /// Them as they are kept, if the console's app would take such a patch.
     fn checked(mut self, by: Role) -> Done<Facts> {
@@ -225,7 +385,7 @@ impl Facts {
         if !(1..=MAX_SIZE).contains(&self.size) || self.files.iter().try_fold(0u64, |n, f| n.checked_add(f.size)).is_none_or(|n| n > MAX_SIZE) {
             return invalid("a patch has at most 64 MB, also unpacked");
         }
-        if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if !is_hash(&self.sha256) {
             return invalid("the zip's hash is a SHA-256");
         }
         self.signer = public_key(&self.signer).or_else(|_| invalid("the zip isn't signed: a patch on the list needs its developer's signature"))?;
@@ -279,18 +439,14 @@ fn decide(tx: &Transaction, patch: i64, state: &str, why: &str, now: u64) -> Don
     Ok(())
 }
 
-/// How the history calls a patch.
-fn called(p: &Facts) -> String {
-    format!("{} for {}", p.version, p.game_id)
-}
 
 impl Registry {
     pub fn patches(&self, app: &str) -> Done<Vec<Patch>> {
         patches_of(&self.db.lock().unwrap(), app)
     }
 
-    /// The consoles this app's developer has crossplay on for.
-    pub fn crossplay_of(&self, app: &str) -> Done<Vec<String>> {
+    /// The platforms this app's developer offers it on.
+    pub fn platforms_of(&self, app: &str) -> Done<Vec<String>> {
         let db = self.db.lock().unwrap();
         let mut q = db.prepare("SELECT platform FROM app_crossplay WHERE app = ?1 ORDER BY platform")?;
         let rows = q.query_map([app], |r| r.get(0))?.collect::<Result<_, _>>()?;
@@ -299,28 +455,38 @@ impl Registry {
 
     /// Apps of other developers with a patch by the same signer: who asks may not be who made it.
     pub fn signed_elsewhere(&self, app: &App) -> Done<Vec<String>> {
+        self.shared(app, "signer")
+    }
+
+    /// And those with files of the same repository.
+    pub fn released_elsewhere(&self, app: &App) -> Done<Vec<String>> {
+        self.shared(app, "repo")
+    }
+
+    fn shared(&self, app: &App, what: &str) -> Done<Vec<String>> {
         let db = self.db.lock().unwrap();
         let mut q = db.prepare(
             "SELECT DISTINCT p.app FROM app_patches p JOIN apps a ON a.id = p.app WHERE a.owner <> ?2
-             AND p.facts ->> 'signer' IN (SELECT m.facts ->> 'signer' FROM app_patches m WHERE m.app = ?1) ORDER BY p.app",
+             AND p.facts ->> ?3 IN (SELECT m.facts ->> ?3 FROM app_patches m WHERE m.app = ?1 AND m.facts ->> ?3 IS NOT NULL) ORDER BY p.app",
         )?;
-        let rows = q.query_map([&app.id, &app.owner], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let rows = q.query_map([&app.id, &app.owner, what], |r| r.get(0))?.collect::<Result<_, _>>()?;
         Ok(rows)
     }
 
-    /// A new version of an app's patch waits for an operator, in the place of one that waited. The first one turns crossplay on.
-    pub fn add_patch(&self, id: &str, platform: &str, facts: Facts, by: &Actor, now: u64) -> Done<Patch> {
-        let facts = facts.checked(by.role)?;
-        if platform != SWITCH {
-            return invalid("there is no such console here");
-        }
+    /// A new version of an app's patch, or of its files for the PC, waits for an operator, in the place of one that waited. The
+    /// first one turns that platform on.
+    pub fn add_patch(&self, id: &str, platform: &str, facts: impl Into<Content>, by: &Actor, now: u64) -> Done<Patch> {
+        let facts = facts.into().checked(platform, by.role)?;
         self.apps_tx(|tx| {
             let app = owned(tx, id, by)?;
             if app.is_launcher() {
-                return Err(no(409, "APP_IS_LAUNCHER", "a patch belongs to a game's app, not to a launcher"));
+                return Err(no(409, "APP_IS_LAUNCHER", "that belongs to a game's app, not to a launcher"));
             }
             let all: Vec<Patch> = patches_of(tx, id)?.into_iter().filter(|p| p.platform == platform).collect();
-            if let Some(p) = all.iter().find(|p| p.facts.sha256 == facts.sha256 && !p.is("refused")) {
+            // Of what players had, no file comes again: the list could name one as good and as withdrawn.
+            let hashes = facts.hashes();
+            let there = |p: &&Patch| if p.was_out() { !p.facts.hashes().is_disjoint(&hashes) } else { p.is("waiting") && p.facts.hashes() == hashes };
+            if let Some(p) = all.iter().find(there) {
                 let state = match p.state.as_str() {
                     "waiting" => "waits for us already",
                     "approved" => "is on the list already",
@@ -328,15 +494,16 @@ impl Registry {
                 };
                 return Err(no(409, "PATCH_THERE", format!("this very file {state}")));
             }
-            if let Some(p) = all.iter().find(|p| p.was_out() && p.facts.url == facts.url) {
-                return Err(no(409, "PATCH_LINK_USED", format!("that is the link of version {}. Each version needs a link of its own, whose file never changes", p.facts.version)));
+            if let Some(p) = all.iter().find(|p| p.was_out() && p.facts.link().is_some() && p.facts.link() == facts.link()) {
+                return Err(no(409, "PATCH_LINK_USED", format!("that is the link of version {}. Each version needs a link of its own, whose file never changes", p.facts.version())));
             }
-            let (same, others): (Vec<&Patch>, Vec<&Patch>) = all.iter().partition(|p| p.facts.game_id == facts.game_id);
-            let last = same.iter().filter(|p| p.was_out()).filter_map(|p| version_of(&p.facts.version)).max();
-            if let Some(last) = last.filter(|last| version_of(&facts.version).is_none_or(|v| v <= *last)) {
-                return Err(no(409, "PATCH_VERSION", format!("players had version {last} already: the next one is higher, in patch.json too")));
+            let (same, others): (Vec<&Patch>, Vec<&Patch>) = all.iter().partition(|p| p.facts.game() == facts.game());
+            let last = same.iter().filter(|p| p.was_out()).filter_map(|p| version_of(p.facts.version())).max();
+            if let Some(last) = last.filter(|last| version_of(facts.version()).is_none_or(|v| v <= *last)) {
+                let place = if platform == PC { "its release's tag" } else { "patch.json" };
+                return Err(no(409, "PATCH_VERSION", format!("players had version {last} already: the next one is higher, in {place} too")));
             }
-            let games: BTreeSet<&str> = others.iter().filter(|p| !p.is("refused")).map(|p| p.facts.game_id.as_str()).collect();
+            let games: BTreeSet<&str> = others.iter().filter(|p| !p.is("refused")).map(|p| p.facts.game()).collect();
             if games.len() >= MAX_GAMES {
                 return Err(no(409, "TOO_MANY_PATCHES", format!("an app has patches for at most {MAX_GAMES} games")));
             }
@@ -351,7 +518,7 @@ impl Registry {
             if all.is_empty() {
                 tx.execute("INSERT OR IGNORE INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3)", params![id, platform, now as i64])?;
             }
-            note(tx, &app, by, "patch added", &format!("{}, SHA-256 {}, signed by {}", called(&facts), facts.sha256, facts.signer), now)?;
+            note(tx, &app, by, "version added", &format!("{}, {}", facts.called(), facts.proof()), now)?;
             Ok(Patch { id: made, platform: platform.into(), facts, state: "waiting".into(), reason: String::new(), made: now, decided: None })
         })
     }
@@ -365,7 +532,7 @@ impl Registry {
                 _ => find(tx, id)?,
             };
             let all = patches_of(tx, id)?;
-            let p = all.iter().find(|p| p.id == patch).ok_or_else(|| no(404, "PATCH_NOT_FOUND", "that patch isn't there any more: look at the app again"))?;
+            let p = all.iter().find(|p| p.id == patch).ok_or_else(|| no(404, "PATCH_NOT_FOUND", "that version isn't there any more: look at the app again"))?;
             let may = match act {
                 Act::Approve | Act::Refuse => by.role == Role::Operator,
                 Act::TakeBack => by.role != Role::Moderator,
@@ -380,10 +547,10 @@ impl Registry {
                 _ => p.is("waiting"),
             };
             if !fits {
-                return Err(no(409, "PATCH_STATE", format!("version {} is {}", p.facts.version, p.state)));
+                return Err(no(409, "PATCH_STATE", format!("version {} is {}", p.facts.version(), p.state)));
             }
             let why: String = reason(why, matches!(act, Act::Refuse | Act::Withdraw))?.replace('\n', " ").chars().take(300).collect();
-            let same = |state: &'static str| all.iter().filter(move |o| o.id != patch && o.platform == p.platform && o.facts.game_id == p.facts.game_id && o.is(state));
+            let same = |state: &'static str| all.iter().filter(move |o| o.id != patch && o.platform == p.platform && o.facts.game() == p.facts.game() && o.is(state));
             let word = match act {
                 Act::Approve => {
                     if app.state() == "banned" {
@@ -393,15 +560,15 @@ impl Registry {
                         decide(tx, old.id, "replaced", "", old.decided.unwrap_or(now))?;
                     }
                     decide(tx, patch, "approved", "", now)?;
-                    "patch approved"
+                    "version approved"
                 }
                 Act::Refuse => {
                     decide(tx, patch, "refused", &why, now)?;
-                    "patch not approved"
+                    "version not approved"
                 }
                 Act::TakeBack => {
                     tx.execute("DELETE FROM app_patches WHERE id = ?1", [patch])?;
-                    "patch taken back"
+                    "version taken back"
                 }
                 Act::Withdraw => {
                     let told = if by.role == Role::Developer { TAKEN_BACK } else { &why };
@@ -409,20 +576,20 @@ impl Registry {
                     for old in same("replaced").filter(|o| earlier && o.id < patch) {
                         decide(tx, old.id, "withdrawn", told, now)?;
                     }
-                    if earlier { "patch withdrawn, with those before it" } else { "patch withdrawn" }
+                    if earlier { "version withdrawn, with those before it" } else { "version withdrawn" }
                 }
             };
-            let detail = if why.is_empty() { called(&p.facts) } else { format!("{}: {why}", called(&p.facts)) };
+            let detail = if why.is_empty() { p.facts.called() } else { format!("{}: {why}", p.facts.called()) };
             note(tx, &app, by, word, &detail, now)
         })
     }
 
-    /// Its developer turns crossplay on or off: without it none of its patches is on the list, however many are approved.
+    /// Its developer turns a platform on or off: without it none of its patches there is on the list, however many are approved.
     pub fn set_crossplay(&self, id: &str, platform: &str, on: bool, by: &Actor, now: u64) -> Done<()> {
         self.apps_tx(|tx| {
             let app = owned(tx, id, by)?;
             if on && !patches_of(tx, id)?.iter().any(|p| p.platform == platform) {
-                return Err(no(409, "PATCH_NEEDED", "add a patch first"));
+                return Err(no(409, "PATCH_NEEDED", "add a version first"));
             }
             let done = if on {
                 tx.execute("INSERT OR IGNORE INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3)", params![id, platform, now as i64])?
@@ -430,13 +597,13 @@ impl Registry {
                 tx.execute("DELETE FROM app_crossplay WHERE app = ?1 AND platform = ?2", [id, platform])?
             };
             if done > 0 {
-                note(tx, &app, by, if on { "crossplay on" } else { "crossplay off" }, platform, now)?;
+                note(tx, &app, by, if on { "offered to players" } else { "not offered to players" }, if platform == PC { "for the PC" } else { platform }, now)?;
             }
             Ok(())
         })
     }
 
-    /// The list for a console ([`list`]).
+    /// The list for a platform ([`list`]).
     fn crossplay_list(&self, platform: &str) -> Done<Vec<Value>> {
         let (apps, on) = {
             let db = self.db.lock().unwrap();
@@ -456,7 +623,10 @@ impl Registry {
             let state = app.state();
             let whole = |state: &str, why: String| json!({"state": state, "scope": "app", "app": app.id, "name": app.title(), "reason": why});
             if state == "banned" || !on.contains(&app.id) {
-                let why = app.closed().err().filter(|_| state == "banned").map_or_else(|| format!("The developer of {} has turned crossplay off.", app.title()), |no| no.message);
+                let why = app.closed().err().filter(|_| state == "banned").map_or_else(|| {
+                    let what = if platform == PC { "doesn't offer it for the PC at the moment" } else { "has turned crossplay off" };
+                    format!("The developer of {} {what}.", app.title())
+                }, |no| no.message);
                 out.push(whole("withdrawn", why));
                 continue;
             }
@@ -465,20 +635,33 @@ impl Registry {
             } else {
                 let picture = self.icon(&app);
                 out.extend(patches.iter().filter(|p| p.is("approved")).map(|p| {
-                    let f = &p.facts;
-                    json!({
+                    let mut entry = json!({
                         "state": "ok", "app": app.id, "name": app.title(), "about": app.face()[1], "developer": app.developer, "verified": app.verified(),
-                        "picture": picture, "gameId": f.game_id, "gameVersions": f.game_versions, "version": f.version, "patchFormat": f.format,
-                        "url": f.url, "size": f.size, "sha256": f.sha256, "signer": f.signer, "login": f.login, "approved": p.decided,
-                    })
+                        "picture": picture, "version": p.facts.version(), "approved": p.decided,
+                    });
+                    let own = match &p.facts {
+                        Content::Console(f) => json!({
+                            "gameId": f.game_id, "gameVersions": f.game_versions, "patchFormat": f.format,
+                            "url": f.url, "size": f.size, "sha256": f.sha256, "signer": f.signer, "login": f.login,
+                        }),
+                        Content::Pc(b) => json!({"repo": b.repo, "tag": b.tag, "files": b.files}),
+                    };
+                    if let (Value::Object(entry), Value::Object(own)) = (&mut entry, own) {
+                        entry.extend(own);
+                    }
+                    entry
                 }));
             }
             let mut bad: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
             for p in patches.iter().filter(|p| p.is("withdrawn")) {
-                bad.entry((&p.facts.game_id, &p.reason)).or_default().push(&p.facts.sha256);
+                bad.entry((p.facts.game(), &p.reason)).or_default().extend(p.facts.hashes());
             }
             out.extend(bad.into_iter().map(|((game, why), hashes)| {
-                json!({"state": "withdrawn", "scope": "version", "app": app.id, "name": app.title(), "gameId": game, "sha256": hashes, "reason": why})
+                let mut entry = json!({"state": "withdrawn", "scope": "version", "app": app.id, "name": app.title(), "sha256": hashes, "reason": why});
+                if !game.is_empty() {
+                    entry["gameId"] = json!(game);
+                }
+                entry
             }));
         }
         Ok(out)
@@ -542,7 +725,7 @@ fn small(kind: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     made.ok().flatten()
 }
 
-// ---- what the console reads
+// ---- what the console and the launcher read
 
 /// The routes, under `prefix`; none without `[apps]`.
 pub fn router(accounts: Accounts, prefix: &str) -> Router {
@@ -550,7 +733,8 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         return Router::new();
     }
     Router::new()
-        .route(&format!("{prefix}/crossplay/{SWITCH}"), get(list))
+        .route(&format!("{prefix}/crossplay/{SWITCH}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(SWITCH, s, c, h)))
+        .route(&format!("{prefix}/builds/{PC}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(PC, s, c, h)))
         .route(&format!("{prefix}/crossplay/pictures/:file"), get(picture))
         .with_state(accounts)
 }
@@ -558,28 +742,28 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
 /// How long the list is kept: a change to an app makes it anew at once, a change of an account's does by then.
 const LIST_MS: u64 = 30_000;
 
-/// The list as it was last made: when, its text, its hash.
+/// A list as it was last made: when, its text, its hash.
 pub(crate) type Kept = (u64, Bytes, String);
 
-/// `{"format": 1, "platform": "switch", "patches": [...]}`, with an `ETag`.
-async fn list(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Result<Response, Response> {
+/// `{"format": 1, "platform": "switch", "patches": [...]}`, with an `ETag`; for the PC it is `builds`.
+async fn list(platform: &'static str, State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Result<Response, Response> {
     let now = a.now();
     a.limiter().lock().unwrap().take(&format!("read:{}", client_ip(peer, &h)), limits::READS_PER_IP, now).map_err(too_many)?;
     let apps = a.apps().expect("routed only with apps").clone();
-    let kept = apps.crossplay.lock().unwrap().clone().filter(|(at, _, _)| now.saturating_sub(*at) < LIST_MS);
+    let kept = apps.crossplay.lock().unwrap().get(platform).cloned().filter(|(at, _, _)| now.saturating_sub(*at) < LIST_MS);
     let (_, text, tag) = match kept {
         Some(kept) => kept,
         None => {
             let (changes, r) = (apps.changes(), a.registry().clone());
             // Off the threads that answer: a new picture is made on the way.
-            let made = tokio::task::spawn_blocking(move || r.crossplay_list(SWITCH)).await;
+            let made = tokio::task::spawn_blocking(move || r.crossplay_list(platform)).await;
             let patches = made.unwrap_or_else(|_| Err(no(500, "REGISTRY_ERROR", "that didn't work; try again")))?;
-            let text = json!({"format": 1, "platform": SWITCH, "patches": patches}).to_string();
+            let text = json!({"format": 1, "platform": platform, (if platform == PC { "builds" } else { "patches" }): patches}).to_string();
             if text.len() > LONG_LIST {
-                eprintln!("identity: LOOK: the crossplay list has {} bytes, and its readers take 4 MB", text.len());
+                eprintln!("identity: LOOK: the list for {platform} has {} bytes, and its readers take 4 MB", text.len());
             }
             let kept = (now, Bytes::from(text.clone()), format!("\"{}\"", hex(&Sha256::digest(&text))));
-            apps.keep_crossplay(kept.clone(), changes);
+            apps.keep_crossplay(platform, kept.clone(), changes);
             kept
         }
     };
@@ -658,7 +842,10 @@ mod tests {
         }
         /// What the console reads: (state, scope, version), and the whole.
         fn told(&self) -> (Vec<String>, Value) {
-            let v = json!(self.r.crossplay_list(SWITCH).unwrap());
+            self.told_on(SWITCH)
+        }
+        fn told_on(&self, platform: &str) -> (Vec<String>, Value) {
+            let v = json!(self.r.crossplay_list(platform).unwrap());
             let word = |p: &Value, k: &str| p[k].as_str().unwrap_or("-").to_string();
             (v.as_array().unwrap().iter().map(|p| format!("{} {} {}", word(p, "state"), word(p, "scope"), word(p, "version"))).collect(), v)
         }
@@ -668,7 +855,7 @@ mod tests {
     fn a_patch_is_on_the_list_once_an_operator_approved_that_very_file() {
         let t = public();
         let first = t.add(facts("0.3.0")).unwrap();
-        assert_eq!((t.told().0.len(), t.r.crossplay_of("starblazer").unwrap()), (0, vec![SWITCH.to_string()]));
+        assert_eq!((t.told().0.len(), t.r.platforms_of("starblazer").unwrap()), (0, vec![SWITCH.to_string()]));
         assert_eq!(t.r.app("starblazer").unwrap().unwrap().patches_waiting, 1);
         let act = |p: &Patch, a: Act, by: &Actor| t.r.act_on_patch("starblazer", p.id, a, "It plays well.", false, by, 21);
         for nobody in [&t.dev, &t.moderator] {
@@ -693,9 +880,9 @@ mod tests {
         act(&third, Act::Approve, &t.boss).unwrap();
         assert_eq!(t.told().0, ["ok - 0.4.1"]);
         assert_eq!(code(act(&third, Act::Approve, &t.boss)), "PATCH_STATE");
-        assert_eq!(t.r.app("starblazer").unwrap().unwrap().crossplay, [SWITCH]);
+        assert_eq!(t.r.app("starblazer").unwrap().unwrap().platforms, [SWITCH]);
         let history: Vec<String> = t.r.app_history("starblazer", "").unwrap().into_iter().map(|l| l.what).take(2).collect();
-        assert_eq!(history, ["patch approved", "patch added"]);
+        assert_eq!(history, ["version approved", "version added"]);
     }
 
     #[test]
@@ -713,13 +900,13 @@ mod tests {
         for n in 1..MAX_GAMES {
             let id = format!("{n:016x}");
             let p = t.add(Facts { game_id: id.clone(), sha256: facts(&id).sha256, url: facts(&id).url, ..facts("0.1.0") }).unwrap();
-            assert_eq!(p.facts.game_id, id.to_uppercase());
+            assert_eq!(p.facts.game(), id.to_uppercase());
         }
         let one_more = || Facts { game_id: format!("{:016x}", 99), ..facts("0.1.0") };
         assert_eq!(again(one_more()), "TOO_MANY_PATCHES");
         t.add(facts("0.10.0")).unwrap();
         // One that was sent back doesn't count, and its developer can take it away: the game's number may have been wrong.
-        let wrong = t.r.patches("starblazer").unwrap().into_iter().find(|p| p.facts.game_id == format!("{:016X}", 1)).unwrap();
+        let wrong = t.r.patches("starblazer").unwrap().into_iter().find(|p| p.facts.game() == format!("{:016X}", 1)).unwrap();
         let act = |a: Act, by: &Actor| t.r.act_on_patch("starblazer", wrong.id, a, "There is no such game.", false, by, 22);
         act(Act::Refuse, &t.boss).unwrap();
         t.add(one_more()).unwrap();
@@ -739,7 +926,7 @@ mod tests {
         withdraw(&three, "It loses\nsaves.", false, &t.moderator).unwrap();
         let (states, v) = t.told();
         assert_eq!(states, ["withdrawn version -"]);
-        assert_eq!((&v[0]["sha256"], &v[0]["reason"], &v[0]["gameId"]), (&json!([three.facts.sha256]), &json!("It loses saves."), &json!(GAME)));
+        assert_eq!((&v[0]["sha256"], &v[0]["reason"], &v[0]["gameId"]), (&json!(three.facts.hashes()), &json!("It loses saves."), &json!(GAME)));
         // Its file doesn't come back, nor a version before it.
         assert_eq!(code(t.add(facts("0.3.0"))), "PATCH_THERE");
         let four = t.out("0.4.0");
@@ -748,7 +935,7 @@ mod tests {
         assert!(!v.to_string().contains("sign-ins"), "nobody looked at a developer's words: they are in the history alone");
         assert!(t.r.app_history("starblazer", "").unwrap()[0].detail.contains("It gives sign-ins away."));
         let hashes: BTreeSet<&str> = v.as_array().unwrap().iter().find(|p| p["reason"] == TAKEN_BACK).unwrap()["sha256"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert_eq!(hashes, BTreeSet::from([one.facts.sha256.as_str(), &two.facts.sha256, &four.facts.sha256]), "0.3.0 has its own reason");
+        assert_eq!(hashes, [&one, &two, &four].iter().flat_map(|p| p.facts.hashes()).collect::<BTreeSet<_>>(), "0.3.0 has its own reason");
         assert_eq!(code(withdraw(&four, "Again, please.", false, &t.boss)), "PATCH_STATE");
     }
 
@@ -764,7 +951,7 @@ mod tests {
         t.r.set_crossplay("starblazer", SWITCH, false, &t.dev, 31).unwrap();
         let (states, v) = t.told();
         assert_eq!((states, v[0]["reason"].as_str()), (vec!["withdrawn app -".to_string()], Some("The developer of Star Blazer has turned crossplay off.")));
-        assert!(t.r.app("starblazer").unwrap().unwrap().crossplay.is_empty());
+        assert!(t.r.app("starblazer").unwrap().unwrap().platforms.is_empty());
         // A new version of its patch doesn't turn it on again behind its developer.
         t.out("0.4.0");
         assert_eq!(t.told().0, ["withdrawn app -"]);
@@ -853,6 +1040,101 @@ mod tests {
         deep(13).checked(Role::Developer).unwrap();
         Facts { login: false, ..deep(14) }.checked(Role::Developer).unwrap();
         Facts { name: "Infinity Kart".into(), ..good() }.checked(Role::Operator).unwrap();
+    }
+
+    fn build(version: &str) -> Build {
+        let file = |system: &str, name: String| BuildFile { system: system.into(), size: 9000, sha256: hex(&Sha256::digest(&name)), name };
+        Build {
+            repo: "dev/starblazer".into(),
+            tag: format!("v{version}"),
+            version: version.into(),
+            files: vec![file("windows-x64", format!("starblazer-{version}-windows.zip")), file("linux-x64", format!("starblazer-{version}.AppImage"))],
+        }
+    }
+
+    #[test]
+    fn files_for_the_pc_go_the_same_way() {
+        let t = public();
+        let add = |b: Build| t.r.add_patch("starblazer", PC, b, &t.dev, 20);
+        let act = |p: &Patch, a: Act, by: &Actor| t.r.act_on_patch("starblazer", p.id, a, "It crashes on start.", false, by, 21);
+        let first = add(build("0.3.0")).unwrap();
+        assert!(t.told_on(PC).0.is_empty());
+        for nobody in [&t.dev, &t.moderator] {
+            assert_eq!(code(act(&first, Act::Approve, nobody)), "NOT_YOURS_TO_DO");
+        }
+        act(&first, Act::Approve, &t.boss).unwrap();
+        let file = |system: &str, name: &str| json!({"system": system, "name": name, "size": 9000, "sha256": hex(&Sha256::digest(name))});
+        let want = json!({
+            "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
+            "version": "0.3.0", "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 21,
+            "files": [file("windows-x64", "starblazer-0.3.0-windows.zip"), file("linux-x64", "starblazer-0.3.0.AppImage")],
+        });
+        assert_eq!(t.told_on(PC).1, json!([want]));
+
+        // A patch for the console is another matter: its versions, its list and its switch are its own.
+        t.out("0.1.0");
+        assert_eq!((t.told().0, t.told_on(PC).0), (vec!["ok - 0.1.0".to_string()], vec!["ok - 0.3.0".to_string()]));
+        assert_eq!(t.r.app("starblazer").unwrap().unwrap().platforms, [PC, SWITCH]);
+        assert_eq!(code(t.r.add_patch("starblazer", SWITCH, build("0.9.0"), &t.dev, 20)), "PATCH_INVALID");
+        assert_eq!(code(t.r.add_patch("starblazer", PC, facts("0.9.0"), &t.dev, 20)), "PATCH_INVALID");
+
+        // The release got another file: that is no version of its own, and nothing players had comes again.
+        let mut swapped = build("0.3.0");
+        swapped.files[0].sha256 = hex(&Sha256::digest("other"));
+        assert_eq!(code(add(Build { files: vec![swapped.files[0].clone()], ..swapped })), "PATCH_VERSION");
+        assert_eq!(code(add(build("0.2.0"))), "PATCH_VERSION");
+        assert_eq!(code(add(Build { files: vec![build("0.4.0").files[0].clone(), build("0.3.0").files[1].clone()], ..build("0.4.0") })), "PATCH_THERE");
+        let second = add(build("0.4.0")).unwrap();
+        assert_eq!(t.told_on(PC).0, ["ok - 0.3.0"]);
+        act(&second, Act::Approve, &t.boss).unwrap();
+        act(&second, Act::Withdraw, &t.moderator).unwrap();
+        let (states, v) = t.told_on(PC);
+        assert_eq!((states, &v[0]["reason"], &v[0]["gameId"]), (vec!["withdrawn version -".to_string()], &json!("It crashes on start."), &Value::Null));
+        assert_eq!(v[0]["sha256"].as_array().unwrap().len(), 2);
+        t.r.set_crossplay("starblazer", PC, false, &t.dev, 31).unwrap();
+        assert_eq!((t.told().0, t.told_on(PC).0), (vec!["ok - 0.1.0".to_string()], vec!["withdrawn app -".to_string()]));
+        assert_eq!(t.told_on(PC).1[0]["reason"], "The developer of Star Blazer doesn't offer it for the PC at the moment.");
+
+        // Another developer with files of the same repository.
+        t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
+        t.r.add_patch("eves", PC, build("0.1.0"), &t.other, 20).unwrap();
+        let eves = t.r.app("eves").unwrap().unwrap();
+        assert_eq!((t.r.released_elsewhere(&eves).unwrap(), t.r.signed_elsewhere(&eves).unwrap()), (vec!["starblazer".to_string()], vec![]));
+    }
+
+    #[test]
+    fn only_what_the_launcher_would_take_is_kept() {
+        let good = || build("0.3.0");
+        assert_eq!(good().checked().unwrap(), good());
+        let one = |change: &dyn Fn(&mut BuildFile)| {
+            let mut b = good();
+            change(&mut b.files[0]);
+            b
+        };
+        for (what, b) in [
+            ("no repository", Build { repo: "starblazer".into(), ..good() }),
+            ("a place above it", Build { repo: "dev/..".into(), ..good() }),
+            ("a longer path", Build { repo: "dev/starblazer/x".into(), ..good() }),
+            ("a tag that says something else", Build { tag: "v0.4.0".into(), ..good() }),
+            ("a tag with a path", Build { tag: "v0.3.0/..".into(), version: "0.3.0/..".into(), ..good() }),
+            ("no version", Build { tag: "latest".into(), version: "latest".into(), ..good() }),
+            ("no file", Build { files: vec![], ..good() }),
+            ("two for one system", one(&|f| f.system = "linux-x64".into())),
+            ("a system of no launcher", one(&|f| f.system = "toaster".into())),
+            ("an installer", one(&|f| f.name = "setup.exe".into())),
+            ("an AppImage for Windows", one(&|f| f.name = "a.AppImage".into())),
+            ("a name with a path", one(&|f| f.name = "../a.zip".into())),
+            ("an empty file", one(&|f| f.size = 0)),
+            ("a very large one", one(&|f| f.size = MAX_BUILD + 1)),
+            ("no hash", one(&|f| f.sha256 = String::new())),
+            ("one name, two hashes", one(&|f| f.name = "starblazer-0.3.0.AppImage".into())),
+        ] {
+            let no = b.checked().unwrap_err();
+            assert!(no.code == "PATCH_INVALID" && no.message.chars().count() <= 200, "{what}: {no:?}");
+        }
+        // One archive for both, and a tag without a v.
+        let both = |system: &str| BuildFile { system: system.into(), name: "mod-0.3.0.zip".into(), size: 5, sha256: "a".repeat(64) };
+        Build { tag: "0.3.0".into(), files: SYSTEMS.map(both).into(), ..good() }.checked().unwrap();
     }
 
     #[test]

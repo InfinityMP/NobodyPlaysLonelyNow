@@ -1022,7 +1022,7 @@ async fn a_console_reads_the_patches_that_were_approved() {
     let v = list().await;
     let p = &v["patches"][0];
     assert_eq!((p["state"].as_str(), p["app"].as_str(), p["version"].as_str(), p["verified"].as_bool()), (Some("ok"), Some("starblazer"), Some("0.3.0"), Some(false)));
-    assert_eq!(t.get("apps", "").await.ok()["apps"][0]["crossplay"], json!(["switch"]));
+    assert_eq!(t.get("apps", "").await.ok()["apps"][0]["platforms"], json!(["switch"]));
 
     // The mark is an operator's to give, and says nothing else about anybody.
     let verify = async |who: &str, yes: bool| t.site(who, "developers", json!({"app": "starblazer", "verified": yes})).await;
@@ -1054,11 +1054,64 @@ async fn a_console_reads_the_patches_that_were_approved() {
     assert_eq!(t.site(DEV, "apps/starblazer/crossplay", off).await.status, StatusCode::NO_CONTENT);
     assert_eq!(list().await["patches"][0]["scope"], "app");
     let whole = t.site_get(DEV, "apps/starblazer").await.ok();
-    assert_eq!((&whole["crossplayOn"], whole["patches"][0]["state"].as_str(), &whole["signedElsewhere"]), (&json!([]), Some("withdrawn"), &Value::Null));
+    assert_eq!((&whole["platformsOn"], whole["patches"][0]["state"].as_str(), &whole["signedElsewhere"]), (&json!([]), Some("withdrawn"), &Value::Null));
     assert_eq!(t.site_get(MODERATOR, "apps/starblazer").await.ok()["signedElsewhere"], json!([]));
     assert_eq!(t.get("crossplay/pictures/abc.png", "").await.status, StatusCode::NOT_FOUND);
     // A ban takes the mark away for good.
     t.site(BOSS, "developers", json!({"name": "Dev", "ban": true, "reason": "Sells seats."})).await;
     t.site(BOSS, "developers", json!({"name": "Dev", "ban": false})).await;
     assert_eq!(t.get("apps", "").await.ok()["apps"][0]["verified"], false);
+}
+
+/// Files for the PC take the same way, from the form to the launcher's list.
+#[tokio::test]
+async fn a_launcher_reads_the_files_that_were_approved() {
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    t.publish().await;
+    let list = async || t.get("builds/pc", "").await.ok();
+    assert_eq!(list().await, json!({"format": 1, "platform": "pc", "builds": []}));
+    let build = |version: &str, hash: &str| {
+        let file = |system: &str, name: &str, hash: &str| json!({"system": system, "name": name, "size": 4000, "sha256": hash.repeat(64)});
+        json!({"repo": "dev/blazer", "tag": format!("v{version}"), "version": version, "files": [file("windows-x64", "blazer.zip", hash), file("linux-x64", "blazer.AppImage", "e")]})
+    };
+    let add = async |platform: &str, content: Value| t.site(DEV, "apps/starblazer/patches", json!({"platform": platform, "patch": content})).await;
+    assert_eq!(add("switch", build("0.3.0", "a")).await.code(), "PATCH_INVALID", "each to its own platform");
+    assert_eq!(add("pc", patch("0.3.0")).await.code(), "PATCH_INVALID");
+    let sent = json!({"platform": "pc", "patch": build("0.3.0", "a")});
+    assert_eq!(t.site_alone(DEV, "apps/starblazer/patches", sent.clone()).await.code(), "SIGN_IN_AGAIN");
+    assert_eq!(t.site(PLAYER, "apps/starblazer/patches", sent).await.code(), "APP_NOT_FOUND");
+    let made = add("pc", build("0.3.0", "a")).await.ok();
+    assert_eq!((made["patch"]["state"].as_str(), made["patch"]["repo"].as_str()), (Some("waiting"), Some("dev/blazer")));
+    assert_eq!(t.site_get(BOSS, "review").await.ok()["apps"][0]["patchesWaiting"], 1);
+    assert_eq!(list().await["builds"], json!([]));
+
+    // An operator approves, and nobody else.
+    let act = async |who: &str, role: &str, what: &str| t.site(who, "apps/starblazer/patches/act", json!({"as": role, "patch": made["patch"]["id"], "what": what, "reason": "It loses saves."})).await;
+    for (who, role) in [(DEV, "developer"), (DEV, "operator"), (MODERATOR, "moderator"), (MODERATOR, "operator")] {
+        assert_eq!(act(who, role, "approve").await.code(), "NOT_YOURS_TO_DO", "{role}");
+    }
+    assert_eq!(act(BOSS, "operator", "approve").await.status, StatusCode::NO_CONTENT);
+    let v = list().await;
+    let b = &v["builds"][0];
+    assert_eq!((b["state"].as_str(), b["app"].as_str(), b["tag"].as_str(), &b["files"]), (Some("ok"), Some("starblazer"), Some("v0.3.0"), &build("0.3.0", "a")["files"]));
+    assert_eq!(t.get("apps", "").await.ok()["apps"][0]["platforms"], json!(["pc"]));
+    assert_eq!(t.get("crossplay/switch", "").await.ok()["patches"], json!([]), "a console hears nothing of it");
+
+    // Others in their place are another version, which waits; and the same release is none.
+    assert_eq!(add("pc", build("0.3.0", "b")).await.code(), "PATCH_THERE", "one of its files players have");
+    let mut other = build("0.3.0", "b");
+    other["files"].as_array_mut().unwrap().truncate(1);
+    assert_eq!(add("pc", other.clone()).await.code(), "PATCH_VERSION");
+    other["version"] = json!("0.4.0");
+    other["tag"] = json!("0.4.0");
+    assert_eq!(add("pc", other).await.status, StatusCode::CREATED);
+    assert_eq!(list().await, v, "players keep the approved ones");
+
+    assert_eq!(act(MODERATOR, "moderator", "withdraw").await.status, StatusCode::NO_CONTENT);
+    let v = list().await;
+    assert_eq!((v["builds"][0]["state"].as_str(), &v["builds"][0]["sha256"]), (Some("withdrawn"), &json!(["a".repeat(64), "e".repeat(64)])));
+    let whole = t.site_get(DEV, "apps/starblazer").await.ok();
+    assert_eq!((&whole["platformsOn"], &whole["releasedElsewhere"]), (&json!(["pc"]), &Value::Null));
+    assert_eq!(t.site_get(MODERATOR, "apps/starblazer").await.ok()["releasedElsewhere"], json!([]));
 }

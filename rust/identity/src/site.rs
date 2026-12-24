@@ -22,7 +22,7 @@
 //! - `GET connected`, `POST connected/end`: the apps a player signed in to, and those they test.
 //! - `GET|POST apps`, `GET|POST apps/<id>`, `PUT apps/<id>/image`, `POST apps/<id>/{keys, keys/end, servers, servers/end,
 //!   test-link, testers/end, act}`: a developer's apps.
-//! - `POST apps/<id>/{patches, patches/act, crossplay}`: its patches for a console ([`crate::crossplay`]).
+//! - `POST apps/<id>/{patches, patches/act, crossplay}`: its patches for a console and its files for the PC ([`crate::crossplay`]).
 //! - `GET|POST test/<code>`: a test link.
 //! - `POST appeals`, `POST appeals/<id>`, `GET review`, `POST developers`: appeals and moderation, and who is verified.
 
@@ -591,9 +591,9 @@ async fn make(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<MakeBody>) 
 }
 
 /// One app whole, for its developer, a moderator or an operator: `{"app", "mine", "keys": [{"key", "created"}], "serverList",
-/// "testers": [{"name", "added"}], "most", "testCode", "history", "appeals", "patches", "crossplayOn", "signedElsewhere"}`; keys
-/// and test link for its developer and operators alone, and `signedElsewhere`, the apps of others with a patch by the same
-/// signer, for whoever looks after it.
+/// "testers": [{"name", "added"}], "most", "testCode", "history", "appeals", "patches", "platformsOn", "signedElsewhere",
+/// "releasedElsewhere"}`; keys and test link for its developer and operators alone, and `signedElsewhere`, the apps of others with a patch by the same
+/// signer, and `releasedElsewhere`, with files of the same repository, for whoever looks after it.
 async fn whole(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<WhoQuery>) -> Answer {
     from_site(&a, &h, &q.discord_id)?;
     let (r, apps) = (a.registry(), apps_of(&a));
@@ -608,10 +608,11 @@ async fn whole(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, 
     let appeals: Vec<_> = r.appeals(Some(&app.owner))?.into_iter().filter(|x| x.app.as_deref() == Some(id.as_str())).collect();
     let mut v = json!({
         "app": shown(&app), "mine": mine, "serverList": r.app_servers(&id)?, "testers": testers, "most": apps.testers,
-        "history": r.app_history(&id, "")?, "appeals": appeals, "patches": r.patches(&id)?, "crossplayOn": r.crossplay_of(&id)?,
+        "history": r.app_history(&id, "")?, "appeals": appeals, "patches": r.patches(&id)?, "platformsOn": r.platforms_of(&id)?,
     });
     if !mine || operator {
         v["signedElsewhere"] = json!(r.signed_elsewhere(&app)?);
+        v["releasedElsewhere"] = json!(r.released_elsewhere(&app)?);
     }
     if mine || operator {
         v["keys"] = r.app_keys(&id)?.into_iter().map(|(key, created)| json!({"key": key, "created": created})).collect();
@@ -764,7 +765,7 @@ async fn act(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Js
     Ok(no_store(json!({"app": shown(&app)})))
 }
 
-// ---- its patches for a console
+// ---- its patches for a console, and its files for the PC
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -773,8 +774,8 @@ struct PatchBody {
     #[serde(default)]
     access_token: Option<String>,
     platform: String,
-    /// What the site read in the zip.
-    patch: crossplay::Facts,
+    /// What the site read in the zip, or in the release.
+    patch: crossplay::Content,
 }
 
 /// `201 {"patch"}`: it waits for an operator.
@@ -782,7 +783,7 @@ async fn patch_add(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<Strin
     let by = editor(&a, &h, &b.discord_id, b.access_token.as_deref()).await?;
     let patch = a.registry().add_patch(&id, &b.platform, b.patch, &by, a.now() / 1000)?;
     apps_of(&a).changed();
-    eprintln!("identity: app {id}: a patch waits, version {}", patch.facts.version);
+    eprintln!("identity: app {id}: a patch waits for {}, version {}", patch.platform, patch.facts.version());
     Ok((StatusCode::CREATED, no_store(json!({"patch": patch}))).into_response())
 }
 

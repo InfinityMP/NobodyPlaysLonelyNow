@@ -424,7 +424,7 @@ every address they ask a token for.
 
 **What anybody may read.** `GET /identity/v1/apps` lists them: id, kind, state, rooms, servers and their public keys; for those
 approved also the name, description, picture, developer and whether they are verified, records server, source links, servers' addresses
-and the consoles it has crossplay with ("Crossplay with a console").
+and `platforms`, where players can get something of it: `pc` ("Files for the PC") and `switch` ("Crossplay with a console").
 `GET /identity/v1/apps/<id>/image` is the picture.
 
 **What the site may do** is under `/identity/v1/site/*` (`identity::site` lists the calls), with a token of its own
@@ -480,7 +480,7 @@ app has patches for 8 games at most.
 | `romfs/…` | Files it needs. No programs (`.nro`, `.nrr`, `.nso`), and not `romfs/infinity/login.txt` |
 | `README.txt`, `LICENSE.txt` | Optional, not installed |
 
-It installs 1 to 48 files in at most 16 folders. A name has at most 122 characters of ASCII, without `\ : * ? " < > |`, no part of it
+It installs 1 to 48 files in at most 16 folders, with `exefs` and `romfs` themselves counted, and with `login` also `romfs/infinity`. A name has at most 122 characters of ASCII, without `\ : * ? " < > |`, no part of it
 begins or ends with a space or ends with a dot, and no two differ by capitals alone: every reader and the console's file system take
 such a name in one way.
 
@@ -489,9 +489,9 @@ such a name in one way.
  "game_versions": ["4.0.1"], "login": true}
 ```
 
-`infinity_patch` is the format. `name` has at most 63 characters. `version` is a semantic version without a `+`, at most 47 characters,
+`infinity_patch` is the format. `name` has at most 63 bytes in UTF-8, where an accented letter takes two. `version` is a semantic version without a `+`, at most 47 characters,
 and higher each time. `game_id` is the game's 16 digits; another number in another region needs another zip. `game_versions` are 1 to 8, each as
-the console shows it, at most 16 characters. `login`: it plays as the player (absent: no). The site takes no other field.
+the console shows it, at most 16 characters of ASCII. `login`: it plays as the player (absent: no). The site takes no other field.
 
 `patch.sig` is text: an Ed25519 public key on the first line, and on the second its signature of the text below, both base64url
 without padding. The text has a line for each file in the zip but `patch.sig`, with `patch.json` and without folders, sorted by the bytes of the
@@ -519,12 +519,15 @@ developer's is for the app's history, since nobody looked at it. Turning crosspl
 3. The signature in the zip is good, and its key is `signer`. A patch that isn't signed is never one from the list.
 4. `game_id`, `version` and `game_versions` in `patch.json` are those of the entry. The version of the game on the console is one of them.
 5. The rules for files above, as if nobody had looked before.
-6. For an update: the key is that of the version that is installed. Otherwise the player removes the old one first.
+6. For an update: the key is that of the version that is installed, also when the new one is approved. Otherwise the player removes the old one first.
 7. With `login`: it asks for a key for `app` alone and leaves that to the patch, never the player's own ("Keys that only play").
 
 And for what is installed already, each time it reads the list: `withdrawn` with `scope` `version` and this zip's hash is for good: turn it off and
 say why. `withdrawn` or `paused` with `scope` `app` can end, for its developer may turn crossplay on again: turn it off, say why, and offer it again
 once the app is back. An app that isn't in the list at all says nothing. Without the list (no connection), what is installed stays as it is.
+A patch that the player added by its own link isn't from the list. If its hash is one of a withdrawn version, tell them why, and leave it to them.
+
+A reader skips an entry that it doesn't know: one with another `state`, or without a field that is named here. Other kinds may follow.
 
 **The list**: `GET /identity/v1/crossplay/switch`, for anybody, with an `ETag` and good for a minute.
 
@@ -552,6 +555,44 @@ once the app is back. An app that isn't in the list at all says nothing. Without
 
 **A verified developer** (`verified`) is one that an operator knows. It is set by hand, on a gamertag, and goes with a ban. It says who
 somebody is, not that what they make is safe.
+
+## Files for the PC
+
+What an app has for the PC, such as a mod, takes the same way: its developer adds a version, an operator approves those very files, and
+the launcher takes no others. The states, the higher version each time, who may do what, and what players read of a withdrawal are
+those of a patch ("Crossplay with a console").
+
+**A version** is a release on GitHub with a file for Windows, one for Linux, or both. The site reads there what GitHub tells of each
+file (its size and SHA-256) and downloads nothing. The Identity Provider takes that word for it and checks the rest:
+
+- The release's tag is the version, with or without a `v` before it: a semantic version without a `+`. It goes up each time.
+- A file is a `.zip`, `.7z` or `.rar`, and for Linux an `.AppImage` too, of at most 4 GB. Its name has letters, digits, `.`, `-` and `_`.
+  One file can be for both systems.
+- A file that players had once never comes again in a later version, so none is good and withdrawn at the same time.
+
+If somebody puts another file into the release later, its hash is another one, and nobody gets it. An operator is told when another
+developer's app has files of the same repository. Whoever decides gets each file through the site, which keeps the end back until the
+whole has the right hash.
+
+**The list**: `GET /identity/v1/builds/pc`, for anybody, with an `ETag` and good for a minute.
+
+```json
+{"format": 1, "platform": "pc", "builds": [
+  {"state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "Races for up to eight players.",
+   "developer": "Dev", "verified": true, "picture": "<SHA-256>", "version": "0.3.0",
+   "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 1798070400, "files": [
+     {"system": "windows-x64", "name": "starblazer-0.3.0-windows.zip", "size": 52428800, "sha256": "<of the file>"},
+     {"system": "linux-x64", "name": "starblazer-0.3.0.AppImage", "size": 62914560, "sha256": "<of the file>"}]},
+  {"state": "withdrawn", "scope": "version", "app": "spaceracer", "name": "Space Racer",
+   "sha256": ["<of each file of each version>"], "reason": "It breaks saved games."},
+  {"state": "paused", "scope": "app", "app": "moonwalker", "name": "Moonwalker", "reason": "…"}
+]}
+```
+
+- A file is at `https://github.com/<repo>/releases/download/<tag>/<name>`. A reader uses it only with exactly this `size` and `sha256`,
+  whatever GitHub says of it by then, and never takes a newer release by itself: the next version is the one that is listed.
+- `withdrawn`, `paused` and `scope` mean the same as for a patch, and so do `picture`, the length of the texts and of the list, and the
+  entries a reader doesn't know.
 
 ## Who still uses the old address
 
