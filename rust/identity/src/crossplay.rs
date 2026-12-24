@@ -138,6 +138,9 @@ pub struct Build {
     /// The very text of its `infinity.json`. Empty in what [`Registry::patches`] tells of a version that is over.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub manifest: String,
+    /// The game's id in the launcher, as the manifest says it: filled in here, whatever is sent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub game: String,
 }
 
 /// What the site read: a patch for the console, or files for the PC.
@@ -196,6 +199,14 @@ impl Content {
         match self {
             Content::Console(_) => None,
             Content::Pc(b) => b.files.iter().find(|f| f.system == MANIFEST),
+        }
+    }
+
+    /// The launcher's id of the game that this is for.
+    fn launcher_game(&self) -> Option<&str> {
+        match self {
+            Content::Console(_) => None,
+            Content::Pc(b) => Some(&b.game),
         }
     }
 
@@ -259,6 +270,11 @@ pub struct Patch {
 }
 
 impl Patch {
+    /// When it was approved, or for one that was withdrawn since, when it came.
+    fn since(&self) -> u64 {
+        self.decided.filter(|_| !self.is("withdrawn")).unwrap_or(self.made)
+    }
+
     /// It was approved, so players may have it.
     fn was_out(&self) -> bool {
         ["unsealed", "approved", "replaced", "withdrawn"].contains(&self.state.as_str())
@@ -339,7 +355,7 @@ fn github_name(text: &str, most: usize) -> bool {
 
 impl Build {
     /// It as it is kept, if the launcher would take such files.
-    fn checked(self) -> Done<Build> {
+    fn checked(mut self) -> Done<Build> {
         if !self.repo.split_once('/').is_some_and(|(owner, name)| github_name(owner, 39) && github_name(name, 100)) {
             return invalid("the files are those of a release on GitHub");
         }
@@ -352,7 +368,7 @@ impl Build {
             return invalid("a version has one file for Windows, one for Linux, or both");
         }
         let [manifest] = manifest[..] else { return invalid("a version has one infinity.json, which tells the launcher what to do with it") };
-        let is_mod = self.read_manifest(manifest)?;
+        let (game, is_mod) = self.read_manifest(manifest)?;
         for f in files {
             let name: String = f.name.chars().take(80).collect();
             let low = f.name.to_ascii_lowercase();
@@ -371,12 +387,13 @@ impl Build {
         if self.files.iter().any(|f| self.files.iter().any(|o| o.name == f.name && (o.size, &o.sha256) != (f.size, &f.sha256))) {
             return invalid("one file can't have two hashes");
         }
+        self.game = game;
         Ok(self)
     }
 
     /// Whether its `infinity.json` is one that a launcher could read, and the very file the release has. What it says is the
-    /// launcher's to understand, and an operator's to look at. `true`: it is about a mod.
-    fn read_manifest(&self, file: &BuildFile) -> Done<bool> {
+    /// launcher's to understand, and an operator's to look at. Its game, and whether it is about a mod.
+    fn read_manifest(&self, file: &BuildFile) -> Done<(String, bool)> {
         if file.name != MANIFEST_NAME || self.manifest.len() > MAX_MANIFEST {
             return invalid(format!("the file for the launcher is called {MANIFEST_NAME} and has at most {} KB", MAX_MANIFEST >> 10));
         }
@@ -390,7 +407,7 @@ impl Build {
         if !(1..=40).contains(&game.len()) || !game.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b)) {
             return invalid(format!("\"game\" in {MANIFEST_NAME} is the game's id in the launcher: at most 40 of a-z, 0-9, - and _"));
         }
-        Ok(said.contains_key("mod"))
+        Ok((game.to_string(), said.contains_key("mod")))
     }
 }
 
@@ -519,6 +536,11 @@ impl Registry {
     /// And those with files of the same repository.
     pub fn released_elsewhere(&self, app: &App) -> Done<Vec<String>> {
         self.shared(app, "repo")
+    }
+
+    /// And those for the same game of the launcher's.
+    pub fn game_elsewhere(&self, app: &App) -> Done<Vec<String>> {
+        self.shared(app, "game")
     }
 
     fn shared(&self, app: &App, what: &str) -> Done<Vec<String>> {
@@ -724,6 +746,11 @@ impl Registry {
                     apps.push((app, patches));
                 }
             }
+            // For the PC, whoever was first with a game comes first: the launcher has a new game from that one, and offers it first.
+            apps.sort_by_cached_key(|(_, patches)| {
+                let game = patches.iter().find(|p| p.is("approved")).and_then(|p| p.facts.launcher_game());
+                game.and_then(|game| patches.iter().filter(|p| p.facts.launcher_game() == Some(game)).map(Patch::since).min())
+            });
             let on = db.query("SELECT app FROM app_crossplay WHERE platform = ?1", [platform], |r| r.get::<String>(0))?;
             (apps, on.into_iter().collect::<BTreeSet<_>>())
         };
@@ -1214,7 +1241,7 @@ mod tests {
     fn build(version: &str) -> Build {
         let file = |system: &str, name: String| BuildFile { system: system.into(), size: 9000, sha256: hex(&Sha256::digest(&name)), name };
         let files = vec![file("windows-x64", format!("starblazer-{version}-windows.zip")), file("linux-x64", format!("starblazer-{version}-linux.7z"))];
-        let b = Build { repo: "dev/starblazer".into(), tag: format!("v{version}"), version: version.into(), files, manifest: String::new() };
+        let b = Build { repo: "dev/starblazer".into(), tag: format!("v{version}"), version: version.into(), files, manifest: String::new(), game: String::new() };
         saying(b, r#"{"game": "blazer", "mod": {"id": "starblazer"}}"#)
     }
 
@@ -1284,6 +1311,38 @@ mod tests {
         t.r.add_patch("eves", PC, build("0.1.0"), &t.other, 20).unwrap();
         let eves = t.r.app("eves").unwrap().unwrap();
         assert_eq!((t.r.released_elsewhere(&eves).unwrap(), t.r.signed_elsewhere(&eves).unwrap()), (vec!["starblazer".to_string()], vec![]));
+        assert_eq!(t.r.game_elsewhere(&eves).unwrap(), ["starblazer"]);
+    }
+
+    #[test]
+    fn who_was_first_with_a_game_is_first_on_the_list() {
+        let t = public();
+        t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
+        t.r.change_app("eves", &sources(), &t.other, 12).unwrap();
+        t.r.set_app_image("eves", &png(256), &t.other, 12).unwrap();
+        t.r.act_on_app("eves", AppAct::Approve, "", &t.boss, None, 13).unwrap();
+        let out = |id: &str, version: &str, game: &str, now: u64| {
+            let mut b = Build { game: "whatever it says".into(), ..saying(build(version), &format!(r#"{{"game": "{game}"}}"#)) };
+            for f in b.files.iter_mut().filter(|f| f.system != MANIFEST) {
+                f.sha256 = hex(&Sha256::digest(format!("{id}{}", f.name)));
+            }
+            let p = t.r.add_patch(id, PC, b, if id == "eves" { &t.other } else { &t.dev }, now).unwrap();
+            assert_eq!(p.facts.launcher_game(), Some(game));
+            t.r.act_on_patch(id, p.id, Act::Approve, "", false, &t.boss, now).unwrap();
+            p
+        };
+        let order = || -> Vec<String> { t.told_on(PC).1.as_array().unwrap().iter().filter(|v| v["state"] == "ok").map(|v| v["app"].as_str().unwrap().to_string()).collect() };
+        out("starblazer", "0.1.0", "court", 20);
+        let first = out("eves", "0.1.0", "racing", 30);
+        assert_eq!(order(), ["starblazer", "eves"]);
+        // Being on the list for long is no claim to another's game.
+        out("starblazer", "0.2.0", "racing", 40);
+        assert_eq!(order(), ["eves", "starblazer"]);
+        // And a game isn't lost with a newer version, nor when an older one is taken back.
+        out("eves", "0.2.0", "racing", 50);
+        assert_eq!(order(), ["eves", "starblazer"]);
+        t.r.act_on_patch("eves", first.id, Act::Withdraw, "It crashes on start.", false, &t.boss, 60).unwrap();
+        assert_eq!(order(), ["eves", "starblazer"]);
     }
 
     #[test]
@@ -1372,7 +1431,7 @@ mod tests {
     #[test]
     fn only_what_the_launcher_would_take_is_kept() {
         let good = || build("0.3.0");
-        assert_eq!(good().checked().unwrap(), good());
+        assert_eq!(good().checked().unwrap(), Build { game: "blazer".into(), ..good() });
         let one = |change: &dyn Fn(&mut BuildFile)| {
             let mut b = good();
             change(&mut b.files[0]);

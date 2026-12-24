@@ -1163,5 +1163,6 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!((v["builds"][0]["state"].as_str(), &v["builds"][0]["sha256"]), (Some("withdrawn"), &json!(["a".repeat(64), "e".repeat(64)])));
     let whole = t.site_get(DEV, "apps/starblazer").await.ok();
     assert_eq!((&whole["platformsOn"], &whole["releasedElsewhere"]), (&json!(["pc"]), &Value::Null));
-    assert_eq!(t.site_get(MODERATOR, "apps/starblazer").await.ok()["releasedElsewhere"], json!([]));
+    let seen = t.site_get(MODERATOR, "apps/starblazer").await.ok();
+    assert_eq!((&seen["releasedElsewhere"], &seen["gameElsewhere"]), (&json!([]), &json!([])));
 }

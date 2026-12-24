@@ -592,8 +592,8 @@ async fn make(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<MakeBody>) 
 
 /// One app whole, for its developer, a moderator or an operator: `{"app", "mine", "keys": [{"key", "created"}], "serverList",
 /// "testers": [{"name", "added"}], "most", "testCode", "history", "appeals", "patches", "platformsOn", "signedElsewhere",
-/// "releasedElsewhere"}`; keys and test link for its developer and operators alone, and `signedElsewhere`, the apps of others with a patch by the same
-/// signer, and `releasedElsewhere`, with files of the same repository, for whoever looks after it.
+/// "releasedElsewhere", "gameElsewhere"}`; keys and test link for its developer and operators alone, and `signedElsewhere`, the apps of others with a
+/// patch by the same signer, `releasedElsewhere`, with files of the same repository, and `gameElsewhere`, for the same game, for whoever looks after it.
 async fn whole(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<WhoQuery>) -> Answer {
     from_site(&a, &h, &q.discord_id)?;
     let (r, apps) = (a.registry(), apps_of(&a));
@@ -613,6 +613,7 @@ async fn whole(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, 
     if !mine || operator {
         v["signedElsewhere"] = json!(r.signed_elsewhere(&app)?);
         v["releasedElsewhere"] = json!(r.released_elsewhere(&app)?);
+        v["gameElsewhere"] = json!(r.game_elsewhere(&app)?);
     }
     if mine || operator {
         v["keys"] = r.app_keys(&id)?.into_iter().map(|(key, created)| json!({"key": key, "created": created})).collect();

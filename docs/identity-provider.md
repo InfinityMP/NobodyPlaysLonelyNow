@@ -596,7 +596,7 @@ file (its size and SHA-256) and downloads only the last one. The Identity Provid
   define and to check. It is kept here whole, approved with the version, and can be the same in the next one.
 
 If somebody puts another file into the release later, its hash is another one, and nobody gets it. An operator is told when another
-developer's app has files of the same repository, but nothing here proves whose a repository is. Whoever decides gets each file through the
+developer's app has files of the same repository, or is for the same game, but nothing here proves whose a repository is. Whoever decides gets each file through the
 site, which asks GitHub first whether the release still has it, and keeps the end back until the whole has the right hash.
 
 **The list**: `GET /identity/v1/builds/pc`, for anybody, with an `ETag` and good for a minute.
@@ -619,6 +619,8 @@ site, which asks GitHub first whether the release still has it, and keeps the en
 - A file is at `https://github.com/<repo>/releases/download/<tag>/<name>`. A reader uses it only with exactly this `size` and `sha256`,
   whatever GitHub says of it by then, and never takes a newer release by itself: the next version is the one that is listed. If the file
   isn't there any more, or is another one, it says so and leaves what is installed as it is.
+- The apps come in the order in which each was first approved for its game. Where two describe the same new game, a reader takes it from
+  the first.
 - The file of the system `manifest` is the version's `infinity.json`. A reader gets it at `GET /identity/v1/builds/pc/<app>/<its SHA-256>.json`, where it stays while that version is on the
   list, and uses it only if it has that hash. Because the seal is about it too, nobody who only has the server can change how something is started. A `withdrawn` entry doesn't name it.
 - `form`, `steamgriddb` and `authors` are those of `GET /identity/v1/apps`. They are for show: the seal is not about them.
