@@ -50,6 +50,10 @@ pub async fn serve(cfg: &config::ServerConfig, game: NexGame, own: Option<Box<dy
         own,
     )
     .await?;
+    if let Some(check) = game.common_data {
+        server.service().check_names(check, n.spoof_kick);
+        tracing::info!(kick = n.spoof_kick, "names checked: others see only gamertags");
+    }
     tracing::info!("nex on {}", server.local_addr()?);
     let follow = Follow {
         seats,

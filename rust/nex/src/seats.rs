@@ -243,6 +243,11 @@ impl Accounts for Seats {
         held.players.get(&pid).is_some_and(|p| !held.refused.contains(&p.name.to_ascii_lowercase()))
     }
 
+    /// The gamertag its ticket, or the host program, said: also while its seat is not known yet.
+    fn name(&self, pid: u64) -> Option<String> {
+        self.held().players.get(&pid).map(|p| p.name.clone())
+    }
+
     /// Both say so: who was just removed is no longer a friend.
     fn friends(&self, a: u64, b: u64) -> bool {
         let held = self.held();
@@ -291,6 +296,8 @@ mod tests {
         assert_ne!(ana, bia);
         assert_eq!(seats.sign_in(PEER, "", &ticket(&issuer, "ANA", "a2", later)), Some(ana), "keeps its id");
         assert!(seats.may_play(ana) && !seats.may_play(ana + 100));
+        // The ticket's name, never the one the game gave.
+        assert_eq!((seats.name(ana).as_deref(), seats.name(bia).as_deref(), seats.name(ana + 100)), (Some("ANA"), Some("Bia"), None));
 
         let other = Issuer::new("t", Issuer::generate());
         for bad in [String::new(), "Ana".into(), ticket(&other, "Ana", "a", later), ticket(&issuer, "Ana", "a", now())] {

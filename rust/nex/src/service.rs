@@ -3,7 +3,7 @@
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! The calls this server answers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -79,6 +79,32 @@ pub trait Accounts: Send + Sync + 'static {
     fn admit(&self, _peer: IpAddr, _who: &Admitted) -> Option<u64> {
         None
     }
+
+    /// The gamertag of a player who signed in, as its ticket or the host program says it: the only name its game may
+    /// show others it by ([`Service::check_names`]). `None`: not known; what its game uploads is then kept as it came.
+    fn name(&self, _pid: u64) -> Option<String> {
+        None
+    }
+}
+
+/// What a game's name check ([`NameCheck`]) makes of what a player's game uploaded for others to show it with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Named {
+    /// It shows the player by its gamertag: this is kept.
+    Gamertag(Vec<u8>),
+    /// It claims another name: `fixed`, the same with the gamertag in its place, is kept.
+    Other { claimed: String, fixed: Vec<u8> },
+}
+
+/// A game's check of what its players' games upload for others to show them with (Ranking UploadCommonData), given
+/// the player's gamertag and the upload. Called with the service's lock held: it must not call the service.
+pub type NameCheck = Arc<dyn Fn(&str, &[u8]) -> Named + Send + Sync>;
+
+/// [`Service::check_names`]: the check, and whether a game that claims another name is kicked.
+#[derive(Clone)]
+struct Names {
+    check: NameCheck,
+    kick: bool,
 }
 
 /// A player the host program knows on a connection before the game says anything: its own lobby checked who it is.
@@ -182,6 +208,10 @@ struct State {
     /// Flooding: every player's calls, strikes and timeouts ([`crate::flood`]), and when it was last swept.
     flood: flood::Watch,
     flood_swept: f64,
+    /// The game's name check, if it has one ([`Service::check_names`]).
+    names: Option<Names>,
+    /// The connections (links) of players kicked for the name they claimed, until they end ([`Service::kicked`]).
+    kicked: HashSet<u64>,
 }
 
 impl State {
@@ -195,6 +225,25 @@ impl State {
         }
         self.common_data.insert(pid, data.to_vec());
         Ok(())
+    }
+
+    /// `pid` plays here no longer: out of its rooms, as if it left. Every later call of its connection is refused.
+    fn leaves(&mut self, pid: u64) {
+        self.players.remove(&pid);
+        self.readdress(pid);
+        let mut events = Vec::new();
+        self.rooms.leave_all(pid, &mut events);
+        self.rooms.place(pid, &[]);
+        self.send(events);
+    }
+
+    /// `pid` is kicked: it leaves ([`State::leaves`]), and its connection ends ([`Service::kicked`]). It may sign in
+    /// again.
+    fn kick(&mut self, pid: u64) {
+        if let Some(link) = self.players.get(&pid).map(|p| p.link) {
+            self.kicked.insert(link);
+        }
+        self.leaves(pid);
     }
 
     /// `pid` registered, or left. An address another player has stays that player's.
@@ -286,6 +335,20 @@ impl Service {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// From now on, what a player's game uploads for others to show it with (Ranking UploadCommonData) goes through
+    /// `check` with the player's gamertag ([`Accounts::name`]), and what the check gives back is kept: others are only
+    /// ever shown the gamertag. A game that claims another name is kicked at once with `kick` (out of its rooms, its
+    /// connection ended, no ban: it may sign in again), and only logged without.
+    pub fn check_names(&self, check: NameCheck, kick: bool) {
+        self.state().names = Some(Names { check, kick });
+    }
+
+    /// Whether this connection's player was kicked for the name it claimed ([`Service::check_names`]): the connection
+    /// ends now.
+    pub fn kicked(&self, client: &Client) -> bool {
+        self.state().kicked.contains(&client.link)
+    }
+
     /// Decides a connection: the sign-in stream takes anyone, the secure one whoever shows a ticket. On a connection
     /// the host program vouched for, the ticket must name the player it said.
     pub fn connect(&self, client: &Client, port: u8, request: &[u8]) -> Result<(Option<u64>, Vec<u8>), Malformed> {
@@ -341,7 +404,7 @@ impl Service {
     }
 
     pub fn may_stay(&self, client: &Client) -> bool {
-        client.pid.is_none_or(|pid| self.accounts.may_play(pid))
+        !self.kicked(client) && client.pid.is_none_or(|pid| self.accounts.may_play(pid))
     }
 
     /// Where a relayed packet of `len` bytes, seen coming from `seen`, goes: nowhere unless its ends share a room and
@@ -370,16 +433,12 @@ impl Service {
 
     /// The connection ended.
     pub fn disconnected(&self, client: &Client) {
-        let Some(pid) = client.pid else { return };
         let mut state = self.state();
+        state.kicked.remove(&client.link);
+        let Some(pid) = client.pid else { return };
         // Not the player's, when it is already back on another one.
         if state.players.get(&pid).is_some_and(|p| p.link == client.link) {
-            state.players.remove(&pid);
-            state.readdress(pid);
-            let mut events = Vec::new();
-            state.rooms.leave_all(pid, &mut events);
-            state.rooms.place(pid, &[]);
-            state.send(events);
+            state.leaves(pid);
         }
     }
 
@@ -539,12 +598,7 @@ impl Service {
                 tracing::warn!(pid, peer = %client.peer, strike, timeout_mins = (secs / 60.0) as u64, secs = %format!("{:.0}", e.secs),
                                calls = e.calls, per_sec = %format!("{:.1}", e.per_sec()), top = %e.shown_top(), "flooding: kicked");
                 // Out of its rooms, as if it left; every later call is refused (it is no player here anymore).
-                state.players.remove(&pid);
-                state.readdress(pid);
-                let mut events = Vec::new();
-                state.rooms.leave_all(pid, &mut events);
-                state.rooms.place(pid, &[]);
-                state.send(events);
+                state.leaves(pid);
                 Some(Err(Error::PERMISSION_DENIED))
             }
             flood::Flooding::Ended(e) => {
@@ -789,7 +843,7 @@ fn call(
         }
 
         // ---- what players are shown with --------------------------------------------------------
-        (RANKING, 4) => state.keep_common_data(pid, r.buffer()?)?,
+        (RANKING, 4) => upload_common_data(state, accounts, pid, r.buffer()?)?,
         (RANKING, 22) => {
             // GetCommonDataByPidList: one for each player asked about, in that order, empty for strangers. A game may
             // hide a friend without any, and not ask again.
@@ -807,6 +861,39 @@ fn call(
         _ => return Err(NOT_OURS),
     }
     Ok(w.finish())
+}
+
+/// UploadCommonData: what `pid`'s game shows others it by. With the game's name check ([`Service::check_names`]),
+/// what the check makes of it is kept; a game that claims another name than the player's gamertag is kicked at once
+/// when kicks are on, and its call refused.
+fn upload_common_data(state: &mut State, accounts: &dyn Accounts, pid: u64, data: &[u8]) -> Result<(), Error> {
+    if data.len() > MAX_COMMON_DATA {
+        return Err(Error::INVALID_ARGUMENT);
+    }
+    let Some(names) = state.names.clone() else { return state.keep_common_data(pid, data) };
+    let Some(gamertag) = accounts.name(pid) else {
+        tracing::warn!(pid, "common data of a player whose gamertag is not known: kept as it came");
+        return state.keep_common_data(pid, data);
+    };
+    match (names.check)(&gamertag, data) {
+        Named::Gamertag(fixed) => {
+            tracing::info!(pid, gamertag, "name uploaded (the gamertag's)");
+            state.keep_common_data(pid, &fixed)
+        }
+        Named::Other { claimed, fixed } => {
+            state.keep_common_data(pid, &fixed)?;
+            // Both go in the log, so the account behind a claimed name is known.
+            let shown: String = claimed.chars().take(64).collect();
+            let peer = state.players.get(&pid).map(|p| p.ip.to_string()).unwrap_or_default();
+            if !names.kick {
+                tracing::warn!(pid, peer, gamertag, claimed = ?shown, "name spoofing (logged only)");
+                return Ok(());
+            }
+            tracing::warn!(pid, peer, gamertag, claimed = ?shown, "name spoofing: kicked");
+            state.kick(pid);
+            Err(Error::PERMISSION_DENIED)
+        }
+    }
 }
 
 /// Where those of `asked` who are friends of `pid` (or `pid`) play: nobody can look strangers up.
@@ -1050,6 +1137,9 @@ mod tests {
                 "cid" => Some(9),
                 _ => None,
             }
+        }
+        fn name(&self, pid: u64) -> Option<String> {
+            ["Ana", "Bia", "Cid"].get(pid.checked_sub(7)? as usize).map(|n| n.to_string())
         }
     }
 
@@ -1350,5 +1440,81 @@ mod tests {
         let one = service.state().rooms.matchmake(7, want(), &mut Vec::new()).unwrap().id;
         let two = service.state().rooms.matchmake(8, want(), &mut Vec::new()).unwrap().id;
         assert_ne!(one, two);
+    }
+
+    /// A name check as a game's rules make one: an upload shows the name it starts with, up to a 0. The fixed one has
+    /// the gamertag there, and whatever followed.
+    fn first_name(gamertag: &str, data: &[u8]) -> Named {
+        let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+        let mut fixed = gamertag.as_bytes().to_vec();
+        fixed.extend_from_slice(&data[end..]);
+        if &data[..end] == gamertag.as_bytes() {
+            Named::Gamertag(fixed)
+        } else {
+            Named::Other { claimed: String::from_utf8_lossy(&data[..end]).into_owned(), fixed }
+        }
+    }
+
+    fn upload(data: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.buffer(data);
+        w.u64(0);
+        w.finish()
+    }
+
+    #[test]
+    fn others_see_only_the_gamertag_and_a_game_that_claims_another_is_kicked() {
+        let service = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        let ana = registered(&service, 7, "10.99.0.2:50000", admitted("ana", b""));
+        let bia = registered(&service, 8, "10.99.0.3:50000", admitted("bia", b""));
+        let kept = |pid| service.state().common_data.get(&pid).cloned();
+        service.call(&bia, RANKING, 4, &upload(b"Zed\0!")).unwrap().unwrap();
+        assert_eq!(kept(8).unwrap(), b"Zed\0!", "no check: kept as it came");
+
+        service.check_names(Arc::new(first_name), true);
+        let want = || AutoMatchmake {
+            session: MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() },
+            ..Default::default()
+        };
+        let room = service.state().rooms.matchmake(7, want(), &mut Vec::new()).unwrap().id;
+        service.state().rooms.matchmake(8, want(), &mut Vec::new()).unwrap();
+        assert_eq!(service.state().rooms.players(room), [7, 8]);
+        assert_eq!(service.call(&ana, RANKING, 4, &upload(b"Ana\0!")), Some(Ok(vec![])));
+        let mut w = Writer::new();
+        w.list(&[7u64], |w, p| w.u64(*p));
+        let answer = service.call(&bia, RANKING, 22, &w.finish()).unwrap().unwrap();
+        let (_, mut r) = Reader::new(&answer).structure().unwrap();
+        let one = |r: &mut Reader<'_>| {
+            let n = r.u16()?;
+            Ok(r.bytes(n.into())?.to_vec())
+        };
+        let shown = r.list(one).unwrap();
+        assert_eq!(shown, [b"Ana\0!"], "what a player in the room is shown");
+
+        // Another name: the gamertag is kept in its place, the player leaves its room, and its connection ends.
+        assert_eq!(service.call(&bia, RANKING, 4, &upload(b"Someone\0!")), Some(Err(Error::PERMISSION_DENIED)));
+        assert_eq!(kept(8).unwrap(), b"Bia\0!");
+        assert!(service.kicked(&bia) && !service.may_stay(&bia));
+        assert!(!service.kicked(&ana) && service.may_stay(&ana));
+        assert_eq!(service.state().rooms.players(room), [7]);
+        assert_eq!(service.call(&bia, UTILITY, 7, &[]), Some(Err(Error::PERMISSION_DENIED)), "no player here anymore");
+        service.disconnected(&bia);
+        assert!(service.state().kicked.is_empty(), "forgotten with its connection");
+
+        // It may sign in again. With kicks off another name is only logged, and still never shown.
+        let bia = registered(&service, 8, "10.99.0.3:50000", admitted("bia", b""));
+        service.check_names(Arc::new(first_name), false);
+        assert_eq!(service.call(&bia, RANKING, 4, &upload(b"Someone\0?")), Some(Ok(vec![])));
+        assert_eq!(kept(8).unwrap(), b"Bia\0?");
+        assert!(!service.kicked(&bia) && service.may_stay(&bia));
+        assert_eq!(service.call(&bia, RANKING, 4, &upload(&[0; MAX_COMMON_DATA + 1])), Some(Err(Error::INVALID_ARGUMENT)));
+    }
+
+    #[test]
+    fn what_a_player_whose_gamertag_is_not_known_uploads_is_kept() {
+        let names = Names { check: Arc::new(first_name), kick: true };
+        let mut state = State { names: Some(names), ..State::default() };
+        call(&Anyone, &mut state, &mut Vec::new(), 5, RANKING, 4, &upload(b"Zed")).unwrap();
+        assert_eq!(state.common_data[&5], b"Zed");
     }
 }
