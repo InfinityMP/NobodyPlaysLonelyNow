@@ -571,8 +571,8 @@ file (its size and SHA-256) and downloads nothing. The Identity Provider takes t
 - A file that players had once never comes again in a later version, so none is good and withdrawn at the same time.
 
 If somebody puts another file into the release later, its hash is another one, and nobody gets it. An operator is told when another
-developer's app has files of the same repository. Whoever decides gets each file through the site, which keeps the end back until the
-whole has the right hash.
+developer's app has files of the same repository, but nothing here proves whose a repository is. Whoever decides gets each file through the
+site, which asks GitHub first whether the release still has it, and keeps the end back until the whole has the right hash.
 
 **The list**: `GET /identity/v1/builds/pc`, for anybody, with an `ETag` and good for a minute.
 
@@ -590,7 +590,11 @@ whole has the right hash.
 ```
 
 - A file is at `https://github.com/<repo>/releases/download/<tag>/<name>`. A reader uses it only with exactly this `size` and `sha256`,
-  whatever GitHub says of it by then, and never takes a newer release by itself: the next version is the one that is listed.
+  whatever GitHub says of it by then, and never takes a newer release by itself: the next version is the one that is listed. If the file
+  isn't there any more, or is another one, it says so and leaves what is installed as it is.
+- It keeps the hash of what it installed. What a file says of its own version is its developer's word, and `withdrawn` goes by the hash.
+- It ignores a field that it doesn't know: more will come, such as the game an entry belongs to and how it is installed. The links to an
+  app's source code are in `GET /identity/v1/apps`.
 - `withdrawn`, `paused` and `scope` mean the same as for a patch, and so do `picture`, the length of the texts and of the list, and the
   entries a reader doesn't know.
 
