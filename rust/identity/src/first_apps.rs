@@ -8,9 +8,9 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use config::{FirstApp, FirstApps};
-use rusqlite::Transaction;
 
 use crate::apps::{Act, Actor, App, Apps, Author, Done, Fields, Refused, Role};
+use crate::db::Transaction;
 use crate::registry::Registry;
 
 /// Enters them as the Identity Provider starts. A mistake in the file keeps nobody from playing: it is logged, and until it is

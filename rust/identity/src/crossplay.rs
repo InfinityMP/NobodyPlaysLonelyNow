@@ -29,12 +29,12 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::apps::{app_where, find, link, no, note, owned, plain_name, public_key, reason, sounds_like_ours, Actor, App, Done, Role};
+use crate::db::{self, params, Connection, OptionalExtension, Row, Transaction};
 use crate::http::{client_ip, error, too_many, Accounts};
 use crate::limits;
 use crate::registry::Registry;
@@ -76,33 +76,6 @@ const ICON: u32 = 256;
 const LONG_LIST: usize = 1 << 20;
 /// What players read when a developer withdraws a version. The developer's own words are for the history: nobody has looked at them.
 const TAKEN_BACK: &str = "Its developer has withdrawn this version.";
-
-pub(crate) const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS app_crossplay (    -- its developer has it on
-        app      TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        platform TEXT NOT NULL,
-        since    INTEGER NOT NULL,
-        PRIMARY KEY (app, platform)
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS app_patches (
-        id       INTEGER PRIMARY KEY AUTOINCREMENT,
-        app      TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        platform TEXT NOT NULL,
-        facts    TEXT NOT NULL,                   -- JSON: what the site read in the zip
-        state    TEXT NOT NULL,                   -- waiting | refused | unsealed | approved | replaced | withdrawn
-        reason   TEXT NOT NULL DEFAULT '',
-        seal     TEXT NOT NULL DEFAULT '',        -- of what was approved, by the network's key
-        made     INTEGER NOT NULL,
-        decided  INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS app_patches_app ON app_patches(app);
-    CREATE TABLE IF NOT EXISTS app_icons (        -- its picture as the console gets it
-        app    TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
-        source TEXT NOT NULL,                     -- the hash of the picture it was made of
-        hash   TEXT NOT NULL,                     -- '': none could be made
-        bytes  BLOB NOT NULL
-    ) WITHOUT ROWID;
-";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -443,24 +416,23 @@ impl Facts {
     }
 }
 
-fn patch_row(r: &Row) -> rusqlite::Result<Patch> {
+fn patch_row(r: &Row) -> db::Result<Patch> {
     let facts: String = r.get(2)?;
     Ok(Patch {
         id: r.get(0)?,
         platform: r.get(1)?,
-        facts: serde_json::from_str(&facts).map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.into()))?,
+        facts: serde_json::from_str(&facts).map_err(|e| db::Error::Other(format!("a patch: {e}")))?,
         state: r.get(3)?,
         reason: r.get(4)?,
-        made: r.get::<_, i64>(5)? as u64,
-        decided: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+        made: r.get::<i64>(5)? as u64,
+        decided: r.get::<Option<i64>>(6)?.map(|v| v as u64),
         seal: r.get(7)?,
     })
 }
 
 /// An app's patches, the latest first.
-fn patches_of(db: &rusqlite::Connection, app: &str) -> Done<Vec<Patch>> {
-    let mut q = db.prepare("SELECT id, platform, facts, state, reason, made, decided, seal FROM app_patches WHERE app = ?1 ORDER BY id DESC")?;
-    let rows = q.query_map([app], patch_row)?.collect::<Result<_, _>>()?;
+fn patches_of(db: &Connection, app: &str) -> Done<Vec<Patch>> {
+    let rows = db.query("SELECT id, platform, facts, state, reason, made, decided, seal FROM app_patches WHERE app = ?1 ORDER BY id DESC", [app], patch_row)?;
     Ok(rows)
 }
 
@@ -478,8 +450,7 @@ impl Registry {
     /// The platforms this app's developer offers it on.
     pub fn platforms_of(&self, app: &str) -> Done<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT platform FROM app_crossplay WHERE app = ?1 ORDER BY platform")?;
-        let rows = q.query_map([app], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let rows = db.query("SELECT platform FROM app_crossplay WHERE app = ?1 ORDER BY platform", [app], |r| r.get(0))?;
         Ok(rows)
     }
 
@@ -495,12 +466,9 @@ impl Registry {
 
     fn shared(&self, app: &App, what: &str) -> Done<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare(
-            "SELECT DISTINCT p.app FROM app_patches p JOIN apps a ON a.id = p.app WHERE a.owner <> ?2
-             AND p.facts ->> ?3 IN (SELECT m.facts ->> ?3 FROM app_patches m WHERE m.app = ?1 AND m.facts ->> ?3 IS NOT NULL) ORDER BY p.app",
-        )?;
-        let rows = q.query_map([&app.id, &app.owner, what], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        Ok(rows)
+        let sql = "SELECT DISTINCT p.app FROM app_patches p JOIN apps a ON a.id = p.app WHERE a.owner <> ?2
+             AND p.facts ->> ?3 IN (SELECT m.facts ->> ?3 FROM app_patches m WHERE m.app = ?1 AND m.facts ->> ?3 IS NOT NULL) ORDER BY p.app";
+        Ok(db.query(sql, [&app.id, &app.owner, what], |r| r.get(0))?)
     }
 
     /// A new version of an app's patch, or of its files for the PC, waits for an operator, in the place of one that waited. The
@@ -544,13 +512,13 @@ impl Registry {
             for old in same.iter().filter(|p| p.is("waiting") || p.is("refused")) {
                 tx.execute("DELETE FROM app_patches WHERE id = ?1", [old.id])?;
             }
-            tx.execute(
-                "INSERT INTO app_patches (app, platform, facts, state, made) VALUES (?1, ?2, ?3, 'waiting', ?4)",
+            let made = tx.query_row(
+                "INSERT INTO app_patches (app, platform, facts, state, made) VALUES (?1, ?2, ?3, 'waiting', ?4) RETURNING id",
                 params![id, platform, json!(facts).to_string(), now as i64],
+                |r| r.get(0),
             )?;
-            let made = tx.last_insert_rowid();
             if all.is_empty() {
-                tx.execute("INSERT OR IGNORE INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3)", params![id, platform, now as i64])?;
+                tx.execute("INSERT INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![id, platform, now as i64])?;
             }
             note(tx, &app, by, "version added", &format!("{}, {}", facts.called(), facts.proof()), now)?;
             Ok(Patch { id: made, platform: platform.into(), facts, state: "waiting".into(), reason: String::new(), made: now, decided: None, seal: String::new() })
@@ -651,7 +619,7 @@ impl Registry {
         let Some(key) = self.seal_key() else { return Ok(vec![]) };
         let db = self.db.lock().unwrap();
         let mut out = Vec::new();
-        for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p WHERE p.state IN ('unsealed', 'approved')) ORDER BY a.id", [])? {
+        for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p WHERE p.state IN ('unsealed', 'approved')) ORDER BY a.id", ())? {
             if app.state() == "banned" {
                 continue;
             }
@@ -677,7 +645,7 @@ impl Registry {
                 return Err(no(409, "PATCH_NEEDED", "add a version first"));
             }
             let done = if on {
-                tx.execute("INSERT OR IGNORE INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3)", params![id, platform, now as i64])?
+                tx.execute("INSERT INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![id, platform, now as i64])?
             } else {
                 tx.execute("DELETE FROM app_crossplay WHERE app = ?1 AND platform = ?2", [id, platform])?
             };
@@ -693,15 +661,14 @@ impl Registry {
         let (apps, on) = {
             let db = self.db.lock().unwrap();
             let mut apps = Vec::new();
-            for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", [])? {
+            for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", ())? {
                 let patches: Vec<Patch> = patches_of(&db, &app.id)?.into_iter().filter(|p| p.platform == platform && p.was_out() && !p.is("unsealed")).collect();
                 if !patches.is_empty() {
                     apps.push((app, patches));
                 }
             }
-            let mut q = db.prepare("SELECT app FROM app_crossplay WHERE platform = ?1")?;
-            let on = q.query_map([platform], |r| r.get(0))?.collect::<Result<BTreeSet<String>, _>>()?;
-            (apps, on)
+            let on = db.query("SELECT app FROM app_crossplay WHERE platform = ?1", [platform], |r| r.get::<String>(0))?;
+            (apps, on.into_iter().collect::<BTreeSet<_>>())
         };
         let mut out = Vec::new();
         for (app, patches) in apps {
@@ -758,7 +725,7 @@ impl Registry {
         let source = app.face()[2];
         let kept = |hash: &str| {
             let db = self.db.lock().unwrap();
-            db.query_row("SELECT hash FROM app_icons WHERE app = ?1 AND source = ?2", [&app.id, hash], |r| r.get::<_, String>(0)).optional().ok().flatten()
+            db.query_row("SELECT hash FROM app_icons WHERE app = ?1 AND source = ?2", [&app.id, hash], |r| r.get::<String>(0)).optional().ok().flatten()
         };
         if source.is_empty() {
             return String::new();
@@ -769,7 +736,8 @@ impl Registry {
         let bytes = self.app_image(&app.id, source).and_then(|(kind, bytes)| small(&kind, &bytes)).unwrap_or_default();
         let hash = if bytes.is_empty() { String::new() } else { hex(&Sha256::digest(&bytes)) };
         let db = self.db.lock().unwrap();
-        if let Err(e) = db.execute("INSERT OR REPLACE INTO app_icons (app, source, hash, bytes) VALUES (?1, ?2, ?3, ?4)", params![app.id, source, hash, bytes]) {
+        let sql = "INSERT INTO app_icons (app, source, hash, bytes) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (app) DO UPDATE SET source = ?2, hash = ?3, bytes = ?4";
+        if let Err(e) = db.execute(sql, params![app.id, source, hash, bytes]) {
             eprintln!("identity: a picture for the console: {e}");
         }
         hash

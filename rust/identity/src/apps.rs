@@ -30,10 +30,10 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use base64::Engine;
 use rand::Rng;
-use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::db::{self, params, Connection, OptionalExtension, Params, Row, Transaction};
 use crate::http::{error, Accounts};
 use crate::registry::{clean_text, Registry, RegistryError};
 use crate::token::valid_audience;
@@ -67,109 +67,6 @@ const SELF: &str = "https://me.infinity.invalid";
 const OURS: [&str; 3] = ["infinity", "official", "npln"];
 const OUR_IDS: [&str; 8] = ["admin", "api", "app", "apps", "beholder", "identity", "launcher", "test"];
 
-pub(crate) const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS apps (
-        id            TEXT PRIMARY KEY,
-        name          TEXT NOT NULL,
-        kind          TEXT NOT NULL,
-        description   TEXT NOT NULL,
-        image         TEXT NOT NULL DEFAULT '',   -- the SHA-256 of app_images.bytes
-        owner         TEXT NOT NULL,              -- the account id of its developer
-        contact       TEXT NOT NULL,
-        rooms         INTEGER NOT NULL,
-        servers       TEXT NOT NULL,
-        game_source   TEXT NOT NULL,
-        server_source TEXT NOT NULL,
-        records       TEXT NOT NULL,
-        public        INTEGER,                    -- approved, when
-        asked         INTEGER,                    -- waits for approval, since when
-        looked        INTEGER NOT NULL DEFAULT 0, -- an operator last looked at it
-        hold          TEXT NOT NULL DEFAULT '',   -- paused | banned
-        hold_role     TEXT NOT NULL DEFAULT '',
-        hold_who      TEXT NOT NULL DEFAULT '',   -- a Discord id
-        hold_reason   TEXT NOT NULL DEFAULT '',
-        hold_at       INTEGER NOT NULL DEFAULT 0,
-        test_code     TEXT NOT NULL DEFAULT '',
-        created       INTEGER NOT NULL,
-        changed       INTEGER NOT NULL,
-        seen_name        TEXT NOT NULL DEFAULT '', -- as an operator last looked at it: what players see once it is public
-        seen_description TEXT NOT NULL DEFAULT '',
-        seen_image       TEXT NOT NULL DEFAULT '',
-        form          TEXT NOT NULL DEFAULT 'mod',
-        steamgriddb   INTEGER NOT NULL DEFAULT 0, -- the game's number there, for its art
-        authors       TEXT NOT NULL DEFAULT '[]', -- Author, as JSON
-        seen_more     TEXT NOT NULL DEFAULT ''    -- Shown, as an operator last looked at it
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS apps_owner ON apps(owner);
-    CREATE TABLE IF NOT EXISTS app_images (       -- the one it has, and the one players see
-        app   TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        hash  TEXT NOT NULL,
-        type  TEXT NOT NULL,
-        bytes BLOB NOT NULL,
-        PRIMARY KEY (app, hash)
-    );
-    CREATE TABLE IF NOT EXISTS app_keys (
-        key     TEXT PRIMARY KEY,
-        app     TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        created INTEGER NOT NULL,
-        ended   INTEGER
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS app_servers (
-        id         INTEGER PRIMARY KEY AUTOINCREMENT,
-        app        TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        public_key TEXT NOT NULL,                 -- another app may name the same one: it says nothing about this app
-        name       TEXT NOT NULL,
-        address    TEXT NOT NULL,
-        created    INTEGER NOT NULL,
-        ended      INTEGER,
-        UNIQUE (app, public_key)
-    );
-    CREATE INDEX IF NOT EXISTS app_servers_app ON app_servers(app);
-    CREATE TABLE IF NOT EXISTS app_testers (
-        app   TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        uid   TEXT NOT NULL,
-        added INTEGER NOT NULL,
-        PRIMARY KEY (app, uid)
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS developers (       -- the banned ones
-        uid     TEXT PRIMARY KEY,
-        discord TEXT NOT NULL,                    -- the Discord account of that account, whatever gamertag it gets next
-        banned  INTEGER NOT NULL,
-        who     TEXT NOT NULL,
-        reason  TEXT NOT NULL
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS verified_developers ( -- an operator knows who they are
-        uid TEXT PRIMARY KEY,
-        at  INTEGER NOT NULL,
-        who TEXT NOT NULL
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS app_appeals (
-        id        INTEGER PRIMARY KEY AUTOINCREMENT,
-        app       TEXT NOT NULL,                  -- '': of the developer's ban
-        developer TEXT NOT NULL,
-        text      TEXT NOT NULL,
-        at        INTEGER NOT NULL,
-        about     INTEGER NOT NULL,               -- when that pause or ban was
-        decided   INTEGER,
-        lifted    INTEGER NOT NULL DEFAULT 0,
-        answer    TEXT NOT NULL DEFAULT ''
-    );
-    CREATE TABLE IF NOT EXISTS app_history (
-        id        INTEGER PRIMARY KEY AUTOINCREMENT,
-        at        INTEGER NOT NULL,
-        app       TEXT NOT NULL,                  -- '': about the developer
-        developer TEXT NOT NULL,
-        role      TEXT NOT NULL,                  -- developer | moderator | operator
-        who       TEXT NOT NULL,                  -- a Discord id; never shown
-        what      TEXT NOT NULL,
-        detail    TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS app_history_app ON app_history(app);
-    CREATE INDEX IF NOT EXISTS app_history_developer ON app_history(developer, at);
-    CREATE TRIGGER IF NOT EXISTS app_history_is_kept BEFORE DELETE ON app_history BEGIN SELECT RAISE(ABORT, 'the history only grows'); END;
-    CREATE TRIGGER IF NOT EXISTS app_history_is_final BEFORE UPDATE ON app_history BEGIN SELECT RAISE(ABORT, 'the history only grows'); END;
-";
-
 /// A refusal: how it is answered, and a sentence for whoever asked (at most 200 characters: mods show it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
@@ -178,8 +75,8 @@ pub struct Refused {
     pub message: String,
 }
 
-impl From<rusqlite::Error> for Refused {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<db::Error> for Refused {
+    fn from(e: db::Error) -> Self {
         eprintln!("identity: apps: {e}");
         no(500, "REGISTRY_ERROR", "that could not be saved; try again")
     }
@@ -404,16 +301,6 @@ fn secret_key(app: &str) -> (String, String) {
     (format!("secret_{app}_{}", B64.encode(seed)), B64.encode(public.as_bytes()))
 }
 
-/// The columns that a database from before them lacks.
-pub(crate) const SINCE_FORMS: &str = "
-    ALTER TABLE apps ADD COLUMN form TEXT NOT NULL DEFAULT 'mod';
-    ALTER TABLE apps ADD COLUMN steamgriddb INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE apps ADD COLUMN authors TEXT NOT NULL DEFAULT '[]';
-    ALTER TABLE apps ADD COLUMN seen_more TEXT NOT NULL DEFAULT '';
-    UPDATE apps SET form = '' WHERE kind = 'launcher';
-    UPDATE apps SET seen_more = json_object('form', form, 'gameSource', game_source, 'serverSource', server_source) WHERE public IS NOT NULL;
-";
-
 /// Who made an app: a name, and a page of theirs if they want one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -509,14 +396,14 @@ const APP: &str = concat!(
     a.hold_at, a.test_code, a.created, a.changed, EXISTS (SELECT 1 FROM developers d WHERE ",
     ban_of!("a.owner"),
     "), a.seen_name, a.seen_description, a.seen_image, EXISTS (SELECT 1 FROM verified_developers v WHERE v.uid = a.owner),
-    (SELECT group_concat(c.platform ORDER BY c.platform) FROM app_crossplay c WHERE c.app = a.id
+    (SELECT string_agg(c.platform, ',' ORDER BY c.platform) FROM app_crossplay c WHERE c.app = a.id
          AND EXISTS (SELECT 1 FROM app_patches p WHERE p.app = c.app AND p.platform = c.platform AND p.state = 'approved')),
     (SELECT COUNT(*) FROM app_patches p WHERE p.app = a.id AND p.state = 'waiting'), a.form, a.steamgriddb, a.authors, a.seen_more FROM apps a"
 );
 
-fn app_row(r: &Row) -> rusqlite::Result<App> {
-    let n = |i: usize| r.get::<_, i64>(i).map(|v| v as u64);
-    let maybe = |i: usize| r.get::<_, Option<i64>>(i).map(|v| v.map(|v| v as u64));
+fn app_row(r: &Row) -> db::Result<App> {
+    let n = |i: usize| r.get::<i64>(i).map(|v| v as u64);
+    let maybe = |i: usize| r.get::<Option<i64>>(i).map(|v| v.map(|v| v as u64));
     Ok(App {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -547,12 +434,12 @@ fn app_row(r: &Row) -> rusqlite::Result<App> {
         seen_description: r.get(26)?,
         seen_image: r.get(27)?,
         developer_verified: r.get(28)?,
-        platforms: r.get::<_, Option<String>>(29)?.map(|c| c.split(',').map(String::from).collect()).unwrap_or_default(),
+        platforms: r.get::<Option<String>>(29)?.map(|c| c.split(',').map(String::from).collect()).unwrap_or_default(),
         patches_waiting: n(30)?,
         form: r.get(31)?,
         steamgriddb: n(32)?,
-        authors: serde_json::from_str(&r.get::<_, String>(33)?).unwrap_or_default(),
-        seen: serde_json::from_str(&r.get::<_, String>(34)?).unwrap_or_default(),
+        authors: serde_json::from_str(&r.get::<String>(33)?).unwrap_or_default(),
+        seen: serde_json::from_str(&r.get::<String>(34)?).unwrap_or_default(),
     })
 }
 
@@ -942,7 +829,7 @@ fn line(tx: &Transaction, app: &str, developer: &str, by: &Actor, what: &str, de
     if by.role == Role::Developer {
         let day = now.saturating_sub(86_400) as i64;
         let sql = "SELECT COUNT(*) FROM app_history WHERE developer = ?1 AND at > ?2 AND role = 'developer'";
-        if tx.query_row(sql, params![developer, day], |r| r.get::<_, i64>(0))? >= MAX_CHANGES {
+        if tx.query_row(sql, params![developer, day], |r| r.get::<i64>(0))? >= MAX_CHANGES {
             return Err(no(429, "TOO_MANY_CHANGES", "that is a lot of changes for one day; go on tomorrow"));
         }
     }
@@ -973,16 +860,14 @@ pub(crate) fn find(tx: &Transaction, id: &str) -> Done<App> {
     tx.query_row(&format!("{APP} WHERE a.id = ?1"), [id], app_row).optional()?.ok_or_else(|| no(404, "APP_NOT_FOUND", "there is no such app"))
 }
 
-pub(crate) fn app_where(db: &rusqlite::Connection, clause: &str, p: impl rusqlite::Params) -> Done<Vec<App>> {
-    let mut q = db.prepare(&format!("{APP} {clause}"))?;
-    let rows = q.query_map(p, app_row)?.collect::<Result<_, _>>()?;
+pub(crate) fn app_where(db: &Connection, clause: &str, p: impl Params) -> Done<Vec<App>> {
+    let rows = db.query(&format!("{APP} {clause}"), p, app_row)?;
     Ok(rows)
 }
 
 /// No public app has a name that reads like this one's.
 fn name_free(tx: &Transaction, app: &App) -> Done<()> {
-    let mut q = tx.prepare("SELECT name, seen_name FROM apps WHERE public IS NOT NULL AND id <> ?1")?;
-    let names = q.query_map([&app.id], |r| Ok([r.get::<_, String>(0)?, r.get(1)?]))?.collect::<Result<Vec<_>, _>>()?;
+    let names = tx.query("SELECT name, seen_name FROM apps WHERE public IS NOT NULL AND id <> ?1", [&app.id], |r| Ok([r.get::<String>(0)?, r.get(1)?]))?;
     let mine = alike(&app.name);
     match names.iter().flatten().find(|n| alike(n) == mine) {
         Some(n) => Err(no(409, "APP_NAME_TAKEN", format!("there is an app called {n} already"))),
@@ -991,13 +876,12 @@ fn name_free(tx: &Transaction, app: &App) -> Done<()> {
 }
 
 /// The app that is public, another than `id`, and has its server or its records server there. One that is banned holds nothing.
-fn whose(db: &rusqlite::Connection, id: &str, address: &str) -> Done<Option<App>> {
-    let mut q = db.prepare(&format!(
+fn whose(db: &Connection, id: &str, address: &str) -> Done<Option<App>> {
+    let sql = format!(
         "{APP} WHERE a.id <> ?1 AND a.public IS NOT NULL AND (lower(a.records) = lower(?2)
              OR EXISTS (SELECT 1 FROM app_servers s WHERE s.app = a.id AND s.ended IS NULL AND lower(s.address) = lower(?2)))"
-    ))?;
-    let apps = q.query_map([id, address], app_row)?.collect::<Result<Vec<_>, _>>()?;
-    Ok(apps.into_iter().find(|a| a.state() != "banned"))
+    );
+    Ok(db.query(&sql, [id, address], app_row)?.into_iter().find(|a| a.state() != "banned"))
 }
 
 /// Nobody enters the address of another public app's server as their own: its players' passes would be good there. An
@@ -1015,8 +899,7 @@ fn nobodys(tx: &Transaction, id: &str, address: &str) -> Done<()> {
 
 /// Before an app is public, or public again: what it has may have become another's since it entered it.
 fn addresses_free(tx: &Transaction, app: &App) -> Done<()> {
-    let mut q = tx.prepare("SELECT address FROM app_servers WHERE app = ?1 AND ended IS NULL")?;
-    let mut at = q.query_map([&app.id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+    let mut at = tx.query("SELECT address FROM app_servers WHERE app = ?1 AND ended IS NULL", [&app.id], |r| r.get(0))?;
     at.push(app.records.clone());
     at.iter().filter(|a| !a.is_empty()).try_for_each(|address| nobodys(tx, &app.id, address))
 }
@@ -1050,7 +933,7 @@ impl Registry {
         Ok(out)
     }
 
-    fn apps_where(&self, clause: &str, p: impl rusqlite::Params) -> Done<Vec<App>> {
+    fn apps_where(&self, clause: &str, p: impl Params) -> Done<Vec<App>> {
         app_where(&self.db.lock().unwrap(), clause, p)
     }
 
@@ -1059,7 +942,7 @@ impl Registry {
     }
 
     pub fn apps(&self) -> Done<Vec<App>> {
-        self.apps_where("ORDER BY a.id", [])
+        self.apps_where("ORDER BY a.id", ())
     }
 
     pub fn apps_of(&self, uid: &str) -> Done<Vec<App>> {
@@ -1067,7 +950,7 @@ impl Registry {
     }
 
     fn public_app_names(&self) -> BTreeMap<String, String> {
-        self.apps_where("WHERE a.public IS NOT NULL", []).unwrap_or_default().into_iter().map(|a| (a.title().to_string(), a.id)).map(|(name, id)| (id, name)).collect()
+        self.apps_where("WHERE a.public IS NOT NULL", ()).unwrap_or_default().into_iter().map(|a| (a.title().to_string(), a.id)).map(|(name, id)| (id, name)).collect()
     }
 
     /// A new app in test, and its first app key.
@@ -1104,9 +987,9 @@ impl Registry {
             return Err(no(409, "TOO_MANY_APPS", format!("one developer has at most {most} apps")));
         }
         let made = tx.execute(
-            "INSERT OR IGNORE INTO apps (id, name, kind, description, owner, contact, rooms, servers, game_source, server_source, records, created, changed,
+            "INSERT INTO apps (id, name, kind, description, owner, contact, rooms, servers, game_source, server_source, records, created, changed,
                  form, steamgriddb, authors)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15) ON CONFLICT DO NOTHING",
             params![
                 app.id, app.name, app.kind, app.description, app.owner, app.contact, app.rooms, app.servers, app.game_source, app.server_source,
                 app.records, now as i64, app.form, app.steamgriddb as i64, json!(app.authors).to_string()
@@ -1154,7 +1037,7 @@ impl Registry {
         let hash: String = { use sha2::Digest; sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect() };
         let mut app = owned(tx, id, by)?;
         if app.image != hash {
-            tx.execute("INSERT OR IGNORE INTO app_images (app, hash, type, bytes) VALUES (?1, ?2, ?3, ?4)", params![id, hash, kind, bytes])?;
+            tx.execute("INSERT INTO app_images (app, hash, type, bytes) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING", params![id, hash, kind, bytes])?;
             app.image = hash;
             app.changes(now);
             app.drop_images(tx)?;
@@ -1175,8 +1058,7 @@ impl Registry {
     /// The app keys in use: (key, made when).
     pub fn app_keys(&self, id: &str) -> Done<Vec<(String, u64)>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT key, created FROM app_keys WHERE app = ?1 AND ended IS NULL ORDER BY created, key")?;
-        let rows = q.query_map([id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?.collect::<Result<_, _>>()?;
+        let rows = db.query("SELECT key, created FROM app_keys WHERE app = ?1 AND ended IS NULL ORDER BY created, key", [id], |r| Ok((r.get(0)?, r.get::<i64>(1)? as u64)))?;
         Ok(rows)
     }
 
@@ -1228,13 +1110,11 @@ impl Registry {
 
     pub fn app_servers(&self, id: &str) -> Done<Vec<Server>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT id, public_key, name, address, created, ended FROM app_servers WHERE app = ?1 ORDER BY id")?;
         let row = |r: &Row| {
             let at = |v: i64| v as u64;
-            Ok(Server { id: r.get(0)?, public_key: r.get(1)?, name: r.get(2)?, address: r.get(3)?, created: at(r.get(4)?), ended: r.get::<_, Option<i64>>(5)?.map(at) })
+            Ok(Server { id: r.get(0)?, public_key: r.get(1)?, name: r.get(2)?, address: r.get(3)?, created: at(r.get(4)?), ended: r.get::<Option<i64>>(5)?.map(at) })
         };
-        let rows = q.query_map([id], row)?.collect::<Result<_, _>>()?;
-        Ok(rows)
+        Ok(db.query("SELECT id, public_key, name, address, created, ended FROM app_servers WHERE app = ?1 ORDER BY id", [id], row)?)
     }
 
     /// A server of this app: with a public key it has, or with a new secret key, which is told once.
@@ -1267,14 +1147,13 @@ impl Registry {
             return Err(no(409, "TOO_MANY_SERVERS", format!("an app has at most {MAX_SERVERS} servers: end one first")));
         }
         address_free(tx, id, &address, by)?;
-        let row = tx.execute(
-            "INSERT OR IGNORE INTO app_servers (app, public_key, name, address, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+        let made = tx.query_row(
+            "INSERT INTO app_servers (app, public_key, name, address, created) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING RETURNING id",
             params![id, public, name, address, now as i64],
-        )?;
-        if row == 0 {
-            return Err(no(409, "KEY_TAKEN", "this app has a server with that key already, or once had"));
-        }
-        let server = Server { id: tx.last_insert_rowid(), public_key: public.clone(), name: name.clone(), address: address.clone(), created: now, ended: None };
+            |r| r.get(0),
+        );
+        let made = made.optional()?.ok_or_else(|| no(409, "KEY_TAKEN", "this app has a server with that key already, or once had"))?;
+        let server = Server { id: made, public_key: public.clone(), name: name.clone(), address: address.clone(), created: now, ended: None };
         note(tx, &app, by, "server added", &format!("{name}, {address}"), now)?;
         Ok((server, secret))
     }
@@ -1319,7 +1198,7 @@ impl Registry {
             if others as usize >= most && app.owner != uid {
                 return Err(no(409, "TEST_FULL", format!("{} has all the testers it can have", app.title())));
             }
-            tx.execute("INSERT OR IGNORE INTO app_testers (app, uid, added) VALUES (?1, ?2, ?3)", params![app.id, uid, now as i64])?;
+            tx.execute("INSERT INTO app_testers (app, uid, added) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![app.id, uid, now as i64])?;
             Ok(())
         })?;
         Ok(app)
@@ -1333,8 +1212,7 @@ impl Registry {
     /// The testers' gamertags, and since when.
     pub fn testers(&self, id: &str) -> Done<Vec<(String, u64)>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT p.name, t.added FROM app_testers t JOIN profiles p ON p.uid = t.uid WHERE t.app = ?1 ORDER BY t.added, p.name")?;
-        let rows = q.query_map([id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?.collect::<Result<_, _>>()?;
+        let rows = db.query("SELECT p.name, t.added FROM app_testers t JOIN profiles p ON p.uid = t.uid WHERE t.app = ?1 ORDER BY t.added, p.name", [id], |r| Ok((r.get(0)?, r.get::<i64>(1)? as u64)))?;
         Ok(rows)
     }
 
@@ -1520,7 +1398,7 @@ impl Registry {
                 return Err(no(409, "DEVELOPER_BANNED", "this developer is banned"));
             }
             let done = if yes {
-                tx.execute("INSERT OR IGNORE INTO verified_developers (uid, at, who) VALUES (?1, ?2, ?3)", params![uid, now as i64, by.discord])?
+                tx.execute("INSERT INTO verified_developers (uid, at, who) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![uid, now as i64, by.discord])?
             } else {
                 tx.execute("DELETE FROM verified_developers WHERE uid = ?1", [uid])?
             };
@@ -1539,15 +1417,14 @@ impl Registry {
     /// The banned developers.
     pub fn banned_developers(&self) -> Done<Vec<Banned>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare(
+        let rows = db.query(
             "SELECT COALESCE((SELECT p.name FROM profiles p WHERE d.discord <> '' AND p.discord_id = d.discord),
                              (SELECT p.name FROM profiles p WHERE p.uid = d.uid)),
                     (SELECT a.id FROM apps a WHERE a.owner = d.uid ORDER BY a.id LIMIT 1), d.banned, d.reason
              FROM developers d ORDER BY d.banned DESC",
+            (),
+            |r| Ok(Banned { developer: r.get(0)?, app: r.get(1)?, at: r.get::<i64>(2)? as u64, reason: r.get(3)? }),
         )?;
-        let rows = q
-            .query_map([], |r| Ok(Banned { developer: r.get(0)?, app: r.get(1)?, at: r.get::<_, i64>(2)? as u64, reason: r.get(3)? }))?
-            .collect::<Result<_, _>>()?;
         Ok(rows)
     }
     /// Since when a developer is banned, and why.
@@ -1590,24 +1467,21 @@ impl Registry {
     /// The appeals of a developer (`Some`), or those that wait for a decision (`None`).
     pub fn appeals(&self, developer: Option<&str>) -> Done<Vec<Appeal>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare(
-            "SELECT id, app, (SELECT p.name FROM profiles p WHERE p.uid = developer), text, at, decided, lifted, answer FROM app_appeals
-             WHERE CASE WHEN ?1 IS NULL THEN decided IS NULL ELSE developer = ?1 END ORDER BY id",
-        )?;
+        let sql = "SELECT id, app, (SELECT p.name FROM profiles p WHERE p.uid = developer), text, at, decided, lifted, answer FROM app_appeals
+             WHERE CASE WHEN ?1 IS NULL THEN decided IS NULL ELSE developer = ?1 END ORDER BY id";
         let row = |r: &Row| {
             Ok(Appeal {
                 id: r.get(0)?,
-                app: Some(r.get::<_, String>(1)?).filter(|a| !a.is_empty()),
+                app: Some(r.get::<String>(1)?).filter(|a| !a.is_empty()),
                 developer: r.get(2)?,
                 text: r.get(3)?,
-                at: r.get::<_, i64>(4)? as u64,
-                decided: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                at: r.get::<i64>(4)? as u64,
+                decided: r.get::<Option<i64>>(5)?.map(|v| v as u64),
                 lifted: r.get(6)?,
                 answer: r.get(7)?,
             })
         };
-        let rows = q.query_map([developer], row)?.collect::<Result<_, _>>()?;
-        Ok(rows)
+        Ok(db.query(sql, [developer], row)?)
     }
 
     /// A moderator or an operator decides an appeal, never the one it is about. `lift`: the pause or ban ends.
@@ -1652,17 +1526,15 @@ impl Registry {
     /// What was done to an app (`developer` empty), or to a developer and their apps, the latest first.
     pub fn app_history(&self, app: &str, developer: &str) -> Done<Vec<Line>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT at, app, role, what, detail FROM app_history WHERE (?2 = '' AND app = ?1) OR (?2 <> '' AND developer = ?2) ORDER BY id DESC LIMIT 500")?;
-        let rows = q
-            .query_map([app, developer], |r| Ok(Line { at: r.get::<_, i64>(0)? as u64, app: r.get(1)?, role: r.get(2)?, what: r.get(3)?, detail: r.get(4)? }))?
-            .collect::<Result<_, _>>()?;
-        Ok(rows)
+        let sql = "SELECT at, app, role, what, detail FROM app_history WHERE (?2 = '' AND app = ?1) OR (?2 <> '' AND developer = ?2) ORDER BY id DESC LIMIT 500";
+        let line = |r: &Row| Ok(Line { at: r.get::<i64>(0)? as u64, app: r.get(1)?, role: r.get(2)?, what: r.get(3)?, detail: r.get(4)? });
+        Ok(db.query(sql, [app, developer], line)?)
     }
 }
 
 /// A developer's ban, or their Discord account's: since when, by whom, why.
 fn banned(tx: &Transaction, uid: &str) -> Done<Option<(u64, String, String)>> {
-    let row = |r: &Row| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?));
+    let row = |r: &Row| Ok((r.get::<i64>(0)? as u64, r.get(1)?, r.get(2)?));
     Ok(tx.query_row(concat!("SELECT d.banned, d.who, d.reason FROM developers d WHERE ", ban_of!("?1")), [uid], row).optional()?)
 }
 
@@ -1683,7 +1555,7 @@ fn back(tx: &Transaction, app: &App) -> Done<()> {
 
 fn lift_ban(tx: &Transaction, uid: &str) -> Done<bool> {
     let banned = |tx: &Transaction| -> Done<Vec<App>> {
-        let all = tx.prepare(APP)?.query_map([], app_row)?.collect::<Result<Vec<_>, _>>()?;
+        let all = tx.query(APP, (), app_row)?;
         Ok(all.into_iter().filter(|a| a.developer_banned).collect())
     };
     let before = banned(tx)?;
@@ -1833,6 +1705,7 @@ impl From<RegistryError> for Refused {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::db::sqlite::{APPS, SINCE_FORMS};
 
     /// A picture of this size, as far as anybody looks.
     pub(crate) fn png(side: u32) -> Vec<u8> {
@@ -1935,7 +1808,7 @@ pub(crate) mod tests {
         assert_eq!(history[history.len() - 3..], ["operator not approved", "developer asked for approval", "operator approved"]);
         let db = t.r.db.lock().unwrap();
         for sql in ["DELETE FROM app_history", "UPDATE app_history SET what = 'nothing'"] {
-            assert!(db.execute(sql, []).unwrap_err().to_string().contains("only grows"), "{sql}");
+            assert!(db.execute(sql, ()).unwrap_err().to_string().contains("only grows"), "{sql}");
         }
     }
 
@@ -1991,7 +1864,7 @@ pub(crate) mod tests {
     #[test]
     fn older_apps_keep_what_players_see() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
-        let old = SCHEMA.split("        form          TEXT").next().unwrap().trim_end().trim_end_matches(',').to_string() + ") WITHOUT ROWID;";
+        let old = APPS.split("        form          TEXT").next().unwrap().trim_end().trim_end_matches(',').to_string() + ") WITHOUT ROWID;";
         c.execute_batch(&old).unwrap();
         for (id, kind, public) in [("old", "game", "5"), ("test", "game", "NULL"), ("dock", "launcher", "5")] {
             c.execute_batch(&format!(
@@ -2021,9 +1894,7 @@ pub(crate) mod tests {
         assert_eq!(server.address, "https://play.example.net:8000");
         let all: Vec<String> = {
             let db = t.r.db.lock().unwrap();
-            let mut q = db.prepare("SELECT public_key || name || address FROM app_servers UNION ALL SELECT what || detail FROM app_history").unwrap();
-            let rows = q.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
-            rows
+            db.query("SELECT public_key || name || address FROM app_servers UNION ALL SELECT what || detail FROM app_history", (), |r| r.get(0)).unwrap()
         };
         assert!(!all.iter().any(|x| x.contains(&secret[18..])), "{all:?}");
         // One that has a key already gives its public half, in either way of writing it; a key is one server's, for good.
