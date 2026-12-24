@@ -46,9 +46,12 @@ pub struct NexGame {
     pub rooms: Option<Look>,
     /// Checks what a player's game uploads for others to show it with (Ranking UploadCommonData) against its gamertag:
     /// what the check gives back is kept, so others only ever see the gamertag. A game that claims another name is
-    /// kicked at once, or only logged with `[nex] spoof_kick = false` ([`::nex::service::Service::check_names`]).
+    /// kicked at once, or only logged ([`::nex::service::Service::check_names`]), as `[nex] spoof_kick` says.
     /// None: uploads are kept as they come.
     pub common_data: Option<NameCheck>,
+    /// Whether such a game is kicked where `[nex] spoof_kick` is unset: false while the game's released clients may
+    /// still send another name than the gamertag, so that hosts who never set it kick nobody.
+    pub spoof_kick_default: bool,
 }
 
 /// A room as [`NexGame::rooms`] is shown it.

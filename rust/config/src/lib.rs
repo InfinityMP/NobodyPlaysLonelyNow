@@ -859,9 +859,10 @@ pub struct Nex {
     pub max_connections: usize,
     /// For a game with a name check (`NexGame::common_data`): kick a game that shows its player by another name than
     /// its ticket's gamertag, at once (out of its rooms, its connection ended; it may sign in again). Off: only logged,
-    /// "name spoofing (logged only)". Others are shown the gamertag either way. On unless set false.
-    #[serde(default = "d_true")]
-    pub spoof_kick: bool,
+    /// "name spoofing (logged only)". Others are shown the gamertag either way. Unset: the game's own default
+    /// (`NexGame::spoof_kick_default`), so a host who never sets it gets what the game's release expects.
+    #[serde(default)]
+    pub spoof_kick: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

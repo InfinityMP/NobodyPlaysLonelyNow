@@ -613,13 +613,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("keys")).unwrap();
         let host = Host { public_ip: Some("198.51.100.4".parse().unwrap()), identity: "https://id.example.net".into(), ..Host::default() };
         let mut o = Opts { host, data: dir.clone(), init_only: true };
-        let game = NexGame { access_key: "0123abcd", game_server: 0x1234_5678, watch: None, kind: |_| "race", rooms: None, common_data: None };
+        let game = NexGame { access_key: "0123abcd", game_server: 0x1234_5678, watch: None, kind: |_| "race", rooms: None, common_data: None, spoof_kick_default: false };
         let cfg = config::ServerConfig::load(prepare(&mut o, &Game::Nex(game, None)).unwrap()).unwrap();
         assert_eq!(cfg.seats.lobby_endpoint, "198.51.100.4:44300");
         let nex = cfg.nex.unwrap();
         assert_eq!((nex.access_key.as_str(), nex.game_server, nex.public_port), ("0123abcd", 0x1234_5678, 44300));
         assert_eq!(nex.nat_check.len(), 2);
-        assert!(nex.spoof_kick, "a game that claims another name is kicked unless set otherwise");
+        assert_eq!(nex.spoof_kick, None, "unset: the game's default says whether a game that claims another name is kicked");
         assert_eq!(cfg.announce.endpoint, "http://198.51.100.4:7000");
         std::fs::remove_dir_all(&dir).unwrap();
     }
