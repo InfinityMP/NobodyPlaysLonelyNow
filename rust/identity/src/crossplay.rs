@@ -188,11 +188,17 @@ impl Content {
     }
 
     /// Of every file that a player gets. The manifest isn't one: it can be the same in every version.
-    fn hashes(&self) -> BTreeSet<&str> {
+    fn hashes(&self) -> BTreeSet<String> {
         match self {
-            Content::Console(f) => BTreeSet::from([f.sha256.as_str()]),
-            Content::Pc(b) => b.files.iter().filter(|f| f.system != MANIFEST).map(|f| f.sha256.as_str()).collect(),
+            Content::Console(f) => BTreeSet::from([f.sha256.clone()]),
+            Content::Pc(b) if self.is_named() => named(&b.manifest).unwrap_or_default(),
+            Content::Pc(b) => b.files.iter().filter(|f| f.system != MANIFEST).map(|f| f.sha256.clone()).collect(),
         }
+    }
+
+    /// It has no file of its own: its `infinity.json` names those of another release.
+    fn is_named(&self) -> bool {
+        matches!(self, Content::Pc(b) if b.files.iter().all(|f| f.system == MANIFEST))
     }
 
     fn manifest(&self) -> Option<&BuildFile> {
@@ -246,7 +252,9 @@ impl Content {
             Content::Console(f) => format!("SHA-256 {}, signed by {}", f.sha256, f.signer),
             Content::Pc(b) => {
                 let files: Vec<String> = b.files.iter().map(|f| format!("{} for {}, SHA-256 {}", f.name, f.system, f.sha256)).collect();
-                format!("release {} of {}: {}", b.tag, b.repo, files.join("; "))
+                let named: Vec<String> = if self.is_named() { self.hashes().into_iter().collect() } else { vec![] };
+                let names = if named.is_empty() { String::new() } else { format!(". It names the files with the SHA-256 {}", named.join(", ")) };
+                format!("release {} of {}: {}{names}", b.tag, b.repo, files.join("; "))
             }
         }
     }
@@ -309,6 +317,11 @@ impl Act {
     }
 }
 
+/// The files of the versions that players have now, or will as soon as they are sealed.
+fn good_hashes(patches: &[Patch]) -> BTreeSet<String> {
+    patches.iter().filter(|p| p.is("approved") || p.is("unsealed")).flat_map(|p| p.facts.hashes()).collect()
+}
+
 fn invalid<T>(why: impl Into<String>) -> Done<T> {
     Err(no(400, "PATCH_INVALID", why))
 }
@@ -353,6 +366,15 @@ fn github_name(text: &str, most: usize) -> bool {
     (1..=most).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) && !text.bytes().all(|b| b == b'.')
 }
 
+/// The SHA-256 of each file that this `infinity.json` names in `packages`, by system: those of a recomp that somebody else
+/// publishes. None if one of them has no such hash, or there is none.
+fn named(manifest: &str) -> Option<BTreeSet<String>> {
+    let said: Value = serde_json::from_str(manifest).ok()?;
+    let files = said.get("packages")?.as_object()?.values().map(Value::as_array).collect::<Option<Vec<_>>>()?;
+    let hashes = files.into_iter().flatten().map(|f| f.get("sha256")?.as_str().filter(|h| is_hash(h)).map(String::from)).collect::<Option<BTreeSet<_>>>()?;
+    (!hashes.is_empty()).then_some(hashes)
+}
+
 impl Build {
     /// It as it is kept, if the launcher would take such files.
     fn checked(mut self) -> Done<Build> {
@@ -364,11 +386,14 @@ impl Build {
         }
         let (manifest, files): (Vec<&BuildFile>, Vec<&BuildFile>) = self.files.iter().partition(|f| f.system == MANIFEST);
         let systems: BTreeSet<&str> = files.iter().map(|f| f.system.as_str()).collect();
-        if systems.is_empty() || systems.len() != files.len() || !systems.iter().all(|s| SYSTEMS.contains(s)) {
+        if systems.len() != files.len() || !systems.iter().all(|s| SYSTEMS.contains(s)) {
             return invalid("a version has one file for Windows, one for Linux, or both");
         }
         let [manifest] = manifest[..] else { return invalid("a version has one infinity.json, which tells the launcher what to do with it") };
         let (game, is_mod) = self.read_manifest(manifest)?;
+        if systems.is_empty() && (is_mod || named(&self.manifest).is_none()) {
+            return invalid("a version has one file for Windows, one for Linux, or both. Only a whole game has none, when \"packages\" in infinity.json names its files, each with a SHA-256");
+        }
         for f in files {
             let name: String = f.name.chars().take(80).collect();
             let low = f.name.to_ascii_lowercase();
@@ -569,10 +594,20 @@ impl Registry {
                 return invalid(format!("servers in patch.json names whose servers it plays on: this app's, \"{id}\""));
             }
             let all: Vec<Patch> = patches_of(tx, id)?.into_iter().filter(|p| p.platform == platform).collect();
-            // Of what players had, no file comes again: the list could name one as good and as withdrawn.
+            // Of what players had, no file comes again: the list could name one as good and as withdrawn. Somebody else's files
+            // can be named by several versions, as long as they weren't withdrawn.
             let hashes = facts.hashes();
-            let there = |p: &&Patch| if p.was_out() { !p.facts.hashes().is_disjoint(&hashes) } else { p.is("waiting") && p.facts.hashes() == hashes && p.facts.manifest() == facts.manifest() };
+            let good = good_hashes(&all);
+            let again = |p: &Patch| {
+                let has = p.facts.hashes();
+                let mut both = has.intersection(&hashes);
+                if p.facts.is_named() && facts.is_named() { p.is("withdrawn") && both.any(|h| !good.contains(h)) } else { both.next().is_some() }
+            };
+            let there = |p: &&Patch| if p.was_out() { again(p) } else { p.is("waiting") && p.facts.hashes() == hashes && p.facts.manifest() == facts.manifest() };
             if let Some(p) = all.iter().find(there) {
+                if facts.is_named() && p.is("withdrawn") {
+                    return Err(no(409, "PATCH_THERE", format!("it names a file of version {}, which was withdrawn: name a newer one", p.facts.version())));
+                }
                 let state = match p.state.as_str() {
                     "waiting" => "waits for us already",
                     "unsealed" => "is approved already",
@@ -798,11 +833,13 @@ impl Registry {
                     entry
                 }));
             }
-            let mut bad: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+            // A file that a good version names too isn't what was wrong with the one that was withdrawn.
+            let good = good_hashes(&patches);
+            let mut bad: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
             for p in patches.iter().filter(|p| p.is("withdrawn")) {
-                bad.entry((p.facts.game(), &p.reason)).or_default().extend(p.facts.hashes());
+                bad.entry((p.facts.game(), &p.reason)).or_default().extend(p.facts.hashes().into_iter().filter(|h| !p.facts.is_named() || !good.contains(h)));
             }
-            out.extend(bad.into_iter().map(|((game, why), hashes)| {
+            out.extend(bad.into_iter().filter(|(_, hashes)| !hashes.is_empty()).map(|((game, why), hashes)| {
                 let mut entry = json!({"state": "withdrawn", "scope": "version", "app": app.id, "name": app.title(), "sha256": hashes, "reason": why});
                 if !game.is_empty() {
                     entry["gameId"] = json!(game);
@@ -1126,7 +1163,7 @@ mod tests {
         assert!(!v.to_string().contains("sign-ins"), "nobody looked at a developer's words: they are in the history alone");
         assert!(t.r.app_history("starblazer", "").unwrap()[0].detail.contains("It gives sign-ins away."));
         let hashes: BTreeSet<&str> = v.as_array().unwrap().iter().find(|p| p["reason"] == TAKEN_BACK).unwrap()["sha256"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert_eq!(hashes, [&one, &two, &four].iter().flat_map(|p| p.facts.hashes()).collect::<BTreeSet<_>>(), "0.3.0 has its own reason");
+        assert_eq!(hashes, [&one, &two, &four].iter().flat_map(|p| p.facts.hashes()).collect::<BTreeSet<String>>().iter().map(String::as_str).collect::<BTreeSet<_>>(), "0.3.0 has its own reason");
         assert_eq!(code(withdraw(&four, "Again, please.", false, &t.boss)), "PATCH_STATE");
     }
 
@@ -1329,6 +1366,50 @@ mod tests {
         assert_eq!(t.r.game_elsewhere(&eves).unwrap(), ["starblazer"]);
     }
 
+    /// A whole game of somebody else's: the release has its `infinity.json` alone, which names those files.
+    fn naming(version: &str, files: &[&str]) -> Build {
+        let packages: Vec<Value> = files.iter().map(|f| json!({"repo": "ann/court", "tag": "v1", "name": f, "size": 5, "sha256": hex(&Sha256::digest(f))})).collect();
+        let b = Build { files: vec![], ..build(version) };
+        saying(b, &json!({"game": "court", "recomp": {"about": version}, "packages": {"windows-x64": packages}}).to_string())
+    }
+
+    #[test]
+    fn a_version_can_name_the_files_of_somebody_elses_release() {
+        let t = public();
+        let add = |b: Build| t.r.add_patch("starblazer", PC, b, &t.dev, 20);
+        let act = |p: &Patch, a: Act| t.r.act_on_patch("starblazer", p.id, a, "It crashes on start.", false, &t.boss, 21).unwrap();
+        let out = |b: Build| {
+            let p = add(b).unwrap();
+            act(&p, Act::Approve);
+            p
+        };
+        let hash = |f: &str| hex(&Sha256::digest(f));
+        let one = out(naming("0.1.0", &["a.zip"]));
+        assert!(t.r.app_history("starblazer", "").unwrap().iter().any(|h| h.detail.contains(&hash("a.zip"))), "the history says which files those were");
+        let (states, v) = t.told_on(PC);
+        assert_eq!((states, v[0]["files"].as_array().unwrap().len()), (vec!["ok - 0.1.0".to_string()], 1));
+
+        // The next version may name the same file: only what is said of it changed.
+        let two = out(naming("0.2.0", &["a.zip", "b.zip"]));
+        assert_eq!(t.told_on(PC).0, ["ok - 0.2.0"]);
+        act(&one, Act::Withdraw);
+        assert_eq!(t.told_on(PC).0, ["ok - 0.2.0"], "its file is good: the version that players have names it");
+        let three = out(naming("0.3.0", &["a.zip", "c.zip"]));
+        act(&two, Act::Withdraw);
+        let (states, v) = t.told_on(PC);
+        assert_eq!((states, &v[1]["sha256"]), (vec!["ok - 0.3.0".to_string(), "withdrawn version -".to_string()], &json!([hash("b.zip")])));
+        assert_eq!(code(add(naming("0.4.0", &["b.zip"]))), "PATCH_THERE", "that one was withdrawn");
+        act(&three, Act::Withdraw);
+        assert_eq!(t.told_on(PC).1[0]["sha256"].as_array().unwrap().len(), 3);
+        assert_eq!(code(add(naming("0.4.0", &["a.zip"]))), "PATCH_THERE");
+        out(naming("0.4.0", &["d.zip"]));
+
+        // A file of the app's own that players had is still no other version's.
+        let mut own = build("0.5.0");
+        own.files[0].sha256 = hash("d.zip");
+        assert_eq!(code(add(own)), "PATCH_THERE");
+    }
+
     #[test]
     fn who_was_first_with_a_game_is_first_on_the_list() {
         let t = public();
@@ -1467,6 +1548,9 @@ mod tests {
             ("an AppImage for Windows", saying(one(&|f| f.name = "a.AppImage".into()), r#"{"game": "blazer"}"#)),
             ("no infinity.json", Build { files: good().files[..2].to_vec(), ..good() }),
             ("nothing but it", Build { files: good().files[2..].to_vec(), ..good() }),
+            ("a whole game without any file", naming("0.3.0", &[])),
+            ("a mod without a file, whatever it names", { let b = naming("0.3.0", &["a.zip"]); let with = b.manifest.replacen('{', r#"{"mod": {"id": "x"}, "#, 1); saying(b, &with) }),
+            ("a file named without its hash", { let b = naming("0.3.0", &["a.zip"]); let without = b.manifest.replace("sha256", "sha"); saying(b, &without) }),
             ("two of them", Build { files: [good().files, good().files[2..].to_vec()].concat(), ..good() }),
             ("another name for it", { let mut b = good(); b.files[2].name = "Infinity.json".into(); b }),
             ("another text than the file", Build { manifest: r#"{"game": "blazer", "mod": {"id": "starblazeR"}}"#.into(), ..good() }),

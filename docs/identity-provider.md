@@ -596,6 +596,9 @@ file (its size and SHA-256) and downloads only the last one. The Identity Provid
 - A file is a `.zip`, `.7z` or `.rar` of at most 4 GB, which the launcher unpacks. A whole game for Linux can be an `.AppImage`. Its name has letters, digits, `.`, `-` and `_`.
   One file can be for both systems.
 - A file that players had once never comes again in a later version, so none is good and withdrawn at the same time.
+- **A whole game that somebody else publishes** has no file for a system in the app's release: its `infinity.json` has no `mod`, and names that recomp's own
+  files in `packages`, each with its SHA-256. The seal is about them through the hash of `infinity.json`. Several versions can name the same file, until a version
+  with it is withdrawn while no good one names it.
 - **`infinity.json`** is how the launcher knows the app: which game it is for, how it is set up and how it starts, so a game or a mod gets into its library without an update of the
   launcher. It is a JSON object of at most 128 KB, and `game` in it is the game's id in the launcher (`a-z 0-9 - _`, at most 40). The rest is the launcher's to
   define and to check. It is kept here whole, approved with the version, and can be the same in the next one.
@@ -628,6 +631,7 @@ site, which asks GitHub first whether the release still has it, and keeps the en
   the first.
 - The file of the system `manifest` is the version's `infinity.json`. A reader gets it at `GET /identity/v1/builds/pc/<app>/<its SHA-256>.json`, where it stays while that version is on the
   list, and uses it only if it has that hash. Because the seal is about it too, nobody who only has the server can change how something is started. A `withdrawn` entry doesn't name it.
+- An entry whose only file is `manifest` is a whole game that somebody else publishes: its files are those that `packages` in `infinity.json` names, and a `withdrawn` entry has their hashes.
 - `form`, `steamgriddb` and `authors` are those of `GET /identity/v1/apps`. They are for show: the seal is not about them.
 - A reader that is built with the network's public key takes only an entry whose `seal` is good (below): one with an empty, missing or bad seal is skipped.
 - An entry with a system that a reader doesn't know is still good for the others, and the seal is about all of its files.
