@@ -596,6 +596,9 @@ file (its size and SHA-256) and downloads only the last one. The Identity Provid
 - A file is a `.zip`, `.7z` or `.rar` of at most 4 GB, which the launcher unpacks. A whole game for Linux can be an `.AppImage`. Its name has letters, digits, `.`, `-` and `_`.
   One file can be for both systems.
 - A file that players had once never comes again in a later version, so none is good and withdrawn at the same time.
+- **Two apps can have the same file**, such as a recomp that both name. Whoever reads the list goes by the hash alone, so a withdrawn version's files are listed only as far as no other
+  app's players may have them from a version that stands. A developer can't take back what is somebody else's. When a moderator or an operator withdraws a version because of such a file, the
+  app's history names the other apps that have it: withdraw it there too.
 - **A whole game that somebody else publishes** has no file for a system in the app's release: its `infinity.json` has no `mod`, and names that recomp's own
   files in `packages`, each with its SHA-256. The seal is about them through the hash of `infinity.json`. Several versions can name the same file, until a version
   with it is withdrawn while no good one names it.
