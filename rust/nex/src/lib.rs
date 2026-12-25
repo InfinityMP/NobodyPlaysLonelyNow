@@ -35,5 +35,5 @@ pub mod seats;
 pub mod ws;
 
 pub use server::{Config, Framing, Handed, Hosted, Listen, Server};
-pub use service::{Accounts, Admitted, Context, Extension, Outcome};
+pub use service::{Accounts, Admitted, Context, Extension, NameCheck, Named, Outcome};
 pub use types::MatchmakeSession;

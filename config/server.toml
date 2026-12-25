@@ -89,6 +89,9 @@ gamesync_host = "gamesync.npln.nintendo.net"  # advertised; the patch redirects 
 # max_connections = 512            # a game holds one or two
 # no_common_data = ""              # hexadecimal: what friends who never played here are shown with, as the game
 #                                  # would upload it
+# spoof_kick = true                # a game whose rules check names: kick one that shows another name than its
+#                                  # gamertag at once (false: only logs "name spoofing (logged only)"); unset:
+#                                  # the game's own default
 
 [privacy]
 # The policy served at GET /privacy (Markdown); its SHA-256 is the version players accept.

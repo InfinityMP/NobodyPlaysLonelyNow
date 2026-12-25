@@ -307,6 +307,8 @@ async fn converse<L: Link>(
     let mut heard = opened;
     let mut nudge = None;
     let mut call_id = 0u32;
+    // Kicked by a call: its answer goes out, then the connection ends.
+    let mut kicked = false;
     loop {
         tokio::select! {
             data = link.receive() => {
@@ -321,6 +323,7 @@ async fn converse<L: Link>(
                     })
                     .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
                 client.pid = pid;
+                let called = !messages.is_empty();
                 for m in messages {
                     let Some(call) = Call::parse(&m).map_err(|e| Error::new(ErrorKind::InvalidData, e))? else {
                         continue;
@@ -339,6 +342,10 @@ async fn converse<L: Link>(
                         connection.send(&call.answer(&answer));
                         nudge = Some(Instant::now() + NUDGE);
                     }
+                }
+                if called && service.kicked(client) {
+                    tracing::info!(pid = client.pid, "kicked: connection ended");
+                    kicked = true;
                 }
             }
             // Never `None`: `client` holds a sender.
@@ -368,7 +375,7 @@ async fn converse<L: Link>(
         for packet in connection.take_outgoing() {
             timeout(PATIENCE, link.send(&packet)).await??;
         }
-        if connection.is_closed() {
+        if connection.is_closed() || kicked {
             return Ok(());
         }
     }
