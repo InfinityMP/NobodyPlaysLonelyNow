@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use rand::RngCore;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use ticket::{Claims, Issuer};
 
@@ -35,6 +36,8 @@ pub struct Rules {
     pub voice_port: u16,
     /// UDP port of the lobby's NAT check responder (0 = off).
     pub nat_port: u16,
+    /// What the answers call a match that is being played.
+    pub words: Words,
 }
 
 impl Default for Rules {
@@ -52,6 +55,7 @@ impl Default for Rules {
             lobby_ca: None,
             voice_port: 8907,
             nat_port: 10025,
+            words: Words::default(),
         }
     }
 }
@@ -132,8 +136,8 @@ struct Session {
     friends: Option<(Vec<String>, u64)>,
     /// What the game says of where its player is, for their friends' games ([`Roster::show`]).
     shown: String,
-    /// The course its player races on, as the game says ([`Roster::play`]).
-    course: Option<u32>,
+    /// What its player plays on, as the game says ([`Roster::play`]).
+    map: Option<u32>,
     /// The identity token the player took the seat with, or a heartbeat's fresher one (remote identity only): what
     /// the server shows the Identity Provider to ask whether they still play ([`crate::recheck`]).
     identity: Option<String>,
@@ -152,7 +156,7 @@ impl Session {
             ip: None,
             friends: None,
             shown: String::new(),
-            course: None,
+            map: None,
             identity: None,
             account: account.map(str::to_string),
         }
@@ -185,8 +189,8 @@ pub struct LobbyReport {
     /// When the match being played started, and when the last one was over (ms since 1970).
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
-    /// The course of the match being played.
-    pub course: Option<u32>,
+    /// The game's number of what the match is played on.
+    pub map: Option<u32>,
 }
 
 /// Who searches and is in no lobby yet.
@@ -224,22 +228,55 @@ pub struct PlayersView {
     pub searching: usize,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+/// What the answers call a match that is being played. The defaults suit any game; one whose released clients or status
+/// pages read other words names them here, and its answers have those in place of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Words {
+    /// The state of a lobby or room whose match is being played.
+    pub playing: &'static str,
+    /// When that match started, and when the last one was over (ms since 1970).
+    pub started_at: &'static str,
+    pub ended_at: &'static str,
+    /// The game's own number of what it is played on (a map, a stage); also the word a player's game says it with.
+    pub map: &'static str,
+}
+
+impl Default for Words {
+    fn default() -> Self {
+        Words { playing: "playing", started_at: "startedAt", ended_at: "endedAt", map: "map" }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct LobbyView {
-    #[serde(skip)]
     code: Option<String>,
+    words: Words,
     pub kind: String,
-    /// `waiting` (no match yet), `racing`, or `choosing` (the last match is over, the next not begun).
+    /// `waiting` (no match yet), [`Words::playing`], or `choosing` (the last match is over, the next not begun).
     pub state: &'static str,
     pub capacity: usize,
     pub players: Vec<LobbyPlayer>,
-    /// While `racing`.
-    pub race_started_at: Option<u64>,
+    /// While a match is played.
+    pub started_at: Option<u64>,
     /// When the last match was over; null before the first.
-    pub race_ended_at: Option<u64>,
-    /// While `racing`: the game's number of the course, when its rules know it.
-    pub course: Option<u32>,
+    pub ended_at: Option<u64>,
+    /// While a match is played: the game's number of what it is played on, when its rules or its players' games say it.
+    pub map: Option<u32>,
+}
+
+/// Everything but the code.
+impl Serialize for LobbyView {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let mut m = to.serialize_map(None)?;
+        m.serialize_entry("kind", &self.kind)?;
+        m.serialize_entry("state", self.state)?;
+        m.serialize_entry("capacity", &self.capacity)?;
+        m.serialize_entry("players", &self.players)?;
+        m.serialize_entry(self.words.started_at, &self.started_at)?;
+        m.serialize_entry(self.words.ended_at, &self.ended_at)?;
+        m.serialize_entry(self.words.map, &self.map)?;
+        m.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -267,9 +304,9 @@ pub struct RoomsView {
     pub rooms: Vec<OpenRoom>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRoom {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Words,
     pub code: Option<String>,
     pub yours: bool,
     pub kind: String,
@@ -277,7 +314,23 @@ pub struct OpenRoom {
     pub state: &'static str,
     pub players: usize,
     pub capacity: usize,
-    pub course: Option<u32>,
+    pub map: Option<u32>,
+}
+
+impl Serialize for OpenRoom {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let mut m = to.serialize_map(None)?;
+        if let Some(code) = &self.code {
+            m.serialize_entry("code", code)?;
+        }
+        m.serialize_entry("yours", &self.yours)?;
+        m.serialize_entry("kind", &self.kind)?;
+        m.serialize_entry("state", self.state)?;
+        m.serialize_entry("players", &self.players)?;
+        m.serialize_entry("capacity", &self.capacity)?;
+        m.serialize_entry(self.words.map, &self.map)?;
+        m.end()
+    }
 }
 
 /// Players outside the lobbies the list shows.
@@ -746,12 +799,12 @@ impl Roster {
         self.sessions.get(sid).filter(|s| s.seat.is_some()).map(|s| s.shown.as_str())
     }
 
-    /// The course a seated session's player races on, as that player's own game says: shown, never trusted. None:
-    /// no race. False when the session has no seat.
-    pub fn play(&mut self, sid: &str, course: Option<u32>) -> bool {
+    /// What a seated session's player plays on, as that player's own game says: shown, never trusted. None: no match.
+    /// False when the session has no seat.
+    pub fn play(&mut self, sid: &str, map: Option<u32>) -> bool {
         match self.sessions.get_mut(sid) {
             Some(s) if s.seat.is_some() => {
-                s.course = course;
+                s.map = map;
                 true
             }
             _ => false,
@@ -766,16 +819,22 @@ impl Roster {
         let rooms = view.lobbies.into_iter().filter_map(|l| {
             let yours = l.players.iter().any(|p| p.name == name);
             (yours || l.kind != "friend").then(|| OpenRoom {
+                words: l.words,
                 code: l.code.filter(|_| yours),
                 yours,
                 kind: l.kind,
                 state: l.state,
                 players: l.players.iter().map(|p| p.players).sum(),
                 capacity: l.capacity,
-                course: l.course,
+                map: l.map,
             })
         });
         RoomsView { known: view.at.is_some(), online: view.players.online, rooms: rooms.collect() }
+    }
+
+    /// What this server's answers call a match that is being played.
+    pub fn words(&self) -> Words {
+        self.rules.words
     }
 
     /// Note the address a session was created from.
@@ -968,6 +1027,7 @@ impl Roster {
             let sid = if self.sessions.contains_key(sid) { sid } else { named()? };
             self.sessions.get_key_value(sid).filter(|(_, s)| s.seat.is_some())
         };
+        let words = self.rules.words;
         // Once each: a game may hold a player in two sessions.
         let mut inside: HashMap<&str, usize> = HashMap::new();
         let mut lobbies = vec![];
@@ -989,26 +1049,28 @@ impl Roster {
                 continue;
             }
             let state = match l.state.as_str() {
-                "in_event" => "racing",
+                "in_event" => words.playing,
                 "intermission" => "choosing",
                 _ => "waiting",
             };
-            // What the members' games say: the course most of them race on, so one that is wrong changes nothing.
-            let mut courses: BTreeMap<u32, usize> = BTreeMap::new();
-            for course in members.iter().filter_map(|(s, _)| s.course) {
-                *courses.entry(course).or_default() += 1;
+            // What the members' games say: what most of them play on, so one that is wrong changes nothing.
+            let mut maps: BTreeMap<u32, usize> = BTreeMap::new();
+            for map in members.iter().filter_map(|(s, _)| s.map) {
+                *maps.entry(map).or_default() += 1;
             }
-            let raced = courses.into_iter().max_by_key(|(_, n)| *n).map(|(course, _)| course);
-            let state = if raced.is_some() { "racing" } else { state };
+            let said = maps.into_iter().max_by_key(|(_, n)| *n).map(|(map, _)| map);
+            let playing = said.is_some() || l.state == "in_event";
+            let state = if playing { words.playing } else { state };
             lobbies.push(LobbyView {
                 code: l.code.clone(),
+                words,
                 kind: if is_word(&l.kind) { l.kind.clone() } else { "match".to_string() },
                 state,
                 capacity: l.capacity,
                 players: members.iter().map(|(s, n)| LobbyPlayer { name: s.name.clone(), players: *n }).collect(),
-                race_started_at: l.started_at.filter(|_| state == "racing"),
-                race_ended_at: l.ended_at,
-                course: l.course.or(raced).filter(|_| state == "racing"),
+                started_at: l.started_at.filter(|_| playing),
+                ended_at: l.ended_at,
+                map: l.map.or(said).filter(|_| playing),
             });
         }
         let in_lobbies: usize = inside.values().sum();

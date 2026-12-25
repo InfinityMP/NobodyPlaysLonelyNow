@@ -1246,8 +1246,8 @@ pub struct ListedLobby {
     pub started_at: Option<u64>,
     /// When the last match's verdict went final.
     pub ended_at: Option<u64>,
-    /// The course of the match being played ([`SessionRules::course`]).
-    pub course: Option<u32>,
+    /// What the match is played on ([`SessionRules::map`]).
+    pub map: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

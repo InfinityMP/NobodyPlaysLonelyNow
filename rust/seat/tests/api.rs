@@ -16,7 +16,7 @@ use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use seat::http::{router, AppState};
 use seat::registry::Registry;
-use seat::roster::{Roster, Rules};
+use seat::roster::{Roster, Rules, Words};
 use serde_json::{json, Value};
 use ticket::{Issuer, TicketVerifier};
 use tower::ServiceExt;
@@ -772,8 +772,8 @@ async fn the_live_lobbies_for_a_status_page() {
     let (t0, t1) = (1_699_999_900_000u64, 1_699_999_990_000u64);
     let report = json!({"sessionIds": sids, "lobbyList": {
         "lobbies": [
-            {"kind": "race", "state": "in_event", "capacity": 12, "members": [[sids[0], 1], [sids[1], 2], ["gone", 1]], "startedAt": t1, "endedAt": t0, "course": 4_000_000_000u32},
-            {"kind": "friend", "state": "intermission", "capacity": 4, "members": [[sids[2], 1]], "startedAt": null, "endedAt": t1, "course": null},
+            {"kind": "race", "state": "in_event", "capacity": 12, "members": [[sids[0], 1], [sids[1], 2], ["gone", 1]], "startedAt": t1, "endedAt": t0, "map": 4_000_000_000u32},
+            {"kind": "friend", "state": "intermission", "capacity": 4, "members": [[sids[2], 1]], "startedAt": null, "endedAt": t1, "map": null},
             {"kind": "no good!", "state": "gathering", "capacity": 12, "members": [["gone", 1]]},
         ],
         "searching": {"consoles": 1, "players": 2}}});
@@ -785,10 +785,10 @@ async fn the_live_lobbies_for_a_status_page() {
         "at": 1_700_000_000_000u64,
         "players": {"online": 6, "inLobbies": 4, "searching": 2},
         "lobbies": [
-            {"kind": "race", "state": "racing", "capacity": 12, "players": [{"name": "Ana", "players": 1}, {"name": "Bia", "players": 2}],
-             "raceStartedAt": t1, "raceEndedAt": t0, "course": 4_000_000_000u32},
+            {"kind": "race", "state": "playing", "capacity": 12, "players": [{"name": "Ana", "players": 1}, {"name": "Bia", "players": 2}],
+             "startedAt": t1, "endedAt": t0, "map": 4_000_000_000u32},
             {"kind": "friend", "state": "choosing", "capacity": 4, "players": [{"name": "Cid", "players": 1}],
-             "raceStartedAt": null, "raceEndedAt": t1, "course": null},
+             "startedAt": null, "endedAt": t1, "map": null},
         ],
         "idle": [{"name": "Dora", "players": 1, "searching": false}]}));
     assert!(!sids.iter().any(|sid| v.to_string().contains(sid.as_str())));
@@ -822,19 +822,25 @@ async fn the_live_lobbies_for_a_status_page() {
     assert_eq!((&v["at"], &v["lobbies"], &v["idle"]), (&Value::Null, &json!([]), &json!([])));
 }
 
-/// A player's launcher says what course is raced, and reads the rooms its player may know of.
+/// A player's launcher says what is played on, and reads the rooms its player may know of: in the general words, and in
+/// those a game's released clients know.
 #[tokio::test]
-async fn a_players_game_reports_its_course_and_reads_the_rooms() {
+async fn a_players_game_reports_its_map_and_reads_the_rooms() {
+    reports_its_map(Words::default()).await;
+    reports_its_map(Words { playing: "underway", started_at: "kickoffAt", ended_at: "whistleAt", map: "pitch" }).await;
+}
+
+async fn reports_its_map(words: Words) {
     let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
-    let roster = Roster::new(Rules { capacity: 5, ..Rules::default() }, Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
+    let roster = Roster::new(Rules { capacity: 5, words, ..Rules::default() }, Issuer::new("k1", SigningKey::from_bytes(&[3; 32])));
     let h = Harness::with(roster, "127.0.0.1:5000", clock.clone(), clock);
     let mut seats = vec![];
     for name in ["Ana", "Bia", "Cid", "Dora"] {
         seats.push(sid_key(&h.join(name, &[]).await.1));
     }
-    let play = |i: usize, course: Value| {
+    let play = |i: usize, map: Value| {
         let (h, (sid, key)) = (&h, seats[i].clone());
-        async move { h.call("PUT", &format!("/seat/v1/sessions/{sid}/game"), Some(&key), Some(json!({"course": course}))).await }
+        async move { h.call("PUT", &format!("/seat/v1/sessions/{sid}/game"), Some(&key), Some(json!({words.map: map}))).await }
     };
     let (st, v) = play(0, Value::Null).await;
     assert_eq!((st, v), (StatusCode::OK, json!({"known": false, "online": 4, "rooms": []})));
@@ -847,8 +853,8 @@ async fn a_players_game_reports_its_course_and_reads_the_rooms() {
     play(0, json!(27)).await;
     play(1, json!(27)).await;
     play(2, json!(99)).await;
-    let race = |code: Option<&str>, state: &str, course: Value| {
-        let mut v = json!({"yours": code.is_some(), "kind": "race", "state": state, "players": 4, "capacity": 12, "course": course});
+    let race = |code: Option<&str>, state: &str, map: Value| {
+        let mut v = json!({"yours": code.is_some(), "kind": "race", "state": state, "players": 4, "capacity": 12, words.map: map});
         if let Some(code) = code {
             v["code"] = json!(code);
         }
@@ -856,13 +862,17 @@ async fn a_players_game_reports_its_course_and_reads_the_rooms() {
     };
     // A room for friends is told only to who is in it, and no one else's room by its code.
     let (_, v) = play(1, json!(27)).await;
-    assert_eq!(v, json!({"known": true, "online": 5, "rooms": [race(Some("11111"), "racing", json!(27))]}));
+    assert_eq!(v, json!({"known": true, "online": 5, "rooms": [race(Some("11111"), words.playing, json!(27))]}));
     let (_, v) = play(3, Value::Null).await;
-    let own = json!({"code": "22222", "yours": true, "kind": "friend", "state": "waiting", "players": 1, "capacity": 8, "course": null});
-    assert_eq!(v["rooms"], json!([race(None, "racing", json!(27)), own]));
-    // The status page has the course, and still no code.
+    let own = json!({"code": "22222", "yours": true, "kind": "friend", "state": "waiting", "players": 1, "capacity": 8, words.map: null});
+    assert_eq!(v["rooms"], json!([race(None, words.playing, json!(27)), own]));
+    // The status page has it too, and still no code.
     let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
-    assert_eq!((&v["lobbies"][0]["state"], &v["lobbies"][0]["course"]), (&json!("racing"), &json!(27)));
+    assert_eq!((&v["lobbies"][0]["state"], &v["lobbies"][0][words.map]), (&json!(words.playing), &json!(27)));
+    let keys: Vec<_> = v["lobbies"][0].as_object().unwrap().keys().map(String::as_str).collect();
+    let mut want = ["kind", "state", "capacity", "players", words.started_at, words.ended_at, words.map];
+    want.sort_unstable();
+    assert_eq!(keys, want, "one word for each thing");
     assert!(v["lobbies"][0].get("code").is_none() && !v.to_string().contains("11111"));
 
     for i in 0..3 {
@@ -872,7 +882,11 @@ async fn a_players_game_reports_its_course_and_reads_the_rooms() {
     assert_eq!(v["rooms"][0], race(None, "waiting", Value::Null));
 
     let path = format!("/seat/v1/sessions/{}/game", sid(0));
-    let (st, v) = h.call("PUT", &path, Some("wrong"), Some(json!({"course": 1}))).await;
+    for no in [json!("27"), json!(-1), json!(1u64 << 32)] {
+        let (st, v) = h.call("PUT", &path, Some(&seats[0].1), Some(json!({words.map: no}))).await;
+        assert_eq!((st, &v["error"]["code"]), (StatusCode::BAD_REQUEST, &json!("DATA_INVALID")));
+    }
+    let (st, v) = h.call("PUT", &path, Some("wrong"), Some(json!({words.map: 1}))).await;
     assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("SESSION_NOT_FOUND")));
 }
 

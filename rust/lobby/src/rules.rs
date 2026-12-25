@@ -398,9 +398,9 @@ pub trait SessionRules: Send + std::fmt::Debug {
         false
     }
 
-    /// The game's own number of the course (map, stage) of the match being played, for the list of live lobbies
+    /// The game's own number of what the match is played on (a map, a stage), for the list of live lobbies
     /// ([`crate::Core::listing`]). Asked only while [`Self::in_event`]; `None`: unknown.
-    fn course(&self) -> Option<u32> {
+    fn map(&self) -> Option<u32> {
         None
     }
 

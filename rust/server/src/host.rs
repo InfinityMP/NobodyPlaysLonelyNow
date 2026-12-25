@@ -493,7 +493,7 @@ fn prepare(opts: &mut Opts, game: &Game) -> Res<PathBuf> {
     Ok(cfg)
 }
 
-pub(crate) async fn run(args: &[String], game: Game) -> Res<()> {
+pub(crate) async fn run(args: &[String], game: Game, seats: seat::Options) -> Res<()> {
     let mut opts = parse(args)?;
     let cfg_path = prepare(&mut opts, &game)?;
     let h = &opts.host;
@@ -525,7 +525,7 @@ pub(crate) async fn run(args: &[String], game: Game) -> Res<()> {
         }
     };
     tokio::select! {
-        r = seat::serve(&cfg) => r,
+        r = seat::serve_with(&cfg, seats) => r,
         r = serve_game => r,
     }
 }

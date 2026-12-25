@@ -311,11 +311,11 @@ mod tests {
         let view = state.roster().lock().unwrap().lobbies(state.now());
         let view = serde_json::to_value(view).unwrap();
         assert_eq!(view["lobbies"], json!([
-            {"kind": "race", "state": "racing", "capacity": 12,
+            {"kind": "race", "state": "playing", "capacity": 12,
              "players": [{"name": "Ana", "players": 2}, {"name": "Bia", "players": 1}],
-             "raceStartedAt": 20, "raceEndedAt": 10, "course": null},
+             "startedAt": 20, "endedAt": 10, "map": null},
             {"kind": "friend", "state": "choosing", "capacity": 12, "players": [{"name": "Cid", "players": 1}],
-             "raceStartedAt": null, "raceEndedAt": 10, "course": null},
+             "startedAt": null, "endedAt": 10, "map": null},
         ]));
         assert_eq!(view["idle"], json!([{"name": "Dora", "players": 1, "searching": false}]));
         assert_eq!(view["players"], json!({"online": 5, "inLobbies": 4, "searching": 0}));

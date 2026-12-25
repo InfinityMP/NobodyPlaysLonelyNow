@@ -354,7 +354,7 @@ fn list_json(l: &lobby::Listing) -> serde_json::Value {
         .map(|l| {
             serde_json::json!({"kind": l.kind, "state": l.state.as_str(), "capacity": l.capacity,
                                "members": sessions(&l.members), "names": names(&l.members),
-                               "startedAt": l.started_at, "endedAt": l.ended_at, "course": l.course})
+                               "startedAt": l.started_at, "endedAt": l.ended_at, "map": l.map})
         })
         .collect();
     let players: usize = l.searching.iter().map(|m| m.players).sum();

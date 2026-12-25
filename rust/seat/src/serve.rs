@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::http::{router, system_clock, AppState};
 use crate::registry::Registry;
 use crate::remote::Remote;
-use crate::roster::{Roster, Rules, TicketFormat};
+use crate::roster::{Roster, Rules, TicketFormat, Words};
 use ticket::Issuer;
 
 /// Print a new Ed25519 signing key: the private seed and the public entry.
@@ -28,6 +28,8 @@ pub struct Options {
     /// Seats get tickets of the game's own format, for a lobby that reads another than this server's. Only players
     /// whose Identity Provider gives their account get a seat: the server must take its accounts from one.
     pub ticket_format: Option<TicketFormat>,
+    /// What the game's released clients call a match that is being played, when that isn't the general words.
+    pub words: Words,
 }
 
 /// Serve the seat API until Ctrl-C.
@@ -77,6 +79,7 @@ pub async fn serve_with(cfg: &config::ServerConfig, options: Options) -> Result<
         // trust it for this server. Unreadable or not a certificate: none.
         voice_port: cfg.lobby.voice_port,
         nat_port: cfg.lobby.nat_port,
+        words: options.words,
         lobby_ca: std::fs::read_to_string(&cfg.tls.cert).ok().and_then(|p| crate::roster::lobby_ca_from_pem(&p)),
     };
     let public = format!("{}:{}", issuer.kid(), issuer.public_key_b64());

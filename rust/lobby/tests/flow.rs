@@ -135,7 +135,7 @@ impl SessionRules for Match {
     fn in_event(&self) -> bool {
         self.playing
     }
-    fn course(&self) -> Option<u32> {
+    fn map(&self) -> Option<u32> {
         Some(7)
     }
     fn keeps(&self, name: &str) -> bool {
@@ -172,7 +172,7 @@ fn the_listing_follows_the_lobbies() {
     assert_eq!(l.lobbies.iter().map(|l| l.kind).collect::<Vec<_>>(), ["race", "friend"], "oldest first; a room is a friend room");
     let member = |session: Option<&str>, name: &str| lobby::ListedMember { session: session.map(str::to_owned), name: Some(name.into()), players: 1 };
     assert_eq!((l.lobbies[0].state, l.lobbies[0].members.clone()), (State::Open, vec![member(Some("s-ana"), "Ana"), member(Some("s-bia"), "Bia")]));
-    assert_eq!((l.lobbies[0].started_at, l.lobbies[0].ended_at, l.lobbies[0].course), (None, None, None));
+    assert_eq!((l.lobbies[0].started_at, l.lobbies[0].ended_at, l.lobbies[0].map), (None, None, None));
 
     join_session(&w, &mut a);
     join_session(&w, &mut b);
@@ -180,11 +180,11 @@ fn the_listing_follows_the_lobbies() {
     write(&w, &a, "docs/Match/start", Fields::new(), None);
     w.advance(90.0);
     let racing = w.core.listing().lobbies[0].clone();
-    assert_eq!((racing.state, racing.started_at, racing.ended_at, racing.course), (State::InEvent, Some(started), None, Some(7)));
+    assert_eq!((racing.state, racing.started_at, racing.ended_at, racing.map), (State::InEvent, Some(started), None, Some(7)));
     write(&w, &a, "docs/Match/end", Fields::new(), None);
     w.advance(1.0);
     let over = w.core.listing().lobbies[0].clone();
-    assert_eq!((over.state, over.started_at, over.ended_at, over.course), (State::Intermission, None, Some(started + 90_000), None));
+    assert_eq!((over.state, over.started_at, over.ended_at, over.map), (State::Intermission, None, Some(started + 90_000), None));
 
     // A game that outlived a restart goes on with its token: no seat session here, but its name.
     let w2 = lobby();

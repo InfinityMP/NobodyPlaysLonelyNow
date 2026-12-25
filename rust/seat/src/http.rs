@@ -470,14 +470,10 @@ async fn session_presence(State(s): State<AppState>, Path(id): Path<String>, h: 
     no_store(json!({"friends": friends}))
 }
 
-#[derive(Deserialize)]
-struct GameBody {
-    course: Option<u32>,
-}
-
-/// `PUT /seat/v1/sessions/:id/game {"course"}` (bearer: the session key): the course the player races on, null outside a
-/// race. It answers the rooms the player may know of, for the game's own menu ([`crate::roster::RoomsView`]).
-async fn session_game(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap, Json(b): Json<GameBody>) -> Response {
+/// `PUT /seat/v1/sessions/:id/game {"map"}` (bearer: the session key): the game's own number of what the player plays on,
+/// null outside a match; a game may have its own word for `map` ([`crate::roster::Words`]). It answers the rooms the player
+/// may know of, for the game's own menu ([`crate::roster::RoomsView`]).
+async fn session_game(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap, Json(b): Json<serde_json::Value>) -> Response {
     let now = s.now();
     if let Err(w) = s.limiter().lock().unwrap().take(&format!("game:{id}"), limits::POLL_PER_SESSION, now) {
         return too_many(w);
@@ -486,7 +482,15 @@ async fn session_game(State(s): State<AppState>, Path(id): Path<String>, h: Head
     if let Err(e) = r.touch(&id, bearer(&h).unwrap_or(""), now) {
         return e.into_response();
     }
-    r.play(&id, b.course);
+    let word = r.words().map;
+    let map = match &b[word] {
+        serde_json::Value::Null => None,
+        n => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => return error(StatusCode::BAD_REQUEST, "DATA_INVALID", format!("{word}: a number of 32 bits, or null")),
+        },
+    };
+    r.play(&id, map);
     no_store(r.rooms_for(&id, now))
 }
 

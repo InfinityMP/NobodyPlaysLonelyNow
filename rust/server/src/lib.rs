@@ -69,25 +69,28 @@ const USAGE: &str = "usage: server --version | server host [options] (see server
 /// Run the server program for `product`, with the game's `rules`, on the process's arguments. Returns when the
 /// command is done; exits the process on a usage error or a failure.
 pub async fn run(product: product::Product, rules: std::sync::Arc<dyn ::lobby::GameRules>) {
-    run_game(product, Game::Npln(rules)).await
+    run_game(product, Game::Npln(rules), seat::Options::default()).await
 }
 
 /// [`run`] for a game that speaks NEX.
 pub async fn run_nex(product: product::Product, game: NexGame) {
-    run_game(product, Game::Nex(game, None)).await
+    run_game(product, Game::Nex(game, None), seat::Options::default()).await
 }
 
 /// [`run_nex`] for a game that answers some calls itself: those of protocols the server does not speak.
 pub async fn run_nex_with(product: product::Product, game: NexGame, own: Box<dyn ::nex::Extension>) {
-    run_game(product, Game::Nex(game, Some(own))).await
+    run_game(product, Game::Nex(game, Some(own)), seat::Options::default()).await
 }
 
-pub(crate) enum Game {
+/// What a server program serves.
+pub enum Game {
     Npln(std::sync::Arc<dyn ::lobby::GameRules>),
+    /// With the calls it answers itself, if any ([`run_nex_with`]).
     Nex(NexGame, Option<Box<dyn ::nex::Extension>>),
 }
 
-async fn run_game(product: product::Product, game: Game) {
+/// [`run`] for any game, with what it changes in the seat server.
+pub async fn run_game(product: product::Product, game: Game, seats: seat::Options) {
     product::install(product);
     seat::name_identity();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -106,8 +109,8 @@ async fn run_game(product: product::Product, game: Game) {
     }
     let result: Result<(), Box<dyn std::error::Error>> = match cmd {
         // No arguments (e.g. double-clicked): host a server.
-        None => host::run(&[], game).await,
-        Some("host") => host::run(&args[1..], game).await,
+        None => host::run(&[], game, seats).await,
+        Some("host") => host::run(&args[1..], game, seats).await,
         Some("keygen") => {
             seat::keygen(arg.unwrap_or("k1"));
             Ok(())
@@ -129,7 +132,7 @@ async fn run_game(product: product::Product, game: Game) {
                     Game::Npln(_) => Err("this game speaks no NEX: server lobby".into()),
                 }
             }
-            Ok(cfg) if cmd != Some("lobby") => seat::serve(&cfg).await,
+            Ok(cfg) if cmd != Some("lobby") => seat::serve_with(&cfg, seats).await,
             Ok(cfg) => match game {
                 Game::Npln(rules) => {
                     logging();

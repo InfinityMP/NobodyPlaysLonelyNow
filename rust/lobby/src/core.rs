@@ -743,7 +743,7 @@ impl Core {
                         .collect(),
                     started_at: l.event_started_at.filter(|_| l.state == LobbyState::InEvent).or(l.room.as_ref().and_then(|r| r.shut_since)).map(ms),
                     ended_at: l.event_ended_at.or(l.room.as_ref().and_then(|r| r.reopened_at)).map(ms),
-                    course: if l.state == LobbyState::InEvent { l.rules.course() } else { None },
+                    map: if l.state == LobbyState::InEvent { l.rules.map() } else { None },
                 })
                 .collect();
             let seated: HashSet<&str> = live.iter().flat_map(|l| l.seats.iter().map(|x| x.uid())).collect();
