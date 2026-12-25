@@ -346,6 +346,9 @@ signed its player in asks for a **play key**, and hands the games that one:
   holds a key that plays this game alone. Those keys are the launcher's: their tokens say so in `app`, they play nothing while
   it is paused, and they end when the player signs it out. It may end them itself, and has one for each game: a new one ends the
   one before. Like any game's, they get no token for what the network serves its launchers.
+- **For something that nobody approved**, such as a console's patch that a player added by its own link, the launcher adds `"testing": true`. Then only that app's developer
+  and its testers get a key, also once the app is public; everybody else `403 APP_TEST_ONLY`, and the patch plays without a sign-in. Anybody can write any app's id into
+  a file: without the word, that file would get a key for the app from everyone who tries it.
 - **It ends with what made it:** with the device that asked for it, or, asked for by a device signed in with the PIN, when
   the PIN changes. `GET /identity/v1/play-keys` lists them (`parent`: the launcher's key that made it), `DELETE /identity/v1/play-keys/{id}`
   ends one, and those it made; a game may end its own. A gamertag holds 8 for one game and 128 in all, and one more drops the
@@ -548,7 +551,8 @@ developer's is for the app's history, since nobody looked at it. Turning crosspl
 And for what is installed already, each time it reads the list: `withdrawn` with `scope` `version` and this zip's hash is for good: turn it off and
 say why. `withdrawn` or `paused` with `scope` `app` can end, for its developer may turn crossplay on again: turn it off, say why, and offer it again
 once the app is back. An app that isn't in the list at all says nothing. Without the list (no connection), what is installed stays as it is.
-A patch that the player added by its own link isn't from the list. If its hash is one of a withdrawn version, tell them why, and leave it to them.
+A patch that the player added by its own link isn't from the list. If its hash is one of a withdrawn version, tell them why, and leave it to them. With `login` it gets a key only as one
+for testing ("Keys that only play"), for the app that its `servers` names.
 
 A reader skips an entry that it doesn't know: one with another `state`, or without a field that is named here. Other kinds may follow.
 

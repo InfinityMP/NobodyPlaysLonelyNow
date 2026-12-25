@@ -273,6 +273,9 @@ async fn token(State(s): State<Provider>, h: HeaderMap, Json(b): Json<TokenBody>
 #[serde(deny_unknown_fields)]
 struct PlayKeyBody {
     game: Option<String>,
+    /// For something of this game that nobody approved.
+    #[serde(default)]
+    testing: bool,
 }
 
 /// `POST /identity/v1/play-keys {"game"?}`: a key that plays that game (none named: every game) as the player and does
@@ -280,7 +283,7 @@ struct PlayKeyBody {
 /// over instead of the key it signed in with itself. One that its player signed in to on the network's site has a play key
 /// itself: it asks for one game each time (400 `GAME_INVALID` without) that is registered here (403 `APP_UNKNOWN`), and has
 /// one key for each, the last it asked for; 403 with an `APP_` code while it is paused. 403 `KEY_LIMITED` for anyone else
-/// signed in with a play key.
+/// signed in with a play key. With `"testing": true` only whoever tests that game gets one (403 `APP_TEST_ONLY`).
 async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKeyBody>) -> Response {
     let a = &s.accounts;
     let (_, who) = match me(a, &h) {
@@ -298,6 +301,11 @@ async fn play_key(State(s): State<Provider>, h: HeaderMap, Json(b): Json<PlayKey
             return r;
         }
         asks = format!("{asks}:{own}");
+    }
+    if b.testing {
+        if let Err(r) = crate::apps::testing_gate(a, &who.name, game.as_deref()) {
+            return r.into();
+        }
     }
     if let Err(r) = a.privacy_gate(&who.name) {
         return r;

@@ -721,6 +721,53 @@ async fn a_launcher_gives_each_game_a_key_of_its_own() {
     assert_eq!(t.site_get(DEV, "connected").await.ok()["apps"].as_array().unwrap().len(), 1, "the game's own stays");
 }
 
+/// A patch that nobody approved names any app it likes. It gets a key from those alone who test that one.
+#[tokio::test]
+async fn a_key_for_testing_is_for_those_who_test_that_app() {
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    let fields = json!({"name": "Dock", "contact": "https://dock.example", "description": "Starts games.", "gameSource": "https://git.example.net/dock"});
+    let dock = t.site(DEV, "apps",json!({"id": "dock", "kind": "launcher", "fields": fields})).await.ok()["appKey"].as_str().unwrap().to_string();
+    t.publish_app(DEV, "dock").await;
+    let signed_in = async |name: &str, who: &str| {
+        let v = t.post("discord/oauth/begin", "", json!({"appKey": dock})).await.ok();
+        t.site(who, "authorize", json!({"code": v["code"], "allow": true})).await.ok();
+        t.here(name, t.poll(v["pollToken"].as_str().unwrap()).await["playKey"].as_str().unwrap()).await
+    };
+    let (dev, ana) = (signed_in("Dev", DEV).await, signed_in("Ana", PLAYER).await);
+    let ask = async |here: &str, body: Value| {
+        let r = t.post("play-keys", here, body).await;
+        if r.status == StatusCode::CREATED { "made".to_string() } else { r.code() }
+    };
+    let testing = |game: &str| json!({"game": game, "testing": true});
+
+    // In test: its developer. Ana gets a key without the word, as before, and no pass with it.
+    assert_eq!((ask(&dev, testing("starblazer")).await, ask(&ana, testing("starblazer")).await), ("made".into(), "APP_TEST_ONLY".into()));
+    assert_eq!(ask(&ana, json!({"game": "starblazer"})).await, "made");
+    // Public: everybody plays it, and still only who tests it gets a key for something that nobody looked at.
+    t.publish().await;
+    assert_eq!((ask(&dev, testing("starblazer")).await, ask(&ana, testing("starblazer")).await), ("made".into(), "APP_TEST_ONLY".into()));
+    assert_eq!(ask(&ana, json!({"game": "starblazer", "testing": false})).await, "made");
+    let link = t.site(DEV, "apps/starblazer/test-link", json!({})).await.ok()["testCode"].as_str().unwrap().to_string();
+    t.site(PLAYER, &format!("test/{link}"), json!({})).await.ok();
+    let r = t.post("play-keys", &ana, testing("starblazer")).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let game = t.here("Ana", r.json()["key"].as_str().unwrap()).await;
+    assert_eq!((t.pass(&game, OURS, None).await.as_str(), t.pass(&game, OURS, Some("oldgame")).await.as_str()), ("ok", "KEY_LIMITED"));
+    t.site(DEV, "apps/starblazer/testers/end", json!({"name": "Ana"})).await;
+    assert_eq!(ask(&ana, testing("starblazer")).await, "APP_TEST_ONLY");
+
+    // It opens nothing that is closed without it, whoever asks: also with the player's own sign-in.
+    assert_eq!(ask(&dev, json!({"testing": true})).await, "GAME_INVALID");
+    assert_eq!((ask(&dev, testing("nobodys")).await, ask(&dev, testing("dock")).await), ("APP_UNKNOWN".into(), "APP_UNKNOWN".into()));
+    let own = |name: &'static str| t.registry.add_device(name, "PC", NOW_MS / 1000).unwrap();
+    let (dev_s, ana_s) = (t.here("Dev", &own("Dev")).await, t.here("Ana", &own("Ana")).await);
+    assert_eq!((ask(&dev_s, testing("starblazer")).await, ask(&ana_s, testing("starblazer")).await), ("made".into(), "APP_TEST_ONLY".into()));
+    assert_eq!(ask(&dev_s, json!({"testing": true})).await, "GAME_INVALID", "none for every game");
+    t.site(MODERATOR, "apps/starblazer/act", json!({"as": "moderator", "what": "pause", "reason": "It keeps passwords."})).await.ok();
+    assert_eq!(ask(&dev, testing("starblazer")).await, "APP_PAUSED");
+}
+
 #[tokio::test]
 async fn a_gamertag_without_an_app() {
     let t = idp(Some(apps()), &["I am 13 or older."]);

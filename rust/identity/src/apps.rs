@@ -1668,6 +1668,19 @@ pub(crate) fn launcher_gate(a: &Accounts, name: &str, cred: &str, game: Option<&
     }
 }
 
+/// A key for a game that goes to something nobody approved, such as a patch by its link: for that game's developer and testers
+/// alone, also once it is public. Anybody can write a game's name into a file, and would get everyone's key for it.
+pub(crate) fn testing_gate(a: &Accounts, name: &str, game: Option<&str>) -> Done<()> {
+    let r = a.registry();
+    let game = game.ok_or_else(|| no(400, "GAME_INVALID", "game: the one this key is for"))?;
+    let app = r.app(game)?.filter(|app| !app.is_launcher()).ok_or_else(unknown)?;
+    app.closed()?;
+    if r.uid(name).is_some_and(|uid| r.is_tester(&app, &uid)) {
+        return Ok(());
+    }
+    Err(no(403, "APP_TEST_ONLY", format!("Only the developer of {} and its testers can sign in with this.", app.title())))
+}
+
 /// Whether `cred` is the key that its player gave a launcher on the site. Refused while that app isn't open to them.
 fn launcher_open(a: &Accounts, name: &str, cred: &str) -> Done<bool> {
     let r = a.registry();
