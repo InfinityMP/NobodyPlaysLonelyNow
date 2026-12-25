@@ -1150,6 +1150,28 @@ fn sha256(text: &str) -> String {
     sha2::Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A game described whole takes far more room than anything else the site sends, and its quotes twice theirs.
+#[tokio::test]
+async fn a_whole_game_fits_into_its_infinity_json() {
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    let add = async |version: &str, manifest: String| {
+        let file = |system: &str, name: &str, size: usize, sha256: String| json!({"system": system, "name": name, "size": size, "sha256": sha256});
+        let files = [file("manifest", "infinity.json", manifest.len(), sha256(&manifest)), file("windows-x64", "blazer.zip", 9, sha256(version))];
+        let patch = json!({"repo": "dev/blazer", "tag": version, "version": version, "files": files, "manifest": manifest});
+        t.site(DEV, "apps/starblazer/patches", json!({"platform": "pc", "patch": patch})).await
+    };
+    let of = |size: usize| {
+        let (start, end) = (r#"{"game": "blazer", "mod": {"id": "starblazer"}, "options": [""#, "\"]}");
+        let more = "\",\"".repeat((size - start.len() - end.len()) / 3);
+        let rest = "x".repeat(size - start.len() - end.len() - more.len());
+        format!("{start}{more}{rest}{end}")
+    };
+    assert_eq!(add("0.1.0", of(128 << 10)).await.status, StatusCode::CREATED);
+    assert_eq!(add("0.2.0", of((128 << 10) + 1)).await.code(), "PATCH_INVALID", "and it is told");
+    assert_eq!(add("0.3.0", of(1 << 20)).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 /// Files for the PC take the same way, from the form to the launcher's list.
 #[tokio::test]
 async fn a_launcher_reads_the_files_that_were_approved() {

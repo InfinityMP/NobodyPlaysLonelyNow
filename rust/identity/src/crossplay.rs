@@ -72,7 +72,7 @@ const PACKED: [&str; 3] = [".zip", ".7z", ".rar"];
 /// What `infinity.json` is for, where a file has its system, and the most it can have: the longest there is has half of that.
 const MANIFEST: &str = "manifest";
 const MANIFEST_NAME: &str = "infinity.json";
-const MAX_MANIFEST: usize = 128 << 10;
+pub(crate) const MAX_MANIFEST: usize = 128 << 10;
 /// The largest file for the PC.
 const MAX_BUILD: u64 = 4 << 30;
 /// The side of the pictures the console gets.

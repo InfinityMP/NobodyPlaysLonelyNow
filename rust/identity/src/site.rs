@@ -69,7 +69,6 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&s("apps/:id/test-link"), post(test_link))
         .route(&s("apps/:id/testers/end"), post(tester_end))
         .route(&s("apps/:id/act"), post(act))
-        .route(&s("apps/:id/patches"), post(patch_add))
         .route(&s("apps/:id/patches/act"), post(patch_act))
         .route(&s("apps/:id/crossplay"), post(crossplay_set))
         .route(&s("test/:code"), get(test_shown).post(test_join))
@@ -80,7 +79,8 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .with_state(accounts)
 }
 
-/// The one with a body of its own size.
+/// Those with a body of their own size: a picture, and a version with its infinity.json, whose quotes and line ends take
+/// two bytes each in the JSON around it.
 pub fn upload_router(accounts: Accounts, prefix: &str) -> Router {
     if accounts.apps().is_none() {
         return Router::new();
@@ -88,6 +88,7 @@ pub fn upload_router(accounts: Accounts, prefix: &str) -> Router {
     Router::new()
         .route(&format!("{prefix}/site/apps/:id/image"), put(image_set))
         .layer(DefaultBodyLimit::max(MAX_IMAGE + 1024))
+        .merge(Router::new().route(&format!("{prefix}/site/apps/:id/patches"), post(patch_add)).layer(DefaultBodyLimit::max(2 * crossplay::MAX_MANIFEST + 16 * 1024)))
         .with_state(accounts)
 }
 
