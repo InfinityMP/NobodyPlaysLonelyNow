@@ -790,7 +790,7 @@ impl Registry {
             // For the PC, whoever was first with a game comes first: the launcher has a new game from that one, and offers it first.
             apps.sort_by_cached_key(|(_, patches)| {
                 let game = patches.iter().find(|p| p.is("approved")).and_then(|p| p.facts.launcher_game());
-                game.and_then(|game| patches.iter().filter(|p| p.facts.launcher_game() == Some(game)).map(Patch::since).min())
+                game.and_then(|game| patches.iter().filter(|p| p.facts.launcher_game() == Some(game)).map(|p| (p.since(), p.id)).min())
             });
             let on = db.query("SELECT app FROM app_crossplay WHERE platform = ?1", [platform], |r| r.get::<String>(0))?;
             (apps, on.into_iter().collect::<BTreeSet<_>>())
