@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! Announcing this seat server to a beholder: a signed announce at start, then every 30 s ± 3 s.
 //! (`POST /v2/<product game>/announce`, https://github.com/InfinityMP/beholder). A 429 waits its Retry-After (default 60 s, at most

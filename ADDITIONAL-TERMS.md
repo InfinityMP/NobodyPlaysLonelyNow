@@ -1,6 +1,6 @@
 # Additional terms (GNU AGPL version 3, section 7)
 
-NobodyPlaysLonelyNow is free software: you can redistribute it and/or modify it under the terms of the **GNU Affero
+npln-protocol is free software: you can redistribute it and/or modify it under the terms of the **GNU Affero
 General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your
 option) any later version** (`LICENSE`), with the additional terms below. They are part of the license of every file
 of this repository that names this file, and of every work based on such a file.
@@ -17,7 +17,7 @@ version or for any earlier one. The copyright and license notices in the files s
 1. Do not misrepresent the origin of this software. A modified version must be marked as different from the original,
    for example in its name and version, and must not be presented as made, run or endorsed by anarqz or InfinityMP
    unless it is.
-2. This license grants no right to use the names "NobodyPlaysLonelyNow" and "InfinityMP", or their logos, as a trademark,
+2. This license grants no right to use the names "npln-protocol", "NobodyPlaysLonelyNow" (its name until December 2026) and "InfinityMP", or their logos, as a trademark,
    service mark or product name, except as needed to describe the origin of the work truthfully.
 
 ## 3. Additional permission for the mod core (section 7, additional permissions)

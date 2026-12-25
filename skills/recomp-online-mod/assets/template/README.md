@@ -28,7 +28,7 @@ Or build `rust/` and run `server host --public-ip <your IP>`. `server host --hel
     cargo build --release --manifest-path rust/Cargo.toml
 
 Zig 0.15 builds the mod for Windows and Linux from one machine. The server is Rust on the shared
-[NobodyPlaysLonelyNow](https://github.com/InfinityMP/NobodyPlaysLonelyNow) engine.
+[npln-protocol](https://github.com/anarqz/npln-protocol) engine.
 
 ## Rules
 
@@ -36,5 +36,5 @@ Zig 0.15 builds the mod for Windows and Linux from one machine. The server is Ru
 - Nothing here contacts the official servers of a platform or a game studio.
 - Not affiliated with, endorsed by or connected to the game's platform holder, publisher or developer.
 
-License: GNU AGPL, version 3 or later, with NobodyPlaysLonelyNow's additional terms (`npln/ADDITIONAL-TERMS.md`).
-Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow. `NOTICE.md` says where the code comes from.
+License: GNU AGPL, version 3 or later, with npln-protocol's additional terms (`npln/ADDITIONAL-TERMS.md`).
+Built on npln-protocol by anarqz, https://github.com/anarqz/npln-protocol. `NOTICE.md` says where the code comes from.

@@ -1,19 +1,23 @@
-# NobodyPlaysLonelyNow
+# npln-protocol
 
-**N**obody **P**lays **L**onely **N**ow: open, game-agnostic contracts, servers and mod core for multiplayer mods of
-games built on the NPLN online protocol.
+The NPLN and NEX online protocols, for multiplayer mods of games that speak one of them: the contracts, a server, and the
+client of its seats. It is a library for such a game's server, and knows no game. (Until December 2026 it was called
+NobodyPlaysLonelyNow.)
 
-Several games ship the same platform client for their online play: sign-in, matchmaking, game sessions, Gamesync
-documents, friends, messaging and app config, over gRPC and TLS. This repository holds what those games share, so each
-game's mod only adds what is its own. A game's mod takes it as a git submodule.
+NPLN: several games ship the same platform client for their online play: sign-in, matchmaking, game sessions, Gamesync
+documents, friends, messaging and app config, over gRPC and TLS. NEX is what earlier games of that platform speak.
+This repository holds what those games share, so each game's mod only adds what is its own. A mod takes it as a git submodule.
 
 | Layer | Here | In each game's mod |
 | --- | --- | --- |
-| Protocol | `contracts/`: the wire contracts | - |
+| Protocol | `contracts/`: NPLN's wire contracts; `rust/nex`: NEX's wire formats | - |
 | Server | `rust/`: the crates of the seat server, the lobby, its transport (TLS, HTTP/2, TURN, NAT probes, the voice relay) and the server program | its server binary: the product's identity and the game's rules |
 | Mod core | `mod-core/`: the platform layer, the seat API client, the server list, updates and the updater program, the bug report. [For the mods that are built on it](#the-mod-core-mod-core) | hooks into the game, its UI, the product's names |
 
-Nothing here names a game or a product.
+No game's rules or names are in what this does. Where only a game could show what a client of the protocol does, a comment says which one.
+
+Accounts, friends, the list of servers and everything else a player has beyond one game are not protocol, and not here: they are
+[Infinity's](https://github.com/InfinityMP), or whoever's network a server trusts.
 
 ## The server crates (`rust/`)
 
@@ -26,6 +30,7 @@ Nothing here names a game or a product.
 | `seat` | the seat server: seats and the queue, seat tickets, and Identity's accounts over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`); what a player's game says it is played on and the rooms they may know of, for that game's menu (`PUT /seat/v1/sessions/:id/game`; a game whose released clients know other words for it names them in `seat::Options`) |
 | `lobby` | the game-facing lobby as a transport-free state machine (`Core`), and `GameRules`, what a game adds to it |
 | `gateway` | the lobby's transport: TLS, HTTP/2 and gRPC framing, TURN, the NAT probe responder, the voice and video relay |
+| `nex` | a NEX 4 game server: PRUDP over UDP and WebSocket, sign-in, matchmaking, NAT traversal, a relay |
 | `server` | the server program as a library (`npln_server::run(product, rules)`), and a reference binary with no game's rules |
 
 The players' accounts are not here: `seat` and `server` take the crates of https://github.com/InfinityMP/identity, at the commit that

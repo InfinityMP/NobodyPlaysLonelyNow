@@ -93,12 +93,9 @@ enforce = false
 "@ | Set-Content (Join-Path $Dev "identity.toml")
 Start-Logged "identity" $Server @("identity", "identity.toml")
 
-# Beholder, with Beholder's own games plus this one.
+# Beholder, with this game.
 $games = Join-Path $Dev "games.toml"
-$base = Get-Content (Join-Path $Beholder "crates/server/games.toml") -Raw
-if ($base -notmatch "(?m)^id = `"$GameId`"") {
-    $base += @"
-
+@"
 [[game]]
 id = "$GameId"
 title = "__NAME__"
@@ -106,9 +103,7 @@ kind = "server"
 max_capacity = 100000
 [game.meta]
 queued = "int"
-"@
-}
-Set-Content $games $base
+"@ | Set-Content $games
 Start-Logged "beholder" $BeholderExe @() @{ BEHOLDER_BIND = "127.0.0.1:7100"; BEHOLDER_GAMES = $games }
 
 Start-Sleep -Seconds 2

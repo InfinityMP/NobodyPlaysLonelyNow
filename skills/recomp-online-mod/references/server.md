@@ -39,7 +39,7 @@ sends, and add rules one at a time, each with a `testkit` test.
 | Lobbies fill before a new one opens | `fills_lobbies`, `rejoin_window_secs` |
 | The server assigns teams | `teams` |
 | Who may write which document; the name field | `may_write`, `name_field` |
-| What a status page calls a lobby; the course being played (`GET /seat/v1/lobbies`) | `lobby_kind`; `SessionRules::course` |
+| What a status page calls a lobby; the map being played (`GET /seat/v1/lobbies`) | `lobby_kind`; `SessionRules::map` |
 | Results, refereeing, stats | `session()` returning `SessionRules` (`on_write`, `on_leave`, `tick`, `in_event`) |
 
 The tenant, mode strings, document names and user-id length are facts about the game. Get them from traces of the
@@ -60,11 +60,10 @@ then `server seat` and `server lobby` on an edited copy of the config.
   `server.local.toml`.
 - `--identity`: trust that Identity Provider's tokens. They are audience-bound to `--endpoint`, which players must
   then use exactly.
-- `--beholder`: announce there every 30 s (v2 `POST /v2/<game>/announce`, v1 fallback).
+- `--beholder`: announce there every 30 s (`POST /v2/<game>/announce`).
 - Ports: seat 7000/tcp, lobby 8905/tcp (TLS), documents 8906/tcp, TURN 3478/udp (plus a relay range), voice
   8907/udp, NAT probe 10025/udp.
-- Subcommands: `host`, `seat`, `lobby`, `identity`, `beholder` (the v1 directory), `keygen [kid]`, and
-  `admin ...`.
+- Subcommands: `host`, `seat`, `lobby`, `identity`, `keygen [kid]`, and `admin ...`.
 
 ## Self-hosting files (template)
 

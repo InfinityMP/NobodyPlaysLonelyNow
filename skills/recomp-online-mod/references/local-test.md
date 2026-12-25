@@ -45,8 +45,8 @@ PIDs:
    - `[privacy] enforce = false`
 
    Start: `server identity scratch/dev/identity.toml`.
-4. Beholder: copy `<beholder>/crates/server/games.toml`, append the new `[[game]]`, then start with
-   `BEHOLDER_BIND=127.0.0.1:7100` and `BEHOLDER_GAMES=<copy>`.
+4. Beholder: write a games file with this `[[game]]` (`network.md`), then start with `BEHOLDER_BIND=127.0.0.1:7100` and
+   `BEHOLDER_GAMES=<that file>`.
 5. Game server: `server host --beholder` refuses a non-public `--public-ip` ("a listed server must be reachable
    from the internet"), so do what `host` does, in two processes:
    - `server host --public-ip 127.0.0.1 --name "<Name> dev" --seat-bind 127.0.0.1:7000

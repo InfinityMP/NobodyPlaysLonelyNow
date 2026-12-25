@@ -11,7 +11,7 @@
 | `native/package/assets/` | pictures the UI shows | yes |
 | `native/build_plugin.py` | the build: both targets, tests, package, install | yes |
 | `rust/` | the server workspace: `rules/` and `server/` (`server.md`) | yes |
-| `npln/` | submodule `InfinityMP/NobodyPlaysLonelyNow` | yes |
+| `npln/` | submodule `anarqz/npln-protocol` | yes |
 | `config/` | example `server.toml` | yes |
 | `deploy/docker/`, `compose.yaml`, `.env.example` | self-hosting | yes |
 | `tools/dev/` | the local stack and two-instance scripts (`local-test.md`) | yes |
