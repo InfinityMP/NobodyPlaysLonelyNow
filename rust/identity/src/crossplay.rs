@@ -720,7 +720,7 @@ impl Registry {
                 let gone = same("replaced").filter(|o| earlier && o.id < patch).chain([p]).flat_map(|o| o.facts.hashes()).collect();
                 let too = same_files(tx, &app.id, &p.platform, &gone)?;
                 if !too.is_empty() {
-                    detail += &format!(" LOOK: {} has the same file, so players keep it until it is withdrawn there too.", too.join(", "));
+                    detail += &format!(" LOOK: {} has the same file, so its players keep it until it is withdrawn there too.", too.join(", "));
                 }
             }
             note(tx, &app, by, word, &detail, now)
@@ -814,13 +814,6 @@ impl Registry {
             let on = db.query("SELECT app FROM app_crossplay WHERE platform = ?1", [platform], |r| r.get::<String>(0))?;
             (apps, on.into_iter().collect::<BTreeSet<_>>())
         };
-        // Whose each file is that players may have. Two apps can have the same one: a recomp that both name, or a copy of it.
-        let mut whose: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (app, patches) in apps.iter().filter(|(app, _)| app.state() != "banned") {
-            for hash in patches.iter().filter(|p| !p.is("withdrawn")).flat_map(|p| p.facts.hashes()) {
-                whose.entry(hash).or_default().insert(app.id.clone());
-            }
-        }
         let mut out = Vec::new();
         for (app, patches) in apps {
             let state = app.state();
@@ -859,13 +852,11 @@ impl Registry {
                     entry
                 }));
             }
-            // A file that a good version names too isn't what was wrong with the one that was withdrawn. Nor is one that another app
-            // has: whoever reads the list goes by the hash alone, and no developer takes back what is somebody else's.
+            // A file that a good version names too isn't what was wrong with the one that was withdrawn.
             let good = good_hashes(&patches);
-            let elsewhere = |h: &String| whose.get(h).is_some_and(|all| all.iter().any(|id| *id != app.id));
             let mut bad: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
             for p in patches.iter().filter(|p| p.is("withdrawn")) {
-                bad.entry((p.facts.game(), &p.reason)).or_default().extend(p.facts.hashes().into_iter().filter(|h| !elsewhere(h) && (!p.facts.is_named() || !good.contains(h))));
+                bad.entry((p.facts.game(), &p.reason)).or_default().extend(p.facts.hashes().into_iter().filter(|h| !p.facts.is_named() || !good.contains(h)));
             }
             out.extend(bad.into_iter().filter(|(_, hashes)| !hashes.is_empty()).map(|((game, why), hashes)| {
                 let mut entry = json!({"state": "withdrawn", "scope": "version", "app": app.id, "name": app.title(), "sha256": hashes, "reason": why});
@@ -1439,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn nobody_takes_back_a_file_that_another_app_has_too() {
+    fn whoever_withdraws_a_file_reads_which_other_app_has_it() {
         let t = public();
         t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
         t.r.change_app("eves", &sources(), &t.other, 12).unwrap();
@@ -1450,37 +1441,23 @@ mod tests {
             t.r.act_on_patch(id, p.id, Act::Approve, "", false, &t.boss, 21).unwrap();
             p
         };
-        let withdraw = |id: &str, p: &Patch, by: &Actor| t.r.act_on_patch(id, p.id, Act::Withdraw, "It crashes on start.", false, by, 22).unwrap();
-        let gone = |id: &str| -> Vec<String> {
-            let v = t.told_on(PC).1;
-            let all = v.as_array().unwrap().iter().filter(|v| v["app"] == id && v["scope"] == "version").flat_map(|v| v["sha256"].as_array().unwrap().clone());
-            all.map(|h| h.as_str().unwrap().to_string()).collect()
+        let withdraw = |id: &str, p: &Patch, earlier: bool, by: &Actor| {
+            t.r.act_on_patch(id, p.id, Act::Withdraw, "It crashes on start.", earlier, by, 22).unwrap();
+            t.r.app_history(id, "").unwrap()[0].detail.clone()
         };
-        let detail = |id: &str| t.r.app_history(id, "").unwrap()[0].detail.clone();
-        let hash = |f: &str| hex(&Sha256::digest(f));
-
-        // Both name the same recomp: taking one's own version back says nothing about the file.
-        out("starblazer", naming("0.1.0", &["a.zip", "c.zip"]));
-        let hers = out("eves", naming("0.1.0", &["a.zip", "mine.zip"]));
-        withdraw("eves", &hers, &t.other);
-        assert_eq!(gone("eves"), [hash("mine.zip")]);
-        assert!(!detail("eves").contains("LOOK"));
-        // Nor does it with a copy of the file in a release of her own, and players may still have it from an older version.
+        let theirs = out("starblazer", naming("0.1.0", &["a.zip"]));
         out("starblazer", naming("0.2.0", &["b.zip"]));
-        let mut copy = build("0.2.0");
-        copy.files[0].sha256 = hash("c.zip");
-        let copied = copy.files[1].sha256.clone();
-        let hers = out("eves", copy);
-        withdraw("eves", &hers, &t.boss);
-        assert_eq!(gone("eves").into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([hash("mine.zip"), copied]));
-        assert!(detail("eves").ends_with("LOOK: starblazer has the same file, so players keep it until it is withdrawn there too."), "{}", detail("eves"));
-        // Withdrawn there too, they are taken back.
-        let all = t.r.patches("starblazer").unwrap();
-        withdraw("starblazer", all.iter().find(|p| p.facts.version() == "0.1.0").unwrap(), &t.boss);
-        for file in ["a.zip", "c.zip"] {
-            assert!(gone("starblazer").contains(&hash(file)) && gone("eves").contains(&hash(file)), "{file}");
-        }
-        assert!(!detail("starblazer").contains("LOOK"));
+        out("eves", naming("0.1.0", &["a.zip"]));
+        let hers = out("eves", naming("0.2.0", &["c.zip"]));
+        let hers_too = out("eves", naming("0.3.0", &["d.zip"]));
+        assert!(!withdraw("eves", &hers_too, false, &t.other).contains("LOOK"));
+        // One before it has the file, and players of the other app may have it from an older version.
+        let read = withdraw("eves", &hers, true, &t.moderator);
+        assert!(read.ends_with("LOOK: starblazer has the same file, so its players keep it until it is withdrawn there too."), "{read}");
+        // The list says whose version it was: those who have the other app's keep it.
+        let gone = |id: &str| t.told_on(PC).1.as_array().unwrap().iter().any(|v| v["app"] == id && v["sha256"].to_string().contains(&hex(&Sha256::digest("a.zip"))));
+        assert!(gone("eves") && !gone("starblazer"));
+        assert!(!withdraw("starblazer", &theirs, false, &t.boss).contains("LOOK") && gone("starblazer"));
     }
 
     #[test]
