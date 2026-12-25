@@ -15,7 +15,7 @@ legacy?, identity?, lobbyCa?} changes the policy (legacy: a server that says not
 Provider its status names; lobbyCa: the certificate in its status, "" for none), POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other, and POST
 /test/v1/activity {name, activity} says what one plays (null: nothing); they are the fake's own, no server has them.
 
-It is an Identity Provider too (docs/identity-provider.md): the same account routes under /identity/v1, its status,
+It is an Identity Provider too (Identity's docs/identity-provider.md): the same account routes under /identity/v1, its status,
 and POST /identity/v1/tokens {aud}; a seat takes {identityToken} as well as {name, pin}. A test reaches it under
 another spelling of its address (http://localhost:port) so that it is another identity origin.
 

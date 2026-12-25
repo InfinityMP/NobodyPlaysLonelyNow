@@ -12,8 +12,8 @@
 //!                                       on first run (also: no arguments)
 //!   server beholder [config/beholder.toml] the public server directory
 //!   server identity [config/identity.toml] the Identity Provider: the gamertags,
-//!                                       PINs and friends game servers trust; its own program
-//!                                       (`identity-server serve`) does the same
+//!                                       PINs and friends game servers trust; the program of its
+//!                                       own repository (`identity-server serve`) does the same
 //!   server keygen [kid]                 print a new ticket (or identity token)
 //!                                       signing key
 //!   server admin <list|register|reset-pin|release|unlink-discord> [name] [--config config.toml]

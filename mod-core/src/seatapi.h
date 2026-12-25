@@ -28,7 +28,7 @@ int seatapi_retired(const char *setting);
 void seatapi_retired_first(char *out, size_t cap);
 
 // SEATAPI_SECRET_MAX: the longest secret a profile signs in with where a PIN goes: a PIN, or a device key that a Discord
-// sign-in gave this device ("d.<8 hex>.<32 hex>", docs/identity-provider.md). What keeps one has room for that.
+// sign-in gave this device ("d.<8 hex>.<32 hex>", Identity's docs/identity-provider.md). What keeps one has room for that.
 enum { SEATAPI_NAME_MAX = 16, SEATAPI_PIN_LEN = 6, SEATAPI_DEVICE_KEY_LEN = 43, SEATAPI_SECRET_MAX = 47 };
 
 // The answer of a call, and when it failed, why: the server's error code (NAME_REGISTERED, PIN_WRONG, ...) and its
@@ -56,7 +56,7 @@ int seatapi_is_device_key(const char *pin);
 // The server's base URL from a setting: trimmed, a missing scheme gets https://, no trailing '/'. 0 when unusable.
 int seatapi_base(const char *setting, char *out, size_t cap);
 
-// ---- the accounts address (docs/identity-provider.md)
+// ---- the accounts address (Identity's docs/identity-provider.md)
 // Every server has an identity origin: the Identity Provider it names (its Beholder listing's and its status's
 // `identity`), else itself. The account calls below (profiles, presence, privacy, friends, reports) take an accounts
 // address: a seat server's base URL (they go to /seat/v1/...), or an Identity Provider's base URL tagged with
@@ -184,7 +184,7 @@ typedef struct {
 } SeatApiPresence;
 SeatApiResult seatapi_sign_in(const char *base, const char *name, const char *pin, SeatApiPresence *out);
 
-// ---- apps: an Identity Provider whose games are registered (docs/identity-provider.md, "Apps")
+// ---- apps: an Identity Provider whose games are registered (Identity's docs/identity-provider.md, "Apps")
 // An app key as its developer copies it from the network's site: "app_<id>_<24 hex>". It names the game or launcher, and
 // is no secret. The id is 3 to 24 of a-z 0-9. 1 when it has that form. Below, NULL is this product's own, NPLN_PRODUCT_APP_KEY.
 enum { SEATAPI_APP_KEY_MAX = 4 + 24 + 1 + 24 };
@@ -284,7 +284,7 @@ SeatApiResult seatapi_player(const char *base, const char *token, const char *na
 // ("everyone", "members", "me"). 200; 400 VISIBILITY_INVALID (also before any call, for another value).
 SeatApiResult seatapi_friends_visibility(const char *base, const char *token, const char *visibility);
 
-// ---- sign in with Discord (an Identity Provider whose status says discordSignIn; docs/identity-provider.md)
+// ---- sign in with Discord (an Identity Provider whose status says discordSignIn; Identity's docs/identity-provider.md)
 enum { SEATAPI_SIGNIN_CODE_MAX = 16, SEATAPI_SIGNIN_TOKEN_MAX = 80 };
 typedef struct {
     char code[SEATAPI_SIGNIN_CODE_MAX + 1];         // "K7Q2-M9XD": what the game shows

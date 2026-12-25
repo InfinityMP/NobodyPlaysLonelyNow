@@ -1,0 +1,72 @@
+# Whose accounts a server uses
+
+A game server keeps accounts of its own (**local identity**, the default) or takes those of an Identity Provider (**remote
+identity**, `[identity]` in `config/server.toml`). The Identity Provider and its calls are documented in its own repository,
+https://github.com/InfinityMP/identity; this is a server's side of it.
+
+## Settings
+
+- `[identity] url` (the issuer) and `internal_url` (where the server calls it: `http://127.0.0.1:7999` on the same
+  machine, so the Identity Provider's per-address limits see each player's address, which the server forwards).
+  The server's audience is `[announce] endpoint`. Keys and the privacy policy are fetched at start, every 5
+  minutes, and when a token names an unknown key (at most every 30 s).
+- `[identity] also_accept`: other addresses of this server whose tokens it takes too. A server that moves to another
+  address lists the old one here while players still have it in their settings; it announces only its endpoint. List
+  only addresses that are this server's: a token for an address someone else runs could be replayed here. An
+  Identity Provider with `[token] audiences` needs both.
+- `[identity] also_issuer`: the Identity Provider's other public URLs, whose tokens the server takes too (same keys,
+  another issuer name): for a move, every server gets this first, then the Identity Provider signs as the new one.
+- `server host --identity <url>` (or the product's `_IDENTITY` variable) sets this up for a self-hosted server;
+  `--identity none` goes back to its own accounts. Tokens are addressed to `--endpoint` (by default
+  `http://<public ip>:<seat port>`), so players must add the server by exactly that address: another host name, a LAN
+  address or 127.0.0.1 gets 401 `TOKEN_INVALID`.
+
+## Taking a seat
+
+- `POST /seat/v1/sessions {"identityToken": "..."}` instead of `{name, pin}`. The server checks the token, then its own bans, then
+  seats the player. The seat ticket for the lobby doesn't change. A server with local identity answers 400 `IDENTITY_LOCAL`.
+- Either body may carry `"modVersion"` (the mod's release). With a minimum (`[seats] min_mod_version`; `latest_mod_url`, a GitHub
+  "latest release" URL read every 10 minutes: only the newest release plays online; the server's own release, when its program called
+  `seat::modver::deny_mods_older_than_server`), an older mod, or one that sends none, is refused 403 `UPDATE_REQUIRED`
+  (`allow_dev_mods`: "dev" is let in), and `GET /seat/v1/status` names the minimum as `minModVersion`.
+- A game whose lobby reads tickets of its own gives the seat server their format (`seat::Options::ticket_format`,
+  with `seat::serve_with`): each seat's ticket is then made from the player's account (`uid`), gamertag and times,
+  renewed past half its life like the server's own. Such a server needs an Identity Provider, and seats no token
+  without a `uid` (403 `ACCOUNT_REQUIRED`). Its lobby, which knows players by account, asks the roster call about
+  them with `"accounts": [...]`; each seated one comes back with its session and `"account"`. `server::Follow`
+  keeps a NEX game's players in step that way (`nex::Accounts::admit`, `nex::seats::Seats`).
+- `/seat/v1/status` has `"identity": "<url>"` and the Identity Provider's privacy version, and the announcement to the directory
+  carries `identity`. The admin routes stay the server's own (its bans).
+
+## Friends
+
+- The lobby roster gives the game each player's friends. The server reads their names once per seat with the player's token, and again
+  (at most once a minute) when the mod brings a fresh one: `PUT /seat/v1/sessions/:id/identity {"identityToken"}` (bearer: the session
+  key; 204; a token for another player is 401 `TOKEN_INVALID`). Which of those friends are seated here is the server's own knowledge.
+- A game server without a lobby of this kind has its launcher carry them instead: `PUT /seat/v1/sessions/:id/presence
+  {"data"}` (bearer: the session key) leaves what the game shows of where its player is, at most 1024 printable
+  characters only that game understands, and answers `{"friends": [{"name", "data"}]}` for the friends seated here.
+  Both must have the other as a friend; nothing outlives the seat.
+
+## Bans, and players who no longer play
+
+- The Identity Provider's bans are network bans: a banned player gets no token. The bans a server's lobby makes (name spoofing) are
+  the server's own, kept in its `[registry]`.
+- A token is checked once, at the seat, and the seat then lives on heartbeats. So every 30 s (`seat::recheck`) the server sends the
+  Identity Provider each session's token, and it answers which of those players are gone: deleted, banned, or no longer tied to a
+  Discord account where that is asked for. The server ends those sessions, and the lobby, which sees the seat dead at its next roster
+  call, also gets the names with the ban list (in memory only, never stored as bans): it expels them and refuses the
+  seat ticket they still hold, good for hours. A new seat (the Identity Provider gave a token, so they play), a
+  check that finds them playing again, or the end of their last ticket lifts that. Nobody's seat ends when the
+  Identity Provider can't be reached or has no seat check, nor when it says more than half the seats at once (and
+  more than 5) are gone.
+
+## Released mods that know no Identity Provider
+
+They send a name and PIN to the seat server. A server with remote identity signs those in at the Identity Provider for a token (its
+refusals, such as `PIN_WRONG`, `BANNED` or `PRIVACY_REQUIRED`, are relayed) and forwards `/privacy` and the account routes
+(`identity::http::PUBLIC_PATHS`). Their seats' friends are read only at the seat: they send no fresh token.
+
+A server on another machine than its Identity Provider forwards those calls from its own address, because the Identity Provider
+believes a forwarded player address only from its own machine: all its released-mod players then share one address's limits. Mods that
+know Identity Providers call it directly and aren't affected.

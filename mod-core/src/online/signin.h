@@ -2,7 +2,7 @@
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 // The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
-// Sign in with Discord (docs/identity-provider.md, "Sign in with Discord"): the player makes or recovers their gamertag
+// Sign in with Discord (Identity's docs/identity-provider.md, "Sign in with Discord"): the player makes or recovers their gamertag
 // with a Discord login in the browser, and types no PIN.
 //
 //   signin_start      the Identity Provider gives a code and a page; the page opens in the browser (signin_set_opener),

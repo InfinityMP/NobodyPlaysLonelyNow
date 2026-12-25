@@ -8,7 +8,7 @@ license.workspace = true
 product.workspace = true
 config.workspace = true
 ticket = { path = "../ticket" }
-identity = { path = "../identity" }
+identity.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "time"] }
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }

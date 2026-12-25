@@ -20,20 +20,17 @@ Nothing here names a game or a product.
 | Crate | What it is |
 | --- | --- |
 | `product` | the product identity (`Product`: name, id, the directory's game id, ticket prefix, environment prefix, version), installed once per process |
-| `config` | the server's config files (`config/server.toml`, `config/beholder.toml` are examples), with `identity-config` in it |
+| `config` | the server's config files (`config/server.toml`, `config/beholder.toml` are examples) |
 | `contracts` | the protocol's messages, generated from `contracts/` |
 | `ticket` | seat tickets (Ed25519) |
-| `identity-token` | identity tokens (Ed25519), signed and checked; no I/O, so a game server of another kind can depend on it alone |
-| `identity` | the player's identity: gamertags and PINs, consent, friends, reports, bans, the launcher's sign-ins and their rate limits; identity tokens; the Identity Provider (`docs/identity-provider.md`) |
-| `identity-config` | its config file (`config/identity.toml` is an example) |
-| `identity-server` | the Identity Provider's own program (`serve`, `keygen`, `admin`), and on its operator's computer the seal on what they approved (`seal`) |
-| `seat` | the seat server: seats and the queue, seat tickets, and the accounts of `identity` over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`); the course a player races on and the rooms they may know of, for their own game's menu (`PUT /seat/v1/sessions/:id/game`) |
+| `seat` | the seat server: seats and the queue, seat tickets, and Identity's accounts over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`); the course a player races on and the rooms they may know of, for their own game's menu (`PUT /seat/v1/sessions/:id/game`) |
 | `lobby` | the game-facing lobby as a transport-free state machine (`Core`), and `GameRules`, what a game adds to it |
 | `gateway` | the lobby's transport: TLS, HTTP/2 and gRPC framing, TURN, the NAT probe responder, the voice and video relay |
 | `beholder` | the public directory of a product's servers |
 | `server` | the server program as a library (`npln_server::run(product, rules)`), and a reference binary with no game's rules |
 
-The four `identity` crates use none of the others.
+The players' accounts are not here: `seat` and `server` take the crates of https://github.com/InfinityMP/identity, at the commit that
+`rust/Cargo.toml` names. `docs/remote-identity.md` says how a server uses an Identity Provider.
 
 A game's server is a small binary:
 
@@ -60,7 +57,6 @@ place; `server/tests/own_players.rs` is a whole one. A game that speaks NEX has 
     cd rust
     cargo test
     cargo run -p npln-server -- host --help     # the reference server
-    cargo run -p identity-server -- serve ../config/identity.toml   # an Identity Provider (key: `identity-server keygen`)
 
 ## The mod core (`mod-core/`)
 
@@ -77,8 +73,7 @@ What a mod does itself, because nothing in the mod core does it:
   `/seat/v1/status` carries it (`lobbyCa`; `seatapi_status` gives it as `lobby_ca`). Read it from the chosen server and
   add it to what the game trusts before the game connects to the lobby; until that has worked, the seat isn't usable.
   Test it on a fresh install: a certificate file copied there by a script hides a missing step.
-- **Follow the server's Identity Provider.** Call `servers_follow()` once after `online_core_start()`
-  (`docs/identity-provider.md`).
+- **Follow the server's Identity Provider.** Call `servers_follow()` once after `online_core_start()` (`docs/remote-identity.md`).
 
 ## Adding a game (`skills/`)
 
@@ -98,6 +93,5 @@ Identity Provider and Beholder, and testing two instances on one PC against a lo
 License: GNU AGPL, version 3 or later (`LICENSE`), with the additional terms in `ADDITIONAL-TERMS.md`. Nothing built on
 this code has to credit it; a server whose code you changed must offer its source to its players. The mod core
 (`mod-core/`) may be linked into a game's own program (a recompilation) without that program becoming AGPL
-(`ADDITIONAL-TERMS.md`, section 3), and the token checker (`rust/identity-token`) is under the MIT license. Versions up
-to 144f092 stay under their earlier licenses (GPL-3.0-or-later; the mod core also MIT). `NOTICE.md` says where the
+(`ADDITIONAL-TERMS.md`, section 3). Versions up to 144f092 stay under their earlier licenses (GPL-3.0-or-later; the mod core also MIT). `NOTICE.md` says where the
 code comes from.

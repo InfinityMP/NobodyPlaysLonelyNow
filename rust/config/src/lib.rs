@@ -35,7 +35,7 @@ pub struct ServerConfig {
 }
 
 /// Whose accounts the game server's players use. Unset: its own (local identity). Set: an Identity Provider's
-/// (docs/identity-provider.md); the server still keeps its own bans in `[registry]`.
+/// (docs/remote-identity.md); the server still keeps its own bans in `[registry]`.
 #[derive(Debug, Default, Deserialize)]
 pub struct RemoteIdentity {
     /// The Identity Provider's public URL, its tokens' issuer (http(s)://host[:port], no path). Requires

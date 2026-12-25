@@ -884,13 +884,13 @@ dependencies = [
 [[package]]
 name = "identity"
 version = "0.1.0"
+source = "git+https://github.com/InfinityMP/identity?rev=4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a#4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a"
 dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",
- "http-body-util",
  "identity-config",
  "identity-token",
  "image",
@@ -902,36 +902,21 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
- "tower 0.5.3",
 ]
 
 [[package]]
 name = "identity-config"
 version = "0.1.0"
+source = "git+https://github.com/InfinityMP/identity?rev=4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a#4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a"
 dependencies = [
  "serde",
  "toml",
 ]
 
 [[package]]
-name = "identity-server"
-version = "0.1.1"
-dependencies = [
- "base64 0.22.1",
- "ed25519-dalek",
- "identity",
- "identity-config",
- "identity-token",
- "rand 0.8.8",
- "reqwest",
- "serde_json",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "identity-token"
 version = "0.1.0"
+source = "git+https://github.com/InfinityMP/identity?rev=4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a#4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

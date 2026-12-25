@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["product", "config", "contracts", "ticket", "beholder", "identity-token", "identity-config", "identity", "identity-server", "seat", "lobby", "gateway", "nex", "server"]
+members = ["product", "config", "contracts", "ticket", "beholder", "seat", "lobby", "gateway", "nex", "server"]
 
 [workspace.package]
 version = "0.1.1"
@@ -16,4 +16,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 contracts = { path = "contracts" }
 config = { path = "config" }
 product = { path = "product" }
-identity-token = { path = "identity-token" }
+# The players' accounts, and the passes that carry them. All at one commit.
+identity = { git = "https://github.com/InfinityMP/identity", rev = "4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a" }
+identity-config = { git = "https://github.com/InfinityMP/identity", rev = "4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a" }

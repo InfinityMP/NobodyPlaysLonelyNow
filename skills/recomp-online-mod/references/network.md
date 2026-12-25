@@ -2,15 +2,15 @@
 
 There is no registry in code. A new game is two config entries in two repos, plus tests and docs.
 
-## NobodyPlaysLonelyNow: the Identity Provider's `[games]`
+## The Identity Provider's `[games]`
 
-`config/identity.toml`:
+`config/identity.toml` of https://github.com/InfinityMP/identity, or your own network's:
 
     [games]
     examplemp = "ExampleMP"        # <game id> = "<name friends read>"
 
 - Ids are 1-24 of `a-z 0-9 -` (but keep to Beholder's rule: no hyphen). Names are 1-48 bytes. Validated in
-  `rust/config/src/lib.rs`.
+  `rust/identity-config/src/lib.rs` there.
 - The friends list carries `gameName`, so the other games' mods need no update to show "Playing ExampleMP".
 - A renamed game keeps its friends with `[game_aliases] <old id> = "<id>"`.
 - If the IdP sets `[token] audiences`, the new official server's seat endpoint must be added there.

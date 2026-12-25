@@ -100,7 +100,7 @@ Read `references/server.md`. The server is `npln_server::run(PRODUCT, rules)`. A
 
 Read `references/network.md`. There are two entries, each in its own repo:
 
-- NobodyPlaysLonelyNow `config/identity.toml` `[games]`: `<game id> = "<Name>"`. On a live Identity Provider, its operator adds the same entry.
+- The Identity Provider's `identity.toml`, `[games]`: `<game id> = "<Name>"`. On a live Identity Provider, its operator adds the same entry.
 - Beholder `crates/server/games.toml`: one `[[game]]`, usually `kind = "server"`. Also update `crates/server/tests/api.rs` (the id list and the count), the README table, and `docs/API.md`.
 
 **Check:** `cargo test` passes in Beholder, and a local Beholder answers `GET /v2/<game id>/listings`.

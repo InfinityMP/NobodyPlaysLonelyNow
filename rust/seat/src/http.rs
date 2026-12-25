@@ -34,6 +34,10 @@ pub const MAX_ROSTER_IDS: usize = 256;
 /// A roster call's body: that many ids, each with its room, and the list of lobbies.
 const MAX_ROSTER_BODY: usize = 256 * 1024;
 
+/// Seats asked for, per address, and lobby roster calls, per token. The accounts' limits are Identity's.
+const JOIN_PER_IP: limits::Limit = limits::Limit { max: 30, window_ms: 60_000 };
+const ROSTER_PER_TOKEN: limits::Limit = limits::Limit { max: 120, window_ms: 60_000 };
+
 /// The prefix the seat API and its accounts are served under.
 pub const PREFIX: &str = "/seat/v1";
 
@@ -249,7 +253,7 @@ async fn create(
 ) -> Response {
     let now = s.now();
     let ip = client_ip(peer, &h);
-    if let Err(w) = s.limiter().lock().unwrap().take(&format!("join:{ip}"), limits::JOIN_PER_IP, now) {
+    if let Err(w) = s.limiter().lock().unwrap().take(&format!("join:{ip}"), JOIN_PER_IP, now) {
         return too_many(w);
     }
     if let Err(min) = s.mods.check(b.mod_version.as_deref()) {
@@ -530,7 +534,7 @@ fn lobby_auth(s: &AppState, h: &HeaderMap, bucket: &str) -> Result<(), Response>
         return Err(error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "bad lobby token"));
     }
     let token_key = format!("{bucket}:{}", bearer(h).unwrap_or(""));
-    s.limiter().lock().unwrap().take(&token_key, limits::ROSTER_PER_TOKEN, s.now()).map_err(too_many)
+    s.limiter().lock().unwrap().take(&token_key, ROSTER_PER_TOKEN, s.now()).map_err(too_many)
 }
 
 // ---- bans ------------------------------------------------------------------
