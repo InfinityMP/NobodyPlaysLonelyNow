@@ -104,9 +104,15 @@ mod tests {
     #[tokio::test]
     async fn one_address_is_two_servers() {
         let at = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-        let _tasks = serve(&[at(47310), at(47312)], None).await.unwrap();
+        // Four ports in a row that are free: the system may keep any block of them for somebody else.
+        let (mut found, mut p) = (None, 20000);
+        while found.is_none() && p < 48000 {
+            p += 100;
+            found = serve(&[at(p), at(p + 2)], None).await.ok();
+        }
+        let _tasks = found.expect("four free ports");
         let game = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        for (kind, to, from) in [(101, 47310, 47310), (102, 47310, 47311), (103, 47312, 47312), (2, 47310, 47313)] {
+        for (kind, to, from) in [(101, p, p), (102, p, p + 1), (103, p + 2, p + 2), (2, p, p + 3)] {
             let mut q = [0; 16];
             q[3] = kind;
             game.send_to(&q, at(to)).await.unwrap();
