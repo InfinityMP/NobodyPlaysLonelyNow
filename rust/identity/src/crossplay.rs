@@ -53,7 +53,7 @@ const FORMAT: u32 = 1;
 const MAX_LINK: usize = 390;
 const MAX_SIZE: u64 = 64 << 20;
 const MAX_FILES: usize = 48;
-/// Folders its files are in. The app remembers those it makes on the card, 24 at most over all versions of a patch, and three are
+/// Folders its files are in. The app remembers those it makes on the card, 64 at most over all versions of a patch, and three are
 /// around the patch.
 const MAX_FOLDERS: usize = 16;
 const MAX_NAME: usize = 122;
@@ -466,6 +466,12 @@ impl Facts {
         }
         if folders.len() > MAX_FOLDERS {
             return invalid(format!("a patch has at most {MAX_FOLDERS} folders, each inside another counted too"));
+        }
+        // A card can't have both. The app's own two count whether this version has them or not: the next one may.
+        let both = folders.into_iter().chain(["romfs/infinity"]).find(|f| there.contains(*f) || [LOGIN, SERVER].contains(f));
+        if let Some(name) = both {
+            let name: String = name.chars().take(80).collect();
+            return invalid(format!("{name} can't be a file and a folder: capitals make no other name"));
         }
         Ok(self)
     }
@@ -1199,6 +1205,7 @@ mod tests {
         let many = |n: usize| Facts { files: (0..n).map(|i| file(&format!("romfs/{i}"), 1)).collect(), ..good() };
         // In exefs/, romfs/, romfs/a/ and this many below it; the sign-in has a folder of its own.
         let deep = |n: usize| Facts { files: (0..n - 1).map(|i| file(&format!("romfs/a/{i}/x"), 1)).chain([file("exefs/subsdk4", 1)]).collect(), ..good() };
+        let having = |names: &[&str]| Facts { files: names.iter().map(|n| file(n, 1)).collect(), ..good() };
         for (what, f) in [
             ("a format of tomorrow", Facts { format: 2, ..good() }),
             ("no link", Facts { url: String::new(), ..good() }),
@@ -1222,6 +1229,13 @@ mod tests {
             ("papers alone", Facts { files: vec![file("patch.json", 1), file("patch.sig", 1)], ..good() }),
             ("many files", many(MAX_FILES + 1)),
             ("many folders", deep(14)),
+            ("a file that is a folder", having(&["romfs/a", "romfs/a/b"])),
+            ("one with capitals", having(&["romfs/A/b/c", "romfs/a/B"])),
+            ("the folder of the sign-in as a file", having(&["romfs/Infinity"])),
+            ("it without a sign-in", Facts { login: false, ..having(&["romfs/infinity"]) }),
+            ("the sign-in as a folder", having(&["romfs/infinity/login.txt/x"])),
+            ("the server as a folder", Facts { login: false, ..having(&["romfs/infinity/Server.txt/x"]) }),
+            ("a long one that is a folder", having(&[&format!("romfs/{}", "a".repeat(110)), &format!("romfs/{}/b", "a".repeat(110))])),
         ] {
             let no = f.checked(Role::Developer).unwrap_err();
             assert!(no.code == "PATCH_INVALID" && no.message.chars().count() <= 200, "{what}: {no:?}");
@@ -1232,6 +1246,7 @@ mod tests {
             assert_eq!(code(Facts { url: link.into(), ..good() }.checked(Role::Developer)), "APP_INVALID", "the console takes no such link: {link}");
         }
         many(MAX_FILES).checked(Role::Developer).unwrap();
+        having(&["romfs/a", "romfs/a.txt", "romfs/ab/c", "romfs/infinity/list.txt", "romfs/infinity/login.txt.bak"]).checked(Role::Developer).unwrap();
         deep(13).checked(Role::Developer).unwrap();
         Facts { login: false, ..deep(14) }.checked(Role::Developer).unwrap();
         assert_eq!(code(Facts { login: false, servers: "starblazer".into(), ..deep(14) }.checked(Role::Developer)), "PATCH_INVALID", "the choice of a server has that folder too");

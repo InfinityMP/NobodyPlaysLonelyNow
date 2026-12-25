@@ -473,7 +473,7 @@ public_key = "..."                             # as this server's log says it
 ## Crossplay with a console
 
 An app can have crossplay with a console, for now `switch`. Its developer makes a **patch** for the console's own copy of the
-game, puts it on any website and gives the site its link. An operator approves it. The console's app loads the list of all
+game, puts it on any website and gives the site its link (`https`, on the usual port). An operator approves it. The console's app loads the list of all
 patches and shows whoever has a game the apps that have one for it: nothing is built into that app. A launcher has none, and an
 app has patches for 8 games at most.
 
@@ -489,7 +489,8 @@ app has patches for 8 games at most.
 
 It installs 1 to 48 files in at most 16 folders, with `exefs` and `romfs` themselves counted, and with `login` or `servers` also `romfs/infinity`. A name has at most 122 characters of ASCII, without `\ : * ? " < > |`, no part of it
 begins or ends with a space or ends with a dot, and no two differ by capitals alone: every reader and the console's file system take
-such a name in one way.
+such a name in one way. No file has the name of a folder, where `romfs/infinity/login.txt` and `romfs/infinity/server.txt` always count as files, whatever
+`login` and `servers` say, and capitals make no difference: a card can't have both.
 
 ```json
 {"infinity_patch": 1, "name": "Star Blazer", "version": "0.3.0", "game_id": "0123456789ABCDEF",
@@ -497,7 +498,7 @@ such a name in one way.
 ```
 
 `infinity_patch` is the format. `name` has at most 63 bytes in UTF-8, where an accented letter takes two. `version` is a semantic version without a `+`, at most 47 characters,
-and higher each time. `game_id` is the game's 16 digits; another number in another region needs another zip. `game_versions` are 1 to 8, each as
+and higher each time. `game_id` is the game's 16 digits, not all of them zero; another number in another region needs another zip. `game_versions` are 1 to 8, each as
 the console shows it, at most 16 characters of ASCII. `login`: it plays as the player (absent: no). `servers`: the
 app's own id, for a patch that lets the player choose among the app's servers (absent: its server is built in). The site takes no other field.
 
