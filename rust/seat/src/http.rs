@@ -483,9 +483,11 @@ async fn session_game(State(s): State<AppState>, Path(id): Path<String>, h: Head
         return e.into_response();
     }
     let word = r.words().map;
-    let map = match &b[word] {
-        serde_json::Value::Null => None,
-        n => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
+    let map = match b.get(word) {
+        // Refused, not taken as null: a server that was not told its game's own word would lose every map without a sign.
+        None => return error(StatusCode::BAD_REQUEST, "DATA_INVALID", format!("an object with {word}, which may be null")),
+        Some(serde_json::Value::Null) => None,
+        Some(n) => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
             Some(n) => Some(n),
             None => return error(StatusCode::BAD_REQUEST, "DATA_INVALID", format!("{word}: a number of 32 bits, or null")),
         },

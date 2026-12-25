@@ -399,7 +399,8 @@ pub trait SessionRules: Send + std::fmt::Debug {
     }
 
     /// The game's own number of what the match is played on (a map, a stage), for the list of live lobbies
-    /// ([`crate::Core::listing`]). Asked only while [`Self::in_event`]; `None`: unknown.
+    /// ([`crate::Core::listing`]). Asked only while [`Self::in_event`]; `None`: unknown. A game whose released clients
+    /// read another word than `map` (or than `playing`, `startedAt`, `endedAt`) gives its words with `seat::Options`.
     fn map(&self) -> Option<u32> {
         None
     }

@@ -189,7 +189,8 @@ pub struct LobbyReport {
     /// When the match being played started, and when the last one was over (ms since 1970).
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
-    /// The game's number of what the match is played on.
+    /// The game's number of what the match is played on. (Lobbies from before December 2026 call it `course`.)
+    #[serde(alias = "course")]
     pub map: Option<u32>,
 }
 

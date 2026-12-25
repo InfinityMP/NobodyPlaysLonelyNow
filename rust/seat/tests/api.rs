@@ -886,6 +886,21 @@ async fn reports_its_map(words: Words) {
         let (st, v) = h.call("PUT", &path, Some(&seats[0].1), Some(json!({words.map: no}))).await;
         assert_eq!((st, &v["error"]["code"]), (StatusCode::BAD_REQUEST, &json!("DATA_INVALID")));
     }
+    // Neither its word nor an object: a client that says another word is told so.
+    for no in [json!({"elsewhere": 1}), json!({}), json!([]), json!("x")] {
+        let (st, v) = h.call("PUT", &path, Some(&seats[0].1), Some(no)).await;
+        assert_eq!((st, &v["error"]["code"]), (StatusCode::BAD_REQUEST, &json!("DATA_INVALID")));
+        assert!(v["error"]["message"].as_str().unwrap().contains(words.map), "{v}");
+    }
+    // What the lobby's rules say comes first, also by the word of an older lobby.
+    for (word, n) in [("map", 5), ("course", 6)] {
+        let report = json!({"sessionIds": [], "lobbyList": {"lobbies": [
+            {"code": "11111", "kind": "race", "state": "in_event", "capacity": 12, "members": [[sid(0), 1]], "startedAt": 7, word: n}]}});
+        h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(report)).await;
+        let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+        let l = &v["lobbies"][0];
+        assert_eq!((&l["state"], &l[words.map], &l[words.started_at]), (&json!(words.playing), &json!(n), &json!(7)), "{v}");
+    }
     let (st, v) = h.call("PUT", &path, Some("wrong"), Some(json!({words.map: 1}))).await;
     assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("SESSION_NOT_FOUND")));
 }
