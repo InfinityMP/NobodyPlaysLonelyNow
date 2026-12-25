@@ -246,7 +246,8 @@ pub(crate) const CROSSPLAY: &str = "
         reason   TEXT NOT NULL DEFAULT '',
         seal     TEXT NOT NULL DEFAULT '',        -- of what was approved, by the network's key
         made     INTEGER NOT NULL,
-        decided  INTEGER
+        decided  INTEGER,
+        approved INTEGER                          -- when it was, whatever happened to it since
     );
     CREATE INDEX IF NOT EXISTS app_patches_app ON app_patches(app);
     CREATE TABLE IF NOT EXISTS app_icons (        -- its picture as the console gets it

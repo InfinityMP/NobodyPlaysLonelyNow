@@ -1210,6 +1210,14 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!((b["state"].as_str(), b["app"].as_str(), b["tag"].as_str(), &b["files"]), (Some("ok"), Some("starblazer"), Some("v0.3.0"), &build("0.3.0", "a")["files"]));
     assert_eq!(b["files"][0]["system"], "manifest");
     assert_eq!(t.get(&said, "").await.ok(), serde_json::from_str::<Value>(MANIFEST).unwrap());
+    // The site reads who was ever there with its own token, and nobody else does.
+    let theirs = said.replace("builds/pc/", "site/builds/");
+    for (path, token) in [("site/builds", ""), (theirs.as_str(), ""), ("site/builds", STATS_TOKEN)] {
+        assert_eq!(t.get(path, token).await.status, StatusCode::UNAUTHORIZED);
+    }
+    let there = t.get("site/builds", SITE_TOKEN).await.ok();
+    assert_eq!((there["builds"].as_array().unwrap().len(), there["builds"][0]["app"].as_str()), (1, Some("starblazer")));
+    assert!(t.get(&theirs, SITE_TOKEN).await.ok()["mod"].is_object());
     for odd in ["builds/pc/starblazer/x.json".to_string(), said.replace(".json", ""), said.replace("starblazer", "nobody"), format!("builds/pc/starblazer/{}.json", "a".repeat(64))] {
         assert_eq!(t.get(&odd, "").await.code(), "MANIFEST_NOT_FOUND", "{odd}");
     }

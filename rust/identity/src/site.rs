@@ -24,6 +24,8 @@
 //!   test-link, testers/end, act}`: a developer's apps.
 //! - `POST apps/<id>/{patches, patches/act, crossplay}`: its patches for a console and its files for the PC ([`crate::crossplay`]).
 //! - `GET|POST test/<code>`: a test link.
+//! - `GET builds`, `GET builds/<app>/<SHA-256>.json`: every app with an approved version for the PC, now or before, and its
+//!   `infinity.json`. About nobody, so without a `discordId`.
 //! - `POST appeals`, `POST appeals/<id>`, `GET review`, `POST developers`: appeals and moderation, and who is verified.
 
 #![allow(clippy::result_large_err)]
@@ -71,6 +73,8 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&s("apps/:id/act"), post(act))
         .route(&s("apps/:id/patches/act"), post(patch_act))
         .route(&s("apps/:id/crossplay"), post(crossplay_set))
+        .route(&s("builds"), get(builds))
+        .route(&s("builds/:app/:file"), get(manifest))
         .route(&s("test/:code"), get(test_shown).post(test_join))
         .route(&s("appeals"), post(appeal))
         .route(&s("appeals/:id"), post(decide))
@@ -96,11 +100,13 @@ fn apps_of(a: &Accounts) -> &Arc<Apps> {
     a.apps().expect("routed only with apps")
 }
 
+fn the_site(a: &Accounts, h: &HeaderMap) -> Result<(), Response> {
+    if discord::sent(h, &apps_of(a).token) { Ok(()) } else { Err(error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "the site's token only")) }
+}
+
 /// The caller is the site, for this person.
 fn from_site(a: &Accounts, h: &HeaderMap, discord: &str) -> Result<(), Response> {
-    if !discord::sent(h, &apps_of(a).token) {
-        return Err(error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "the site's token only"));
-    }
+    the_site(a, h)?;
     discord::discord_id(discord)?;
     a.limiter().lock().unwrap().take(&format!("site:{discord}"), limits::SITE_PER_DISCORD, a.now()).map_err(too_many)
 }
@@ -834,6 +840,19 @@ async fn crossplay_set(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<S
     a.registry().set_crossplay(&id, &b.platform, b.on, &by, a.now() / 1000)?;
     apps_of(&a).changed();
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `{"builds": [{"app", "repo", "files"}]}`, in the order of the launcher's list.
+async fn builds(State(a): State<Accounts>, h: HeaderMap) -> Answer {
+    the_site(&a, &h)?;
+    Ok(no_store(json!({"builds": a.registry().been_there()?})))
+}
+
+async fn manifest(State(a): State<Accounts>, h: HeaderMap, Path((app, file)): Path<(String, String)>) -> Answer {
+    the_site(&a, &h)?;
+    let text = a.registry().manifest(&app, file.strip_suffix(".json").unwrap_or_default(), true)?;
+    let text = text.ok_or_else(|| error(StatusCode::NOT_FOUND, "MANIFEST_NOT_FOUND", "no version of it has such a file"))?;
+    Ok(([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], text).into_response())
 }
 
 // ---- a test link

@@ -561,7 +561,7 @@ A reader skips an entry that it doesn't know: one with another `state`, or witho
 ```json
 {"format": 1, "platform": "switch", "patches": [
   {"state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "Races for up to eight players.",
-   "developer": "Dev", "verified": true, "picture": "<SHA-256>",
+   "developer": "Dev", "verified": true, "authors": [{"name": "Ann", "link": "https://github.com/ann"}], "picture": "<SHA-256>",
    "gameId": "0123456789ABCDEF", "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1,
    "url": "https://files.example.net/starblazer-0.3.0.zip", "size": 1048576, "sha256": "<of the zip>",
    "signer": "<public key>", "login": true, "servers": "starblazer", "approved": 1798070400, "seal": "<the network's>"},
@@ -571,6 +571,7 @@ A reader skips an entry that it doesn't know: one with another `state`, or witho
 ]}
 ```
 
+- The apps come in the order in which each was first approved.
 - `ok`: one entry per app and game, and only of public apps. `app` is the id to ask a key for (`POST play-keys {"game"}`, "Keys that only play")
   when `login` is true. `servers` is that id or `""`. `size` is the zip's as it is downloaded. Several apps can have the same `gameId`.
 - `withdrawn` or `paused`: for whoever has it installed. With `scope` `version` it is about the zips in `sha256`; with `app`, about everything
@@ -597,7 +598,8 @@ file (its size and SHA-256) and downloads only the last one. The Identity Provid
   One file can be for both systems.
 - A file that players had once never comes again in a later version, so none is good and withdrawn at the same time.
 - **Two apps can have the same file**, such as a recomp that both name. So a `withdrawn` entry speaks for the players of its own `app`, by the hash: a developer can't take back what is
-  somebody else's. When a moderator or an operator withdraws such a version, the app's history names the other apps that have the file: if the file was what was wrong, withdraw it there too.
+  somebody else's. When a moderator or an operator withdraws such a version, the app's history names the other apps that have the file, or name it as their recomp's: if the file was what was wrong, withdraw it there too.
+  A mod that is withdrawn is withdrawn by its own files: its recomp's aren't in the entry.
 - **A whole game that somebody else publishes** has no file for a system in the app's release: its `infinity.json` has no `mod`, and names that recomp's own
   files in `packages`, each with its SHA-256. The seal is about them through the hash of `infinity.json`. Several versions can name the same file, until a version
   with it is withdrawn while no good one names it.
@@ -629,10 +631,12 @@ site, which asks GitHub first whether the release still has it, and keeps the en
 - A file is at `https://github.com/<repo>/releases/download/<tag>/<name>`. A reader uses it only with exactly this `size` and `sha256`,
   whatever GitHub says of it by then, and never takes a newer release by itself: the next version is the one that is listed. If the file
   isn't there any more, or is another one, it says so and leaves what is installed as it is.
-- The apps come in the order in which each was first approved. Apps with the same `steamgriddb` are for the same game: a reader shows them together, and the player chooses.
+- The apps come in the order in which each was first approved, whatever became of that version. Apps with the same `steamgriddb` are for the same game: a reader shows them together, and the player chooses.
 - The file of the system `manifest` is the version's `infinity.json`. A reader gets it at `GET /identity/v1/builds/pc/<app>/<its SHA-256>.json`, where it stays while that version is on the
   list, and uses it only if it has that hash. Because the seal is about it too, nobody who only has the server can change how something is started. A `withdrawn` entry doesn't name it.
 - An entry whose only file is `manifest` is a whole game that somebody else publishes: its files are those that `packages` in `infinity.json` names, and a `withdrawn` entry has their hashes.
+- The site compares a new version with those that are there already, such as the folder of a mod. For that it reads `GET /identity/v1/site/builds`, with its token: the same
+  apps in the same order, and also those that players don't get at the moment, because they come back in their old place.
 - `form`, `steamgriddb` and `authors` are those of `GET /identity/v1/apps`. They are for show: the seal is not about them.
 - A reader that is built with the network's public key takes only an entry whose `seal` is good (below): one with an empty, missing or bad seal is skipped.
 - An entry with a system that a reader doesn't know is still good for the others, and the seal is about all of its files.

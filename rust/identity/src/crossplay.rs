@@ -193,6 +193,12 @@ impl Content {
         }
     }
 
+    /// Those, and what its `infinity.json` names besides: a mod's recomp.
+    fn brings(&self) -> BTreeSet<String> {
+        let more = if let Content::Pc(b) = self { named(&b.manifest).unwrap_or_default() } else { BTreeSet::new() };
+        self.hashes().into_iter().chain(more).collect()
+    }
+
     /// It has no file of its own: its `infinity.json` names those of another release.
     fn is_named(&self) -> bool {
         matches!(self, Content::Pc(b) if b.files.iter().all(|f| f.system == MANIFEST))
@@ -264,13 +270,12 @@ pub struct Patch {
     pub decided: Option<u64>,
     #[serde(skip)]
     seal: String,
+    /// When it was approved, whatever happened to it since.
+    #[serde(skip)]
+    approved: Option<u64>,
 }
 
 impl Patch {
-    /// When it was approved, or for one that was withdrawn since, when it came.
-    fn since(&self) -> u64 {
-        self.decided.filter(|_| !self.is("withdrawn")).unwrap_or(self.made)
-    }
 
     /// It was approved, so players may have it.
     fn was_out(&self) -> bool {
@@ -306,12 +311,17 @@ impl Act {
     }
 }
 
-/// The other apps whose players may have one of these files.
+/// Whoever was here first comes first, whatever changed since: the launcher offers the apps in this order.
+fn first_approved(patches: &[Patch]) -> Option<(u64, i64)> {
+    patches.iter().filter_map(|p| Some((p.approved?, p.id))).min()
+}
+
+/// The other apps whose players may have one of these files, as the app's own or as the recomp that its `infinity.json` names.
 fn same_files(db: &Connection, id: &str, platform: &str, hashes: &BTreeSet<String>) -> Done<Vec<String>> {
     let mut out = Vec::new();
     for app in app_where(db, "WHERE a.public IS NOT NULL AND a.id <> ?1 AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", [id])? {
         let theirs = patches_of(db, &app.id)?;
-        if app.state() != "banned" && theirs.iter().any(|o| o.platform == platform && o.was_out() && !o.is("withdrawn") && !o.facts.hashes().is_disjoint(hashes)) {
+        if app.state() != "banned" && theirs.iter().any(|o| o.platform == platform && o.was_out() && !o.is("withdrawn") && !o.facts.brings().is_disjoint(hashes)) {
             out.push(app.id.clone());
         }
     }
@@ -509,12 +519,13 @@ fn patch_row(r: &Row) -> db::Result<Patch> {
         made: r.get::<i64>(5)? as u64,
         decided: r.get::<Option<i64>>(6)?.map(|v| v as u64),
         seal: r.get(7)?,
+        approved: r.get::<Option<i64>>(8)?.map(|v| v as u64),
     })
 }
 
 /// An app's patches, the latest first.
 fn patches_of(db: &Connection, app: &str) -> Done<Vec<Patch>> {
-    let rows = db.query("SELECT id, platform, facts, state, reason, made, decided, seal FROM app_patches WHERE app = ?1 ORDER BY id DESC", [app], patch_row)?;
+    let rows = db.query("SELECT id, platform, facts, state, reason, made, decided, seal, approved FROM app_patches WHERE app = ?1 ORDER BY id DESC", [app], patch_row)?;
     Ok(rows)
 }
 
@@ -536,12 +547,38 @@ impl Registry {
         Ok(all)
     }
 
-    /// The `infinity.json` that a version on the list has, by its hash.
-    fn manifest(&self, app: &str, hash: &str) -> Done<Option<String>> {
+    /// The apps that have, or had, a version for the PC, in the list's order, as the site reads them: `{"app", "repo", "files"}` of
+    /// each version that is approved, or without one of the last that was. A new mod has to fit beside those too that players
+    /// don't get at the moment: they come back in their old place.
+    pub(crate) fn been_there(&self) -> Done<Vec<Value>> {
+        let db = self.db.lock().unwrap();
+        let mut apps = Vec::new();
+        for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", ())? {
+            let out: Vec<Patch> = patches_of(&db, &app.id)?.into_iter().filter(|p| p.platform == PC && p.was_out()).collect();
+            if app.state() != "banned" && !out.is_empty() {
+                apps.push((app.id, out));
+            }
+        }
+        apps.sort_by_cached_key(|(_, out)| first_approved(out));
+        let mut all = Vec::new();
+        for (app, out) in &apps {
+            let good: Vec<&Patch> = out.iter().filter(|p| p.is("approved") || p.is("unsealed")).collect();
+            for p in if good.is_empty() { vec![&out[0]] } else { good } {
+                if let Content::Pc(b) = &p.facts {
+                    all.push(json!({"app": app, "repo": b.repo, "files": b.files}));
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    /// The `infinity.json` that a version on the list has, by its hash; for the site, that of any version that was approved.
+    pub(crate) fn manifest(&self, app: &str, hash: &str, site: bool) -> Done<Option<String>> {
         if self.app(app)?.is_none_or(|a| a.public.is_none() || a.state() == "banned") {
             return Ok(None);
         }
-        let mut found = patches_of(&self.db.lock().unwrap(), app)?.into_iter().filter(|p| p.is("approved") && p.facts.manifest().is_some_and(|m| m.sha256 == hash));
+        let may = |p: &Patch| p.is("approved") || (site && p.was_out());
+        let mut found = patches_of(&self.db.lock().unwrap(), app)?.into_iter().filter(|p| may(p) && p.facts.manifest().is_some_and(|m| m.sha256 == hash));
         Ok(found.find_map(|p| match p.facts {
             Content::Pc(b) => Some(b.manifest),
             Content::Console(_) => None,
@@ -568,8 +605,9 @@ impl Registry {
     /// The other apps for the same game, by its number on SteamGridDB. That is no fault: players choose between them.
     pub fn game_elsewhere(&self, app: &App) -> Done<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let sql = "SELECT id FROM apps WHERE id <> ?1 AND steamgriddb = ?2 AND steamgriddb <> 0 AND public IS NOT NULL ORDER BY id";
-        Ok(db.query(sql, params![app.id, app.steamgriddb as i64], |r| r.get(0))?)
+        let others = app_where(&db, "WHERE a.public IS NOT NULL AND a.id <> ?1 ORDER BY a.id", [&app.id])?;
+        // By the number that players find each under.
+        Ok(others.into_iter().filter(|o| app.steamgriddb != 0 && o.shown().steamgriddb == app.steamgriddb && o.state() != "banned").map(|o| o.id).collect())
     }
 
     fn shared(&self, app: &App, what: &str) -> Done<Vec<String>> {
@@ -639,7 +677,7 @@ impl Registry {
                 tx.execute("INSERT INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![id, platform, now as i64])?;
             }
             note(tx, &app, by, "version added", &format!("{}, {}", facts.called(), facts.proof()), now)?;
-            Ok(Patch { id: made, platform: platform.into(), facts, state: "waiting".into(), reason: String::new(), made: now, decided: None, seal: String::new() })
+            Ok(Patch { id: made, platform: platform.into(), facts, state: "waiting".into(), reason: String::new(), made: now, decided: None, seal: String::new(), approved: None })
         })
     }
 
@@ -682,6 +720,7 @@ impl Registry {
                         decide(tx, old.id, "replaced", "", old.decided.unwrap_or(now))?;
                     }
                     decide(tx, patch, state, "", now)?;
+                    tx.execute("UPDATE app_patches SET approved = ?2 WHERE id = ?1", params![patch, now as i64])?;
                     "version approved"
                 }
                 Act::Refuse => {
@@ -792,8 +831,7 @@ impl Registry {
                     apps.push((app, patches));
                 }
             }
-            // Whoever was here first comes first, whatever changed since: the launcher offers them in this order.
-            apps.sort_by_cached_key(|(_, patches)| patches.iter().map(|p| (p.since(), p.id)).min());
+            apps.sort_by_cached_key(|(_, patches)| first_approved(patches));
             let on = db.query("SELECT app FROM app_crossplay WHERE platform = ?1", [platform], |r| r.get::<String>(0))?;
             (apps, on.into_iter().collect::<BTreeSet<_>>())
         };
@@ -817,7 +855,7 @@ impl Registry {
                 out.extend(patches.iter().filter(|p| p.is("approved")).filter(sealed).map(|p| {
                     let mut entry = json!({
                         "state": "ok", "app": app.id, "name": app.title(), "about": app.face()[1], "developer": app.developer, "verified": app.verified(),
-                        "picture": picture, "version": p.facts.version(), "approved": p.decided, "seal": p.seal,
+                        "authors": app.authors_told(), "picture": picture, "version": p.facts.version(), "approved": p.decided, "seal": p.seal,
                     });
                     let own = match &p.facts {
                         Content::Console(f) => json!({
@@ -826,7 +864,7 @@ impl Registry {
                         }),
                         Content::Pc(b) => {
                             let shown = app.shown();
-                            json!({"repo": b.repo, "tag": b.tag, "files": b.files, "form": shown.form, "steamgriddb": shown.steamgriddb, "authors": app.authors_told()})
+                            json!({"repo": b.repo, "tag": b.tag, "files": b.files, "form": shown.form, "steamgriddb": shown.steamgriddb})
                         }
                     };
                     if let (Value::Object(entry), Value::Object(own)) = (&mut entry, own) {
@@ -993,7 +1031,7 @@ async fn seal_put(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Sock
 async fn manifest(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path((app, file)): Path<(String, String)>, h: HeaderMap) -> Result<Response, Response> {
     a.limiter().lock().unwrap().take(&format!("picture:{}", client_ip(peer, &h)), limits::PICTURES_PER_IP, a.now()).map_err(too_many)?;
     let text = match file.strip_suffix(".json").filter(|hash| is_hash(hash)) {
-        Some(hash) => a.registry().manifest(&app, hash)?,
+        Some(hash) => a.registry().manifest(&app, hash, false)?,
         None => None,
     };
     let text = text.ok_or_else(|| error(StatusCode::NOT_FOUND, "MANIFEST_NOT_FOUND", "no version on the list has such a file"))?;
@@ -1095,7 +1133,7 @@ mod tests {
         act(&first, Act::Approve, &t.boss).unwrap();
         let (_, v) = t.told();
         let want = json!({
-            "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
+            "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "authors": [{"name": "Dev", "link": ""}], "picture": "",
             "gameId": GAME, "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1, "url": "https://files.example.net/starblazer-0.3.0.zip",
             "size": 4000, "sha256": facts("0.3.0").sha256, "signer": signer(7), "login": true, "servers": "", "approved": 21, "seal": "",
         });
@@ -1345,9 +1383,9 @@ mod tests {
         assert_eq!(code(add(build("0.4.0"))), "PATCH_THERE");
         let second = add(saying(build("0.4.0"), r#"{"game": "blazer2"}"#)).unwrap();
         assert_eq!(t.told_on(PC).0, ["ok - 0.3.0"]);
-        let text = |p: &Patch| t.r.manifest("starblazer", &p.facts.manifest().unwrap().sha256).unwrap();
+        let text = |p: &Patch| t.r.manifest("starblazer", &p.facts.manifest().unwrap().sha256, false).unwrap();
         assert_eq!((text(&first), text(&second)), (Some(build("0.3.0").manifest), None), "what nobody approved isn't handed out");
-        assert_eq!(t.r.manifest("eves", &first.facts.manifest().unwrap().sha256).unwrap(), None);
+        assert_eq!(t.r.manifest("eves", &first.facts.manifest().unwrap().sha256, false).unwrap(), None);
         act(&second, Act::Approve, &t.boss).unwrap();
         assert_eq!((text(&first), text(&second).as_deref()), (None, Some(r#"{"game": "blazer2"}"#)));
         act(&second, Act::Withdraw, &t.moderator).unwrap();
@@ -1440,6 +1478,13 @@ mod tests {
         let gone = |id: &str| t.told_on(PC).1.as_array().unwrap().iter().any(|v| v["app"] == id && v["sha256"].to_string().contains(&hex(&Sha256::digest("a.zip"))));
         assert!(gone("eves") && !gone("starblazer"));
         assert!(!withdraw("starblazer", &theirs, false, &t.boss).contains("LOOK") && gone("starblazer"));
+        // A mod names its recomp's file and has one of its own: it is told of the first, and takes nobody's recomp away by the second.
+        let recomp = json!({"mod": {"id": "eves"}, "packages": {"windows-x64": [{"repo": "ann/court", "tag": "v1", "name": "e.zip", "size": 5, "sha256": hex(&Sha256::digest("e.zip"))}]}});
+        let whole = out("starblazer", naming("0.4.0", &["e.zip"]));
+        let a_mod = out("eves", saying(build("0.4.0"), &recomp.to_string()));
+        assert!(!withdraw("eves", &a_mod, false, &t.boss).contains("LOOK"));
+        out("eves", saying(build("0.5.0"), &recomp.to_string()));
+        assert!(withdraw("starblazer", &whole, false, &t.boss).contains("LOOK: eves has the same file"));
     }
 
     #[test]
@@ -1472,6 +1517,51 @@ mod tests {
         assert_eq!((t.r.game_elsewhere(&app("eves")).unwrap(), t.r.game_elsewhere(&app("starblazer")).unwrap()), (vec!["starblazer".to_string()], vec!["eves".to_string()]));
         t.r.change_app("eves", &crate::apps::Fields { steamgriddb: Some(77), ..Default::default() }, &t.other, 70).unwrap();
         assert!(t.r.game_elsewhere(&app("eves")).unwrap().is_empty());
+        assert_eq!(t.r.game_elsewhere(&app("starblazer")).unwrap(), ["eves"], "players find it where it was until somebody looked at the change");
+        t.r.act_on_app("eves", AppAct::Ban, "It steals passwords.", &t.boss, None, 80).unwrap();
+        assert!(t.r.game_elsewhere(&app("starblazer")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_place_on_the_list_is_the_first_approval_s_whatever_became_of_that_version() {
+        let t = public();
+        t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
+        t.r.change_app("eves", &sources(), &t.other, 12).unwrap();
+        t.r.set_app_image("eves", &png(256), &t.other, 12).unwrap();
+        t.r.act_on_app("eves", AppAct::Approve, "", &t.boss, None, 13).unwrap();
+        let add = |id: &str, version: &str, now: u64| {
+            let b = saying(build(version), &json!({"mod": {"id": format!("{id}-{version}")}}).to_string());
+            t.r.add_patch(id, PC, b, if id == "eves" { &t.other } else { &t.dev }, now).unwrap()
+        };
+        let act = |id: &str, p: &Patch, a: Act, now: u64| t.r.act_on_patch(id, p.id, a, "It crashes on start.", false, &t.boss, now).unwrap();
+        let there = || -> Vec<String> {
+            let folder = |v: &Value| {
+                let hash = v["files"].as_array().unwrap().iter().find(|f| f["system"] == MANIFEST).unwrap()["sha256"].as_str().unwrap();
+                let said: Value = serde_json::from_str(&t.r.manifest(v["app"].as_str().unwrap(), hash, true).unwrap().unwrap()).unwrap();
+                said["mod"]["id"].as_str().unwrap().to_string()
+            };
+            t.r.been_there().unwrap().iter().map(folder).collect()
+        };
+        // Added first, approved second.
+        let first = add("starblazer", "0.1.0", 20);
+        let hers = add("eves", "0.1.0", 30);
+        assert!(there().is_empty());
+        act("eves", &hers, Act::Approve, 40);
+        act("starblazer", &first, Act::Approve, 50);
+        assert_eq!(there(), ["eves-0.1.0", "starblazer-0.1.0"]);
+        let second = add("starblazer", "0.2.0", 60);
+        act("starblazer", &second, Act::Approve, 70);
+        act("starblazer", &first, Act::Withdraw, 80);
+        assert_eq!(there(), ["eves-0.1.0", "starblazer-0.2.0"]);
+        assert_eq!(t.told_on(PC).1[0]["app"], "eves");
+        // Whoever has nothing for players at the moment still has its place, and its folder.
+        act("eves", &hers, Act::Withdraw, 90);
+        t.r.act_on_app("starblazer", AppAct::Pause, "Back on Monday.", &t.dev, None, 90).unwrap();
+        assert_eq!(there(), ["eves-0.1.0", "starblazer-0.2.0"]);
+        let hash = &hers.facts.manifest().unwrap().sha256;
+        assert!(t.r.manifest("eves", hash, false).unwrap().is_none(), "the launcher doesn't get what was withdrawn");
+        t.r.act_on_app("eves", AppAct::Ban, "It steals passwords.", &t.boss, None, 95).unwrap();
+        assert!(there() == ["starblazer-0.2.0"] && t.r.manifest("eves", hash, true).unwrap().is_none());
     }
 
     #[test]
