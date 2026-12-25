@@ -123,8 +123,11 @@ pub fn load_or_create_key(path: &Path) -> Result<SigningKey, String> {
     let shown = |e: std::io::Error| format!("{}: {e}", path.display());
     match std::fs::read_to_string(path) {
         Ok(text) => {
+            // An Identity Provider's site gives a registered server its key as `secret_<app>_<seed>`.
+            let text = text.trim();
+            let seed = text.strip_prefix("secret_").and_then(|t| t.split_once('_')).map_or(text, |(_, seed)| seed);
             let seed: [u8; 32] = B64
-                .decode(text.trim())
+                .decode(seed)
                 .ok()
                 .and_then(|b| b.try_into().ok())
                 .ok_or_else(|| format!("{}: not a base64url Ed25519 seed", path.display()))?;
@@ -184,6 +187,9 @@ pub async fn once(http: &reqwest::Client, s: &Settings, state: &AppState) -> (St
         Ok(r) => {
             let code = r.status().as_u16();
             let text = r.text().await.unwrap_or_default();
+            if code == 404 && !text.contains("UNKNOWN_GAME") {
+                return ("this address is no Beholder that knows /v2 (https://github.com/InfinityMP/beholder); this server is not listed".into(), normal);
+            }
             let why = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
                 .and_then(|v| {
@@ -202,6 +208,7 @@ pub async fn once(http: &reqwest::Client, s: &Settings, state: &AppState) -> (St
 /// Announce until the process ends.
 pub fn spawn(s: Settings, state: AppState) {
     println!("announce: to a beholder as \"{}\" ({}), every {INTERVAL_SECS} s", s.name, s.endpoint);
+    println!("announce: this server's public key is {}", s.public_key());
     tokio::spawn(async move {
         let http = reqwest::Client::builder().user_agent(format!("{}-seat/{}", product::get().id, product::get().version)).build().unwrap_or_default();
         let mut last = String::new();

@@ -42,7 +42,8 @@ MOD_NAME = "__NAME__"
 MOD_REPO = "__REPO__"            # the updater's GitHub repo
 RUNTIME_NAME = "__RUNTIME__"
 ENV = "__ENV__"
-PRODUCT = modcore.product_defines(id=MOD_ID, name=MOD_NAME, repo=MOD_REPO, env=ENV, runtime=RUNTIME_NAME, game=GAME_ID)
+APP_KEY = None                   # "app_<id>_..." from the network's site: public, it says which app signs a player in
+PRODUCT = modcore.product_defines(id=MOD_ID, name=MOD_NAME, repo=MOD_REPO, env=ENV, runtime=RUNTIME_NAME, game=GAME_ID, app_key=APP_KEY)
 
 # The mod's own sources (native/src). Add each new file here.
 SOURCES = ["plugin.c", "core_host.c", "i18n.c"]

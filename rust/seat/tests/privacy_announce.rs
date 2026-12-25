@@ -220,7 +220,7 @@ fn old_databases_gain_the_privacy_columns() {
 
 #[tokio::test]
 async fn the_announcer_signs_what_it_sends_and_waits_when_it_is_told_to() {
-    // A directory of three answers: listed, slow down, and a game that it doesn't have (yet).
+    // A directory of four answers: listed, slow down, a game that it doesn't have (yet), and one from before /v2.
     let heard: Arc<std::sync::Mutex<Vec<(String, axum::body::Bytes)>>> = Arc::default();
     let hear = heard.clone();
     let answer = move |headers: HeaderMap, body: axum::body::Bytes| async move {
@@ -229,7 +229,8 @@ async fn the_announcer_signs_what_it_sends_and_waits_when_it_is_told_to() {
         match h.len() {
             1 => (StatusCode::OK, HeaderMap::new(), "{}".to_owned()),
             2 => (StatusCode::TOO_MANY_REQUESTS, HeaderMap::from_iter([(axum::http::header::RETRY_AFTER, "77".parse().unwrap())]), String::new()),
-            _ => (StatusCode::NOT_FOUND, HeaderMap::new(), json!({"error": {"code": "UNKNOWN_GAME"}}).to_string()),
+            3 => (StatusCode::NOT_FOUND, HeaderMap::new(), json!({"error": {"code": "UNKNOWN_GAME"}}).to_string()),
+            _ => (StatusCode::NOT_FOUND, HeaderMap::new(), String::new()),
         }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -259,8 +260,10 @@ async fn the_announcer_signs_what_it_sends_and_waits_when_it_is_told_to() {
     assert_eq!(outcome, "HTTP 404 UNKNOWN_GAME");
     assert!((27..=33).contains(&wait.as_secs()), "{wait:?}");
 
+    assert!(seat::announce::once(&http, &settings, &seat).await.0.contains("no Beholder that knows /v2"));
+
     let heard = heard.lock().unwrap();
-    assert_eq!(heard.len(), 3);
+    assert_eq!(heard.len(), 4);
     let (sig, body) = &heard[0];
     let item: Value = serde_json::from_slice(body).unwrap();
     assert_eq!(item, json!({"publicKey": settings.public_key(), "issuedAt": now / 1000, "name": "Example", "region": "sa-east", "version": product::get().version,
@@ -268,6 +271,20 @@ async fn the_announcer_signs_what_it_sends_and_waits_when_it_is_told_to() {
     let sig: [u8; 64] = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sig).unwrap().try_into().unwrap();
     let signed = [b"beholder-v2\nannounce\nnpln\n\n", &body[..]].concat();
     settings.key.verifying_key().verify_strict(&signed, &ed25519_dalek::Signature::from_bytes(&sig)).unwrap();
+}
+
+#[test]
+fn a_key_from_the_network_s_site_is_taken_as_it_is_given() {
+    use base64::Engine;
+    let file = std::env::temp_dir().join(format!("npln-announce-key-{}", std::process::id()));
+    let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xff; 32]); // all `_` but its end
+    for text in [seed.clone(), format!("secret_examplemp_{seed}\n")] {
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(seat::announce::load_or_create_key(&file).unwrap().to_bytes(), [0xff; 32]);
+    }
+    std::fs::write(&file, "secret_examplemp").unwrap();
+    assert!(seat::announce::load_or_create_key(&file).is_err());
+    std::fs::remove_file(&file).unwrap();
 }
 
 /// Against a Beholder (InfinityMP/beholder) on BEHOLDER_V2_URL that knows a game `npln`, e.g. `beholder` run with

@@ -16,8 +16,9 @@ This repository holds what those games share, so each game's mod only adds what 
 
 No game's rules or names are in what this does. Where only a game could show what a client of the protocol does, a comment says which one.
 
-Accounts, friends, the list of servers and everything else a player has beyond one game are not protocol, and not here: they are
-[Infinity's](https://github.com/InfinityMP), or whoever's network a server trusts.
+The accounts, the friends and the list of servers that players have beyond one game are not protocol, and kept elsewhere: by
+[Infinity](https://github.com/InfinityMP), or whoever's network a server trusts. What a server says to such a network is in `seat`, and
+what an older mod does is still in `mod-core`.
 
 ## The server crates (`rust/`)
 
@@ -62,6 +63,23 @@ place; `server/tests/own_players.rs` is a whole one. A game that speaks NEX has 
     cd rust
     cargo test
     cargo run -p npln-server -- host --help     # the reference server
+
+### Moving from an older commit
+
+- **A game whose released clients or status page read other words** (`racing`, `raceStartedAt`, `course` were this server's own until
+  December 2026) gives them, and answers as before. Without them it says `playing`, `startedAt` and `map`, and refuses a client that says another word than `map`:
+
+  ```rust
+  let words = seat::roster::Words { playing: "racing", started_at: "raceStartedAt", ended_at: "raceEndedAt", map: "course" };
+  npln_server::run_game(product, npln_server::Game::Npln(rules), seat::Options { words, ..Default::default() }).await
+  ```
+
+  `Game::Nex(game, None)` for a game that speaks NEX. The server then takes `seat` as a dependency too.
+- `SessionRules::course` is `SessionRules::map`.
+- `server beholder`, `config/beholder.toml` and the crate `beholder` are gone, and a server announces to a directory with `/v2` alone: run
+  https://github.com/InfinityMP/beholder, with a games file.
+- Identity's crates and documents are in https://github.com/InfinityMP/identity. `server identity` and `server admin` work as before. A game that takes
+  `identity-token` itself takes it from there, at the commit in `rust/Cargo.toml`: two copies of it don't fit together.
 
 ## The mod core (`mod-core/`)
 

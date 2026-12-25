@@ -25,9 +25,8 @@ rights):
     # Windows: C:\Windows\System32\drivers\etc\hosts     Linux: /etc/hosts
     127.0.0.1 infinity.test
 
-If the user declines the hosts edit, fall back to a one-entry fake directory: a small HTTP server that answers
-Beholder's v1 list with the dev server, which the mod core falls back to. Say plainly that Beholder itself was then
-not exercised.
+If the user declines the hosts edit, add the server by its address in the mod's settings instead. Say plainly that the
+server list was then not exercised.
 
 ## Starting the stack (`tools/dev/stack.ps1` in the template)
 
