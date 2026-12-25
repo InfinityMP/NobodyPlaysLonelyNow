@@ -14,7 +14,8 @@
 //! such as the same game in another region.
 //!
 //! What an app has for the PC, such as a mod, goes the same way: the files of one release on GitHub ([`Build`]), approved
-//! by their hashes and listed for the launcher (`GET /identity/v1/builds/pc`).
+//! by their hashes and listed for the launcher (`GET /identity/v1/builds/pc`). One of them is its `infinity.json`, which tells the
+//! launcher what game it is for and how it is set up and started: it is approved and sealed like the rest, and kept here whole.
 //!
 //! On a network with a seal ([`crate::seal`]) what was approved waits for that too: an operator reads `GET /identity/v1/seals`
 //! with a program of their own and sends what it signed.
@@ -29,12 +30,12 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::apps::{app_where, find, link, no, note, owned, plain_name, public_key, reason, sounds_like_ours, Actor, App, Done, Role};
+use crate::db::{self, params, Connection, OptionalExtension, Row, Transaction};
 use crate::http::{client_ip, error, too_many, Accounts};
 use crate::limits;
 use crate::registry::Registry;
@@ -52,7 +53,7 @@ const FORMAT: u32 = 1;
 const MAX_LINK: usize = 390;
 const MAX_SIZE: u64 = 64 << 20;
 const MAX_FILES: usize = 48;
-/// Folders its files are in. The app remembers those it makes on the card, 24 at most over all versions of a patch, and three are
+/// Folders its files are in. The app remembers those it makes on the card, 64 at most over all versions of a patch, and three are
 /// around the patch.
 const MAX_FOLDERS: usize = 16;
 const MAX_NAME: usize = 122;
@@ -66,8 +67,12 @@ const LOGIN: &str = "romfs/infinity/login.txt";
 const SERVER: &str = "romfs/infinity/server.txt";
 /// The systems a file for the PC is for, as the launcher calls them. A Steam Deck is the second.
 const SYSTEMS: [&str; 2] = ["windows-x64", "linux-x64"];
-/// What the launcher unpacks, or runs on Linux alone.
+/// What the launcher unpacks. A whole program for Linux can be an AppImage too.
 const PACKED: [&str; 3] = [".zip", ".7z", ".rar"];
+/// What `infinity.json` is for, where a file has its system, and the most it can have: the longest there is has half of that.
+const MANIFEST: &str = "manifest";
+const MANIFEST_NAME: &str = "infinity.json";
+pub(crate) const MAX_MANIFEST: usize = 128 << 10;
 /// The largest file for the PC.
 const MAX_BUILD: u64 = 4 << 30;
 /// The side of the pictures the console gets.
@@ -76,33 +81,6 @@ const ICON: u32 = 256;
 const LONG_LIST: usize = 1 << 20;
 /// What players read when a developer withdraws a version. The developer's own words are for the history: nobody has looked at them.
 const TAKEN_BACK: &str = "Its developer has withdrawn this version.";
-
-pub(crate) const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS app_crossplay (    -- its developer has it on
-        app      TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        platform TEXT NOT NULL,
-        since    INTEGER NOT NULL,
-        PRIMARY KEY (app, platform)
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS app_patches (
-        id       INTEGER PRIMARY KEY AUTOINCREMENT,
-        app      TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
-        platform TEXT NOT NULL,
-        facts    TEXT NOT NULL,                   -- JSON: what the site read in the zip
-        state    TEXT NOT NULL,                   -- waiting | refused | unsealed | approved | replaced | withdrawn
-        reason   TEXT NOT NULL DEFAULT '',
-        seal     TEXT NOT NULL DEFAULT '',        -- of what was approved, by the network's key
-        made     INTEGER NOT NULL,
-        decided  INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS app_patches_app ON app_patches(app);
-    CREATE TABLE IF NOT EXISTS app_icons (        -- its picture as the console gets it
-        app    TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
-        source TEXT NOT NULL,                     -- the hash of the picture it was made of
-        hash   TEXT NOT NULL,                     -- '': none could be made
-        bytes  BLOB NOT NULL
-    ) WITHOUT ROWID;
-";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,7 +116,7 @@ pub struct Facts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildFile {
-    /// One of [`SYSTEMS`].
+    /// One of [`SYSTEMS`], or [`MANIFEST`].
     pub system: String,
     /// As the release has it.
     pub name: String,
@@ -147,7 +125,7 @@ pub struct BuildFile {
 }
 
 /// What an app has for the PC in one version: files of a release on GitHub, which tells the size and the hash of each. The same
-/// file can be for both systems.
+/// file can be for both systems. One more is its `infinity.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Build {
@@ -157,6 +135,9 @@ pub struct Build {
     /// The tag's, without a `v` before it.
     pub version: String,
     pub files: Vec<BuildFile>,
+    /// The very text of its `infinity.json`. Empty in what [`Registry::patches`] tells of a version that is over.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manifest: String,
 }
 
 /// What the site read: a patch for the console, or files for the PC.
@@ -203,11 +184,30 @@ impl Content {
         }
     }
 
-    /// Of every file that a player downloads.
-    fn hashes(&self) -> BTreeSet<&str> {
+    /// Of every file that a player gets. The manifest isn't one: it can be the same in every version.
+    fn hashes(&self) -> BTreeSet<String> {
         match self {
-            Content::Console(f) => BTreeSet::from([f.sha256.as_str()]),
-            Content::Pc(b) => b.files.iter().map(|f| f.sha256.as_str()).collect(),
+            Content::Console(f) => BTreeSet::from([f.sha256.clone()]),
+            Content::Pc(b) if self.is_named() => named(&b.manifest).unwrap_or_default(),
+            Content::Pc(b) => b.files.iter().filter(|f| f.system != MANIFEST).map(|f| f.sha256.clone()).collect(),
+        }
+    }
+
+    /// Those, and what its `infinity.json` names besides: a mod's recomp.
+    fn brings(&self) -> BTreeSet<String> {
+        let more = if let Content::Pc(b) = self { named(&b.manifest).unwrap_or_default() } else { BTreeSet::new() };
+        self.hashes().into_iter().chain(more).collect()
+    }
+
+    /// It has no file of its own: its `infinity.json` names those of another release.
+    fn is_named(&self) -> bool {
+        matches!(self, Content::Pc(b) if b.files.iter().all(|f| f.system == MANIFEST))
+    }
+
+    fn manifest(&self) -> Option<&BuildFile> {
+        match self {
+            Content::Console(_) => None,
+            Content::Pc(b) => b.files.iter().find(|f| f.system == MANIFEST),
         }
     }
 
@@ -247,7 +247,9 @@ impl Content {
             Content::Console(f) => format!("SHA-256 {}, signed by {}", f.sha256, f.signer),
             Content::Pc(b) => {
                 let files: Vec<String> = b.files.iter().map(|f| format!("{} for {}, SHA-256 {}", f.name, f.system, f.sha256)).collect();
-                format!("release {} of {}: {}", b.tag, b.repo, files.join("; "))
+                let named: Vec<String> = if self.is_named() { self.hashes().into_iter().collect() } else { vec![] };
+                let names = if named.is_empty() { String::new() } else { format!(". It names the files with the SHA-256 {}", named.join(", ")) };
+                format!("release {} of {}: {}{names}", b.tag, b.repo, files.join("; "))
             }
         }
     }
@@ -268,9 +270,13 @@ pub struct Patch {
     pub decided: Option<u64>,
     #[serde(skip)]
     seal: String,
+    /// When it was approved, whatever happened to it since.
+    #[serde(skip)]
+    approved: Option<u64>,
 }
 
 impl Patch {
+
     /// It was approved, so players may have it.
     fn was_out(&self) -> bool {
         ["unsealed", "approved", "replaced", "withdrawn"].contains(&self.state.as_str())
@@ -303,6 +309,28 @@ impl Act {
             _ => return None,
         })
     }
+}
+
+/// Whoever was here first comes first, whatever changed since: the launcher offers the apps in this order.
+fn first_approved(patches: &[Patch]) -> Option<(u64, i64)> {
+    patches.iter().filter_map(|p| Some((p.approved?, p.id))).min()
+}
+
+/// The other apps whose players may have one of these files, as the app's own or as the recomp that its `infinity.json` names.
+fn same_files(db: &Connection, id: &str, platform: &str, hashes: &BTreeSet<String>) -> Done<Vec<String>> {
+    let mut out = Vec::new();
+    for app in app_where(db, "WHERE a.public IS NOT NULL AND a.id <> ?1 AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", [id])? {
+        let theirs = patches_of(db, &app.id)?;
+        if app.state() != "banned" && theirs.iter().any(|o| o.platform == platform && o.was_out() && !o.is("withdrawn") && !o.facts.brings().is_disjoint(hashes)) {
+            out.push(app.id.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The files of the versions that players have now, or will as soon as they are sealed.
+fn good_hashes(patches: &[Patch]) -> BTreeSet<String> {
+    patches.iter().filter(|p| p.is("approved") || p.is("unsealed")).flat_map(|p| p.facts.hashes()).collect()
 }
 
 fn invalid<T>(why: impl Into<String>) -> Done<T> {
@@ -349,6 +377,15 @@ fn github_name(text: &str, most: usize) -> bool {
     (1..=most).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) && !text.bytes().all(|b| b == b'.')
 }
 
+/// The SHA-256 of each file that this `infinity.json` names in `packages`, by system: those of a recomp that somebody else
+/// publishes. None if one of them has no such hash, or there is none.
+fn named(manifest: &str) -> Option<BTreeSet<String>> {
+    let said: Value = serde_json::from_str(manifest).ok()?;
+    let files = said.get("packages")?.as_object()?.values().map(Value::as_array).collect::<Option<Vec<_>>>()?;
+    let hashes = files.into_iter().flatten().map(|f| f.get("sha256")?.as_str().filter(|h| is_hash(h)).map(String::from)).collect::<Option<BTreeSet<_>>>()?;
+    (!hashes.is_empty()).then_some(hashes)
+}
+
 impl Build {
     /// It as it is kept, if the launcher would take such files.
     fn checked(self) -> Done<Build> {
@@ -358,18 +395,25 @@ impl Build {
         if version_of(&self.version).is_none() || (self.tag != self.version && self.tag.strip_prefix('v') != Some(&self.version)) {
             return invalid("the release's tag is its version, like v1.2.0, 1.2.0 or 1.2.0-rc.1");
         }
-        let systems: BTreeSet<&str> = self.files.iter().map(|f| f.system.as_str()).collect();
-        if systems.is_empty() || systems.len() != self.files.len() || !systems.iter().all(|s| SYSTEMS.contains(s)) {
+        let (manifest, files): (Vec<&BuildFile>, Vec<&BuildFile>) = self.files.iter().partition(|f| f.system == MANIFEST);
+        let systems: BTreeSet<&str> = files.iter().map(|f| f.system.as_str()).collect();
+        if systems.len() != files.len() || !systems.iter().all(|s| SYSTEMS.contains(s)) {
             return invalid("a version has one file for Windows, one for Linux, or both");
         }
-        for f in &self.files {
+        let [manifest] = manifest[..] else { return invalid("a version has one infinity.json, which tells the launcher what to do with it") };
+        let is_mod = self.read_manifest(manifest)?;
+        if systems.is_empty() && (is_mod || named(&self.manifest).is_none()) {
+            return invalid("a version has one file for Windows, one for Linux, or both. Only a whole game has none, when \"packages\" in infinity.json names its files, each with a SHA-256");
+        }
+        for f in files {
             let name: String = f.name.chars().take(80).collect();
             let low = f.name.to_ascii_lowercase();
             if !github_name(&f.name, 150) {
                 return invalid(format!("{name} isn't a plain name: letters, digits, dots, hyphens and underscores"));
             }
-            if !PACKED.iter().any(|end| low.ends_with(end)) {
-                return invalid(format!("{name}: the launcher takes a .zip, .7z or .rar"));
+            let program = low.ends_with(".appimage") && f.system == SYSTEMS[1] && !is_mod;
+            if !program && !PACKED.iter().any(|end| low.ends_with(end)) {
+                return invalid(format!("{name}: the launcher takes a .zip, .7z or .rar, and for a whole game on Linux an .AppImage"));
             }
             if !(1..=MAX_BUILD).contains(&f.size) || !is_hash(&f.sha256) {
                 return invalid(format!("{name} has at most 4 GB, and a SHA-256"));
@@ -380,6 +424,21 @@ impl Build {
             return invalid("one file can't have two hashes");
         }
         Ok(self)
+    }
+
+    /// Whether its `infinity.json` is one that a launcher could read, and the very file the release has. What it says is the
+    /// launcher's to understand, and an operator's to look at. Whether it is about a mod.
+    fn read_manifest(&self, file: &BuildFile) -> Done<bool> {
+        if file.name != MANIFEST_NAME || self.manifest.len() > MAX_MANIFEST {
+            return invalid(format!("the file for the launcher is called {MANIFEST_NAME} and has at most {} KB", MAX_MANIFEST >> 10));
+        }
+        if file.size != self.manifest.len() as u64 || file.sha256 != hex(&Sha256::digest(&self.manifest)) {
+            return invalid(format!("the text of {MANIFEST_NAME} isn't the file in the release"));
+        }
+        let Ok(Value::Object(said)) = serde_json::from_str(&self.manifest) else {
+            return invalid(format!("{MANIFEST_NAME} isn't JSON that begins with a brace"));
+        };
+        Ok(said.contains_key("mod"))
     }
 }
 
@@ -439,28 +498,34 @@ impl Facts {
         if folders.len() > MAX_FOLDERS {
             return invalid(format!("a patch has at most {MAX_FOLDERS} folders, each inside another counted too"));
         }
+        // A card can't have both. The app's own two count whether this version has them or not: the next one may.
+        let both = folders.into_iter().chain(["romfs/infinity"]).find(|f| there.contains(*f) || [LOGIN, SERVER].contains(f));
+        if let Some(name) = both {
+            let name: String = name.chars().take(80).collect();
+            return invalid(format!("{name} can't be a file and a folder: capitals make no other name"));
+        }
         Ok(self)
     }
 }
 
-fn patch_row(r: &Row) -> rusqlite::Result<Patch> {
+fn patch_row(r: &Row) -> db::Result<Patch> {
     let facts: String = r.get(2)?;
     Ok(Patch {
         id: r.get(0)?,
         platform: r.get(1)?,
-        facts: serde_json::from_str(&facts).map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.into()))?,
+        facts: serde_json::from_str(&facts).map_err(|e| db::Error::Other(format!("a patch: {e}")))?,
         state: r.get(3)?,
         reason: r.get(4)?,
-        made: r.get::<_, i64>(5)? as u64,
-        decided: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+        made: r.get::<i64>(5)? as u64,
+        decided: r.get::<Option<i64>>(6)?.map(|v| v as u64),
         seal: r.get(7)?,
+        approved: r.get::<Option<i64>>(8)?.map(|v| v as u64),
     })
 }
 
 /// An app's patches, the latest first.
-fn patches_of(db: &rusqlite::Connection, app: &str) -> Done<Vec<Patch>> {
-    let mut q = db.prepare("SELECT id, platform, facts, state, reason, made, decided, seal FROM app_patches WHERE app = ?1 ORDER BY id DESC")?;
-    let rows = q.query_map([app], patch_row)?.collect::<Result<_, _>>()?;
+fn patches_of(db: &Connection, app: &str) -> Done<Vec<Patch>> {
+    let rows = db.query("SELECT id, platform, facts, state, reason, made, decided, seal, approved FROM app_patches WHERE app = ?1 ORDER BY id DESC", [app], patch_row)?;
     Ok(rows)
 }
 
@@ -471,15 +536,59 @@ fn decide(tx: &Transaction, patch: i64, state: &str, why: &str, now: u64) -> Don
 
 
 impl Registry {
+    /// An app's versions. Those that are over come without the text of their manifest.
     pub fn patches(&self, app: &str) -> Done<Vec<Patch>> {
-        patches_of(&self.db.lock().unwrap(), app)
+        let mut all = patches_of(&self.db.lock().unwrap(), app)?;
+        for p in all.iter_mut().filter(|p| p.is("replaced") || p.is("withdrawn")) {
+            if let Content::Pc(b) = &mut p.facts {
+                b.manifest.clear();
+            }
+        }
+        Ok(all)
+    }
+
+    /// The apps that have, or had, a version for the PC, in the list's order, as the site reads them: `{"app", "repo", "files"}` of
+    /// each version that is approved, or without one of the last that was. A new mod has to fit beside those too that players
+    /// don't get at the moment: they come back in their old place.
+    pub(crate) fn been_there(&self) -> Done<Vec<Value>> {
+        let db = self.db.lock().unwrap();
+        let mut apps = Vec::new();
+        for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", ())? {
+            let out: Vec<Patch> = patches_of(&db, &app.id)?.into_iter().filter(|p| p.platform == PC && p.was_out()).collect();
+            if app.state() != "banned" && !out.is_empty() {
+                apps.push((app.id, out));
+            }
+        }
+        apps.sort_by_cached_key(|(_, out)| first_approved(out));
+        let mut all = Vec::new();
+        for (app, out) in &apps {
+            let good: Vec<&Patch> = out.iter().filter(|p| p.is("approved") || p.is("unsealed")).collect();
+            for p in if good.is_empty() { vec![&out[0]] } else { good } {
+                if let Content::Pc(b) = &p.facts {
+                    all.push(json!({"app": app, "repo": b.repo, "files": b.files}));
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    /// The `infinity.json` that a version on the list has, by its hash; for the site, that of any version that was approved.
+    pub(crate) fn manifest(&self, app: &str, hash: &str, site: bool) -> Done<Option<String>> {
+        if self.app(app)?.is_none_or(|a| a.public.is_none() || a.state() == "banned") {
+            return Ok(None);
+        }
+        let may = |p: &Patch| p.is("approved") || (site && p.was_out());
+        let mut found = patches_of(&self.db.lock().unwrap(), app)?.into_iter().filter(|p| may(p) && p.facts.manifest().is_some_and(|m| m.sha256 == hash));
+        Ok(found.find_map(|p| match p.facts {
+            Content::Pc(b) => Some(b.manifest),
+            Content::Console(_) => None,
+        }))
     }
 
     /// The platforms this app's developer offers it on.
     pub fn platforms_of(&self, app: &str) -> Done<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT platform FROM app_crossplay WHERE app = ?1 ORDER BY platform")?;
-        let rows = q.query_map([app], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let rows = db.query("SELECT platform FROM app_crossplay WHERE app = ?1 ORDER BY platform", [app], |r| r.get(0))?;
         Ok(rows)
     }
 
@@ -493,14 +602,19 @@ impl Registry {
         self.shared(app, "repo")
     }
 
+    /// The other apps for the same game, by its number on SteamGridDB. That is no fault: players choose between them.
+    pub fn game_elsewhere(&self, app: &App) -> Done<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let others = app_where(&db, "WHERE a.public IS NOT NULL AND a.id <> ?1 ORDER BY a.id", [&app.id])?;
+        // By the number that players find each under.
+        Ok(others.into_iter().filter(|o| app.steamgriddb != 0 && o.shown().steamgriddb == app.steamgriddb && o.state() != "banned").map(|o| o.id).collect())
+    }
+
     fn shared(&self, app: &App, what: &str) -> Done<Vec<String>> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare(
-            "SELECT DISTINCT p.app FROM app_patches p JOIN apps a ON a.id = p.app WHERE a.owner <> ?2
-             AND p.facts ->> ?3 IN (SELECT m.facts ->> ?3 FROM app_patches m WHERE m.app = ?1 AND m.facts ->> ?3 IS NOT NULL) ORDER BY p.app",
-        )?;
-        let rows = q.query_map([&app.id, &app.owner, what], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        Ok(rows)
+        let sql = "SELECT DISTINCT p.app FROM app_patches p JOIN apps a ON a.id = p.app WHERE a.owner <> ?2
+             AND p.facts ->> ?3 IN (SELECT m.facts ->> ?3 FROM app_patches m WHERE m.app = ?1 AND m.facts ->> ?3 IS NOT NULL) ORDER BY p.app";
+        Ok(db.query(sql, [&app.id, &app.owner, what], |r| r.get(0))?)
     }
 
     /// A new version of an app's patch, or of its files for the PC, waits for an operator, in the place of one that waited. The
@@ -516,10 +630,20 @@ impl Registry {
                 return invalid(format!("servers in patch.json names whose servers it plays on: this app's, \"{id}\""));
             }
             let all: Vec<Patch> = patches_of(tx, id)?.into_iter().filter(|p| p.platform == platform).collect();
-            // Of what players had, no file comes again: the list could name one as good and as withdrawn.
+            // Of what players had, no file comes again: the list could name one as good and as withdrawn. Somebody else's files
+            // can be named by several versions, as long as they weren't withdrawn.
             let hashes = facts.hashes();
-            let there = |p: &&Patch| if p.was_out() { !p.facts.hashes().is_disjoint(&hashes) } else { p.is("waiting") && p.facts.hashes() == hashes };
+            let good = good_hashes(&all);
+            let again = |p: &Patch| {
+                let has = p.facts.hashes();
+                let mut both = has.intersection(&hashes);
+                if p.facts.is_named() && facts.is_named() { p.is("withdrawn") && both.any(|h| !good.contains(h)) } else { both.next().is_some() }
+            };
+            let there = |p: &&Patch| if p.was_out() { again(p) } else { p.is("waiting") && p.facts.hashes() == hashes && p.facts.manifest() == facts.manifest() };
             if let Some(p) = all.iter().find(there) {
+                if facts.is_named() && p.is("withdrawn") {
+                    return Err(no(409, "PATCH_THERE", format!("it names a file of version {}, which was withdrawn: name a newer one", p.facts.version())));
+                }
                 let state = match p.state.as_str() {
                     "waiting" => "waits for us already",
                     "unsealed" => "is approved already",
@@ -544,16 +668,16 @@ impl Registry {
             for old in same.iter().filter(|p| p.is("waiting") || p.is("refused")) {
                 tx.execute("DELETE FROM app_patches WHERE id = ?1", [old.id])?;
             }
-            tx.execute(
-                "INSERT INTO app_patches (app, platform, facts, state, made) VALUES (?1, ?2, ?3, 'waiting', ?4)",
+            let made = tx.query_row(
+                "INSERT INTO app_patches (app, platform, facts, state, made) VALUES (?1, ?2, ?3, 'waiting', ?4) RETURNING id",
                 params![id, platform, json!(facts).to_string(), now as i64],
+                |r| r.get(0),
             )?;
-            let made = tx.last_insert_rowid();
             if all.is_empty() {
-                tx.execute("INSERT OR IGNORE INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3)", params![id, platform, now as i64])?;
+                tx.execute("INSERT INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![id, platform, now as i64])?;
             }
             note(tx, &app, by, "version added", &format!("{}, {}", facts.called(), facts.proof()), now)?;
-            Ok(Patch { id: made, platform: platform.into(), facts, state: "waiting".into(), reason: String::new(), made: now, decided: None, seal: String::new() })
+            Ok(Patch { id: made, platform: platform.into(), facts, state: "waiting".into(), reason: String::new(), made: now, decided: None, seal: String::new(), approved: None })
         })
     }
 
@@ -596,6 +720,7 @@ impl Registry {
                         decide(tx, old.id, "replaced", "", old.decided.unwrap_or(now))?;
                     }
                     decide(tx, patch, state, "", now)?;
+                    tx.execute("UPDATE app_patches SET approved = ?2 WHERE id = ?1", params![patch, now as i64])?;
                     "version approved"
                 }
                 Act::Refuse => {
@@ -615,7 +740,14 @@ impl Registry {
                     if earlier { "version withdrawn, with those before it" } else { "version withdrawn" }
                 }
             };
-            let detail = if why.is_empty() { p.facts.called() } else { format!("{}: {why}", p.facts.called()) };
+            let mut detail = if why.is_empty() { p.facts.called() } else { format!("{}: {why}", p.facts.called()) };
+            if matches!(act, Act::Withdraw) && by.role != Role::Developer {
+                let gone = same("replaced").filter(|o| earlier && o.id < patch).chain([p]).flat_map(|o| o.facts.hashes()).collect();
+                let too = same_files(tx, &app.id, &p.platform, &gone)?;
+                if !too.is_empty() {
+                    detail += &format!(" LOOK: {} has the same file, so its players keep it until it is withdrawn there too.", too.join(", "));
+                }
+            }
             note(tx, &app, by, word, &detail, now)
         })
     }
@@ -651,7 +783,7 @@ impl Registry {
         let Some(key) = self.seal_key() else { return Ok(vec![]) };
         let db = self.db.lock().unwrap();
         let mut out = Vec::new();
-        for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p WHERE p.state IN ('unsealed', 'approved')) ORDER BY a.id", [])? {
+        for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p WHERE p.state IN ('unsealed', 'approved')) ORDER BY a.id", ())? {
             if app.state() == "banned" {
                 continue;
             }
@@ -677,7 +809,7 @@ impl Registry {
                 return Err(no(409, "PATCH_NEEDED", "add a version first"));
             }
             let done = if on {
-                tx.execute("INSERT OR IGNORE INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3)", params![id, platform, now as i64])?
+                tx.execute("INSERT INTO app_crossplay (app, platform, since) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![id, platform, now as i64])?
             } else {
                 tx.execute("DELETE FROM app_crossplay WHERE app = ?1 AND platform = ?2", [id, platform])?
             };
@@ -693,15 +825,15 @@ impl Registry {
         let (apps, on) = {
             let db = self.db.lock().unwrap();
             let mut apps = Vec::new();
-            for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", [])? {
+            for app in app_where(&db, "WHERE a.public IS NOT NULL AND a.id IN (SELECT p.app FROM app_patches p) ORDER BY a.id", ())? {
                 let patches: Vec<Patch> = patches_of(&db, &app.id)?.into_iter().filter(|p| p.platform == platform && p.was_out() && !p.is("unsealed")).collect();
                 if !patches.is_empty() {
                     apps.push((app, patches));
                 }
             }
-            let mut q = db.prepare("SELECT app FROM app_crossplay WHERE platform = ?1")?;
-            let on = q.query_map([platform], |r| r.get(0))?.collect::<Result<BTreeSet<String>, _>>()?;
-            (apps, on)
+            apps.sort_by_cached_key(|(_, patches)| first_approved(patches));
+            let on = db.query("SELECT app FROM app_crossplay WHERE platform = ?1", [platform], |r| r.get::<String>(0))?;
+            (apps, on.into_iter().collect::<BTreeSet<_>>())
         };
         let mut out = Vec::new();
         for (app, patches) in apps {
@@ -723,14 +855,17 @@ impl Registry {
                 out.extend(patches.iter().filter(|p| p.is("approved")).filter(sealed).map(|p| {
                     let mut entry = json!({
                         "state": "ok", "app": app.id, "name": app.title(), "about": app.face()[1], "developer": app.developer, "verified": app.verified(),
-                        "picture": picture, "version": p.facts.version(), "approved": p.decided, "seal": p.seal,
+                        "authors": app.authors_told(), "picture": picture, "version": p.facts.version(), "approved": p.decided, "seal": p.seal,
                     });
                     let own = match &p.facts {
                         Content::Console(f) => json!({
                             "gameId": f.game_id, "gameVersions": f.game_versions, "patchFormat": f.format,
                             "url": f.url, "size": f.size, "sha256": f.sha256, "signer": f.signer, "login": f.login, "servers": f.servers,
                         }),
-                        Content::Pc(b) => json!({"repo": b.repo, "tag": b.tag, "files": b.files}),
+                        Content::Pc(b) => {
+                            let shown = app.shown();
+                            json!({"repo": b.repo, "tag": b.tag, "files": b.files, "form": shown.form, "steamgriddb": shown.steamgriddb})
+                        }
                     };
                     if let (Value::Object(entry), Value::Object(own)) = (&mut entry, own) {
                         entry.extend(own);
@@ -738,11 +873,13 @@ impl Registry {
                     entry
                 }));
             }
-            let mut bad: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+            // A file that a good version names too isn't what was wrong with the one that was withdrawn.
+            let good = good_hashes(&patches);
+            let mut bad: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
             for p in patches.iter().filter(|p| p.is("withdrawn")) {
-                bad.entry((p.facts.game(), &p.reason)).or_default().extend(p.facts.hashes());
+                bad.entry((p.facts.game(), &p.reason)).or_default().extend(p.facts.hashes().into_iter().filter(|h| !p.facts.is_named() || !good.contains(h)));
             }
-            out.extend(bad.into_iter().map(|((game, why), hashes)| {
+            out.extend(bad.into_iter().filter(|(_, hashes)| !hashes.is_empty()).map(|((game, why), hashes)| {
                 let mut entry = json!({"state": "withdrawn", "scope": "version", "app": app.id, "name": app.title(), "sha256": hashes, "reason": why});
                 if !game.is_empty() {
                     entry["gameId"] = json!(game);
@@ -758,7 +895,7 @@ impl Registry {
         let source = app.face()[2];
         let kept = |hash: &str| {
             let db = self.db.lock().unwrap();
-            db.query_row("SELECT hash FROM app_icons WHERE app = ?1 AND source = ?2", [&app.id, hash], |r| r.get::<_, String>(0)).optional().ok().flatten()
+            db.query_row("SELECT hash FROM app_icons WHERE app = ?1 AND source = ?2", [&app.id, hash], |r| r.get::<String>(0)).optional().ok().flatten()
         };
         if source.is_empty() {
             return String::new();
@@ -769,7 +906,8 @@ impl Registry {
         let bytes = self.app_image(&app.id, source).and_then(|(kind, bytes)| small(&kind, &bytes)).unwrap_or_default();
         let hash = if bytes.is_empty() { String::new() } else { hex(&Sha256::digest(&bytes)) };
         let db = self.db.lock().unwrap();
-        if let Err(e) = db.execute("INSERT OR REPLACE INTO app_icons (app, source, hash, bytes) VALUES (?1, ?2, ?3, ?4)", params![app.id, source, hash, bytes]) {
+        let sql = "INSERT INTO app_icons (app, source, hash, bytes) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (app) DO UPDATE SET source = ?2, hash = ?3, bytes = ?4";
+        if let Err(e) = db.execute(sql, params![app.id, source, hash, bytes]) {
             eprintln!("identity: a picture for the console: {e}");
         }
         hash
@@ -821,6 +959,7 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
     Router::new()
         .route(&format!("{prefix}/crossplay/{SWITCH}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(SWITCH, s, c, h)))
         .route(&format!("{prefix}/builds/{PC}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(PC, s, c, h)))
+        .route(&format!("{prefix}/builds/{PC}/:app/:file"), get(manifest))
         .route(&format!("{prefix}/{SEALS}"), get(|s: State<Accounts>, c: ConnectInfo<SocketAddr>, h: HeaderMap| list(SEALS, s, c, h)).post(seal_put))
         .route(&format!("{prefix}/crossplay/pictures/:file"), get(picture))
         .with_state(accounts)
@@ -886,6 +1025,23 @@ async fn seal_put(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<Sock
     a.apps().expect("routed only with apps").changed();
     eprintln!("identity: app {}: version {} for {} has its seal", b.app, b.version, b.platform);
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `builds/pc/<app>/<SHA-256>.json`: the `infinity.json` that a version on the list has.
+async fn manifest(State(a): State<Accounts>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path((app, file)): Path<(String, String)>, h: HeaderMap) -> Result<Response, Response> {
+    a.limiter().lock().unwrap().take(&format!("picture:{}", client_ip(peer, &h)), limits::PICTURES_PER_IP, a.now()).map_err(too_many)?;
+    let text = match file.strip_suffix(".json").filter(|hash| is_hash(hash)) {
+        Some(hash) => a.registry().manifest(&app, hash, false)?,
+        None => None,
+    };
+    let text = text.ok_or_else(|| error(StatusCode::NOT_FOUND, "MANIFEST_NOT_FOUND", "no version on the list has such a file"))?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/json"),
+        (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+    ];
+    Ok((headers, text).into_response())
 }
 
 /// `crossplay/pictures/<SHA-256>.png`: a picture the list names.
@@ -977,7 +1133,7 @@ mod tests {
         act(&first, Act::Approve, &t.boss).unwrap();
         let (_, v) = t.told();
         let want = json!({
-            "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
+            "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "authors": [{"name": "Dev", "link": ""}], "picture": "",
             "gameId": GAME, "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1, "url": "https://files.example.net/starblazer-0.3.0.zip",
             "size": 4000, "sha256": facts("0.3.0").sha256, "signer": signer(7), "login": true, "servers": "", "approved": 21, "seal": "",
         });
@@ -1047,7 +1203,7 @@ mod tests {
         assert!(!v.to_string().contains("sign-ins"), "nobody looked at a developer's words: they are in the history alone");
         assert!(t.r.app_history("starblazer", "").unwrap()[0].detail.contains("It gives sign-ins away."));
         let hashes: BTreeSet<&str> = v.as_array().unwrap().iter().find(|p| p["reason"] == TAKEN_BACK).unwrap()["sha256"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert_eq!(hashes, [&one, &two, &four].iter().flat_map(|p| p.facts.hashes()).collect::<BTreeSet<_>>(), "0.3.0 has its own reason");
+        assert_eq!(hashes, [&one, &two, &four].iter().flat_map(|p| p.facts.hashes()).collect::<BTreeSet<String>>().iter().map(String::as_str).collect::<BTreeSet<_>>(), "0.3.0 has its own reason");
         assert_eq!(code(withdraw(&four, "Again, please.", false, &t.boss)), "PATCH_STATE");
     }
 
@@ -1126,6 +1282,7 @@ mod tests {
         let many = |n: usize| Facts { files: (0..n).map(|i| file(&format!("romfs/{i}"), 1)).collect(), ..good() };
         // In exefs/, romfs/, romfs/a/ and this many below it; the sign-in has a folder of its own.
         let deep = |n: usize| Facts { files: (0..n - 1).map(|i| file(&format!("romfs/a/{i}/x"), 1)).chain([file("exefs/subsdk4", 1)]).collect(), ..good() };
+        let having = |names: &[&str]| Facts { files: names.iter().map(|n| file(n, 1)).collect(), ..good() };
         for (what, f) in [
             ("a format of tomorrow", Facts { format: 2, ..good() }),
             ("no link", Facts { url: String::new(), ..good() }),
@@ -1149,6 +1306,13 @@ mod tests {
             ("papers alone", Facts { files: vec![file("patch.json", 1), file("patch.sig", 1)], ..good() }),
             ("many files", many(MAX_FILES + 1)),
             ("many folders", deep(14)),
+            ("a file that is a folder", having(&["romfs/a", "romfs/a/b"])),
+            ("one with capitals", having(&["romfs/A/b/c", "romfs/a/B"])),
+            ("the folder of the sign-in as a file", having(&["romfs/Infinity"])),
+            ("it without a sign-in", Facts { login: false, ..having(&["romfs/infinity"]) }),
+            ("the sign-in as a folder", having(&["romfs/infinity/login.txt/x"])),
+            ("the server as a folder", Facts { login: false, ..having(&["romfs/infinity/Server.txt/x"]) }),
+            ("a long one that is a folder", having(&[&format!("romfs/{}", "a".repeat(110)), &format!("romfs/{}/b", "a".repeat(110))])),
         ] {
             let no = f.checked(Role::Developer).unwrap_err();
             assert!(no.code == "PATCH_INVALID" && no.message.chars().count() <= 200, "{what}: {no:?}");
@@ -1159,6 +1323,7 @@ mod tests {
             assert_eq!(code(Facts { url: link.into(), ..good() }.checked(Role::Developer)), "APP_INVALID", "the console takes no such link: {link}");
         }
         many(MAX_FILES).checked(Role::Developer).unwrap();
+        having(&["romfs/a", "romfs/a.txt", "romfs/ab/c", "romfs/infinity/list.txt", "romfs/infinity/login.txt.bak"]).checked(Role::Developer).unwrap();
         deep(13).checked(Role::Developer).unwrap();
         Facts { login: false, ..deep(14) }.checked(Role::Developer).unwrap();
         assert_eq!(code(Facts { login: false, servers: "starblazer".into(), ..deep(14) }.checked(Role::Developer)), "PATCH_INVALID", "the choice of a server has that folder too");
@@ -1167,12 +1332,16 @@ mod tests {
 
     fn build(version: &str) -> Build {
         let file = |system: &str, name: String| BuildFile { system: system.into(), size: 9000, sha256: hex(&Sha256::digest(&name)), name };
-        Build {
-            repo: "dev/starblazer".into(),
-            tag: format!("v{version}"),
-            version: version.into(),
-            files: vec![file("windows-x64", format!("starblazer-{version}-windows.zip")), file("linux-x64", format!("starblazer-{version}-linux.7z"))],
-        }
+        let files = vec![file("windows-x64", format!("starblazer-{version}-windows.zip")), file("linux-x64", format!("starblazer-{version}-linux.7z"))];
+        let b = Build { repo: "dev/starblazer".into(), tag: format!("v{version}"), version: version.into(), files, manifest: String::new() };
+        saying(b, r#"{"game": "blazer", "mod": {"id": "starblazer"}}"#)
+    }
+
+    /// It with this `infinity.json`.
+    fn saying(b: Build, manifest: &str) -> Build {
+        let said = BuildFile { system: MANIFEST.into(), name: MANIFEST_NAME.into(), size: manifest.len() as u64, sha256: hex(&Sha256::digest(manifest)) };
+        let files = b.files.into_iter().filter(|f| f.system != MANIFEST).chain([said]).collect();
+        Build { files, manifest: manifest.into(), ..b }
     }
 
     #[test]
@@ -1190,7 +1359,8 @@ mod tests {
         let want = json!({
             "state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "A game.", "developer": "Dev", "verified": false, "picture": "",
             "version": "0.3.0", "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 21, "seal": "",
-            "files": [file("windows-x64", "starblazer-0.3.0-windows.zip"), file("linux-x64", "starblazer-0.3.0-linux.7z")],
+            "files": [file("windows-x64", "starblazer-0.3.0-windows.zip"), file("linux-x64", "starblazer-0.3.0-linux.7z"), first.facts.manifest().unwrap()],
+            "form": "mod", "steamgriddb": 1234, "authors": [{"name": "Dev", "link": ""}],
         });
         assert_eq!(t.told_on(PC).1, json!([want]));
 
@@ -1204,13 +1374,23 @@ mod tests {
         // The release got another file: that is no version of its own, and nothing players had comes again.
         let mut swapped = build("0.3.0");
         swapped.files[0].sha256 = hex(&Sha256::digest("other"));
-        assert_eq!(code(add(Build { files: vec![swapped.files[0].clone()], ..swapped })), "PATCH_VERSION");
+        assert_eq!(code(add(Build { files: vec![swapped.files[0].clone(), swapped.files[2].clone()], ..swapped })), "PATCH_VERSION");
         assert_eq!(code(add(build("0.2.0"))), "PATCH_VERSION");
-        assert_eq!(code(add(Build { files: vec![build("0.4.0").files[0].clone(), build("0.3.0").files[1].clone()], ..build("0.4.0") })), "PATCH_THERE");
-        let second = add(build("0.4.0")).unwrap();
+        let (new, old) = (build("0.4.0"), build("0.3.0"));
+        assert_eq!(code(add(Build { files: vec![new.files[0].clone(), old.files[1].clone(), new.files[2].clone()], ..new })), "PATCH_THERE");
+        // The same infinity.json may come with every version, and be put right while it waits.
+        assert!(add(build("0.4.0")).is_ok());
+        assert_eq!(code(add(build("0.4.0"))), "PATCH_THERE");
+        let second = add(saying(build("0.4.0"), r#"{"game": "blazer2"}"#)).unwrap();
         assert_eq!(t.told_on(PC).0, ["ok - 0.3.0"]);
+        let text = |p: &Patch| t.r.manifest("starblazer", &p.facts.manifest().unwrap().sha256, false).unwrap();
+        assert_eq!((text(&first), text(&second)), (Some(build("0.3.0").manifest), None), "what nobody approved isn't handed out");
+        assert_eq!(t.r.manifest("eves", &first.facts.manifest().unwrap().sha256, false).unwrap(), None);
         act(&second, Act::Approve, &t.boss).unwrap();
+        assert_eq!((text(&first), text(&second).as_deref()), (None, Some(r#"{"game": "blazer2"}"#)));
         act(&second, Act::Withdraw, &t.moderator).unwrap();
+        let has_text = |p: &Patch| matches!(&p.facts, Content::Pc(b) if !b.manifest.is_empty());
+        assert!(!t.r.patches("starblazer").unwrap().iter().any(has_text) && text(&second).is_none());
         let (states, v) = t.told_on(PC);
         assert_eq!((states, &v[0]["reason"], &v[0]["gameId"]), (vec!["withdrawn version -".to_string()], &json!("It crashes on start."), &Value::Null));
         assert_eq!(v[0]["sha256"].as_array().unwrap().len(), 2);
@@ -1223,6 +1403,165 @@ mod tests {
         t.r.add_patch("eves", PC, build("0.1.0"), &t.other, 20).unwrap();
         let eves = t.r.app("eves").unwrap().unwrap();
         assert_eq!((t.r.released_elsewhere(&eves).unwrap(), t.r.signed_elsewhere(&eves).unwrap()), (vec!["starblazer".to_string()], vec![]));
+    }
+
+    /// A whole game of somebody else's: the release has its `infinity.json` alone, which names those files.
+    fn naming(version: &str, files: &[&str]) -> Build {
+        let packages: Vec<Value> = files.iter().map(|f| json!({"repo": "ann/court", "tag": "v1", "name": f, "size": 5, "sha256": hex(&Sha256::digest(f))})).collect();
+        let b = Build { files: vec![], ..build(version) };
+        saying(b, &json!({"game": "court", "recomp": {"about": version}, "packages": {"windows-x64": packages}}).to_string())
+    }
+
+    #[test]
+    fn a_version_can_name_the_files_of_somebody_elses_release() {
+        let t = public();
+        let add = |b: Build| t.r.add_patch("starblazer", PC, b, &t.dev, 20);
+        let act = |p: &Patch, a: Act| t.r.act_on_patch("starblazer", p.id, a, "It crashes on start.", false, &t.boss, 21).unwrap();
+        let out = |b: Build| {
+            let p = add(b).unwrap();
+            act(&p, Act::Approve);
+            p
+        };
+        let hash = |f: &str| hex(&Sha256::digest(f));
+        let one = out(naming("0.1.0", &["a.zip"]));
+        assert!(t.r.app_history("starblazer", "").unwrap().iter().any(|h| h.detail.contains(&hash("a.zip"))), "the history says which files those were");
+        let (states, v) = t.told_on(PC);
+        assert_eq!((states, v[0]["files"].as_array().unwrap().len()), (vec!["ok - 0.1.0".to_string()], 1));
+
+        // The next version may name the same file: only what is said of it changed.
+        let two = out(naming("0.2.0", &["a.zip", "b.zip"]));
+        assert_eq!(t.told_on(PC).0, ["ok - 0.2.0"]);
+        act(&one, Act::Withdraw);
+        assert_eq!(t.told_on(PC).0, ["ok - 0.2.0"], "its file is good: the version that players have names it");
+        let three = out(naming("0.3.0", &["a.zip", "c.zip"]));
+        act(&two, Act::Withdraw);
+        let (states, v) = t.told_on(PC);
+        assert_eq!((states, &v[1]["sha256"]), (vec!["ok - 0.3.0".to_string(), "withdrawn version -".to_string()], &json!([hash("b.zip")])));
+        assert_eq!(code(add(naming("0.4.0", &["b.zip"]))), "PATCH_THERE", "that one was withdrawn");
+        act(&three, Act::Withdraw);
+        assert_eq!(t.told_on(PC).1[0]["sha256"].as_array().unwrap().len(), 3);
+        assert_eq!(code(add(naming("0.4.0", &["a.zip"]))), "PATCH_THERE");
+        out(naming("0.4.0", &["d.zip"]));
+
+        // A file of the app's own that players had is still no other version's.
+        let mut own = build("0.5.0");
+        own.files[0].sha256 = hash("d.zip");
+        assert_eq!(code(add(own)), "PATCH_THERE");
+    }
+
+    #[test]
+    fn whoever_withdraws_a_file_reads_which_other_app_has_it() {
+        let t = public();
+        t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
+        t.r.change_app("eves", &sources(), &t.other, 12).unwrap();
+        t.r.set_app_image("eves", &png(256), &t.other, 12).unwrap();
+        t.r.act_on_app("eves", AppAct::Approve, "", &t.boss, None, 13).unwrap();
+        let out = |id: &str, b: Build| {
+            let p = t.r.add_patch(id, PC, b, if id == "eves" { &t.other } else { &t.dev }, 20).unwrap();
+            t.r.act_on_patch(id, p.id, Act::Approve, "", false, &t.boss, 21).unwrap();
+            p
+        };
+        let withdraw = |id: &str, p: &Patch, earlier: bool, by: &Actor| {
+            t.r.act_on_patch(id, p.id, Act::Withdraw, "It crashes on start.", earlier, by, 22).unwrap();
+            t.r.app_history(id, "").unwrap()[0].detail.clone()
+        };
+        let theirs = out("starblazer", naming("0.1.0", &["a.zip"]));
+        out("starblazer", naming("0.2.0", &["b.zip"]));
+        out("eves", naming("0.1.0", &["a.zip"]));
+        let hers = out("eves", naming("0.2.0", &["c.zip"]));
+        let hers_too = out("eves", naming("0.3.0", &["d.zip"]));
+        assert!(!withdraw("eves", &hers_too, false, &t.other).contains("LOOK"));
+        // One before it has the file, and players of the other app may have it from an older version.
+        let read = withdraw("eves", &hers, true, &t.moderator);
+        assert!(read.ends_with("LOOK: starblazer has the same file, so its players keep it until it is withdrawn there too."), "{read}");
+        // The list says whose version it was: those who have the other app's keep it.
+        let gone = |id: &str| t.told_on(PC).1.as_array().unwrap().iter().any(|v| v["app"] == id && v["sha256"].to_string().contains(&hex(&Sha256::digest("a.zip"))));
+        assert!(gone("eves") && !gone("starblazer"));
+        assert!(!withdraw("starblazer", &theirs, false, &t.boss).contains("LOOK") && gone("starblazer"));
+        // A mod names its recomp's file and has one of its own: it is told of the first, and takes nobody's recomp away by the second.
+        let recomp = json!({"mod": {"id": "eves"}, "packages": {"windows-x64": [{"repo": "ann/court", "tag": "v1", "name": "e.zip", "size": 5, "sha256": hex(&Sha256::digest("e.zip"))}]}});
+        let whole = out("starblazer", naming("0.4.0", &["e.zip"]));
+        let a_mod = out("eves", saying(build("0.4.0"), &recomp.to_string()));
+        assert!(!withdraw("eves", &a_mod, false, &t.boss).contains("LOOK"));
+        out("eves", saying(build("0.5.0"), &recomp.to_string()));
+        assert!(withdraw("starblazer", &whole, false, &t.boss).contains("LOOK: eves has the same file"));
+    }
+
+    #[test]
+    fn who_was_first_on_the_list_stays_first() {
+        let t = public();
+        t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
+        t.r.change_app("eves", &sources(), &t.other, 12).unwrap();
+        t.r.set_app_image("eves", &png(256), &t.other, 12).unwrap();
+        t.r.act_on_app("eves", AppAct::Approve, "", &t.boss, None, 13).unwrap();
+        let out = |id: &str, version: &str, now: u64| {
+            let mut b = build(version);
+            for f in b.files.iter_mut().filter(|f| f.system != MANIFEST) {
+                f.sha256 = hex(&Sha256::digest(format!("{id}{}", f.name)));
+            }
+            let p = t.r.add_patch(id, PC, b, if id == "eves" { &t.other } else { &t.dev }, now).unwrap();
+            t.r.act_on_patch(id, p.id, Act::Approve, "", false, &t.boss, now).unwrap();
+            p
+        };
+        let order = || -> Vec<String> { t.told_on(PC).1.as_array().unwrap().iter().filter(|v| v["state"] == "ok").map(|v| v["app"].as_str().unwrap().to_string()).collect() };
+        let first = out("starblazer", "0.1.0", 20);
+        // In the same second: as they were entered, not by the alphabet.
+        out("eves", "0.1.0", 20);
+        assert_eq!(order(), ["starblazer", "eves"]);
+        // A newer version doesn't change it, nor does one that was taken back.
+        out("starblazer", "0.2.0", 40);
+        t.r.act_on_patch("starblazer", first.id, Act::Withdraw, "It crashes on start.", false, &t.boss, 60).unwrap();
+        assert_eq!(order(), ["starblazer", "eves"]);
+        // Both are for the game with the same number: whoever looks after them reads it, and players choose.
+        let app = |id: &str| t.r.app(id).unwrap().unwrap();
+        assert_eq!((t.r.game_elsewhere(&app("eves")).unwrap(), t.r.game_elsewhere(&app("starblazer")).unwrap()), (vec!["starblazer".to_string()], vec!["eves".to_string()]));
+        t.r.change_app("eves", &crate::apps::Fields { steamgriddb: Some(77), ..Default::default() }, &t.other, 70).unwrap();
+        assert!(t.r.game_elsewhere(&app("eves")).unwrap().is_empty());
+        assert_eq!(t.r.game_elsewhere(&app("starblazer")).unwrap(), ["eves"], "players find it where it was until somebody looked at the change");
+        t.r.act_on_app("eves", AppAct::Ban, "It steals passwords.", &t.boss, None, 80).unwrap();
+        assert!(t.r.game_elsewhere(&app("starblazer")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_place_on_the_list_is_the_first_approval_s_whatever_became_of_that_version() {
+        let t = public();
+        t.r.make_app("eves", "game", &fields("Eve's"), &t.other, 5, 12).unwrap();
+        t.r.change_app("eves", &sources(), &t.other, 12).unwrap();
+        t.r.set_app_image("eves", &png(256), &t.other, 12).unwrap();
+        t.r.act_on_app("eves", AppAct::Approve, "", &t.boss, None, 13).unwrap();
+        let add = |id: &str, version: &str, now: u64| {
+            let b = saying(build(version), &json!({"mod": {"id": format!("{id}-{version}")}}).to_string());
+            t.r.add_patch(id, PC, b, if id == "eves" { &t.other } else { &t.dev }, now).unwrap()
+        };
+        let act = |id: &str, p: &Patch, a: Act, now: u64| t.r.act_on_patch(id, p.id, a, "It crashes on start.", false, &t.boss, now).unwrap();
+        let there = || -> Vec<String> {
+            let folder = |v: &Value| {
+                let hash = v["files"].as_array().unwrap().iter().find(|f| f["system"] == MANIFEST).unwrap()["sha256"].as_str().unwrap();
+                let said: Value = serde_json::from_str(&t.r.manifest(v["app"].as_str().unwrap(), hash, true).unwrap().unwrap()).unwrap();
+                said["mod"]["id"].as_str().unwrap().to_string()
+            };
+            t.r.been_there().unwrap().iter().map(folder).collect()
+        };
+        // Added first, approved second.
+        let first = add("starblazer", "0.1.0", 20);
+        let hers = add("eves", "0.1.0", 30);
+        assert!(there().is_empty());
+        act("eves", &hers, Act::Approve, 40);
+        act("starblazer", &first, Act::Approve, 50);
+        assert_eq!(there(), ["eves-0.1.0", "starblazer-0.1.0"]);
+        let second = add("starblazer", "0.2.0", 60);
+        act("starblazer", &second, Act::Approve, 70);
+        act("starblazer", &first, Act::Withdraw, 80);
+        assert_eq!(there(), ["eves-0.1.0", "starblazer-0.2.0"]);
+        assert_eq!(t.told_on(PC).1[0]["app"], "eves");
+        // Whoever has nothing for players at the moment still has its place, and its folder.
+        act("eves", &hers, Act::Withdraw, 90);
+        t.r.act_on_app("starblazer", AppAct::Pause, "Back on Monday.", &t.dev, None, 90).unwrap();
+        assert_eq!(there(), ["eves-0.1.0", "starblazer-0.2.0"]);
+        let hash = &hers.facts.manifest().unwrap().sha256;
+        assert!(t.r.manifest("eves", hash, false).unwrap().is_none(), "the launcher doesn't get what was withdrawn");
+        t.r.act_on_app("eves", AppAct::Ban, "It steals passwords.", &t.boss, None, 95).unwrap();
+        assert!(there() == ["starblazer-0.2.0"] && t.r.manifest("eves", hash, true).unwrap().is_none());
     }
 
     #[test]
@@ -1275,6 +1614,18 @@ mod tests {
         let last = &t.r.app_history("starblazer", "").unwrap()[0];
         assert_eq!((last.what.as_str(), last.detail.as_str()), ("version sealed", "0.2.0 for the PC"));
 
+        // Another game's patch with the very same version: each takes its own seal alone, and leaves the other's where it is.
+        let other = Facts { game_id: format!("{:016X}", 7), sha256: facts("other").sha256, url: facts("other").url, ..facts("0.2.0") };
+        let p = t.add(other).unwrap();
+        t.r.act_on_patch("starblazer", p.id, Act::Approve, "", false, &t.boss, 33).unwrap();
+        assert_eq!(waits(), ["switch 0.2.0"]);
+        send(&two.facts, &sealed(&two.facts)).unwrap();
+        assert_eq!(waits(), ["switch 0.2.0"], "the first game's seal is not this one's");
+        send(&p.facts, &sealed(&p.facts)).unwrap();
+        let mut games: Vec<Value> = t.told().1.as_array().unwrap().iter().filter(|v| v["state"] == "ok").map(|v| json!([v["gameId"], v["version"], v["seal"]])).collect();
+        games.sort_by_key(|g| g[0].to_string());
+        assert_eq!(games, [json!([p.facts.game(), "0.2.0", sealed(&p.facts)]), json!([GAME, "0.2.0", sealed(&two.facts)])]);
+
         // An app that is banned waits for nothing.
         let five = t.out("0.5.0");
         assert_eq!(waits(), ["switch 0.5.0"]);
@@ -1299,7 +1650,7 @@ mod tests {
     #[test]
     fn only_what_the_launcher_would_take_is_kept() {
         let good = || build("0.3.0");
-        assert_eq!(good().checked().unwrap(), good());
+        assert_eq!(good().checked().unwrap(), Build { ..good() });
         let one = |change: &dyn Fn(&mut BuildFile)| {
             let mut b = good();
             change(&mut b.files[0]);
@@ -1316,7 +1667,19 @@ mod tests {
             ("two for one system", one(&|f| f.system = "linux-x64".into())),
             ("a system of no launcher", one(&|f| f.system = "toaster".into())),
             ("an installer", one(&|f| f.name = "setup.exe".into())),
-            ("an AppImage, which the launcher can't install", one(&|f| (f.system, f.name) = ("linux-x64".into(), "a.AppImage".into()))),
+            ("a mod as an AppImage, which the launcher can't install", Build { files: vec![BuildFile { name: "a.AppImage".into(), ..good().files[1].clone() }, good().files[2].clone()], ..good() }),
+            ("an AppImage for Windows", saying(one(&|f| f.name = "a.AppImage".into()), r#"{"game": "blazer"}"#)),
+            ("no infinity.json", Build { files: good().files[..2].to_vec(), ..good() }),
+            ("nothing but it", Build { files: good().files[2..].to_vec(), ..good() }),
+            ("a whole game without any file", naming("0.3.0", &[])),
+            ("a mod without a file, whatever it names", { let b = naming("0.3.0", &["a.zip"]); let with = b.manifest.replacen('{', r#"{"mod": {"id": "x"}, "#, 1); saying(b, &with) }),
+            ("a file named without its hash", { let b = naming("0.3.0", &["a.zip"]); let without = b.manifest.replace("sha256", "sha"); saying(b, &without) }),
+            ("two of them", Build { files: [good().files, good().files[2..].to_vec()].concat(), ..good() }),
+            ("another name for it", { let mut b = good(); b.files[2].name = "Infinity.json".into(); b }),
+            ("another text than the file", Build { manifest: r#"{"game": "blazer", "mod": {"id": "starblazeR"}}"#.into(), ..good() }),
+            ("no JSON", saying(good(), "game = blazer")),
+            ("a list", saying(good(), "[]")),
+            ("a very long one", saying(good(), &format!(r#"{{"game": "blazer", "x": "{}"}}"#, "y".repeat(MAX_MANIFEST)))),
             ("a name with a path", one(&|f| f.name = "../a.zip".into())),
             ("an empty file", one(&|f| f.size = 0)),
             ("a very large one", one(&|f| f.size = MAX_BUILD + 1)),
@@ -1328,7 +1691,15 @@ mod tests {
         }
         // One archive for both, and a tag without a v.
         let both = |system: &str| BuildFile { system: system.into(), name: "mod-0.3.0.zip".into(), size: 5, sha256: "a".repeat(64) };
-        Build { tag: "0.3.0".into(), files: SYSTEMS.map(both).into(), ..good() }.checked().unwrap();
+        saying(Build { tag: "0.3.0".into(), files: SYSTEMS.map(both).into(), ..good() }, &good().manifest).checked().unwrap();
+        // Which game it is for is said by the app's number, so a "game" in it means nothing.
+        for text in [r#"{"mod": {}}"#, r#"{"mod": {}, "game": "../blazer"}"#] {
+            saying(good(), text).checked().unwrap();
+        }
+        // A whole program for Linux as it often comes.
+        let mut whole = saying(good(), r#"{"game": "blazer"}"#);
+        whole.files[1].name = "blazer-0.3.0.AppImage".into();
+        whole.checked().unwrap();
     }
 
     #[test]

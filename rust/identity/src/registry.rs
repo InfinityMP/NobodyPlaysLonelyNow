@@ -39,9 +39,9 @@ use std::sync::Mutex;
 use argon2::password_hash::{rand_core::OsRng as HashRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::Rng;
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 
+use crate::db::{self, params, Connection, OptionalExtension, ToValue};
 use crate::names;
 use crate::pictures::Face;
 
@@ -99,8 +99,8 @@ impl std::fmt::Display for RegistryError {
     }
 }
 
-impl From<rusqlite::Error> for RegistryError {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<db::Error> for RegistryError {
+    fn from(e: db::Error) -> Self {
         RegistryError::Io(e.to_string())
     }
 }
@@ -126,7 +126,7 @@ pub fn new_pin() -> String {
 /// [`Registry::account_history`]: (account id, names given up as (name, when, why), why it is put away if it is).
 pub type AccountHistory = (String, Vec<(String, u64, String)>, Option<String>);
 
-/// A new account id: 32 lower-case hex digits, as `lower(hex(randomblob(16)))` makes them.
+/// A new account id: 32 lower-case hex digits.
 fn random_uid() -> String {
     let mut b = [0u8; 16];
     rand::rngs::OsRng.fill(&mut b);
@@ -251,55 +251,6 @@ struct JsonFile {
 /// Who may see a profile's friends list: anyone (also signed out, on a website), any signed-in player, or only its owner.
 pub const FRIENDS_VISIBILITY: [&str; 3] = ["everyone", "members", "me"];
 
-const SCHEMA: &str = "
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    CREATE TABLE IF NOT EXISTS profiles (
-        key       TEXT PRIMARY KEY,   -- lower-case name
-        name      TEXT NOT NULL,      -- spelling as registered
-        pin_hash  TEXT NOT NULL,      -- Argon2id PHC string
-        created   INTEGER NOT NULL,
-        last_seen INTEGER NOT NULL
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS profiles_last_seen ON profiles(last_seen);
-    CREATE TABLE IF NOT EXISTS friendships (
-        requester TEXT NOT NULL REFERENCES profiles(key) ON DELETE CASCADE,
-        addressee TEXT NOT NULL REFERENCES profiles(key) ON DELETE CASCADE,
-        status    TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
-        created   INTEGER NOT NULL,
-        updated   INTEGER NOT NULL,
-        PRIMARY KEY (requester, addressee)
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS friendships_addressee ON friendships(addressee);
-    CREATE TABLE IF NOT EXISTS reports (
-        id               INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused
-        reporter         TEXT NOT NULL,     -- name key
-        reporter_created INTEGER NOT NULL,  -- with the key: this owner of the name
-        reporter_name    TEXT NOT NULL,
-        reported         TEXT NOT NULL,     -- name key
-        reported_name    TEXT NOT NULL,
-        reported_created INTEGER NOT NULL,  -- tells a later owner of the name apart
-        reason           TEXT NOT NULL,
-        details          TEXT NOT NULL,
-        created          INTEGER NOT NULL,
-        status           TEXT NOT NULL CHECK (status IN ('open', 'closed')),
-        closed           INTEGER,
-        outcome          TEXT
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS reports_one_open ON reports(reporter, reporter_created) WHERE status = 'open';
-    CREATE INDEX IF NOT EXISTS reports_created ON reports(created);
-    CREATE TABLE IF NOT EXISTS bans (
-        id      INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused
-        kind    TEXT NOT NULL CHECK (kind IN ('name', 'ip')),
-        value   TEXT NOT NULL,     -- name key, or the address in canonical form
-        name    TEXT NOT NULL,     -- the banned profile's spelling (for an address: the profile it was banned with)
-        reason  TEXT NOT NULL,
-        detail  TEXT NOT NULL,
-        created INTEGER NOT NULL,  -- an address ban ends IP_BAN_DAYS after it
-        UNIQUE (kind, value)
-    );
-";
-
 /// What [`Registry::link_check`] found.
 enum Linkable {
     /// Tied to that Discord account already: its spelling.
@@ -421,166 +372,7 @@ impl Registry {
             Some(p) if p.extension().is_some_and(|e| e == "json") => (Some(p.with_extension("db")), Some(p.to_path_buf())),
             Some(p) => (Some(p.to_path_buf()), Some(p.with_extension("json"))),
         };
-        let conn = match &db_path {
-            Some(p) => Connection::open(p).map_err(|e| RegistryError::Io(format!("{}: {e}", p.display())))?,
-            None => Connection::open_in_memory()?,
-        };
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        // Per connection, and a no-op inside a transaction: set it first.
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SCHEMA)?;
-        // Databases made before reports had a kind (1.2.0) get the column, every row a voice report.
-        let has_kind: bool =
-            conn.query_row("SELECT COUNT(*) FROM pragma_table_info('reports') WHERE name = 'kind'", [], |r| r.get::<_, i64>(0))? > 0;
-        if !has_kind {
-            conn.execute_batch("ALTER TABLE reports ADD COLUMN kind TEXT NOT NULL DEFAULT 'voice';")?;
-        }
-        // Consent to the server's privacy policy (1.3.1): the SHA-256 of the text accepted, and when.
-        let has_privacy: bool = conn
-            .query_row("SELECT COUNT(*) FROM pragma_table_info('profiles') WHERE name = 'privacy_version'", [], |r| r.get::<_, i64>(0))?
-            > 0;
-        if !has_privacy {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN privacy_version TEXT; ALTER TABLE profiles ADD COLUMN privacy_at INTEGER;")?;
-        }
-        // The account id. Rows without one (older databases, or written by an older version since) get one now.
-        let has_uid: bool =
-            conn.query_row("SELECT COUNT(*) FROM pragma_table_info('profiles') WHERE name = 'uid'", [], |r| r.get::<_, i64>(0))? > 0;
-        if !has_uid {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN uid TEXT;")?;
-        }
-        conn.execute_batch(
-            "UPDATE profiles SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL;
-             CREATE UNIQUE INDEX IF NOT EXISTS profiles_uid ON profiles(uid);",
-        )?;
-        // The Discord account a gamertag belongs to (`[discord]`), one gamertag per Discord account; and on a name ban,
-        // the banned profile's Discord account, which then makes no other gamertag.
-        let has_col = |table: &str, col: &str| -> Result<bool, rusqlite::Error> {
-            conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [col], |r| r.get::<_, i64>(0))
-                .map(|n| n > 0)
-        };
-        if !has_col("profiles", "discord_id")? {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN discord_id TEXT;")?;
-        }
-        if !has_col("bans", "discord_id")? {
-            conn.execute_batch("ALTER TABLE bans ADD COLUMN discord_id TEXT;")?;
-        }
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS profiles_discord ON profiles(discord_id) WHERE discord_id IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS bans_discord ON bans(discord_id) WHERE discord_id IS NOT NULL;",
-        )?;
-        // Since when a gamertag has had no Discord account (made, untied): `[discord] delete_untied_after_hours` counts
-        // from it. Gamertags already untied when the column is added count from then.
-        if !has_col("profiles", "untied_since")? {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN untied_since INTEGER;")?;
-            conn.execute("UPDATE profiles SET untied_since = ?1 WHERE discord_id IS NULL", [now])?;
-        }
-        // The avatar of the Discord account a gamertag is tied to, as the bot sends it (a hash, never a picture), so
-        // friends lists can link to Discord's own copy. Cleared when the gamertag is untied.
-        if !has_col("profiles", "discord_avatar")? {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN discord_avatar TEXT;")?;
-        }
-        // That picture's name in the addresses of our own (`crate::pictures`): a random one, another whenever the picture is
-        // another, none for a gamertag that isn't tied. The database sees to it itself, whatever changes the row.
-        if !has_col("profiles", "picture")? {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN picture TEXT;")?;
-        }
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS profiles_picture ON profiles(picture) WHERE picture IS NOT NULL;
-             CREATE TRIGGER IF NOT EXISTS picture_of_a_new_profile AFTER INSERT ON profiles WHEN NEW.discord_id IS NOT NULL
-             BEGIN UPDATE profiles SET picture = lower(hex(randomblob(16))) WHERE key = NEW.key; END;
-             CREATE TRIGGER IF NOT EXISTS picture_of_a_changed_profile AFTER UPDATE OF discord_id, discord_avatar ON profiles
-             WHEN NEW.discord_id IS NOT OLD.discord_id OR NEW.discord_avatar IS NOT OLD.discord_avatar
-             BEGIN UPDATE profiles SET picture = CASE WHEN NEW.discord_id IS NULL THEN NULL ELSE lower(hex(randomblob(16))) END WHERE key = NEW.key; END;
-             UPDATE profiles SET picture = lower(hex(randomblob(16))) WHERE discord_id IS NOT NULL AND picture IS NULL;",
-        )?;
-        // The Discord server's rules, as agreed to on the Discord sign-in page (`[discord] oauth_agreement`): the
-        // SHA-256 of their text, and when. Gone with the profile.
-        if !has_col("profiles", "rules_version")? {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN rules_version TEXT; ALTER TABLE profiles ADD COLUMN rules_at INTEGER;")?;
-        }
-        // Who sees a profile's friends list ([`FRIENDS_VISIBILITY`]): the player's own choice, "members" until they make one.
-        if !has_col("profiles", "friends_visible")? {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN friends_visible TEXT NOT NULL DEFAULT 'members';")?;
-        }
-        // Renames ([`Registry::rename`]: once per [`RENAME_EVERY`]) and the Discord account a gamertag was last tied to
-        // (kept when untied), so an account that leaves the Discord server is kept like a deleted one, not erased.
-        if !has_col("profiles", "renamed_at")? {
-            conn.execute_batch("ALTER TABLE profiles ADD COLUMN renamed_at INTEGER;")?;
-        }
-        if !has_col("profiles", "discord_ever")? {
-            conn.execute_batch(
-                "ALTER TABLE profiles ADD COLUMN discord_ever TEXT;
-                 UPDATE profiles SET discord_ever = discord_id WHERE discord_id IS NOT NULL;",
-            )?;
-        }
-        // Accounts are never erased once they played (deleted, inactive, left the Discord server): what moderation needs
-        // stays (the account id, its names, its Discord account, when; bans and reports are their own tables) so a
-        // cheater can't run away, and signing in with that Discord account again brings the account back. Every name an
-        // account gave up is kept, and held from others for [`NAME_HOLD`] after a rename or a delete.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS deleted_accounts (
-                 uid        TEXT PRIMARY KEY,
-                 key        TEXT NOT NULL,      -- its last gamertag
-                 name       TEXT NOT NULL,
-                 discord_id TEXT,               -- the Discord account it was (last) tied to
-                 created    INTEGER NOT NULL,
-                 deleted    INTEGER NOT NULL,
-                 why        TEXT NOT NULL       -- deleted | inactive | untied
-             ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS deleted_accounts_key ON deleted_accounts(key);
-             CREATE INDEX IF NOT EXISTS deleted_accounts_discord ON deleted_accounts(discord_id) WHERE discord_id IS NOT NULL;
-             CREATE TABLE IF NOT EXISTS name_history (
-                 uid   TEXT NOT NULL,
-                 key   TEXT NOT NULL,
-                 name  TEXT NOT NULL,
-                 until INTEGER NOT NULL,        -- when the account gave it up
-                 why   TEXT NOT NULL            -- renamed | deleted | inactive | untied
-             );
-             CREATE INDEX IF NOT EXISTS name_history_key ON name_history(key);
-             CREATE INDEX IF NOT EXISTS name_history_uid ON name_history(uid);",
-        )?;
-        // Device keys (Discord sign-in): each device its own, beside the PIN. Gone with the profile.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS device_keys (
-                 key       TEXT NOT NULL REFERENCES profiles(key) ON DELETE CASCADE,
-                 id        TEXT NOT NULL,
-                 hash      TEXT NOT NULL,      -- SHA-256 of the secret
-                 label     TEXT NOT NULL,
-                 created   INTEGER NOT NULL,
-                 last_seen INTEGER NOT NULL,
-                 PRIMARY KEY (key, id)
-             ) WITHOUT ROWID;",
-        )?;
-        // Play keys: what a launcher hands a game instead of the player's own key ([`Registry::add_play_key`]). In a
-        // table of their own, so a version from before them takes none of them for a device key; they follow a rename by
-        // themselves, so it can still rename an account that has some.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS play_keys (
-                 key       TEXT NOT NULL REFERENCES profiles(key) ON DELETE CASCADE ON UPDATE CASCADE,
-                 id        TEXT NOT NULL,
-                 hash      TEXT NOT NULL,      -- SHA-256 of the secret
-                 game      TEXT NOT NULL,
-                 device    TEXT NOT NULL,      -- the device key it was made with; '' the PIN
-                 created   INTEGER NOT NULL,
-                 last_seen INTEGER NOT NULL,
-                 PRIMARY KEY (key, id)
-             ) WITHOUT ROWID;",
-        )?;
-        // The app a player gave a play key to on the network's site ('': a launcher made it), and what it called the device.
-        if !has_col("play_keys", "app")? {
-            conn.execute_batch("ALTER TABLE play_keys ADD COLUMN app TEXT NOT NULL DEFAULT ''; ALTER TABLE play_keys ADD COLUMN label TEXT NOT NULL DEFAULT '';")?;
-        }
-        // The play key it was made with ('': none), and goes with, whatever ends that one.
-        if !has_col("play_keys", "parent")? {
-            conn.execute_batch("ALTER TABLE play_keys ADD COLUMN parent TEXT NOT NULL DEFAULT '';")?;
-        }
-        conn.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS play_keys_end_together AFTER DELETE ON play_keys
-             BEGIN DELETE FROM play_keys WHERE key = OLD.key AND parent = OLD.id; END;",
-        )?;
-        conn.execute_batch(crate::apps::SCHEMA)?;
-        conn.execute_batch(crate::crossplay::SCHEMA)?;
+        let conn = db::open(db_path.as_deref())?;
         let r = Self {
             db: Mutex::new(conn),
             path: db_path,
@@ -607,8 +399,8 @@ impl Registry {
         let tx = db.transaction()?;
         for p in &f.profiles {
             tx.execute(
-                "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen, uid) VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(16))))",
-                params![names::key(&p.name), p.name, p.pin_hash, p.created as i64, p.last_seen as i64],
+                "INSERT INTO profiles (key, name, pin_hash, created, last_seen, uid) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                params![names::key(&p.name), p.name, p.pin_hash, p.created as i64, p.last_seen as i64, random_uid()],
             )?;
         }
         tx.commit()?;
@@ -643,7 +435,7 @@ impl Registry {
 
     /// This account was used.
     pub(crate) fn seen(&self, uid: &str, now: u64) {
-        if let Err(e) = self.db.lock().unwrap().execute("UPDATE profiles SET last_seen = MAX(last_seen, ?2) WHERE uid = ?1", params![uid, now as i64]) {
+        if let Err(e) = self.db.lock().unwrap().execute("UPDATE profiles SET last_seen = ?2 WHERE uid = ?1 AND last_seen < ?2", params![uid, now as i64]) {
             eprintln!("identity: when {uid} was last seen: {e}");
         }
     }
@@ -651,7 +443,7 @@ impl Registry {
     fn row(db: &Connection, key: &str) -> Result<Option<Row>, RegistryError> {
         Ok(db
             .query_row(&format!("SELECT name, pin_hash, last_seen, {STAYS} FROM profiles WHERE key = ?1"), [key], |r| {
-                Ok(Row { name: r.get(0)?, pin_hash: r.get(1)?, last_seen: r.get::<_, i64>(2)? as u64, stays: r.get(3)? })
+                Ok(Row { name: r.get(0)?, pin_hash: r.get(1)?, last_seen: r.get::<i64>(2)? as u64, stays: r.get(3)? })
             })
             .optional()?)
     }
@@ -741,7 +533,8 @@ impl Registry {
             .optional()?;
         let Some((uid, name, created, discord)) = row else { return Ok(false) };
         db.execute(
-            "INSERT OR REPLACE INTO deleted_accounts (uid, key, name, discord_id, created, deleted, why) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO deleted_accounts (uid, key, name, discord_id, created, deleted, why) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (uid) DO UPDATE SET key = ?2, name = ?3, discord_id = ?4, created = ?5, deleted = ?6, why = ?7",
             params![uid, key, name, discord, created, now as i64, why],
         )?;
         db.execute("INSERT INTO name_history (uid, key, name, until, why) VALUES (?1, ?2, ?3, ?4, ?5)", params![uid, key, name, now as i64, why])?;
@@ -786,11 +579,11 @@ impl Registry {
         // A row that's still here is live: another registration won the race.
         let untied_since = discord.is_none().then_some(now as i64);
         let n = match tx.execute(
-            "INSERT OR IGNORE INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id, discord_ever, untied_since)
-             VALUES (?1, ?2, ?3, ?4, ?7, ?8, ?5, ?5, ?6)",
+            "INSERT INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id, discord_ever, untied_since)
+             VALUES (?1, ?2, ?3, ?4, ?7, ?8, ?5, ?5, ?6) ON CONFLICT DO NOTHING",
             params![key, name, hash, created, discord, untied_since, now as i64, uid],
         ) {
-            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
+            Err(db::Error::Constraint(_)) => {
                 return Err(discord_has("another gamertag")); // tied by a race since the check
             }
             r => r?,
@@ -881,7 +674,7 @@ impl Registry {
                 "SELECT COUNT(*) FROM name_history h WHERE key = ?1 AND until > ?2 AND why = 'deleted'
                      AND NOT EXISTS (SELECT 1 FROM profiles p WHERE p.uid = h.uid)",
                 params![names::key(name), since],
-                |r| r.get::<_, i64>(0),
+                |r| r.get::<i64>(0),
             )
             .unwrap_or(0)
             > 0;
@@ -917,12 +710,12 @@ impl Registry {
         let label = if label.is_empty() { "Device".to_string() } else { label };
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        if tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&key], |r| r.get::<_, i64>(0))? == 0 {
+        if tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&key], |r| r.get::<i64>(0))? == 0 {
             return Err(RegistryError::NotFound);
         }
         tx.execute(
             "DELETE FROM device_keys WHERE key = ?1 AND id IN
-                 (SELECT id FROM device_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC LIMIT -1 OFFSET ?2)",
+                 (SELECT id FROM device_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC LIMIT 1000000 OFFSET ?2)",
             params![key, (MAX_DEVICES - 1) as i64],
         )?;
         tx.execute(
@@ -976,7 +769,7 @@ impl Registry {
         let key = names::key(name);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        if tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&key], |r| r.get::<_, i64>(0))? == 0 {
+        if tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&key], |r| r.get::<i64>(0))? == 0 {
             return Err(RegistryError::NotFound);
         }
         let label = clean_text(label, 40).replace('\n', " ");
@@ -1001,7 +794,7 @@ impl Registry {
             tx.execute(
                 &format!(
                     "DELETE FROM play_keys WHERE key = ?1 AND id IN
-                         (SELECT id FROM play_keys WHERE key = ?1 AND parent = ?4 AND {same} ORDER BY last_seen DESC, created DESC LIMIT -1 OFFSET ?2)"
+                         (SELECT id FROM play_keys WHERE key = ?1 AND parent = ?4 AND {same} ORDER BY last_seen DESC, created DESC LIMIT 1000000 OFFSET ?2)"
                 ),
                 params![key, (keep - 1) as i64, game, parent],
             )?;
@@ -1016,22 +809,19 @@ impl Registry {
     /// The play keys of `name`, the latest used first.
     pub fn play_keys(&self, name: &str) -> Vec<PlayKey> {
         let db = self.db.lock().unwrap();
-        let Ok(mut st) = db.prepare("SELECT id, game, device, created, last_seen, app, label, parent FROM play_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC, id") else {
-            return vec![];
-        };
-        st.query_map([names::key(name)], |r| {
+        let sql = "SELECT id, game, device, created, last_seen, app, label, parent FROM play_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC, id";
+        db.query(sql, [names::key(name)], |r| {
             Ok(PlayKey {
                 id: r.get(0)?,
-                game: Some(r.get::<_, String>(1)?).filter(|g| g != EVERY_GAME),
-                device: Some(r.get::<_, String>(2)?).filter(|d| !d.is_empty()),
-                app: Some(r.get::<_, String>(5)?).filter(|a| !a.is_empty()),
+                game: Some(r.get::<String>(1)?).filter(|g| g != EVERY_GAME),
+                device: Some(r.get::<String>(2)?).filter(|d| !d.is_empty()),
+                app: Some(r.get::<String>(5)?).filter(|a| !a.is_empty()),
                 label: r.get(6)?,
-                parent: Some(r.get::<_, String>(7)?).filter(|p| !p.is_empty()),
-                created: r.get::<_, i64>(3)? as u64,
-                last_seen: r.get::<_, i64>(4)? as u64,
+                parent: Some(r.get::<String>(7)?).filter(|p| !p.is_empty()),
+                created: r.get::<i64>(3)? as u64,
+                last_seen: r.get::<i64>(4)? as u64,
             })
         })
-        .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
     }
 
@@ -1057,13 +847,9 @@ impl Registry {
     /// The devices that signed `name` in with Discord, the latest used first.
     pub fn devices(&self, name: &str) -> Vec<Device> {
         let db = self.db.lock().unwrap();
-        let Ok(mut st) = db.prepare("SELECT id, label, created, last_seen FROM device_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC") else {
-            return vec![];
-        };
-        st.query_map([names::key(name)], |r| {
-            Ok(Device { id: r.get(0)?, label: r.get(1)?, created: r.get::<_, i64>(2)? as u64, last_seen: r.get::<_, i64>(3)? as u64 })
+        db.query("SELECT id, label, created, last_seen FROM device_keys WHERE key = ?1 ORDER BY last_seen DESC, created DESC", [names::key(name)], |r| {
+            Ok(Device { id: r.get(0)?, label: r.get(1)?, created: r.get::<i64>(2)? as u64, last_seen: r.get::<i64>(3)? as u64 })
         })
-        .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
     }
 
@@ -1142,7 +928,7 @@ impl Registry {
     pub fn rules_of(&self, name: &str) -> Option<(String, u64)> {
         let db = self.db.lock().unwrap();
         db.query_row("SELECT rules_version, rules_at FROM profiles WHERE key = ?1 AND rules_version IS NOT NULL", [names::key(name)], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            Ok((r.get::<String>(0)?, r.get::<i64>(1)? as u64))
         })
         .optional()
         .ok()
@@ -1178,7 +964,7 @@ impl Registry {
     /// Who sees `name`'s friends list: one of [`FRIENDS_VISIBILITY`] ("members" for no such profile).
     pub fn friends_visible(&self, name: &str) -> String {
         let db = self.db.lock().unwrap();
-        db.query_row("SELECT friends_visible FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get::<_, String>(0))
+        db.query_row("SELECT friends_visible FROM profiles WHERE key = ?1", [names::key(name)], |r| r.get::<String>(0))
             .optional()
             .ok()
             .flatten()
@@ -1261,7 +1047,7 @@ impl Registry {
         ) {
             Ok(0) => Err(RegistryError::NotFound),
             Ok(_) => Ok(spelling.to_string()),
-            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => Err(discord_has("another gamertag")),
+            Err(db::Error::Constraint(_)) => Err(discord_has("another gamertag")),
             Err(e) => Err(e.into()),
         }
     }
@@ -1298,11 +1084,9 @@ impl Registry {
         let tx = db.transaction()?;
         let mut changed = 0;
         {
-            let mut st = tx.prepare(
-                "UPDATE profiles SET discord_avatar = ?2 WHERE discord_id = ?1 AND discord_avatar IS NOT ?2",
-            )?;
+            let sql = "UPDATE profiles SET discord_avatar = ?2 WHERE discord_id = ?1 AND discord_avatar IS DISTINCT FROM ?2";
             for (id, avatar) in avatars {
-                changed += st.execute(params![id, avatar])?;
+                changed += tx.execute(sql, params![id, avatar])?;
             }
         }
         tx.commit()?;
@@ -1333,13 +1117,14 @@ impl Registry {
         let cutoff = now.saturating_sub(after_secs) as i64;
         let db = self.db.lock().unwrap();
         let rows: Vec<(String, String, i64, bool)> = db
-            .prepare(
+            .query(
                 &format!(
                     "SELECT key, name, created, discord_ever IS NOT NULL FROM profiles
                      WHERE discord_id IS NULL AND untied_since IS NOT NULL AND untied_since < ?1 AND NOT {STAYS}"
                 ),
+                [cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .and_then(|mut st| st.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
             .unwrap_or_default();
         let mut gone = Vec::new();
         for (key, name, created, was_tied) in rows.into_iter().filter(|(k, ..)| !self.reserved.contains(k)) {
@@ -1364,14 +1149,13 @@ impl Registry {
     /// How many gamertags have no Discord account (made or untied, not tied since).
     pub fn untied_count(&self) -> usize {
         let db = self.db.lock().unwrap();
-        db.query_row("SELECT COUNT(*) FROM profiles WHERE discord_id IS NULL", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
+        db.query_row("SELECT COUNT(*) FROM profiles WHERE discord_id IS NULL", (), |r| r.get::<i64>(0)).unwrap_or(0) as usize
     }
 
     /// Every Discord account tied to a gamertag (the bot unties those no longer in the server).
     pub fn linked_discord_ids(&self) -> Result<Vec<String>, RegistryError> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT discord_id FROM profiles WHERE discord_id IS NOT NULL ORDER BY discord_id")?;
-        let ids = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+        let ids = db.query("SELECT discord_id FROM profiles WHERE discord_id IS NOT NULL ORDER BY discord_id", (), |r| r.get(0))?;
         Ok(ids)
     }
 
@@ -1398,8 +1182,7 @@ impl Registry {
         let cutoff = now.saturating_sub(self.expire_secs) as i64;
         let db = self.db.lock().unwrap();
         let keys: Vec<String> = db
-            .prepare(&format!("SELECT key FROM profiles WHERE last_seen < ?1 AND NOT {STAYS}"))
-            .and_then(|mut st| st.query_map([cutoff], |r| r.get(0))?.collect())
+            .query(&format!("SELECT key FROM profiles WHERE last_seen < ?1 AND NOT {STAYS}"), [cutoff], |r| r.get(0))
             .unwrap_or_default();
         keys.iter().filter(|k| !self.reserved.contains(k)).filter(|k| Self::retire(&db, k, now, "inactive").unwrap_or(false)).count()
     }
@@ -1437,13 +1220,13 @@ impl Registry {
         if newk != old {
             // An expired profile on the new name is put away first, as a registration would.
             self.retire_expired(&tx, &newk, now)?;
-            let taken: bool = tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&newk], |r| r.get::<_, i64>(0))? > 0;
+            let taken: bool = tx.query_row("SELECT COUNT(*) FROM profiles WHERE key = ?1", [&newk], |r| r.get::<i64>(0))? > 0;
             if taken || Self::holder(&tx, &newk, now).is_some_and(|h| h != uid) {
                 return Err(RegistryError::Taken);
             }
         }
         // The children's keys move after the profile's, checked at the commit.
-        tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+        tx.links_at_the_end()?;
         tx.execute("UPDATE profiles SET key = ?2, name = ?3, renamed_at = ?4 WHERE key = ?1", params![old, newk, new, now as i64])?;
         if newk != old {
             tx.execute("UPDATE friendships SET requester = ?2 WHERE requester = ?1", params![old, newk])?;
@@ -1477,8 +1260,7 @@ impl Registry {
             .flatten()
             .or_else(|| db.query_row("SELECT uid FROM name_history WHERE key = ?1 ORDER BY until DESC LIMIT 1", [&key], |r| r.get(0)).optional().ok().flatten())?;
         let names: Vec<(String, u64, String)> = db
-            .prepare("SELECT name, until, why FROM name_history WHERE uid = ?1 ORDER BY until")
-            .and_then(|mut st| st.query_map([&uid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)))?.collect())
+            .query("SELECT name, until, why FROM name_history WHERE uid = ?1 ORDER BY until", [&uid], |r| Ok((r.get(0)?, r.get::<i64>(1)? as u64, r.get(2)?)))
             .unwrap_or_default();
         let away: Option<String> = db.query_row("SELECT why FROM deleted_accounts WHERE uid = ?1", [&uid], |r| r.get(0)).optional().ok().flatten();
         Some((uid, names, away))
@@ -1486,16 +1268,13 @@ impl Registry {
 
     pub fn count(&self) -> usize {
         let db = self.db.lock().unwrap();
-        db.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
+        db.query_row("SELECT COUNT(*) FROM profiles", (), |r| r.get::<i64>(0)).unwrap_or(0) as usize
     }
 
     pub fn list(&self) -> Vec<(String, u64, u64, bool)> {
         let db = self.db.lock().unwrap();
         let rows: Vec<(String, u64, u64)> = db
-            .prepare("SELECT name, created, last_seen FROM profiles ORDER BY key")
-            .and_then(|mut st| {
-                st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))?.collect()
-            })
+            .query("SELECT name, created, last_seen FROM profiles ORDER BY key", (), |r| Ok((r.get(0)?, r.get::<i64>(1)? as u64, r.get::<i64>(2)? as u64)))
             .unwrap_or_default();
         rows.into_iter().map(|(n, c, l)| (n.clone(), c, l, self.is_reserved(&n))).collect()
     }
@@ -1508,7 +1287,7 @@ impl Registry {
     }
 
     fn count_where(db: &Connection, sql: &str, key: &str) -> Result<usize, RegistryError> {
-        Ok(db.query_row(sql, [key], |r| r.get::<_, i64>(0))? as usize)
+        Ok(db.query_row(sql, [key], |r| r.get::<i64>(0))? as usize)
     }
 
     fn accepted_count(db: &Connection, key: &str) -> Result<usize, RegistryError> {
@@ -1621,7 +1400,7 @@ impl Registry {
             return Ok(());
         }
         // What is left between them, if anything, is a friendship that this caller doesn't end.
-        if db.query_row(&format!("SELECT COUNT(*) FROM friendships WHERE {THE_TWO}"), params![mk, ok], |r| r.get::<_, i64>(0))? > 0 {
+        if db.query_row(&format!("SELECT COUNT(*) FROM friendships WHERE {THE_TWO}"), params![mk, ok], |r| r.get::<i64>(0))? > 0 {
             return Err(RegistryError::PlayKey);
         }
         Err(friend_err("REQUEST_NOT_FOUND", format!("{other} isn't on your friends list")))
@@ -1631,28 +1410,28 @@ impl Registry {
     pub fn friend_lists(&self, me: &str) -> Result<FriendLists, RegistryError> {
         let mk = names::key(me);
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
+        let rows = db.query(
             "SELECT p.name, f.status, f.requester = ?1, f.created, p.discord_id, p.discord_avatar, p.picture
              FROM friendships f JOIN profiles p
                ON p.key = CASE WHEN f.requester = ?1 THEN f.addressee ELSE f.requester END
              WHERE f.requester = ?1 OR f.addressee = ?1
              ORDER BY p.key",
+            [&mk],
+            |r| {
+                Ok((
+                    r.get::<String>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<bool>(2)?,
+                    r.get::<i64>(3)? as u64,
+                    match r.get(4)? {
+                        Some(discord) => Some(Face { discord, avatar: r.get(5)?, picture: r.get(6)? }),
+                        None => None,
+                    },
+                ))
+            },
         )?;
-        let rows = st.query_map([&mk], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, bool>(2)?,
-                r.get::<_, i64>(3)? as u64,
-                match r.get(4)? {
-                    Some(discord) => Some(Face { discord, avatar: r.get(5)?, picture: r.get(6)? }),
-                    None => None,
-                },
-            ))
-        })?;
         let mut out = FriendLists::default();
-        for row in rows {
-            let (name, status, mine, since, face) = row?;
+        for (name, status, mine, since, face) in rows {
             match (status.as_str(), mine) {
                 ("accepted", _) => {
                     if let Some(face) = face {
@@ -1680,14 +1459,10 @@ impl Registry {
              WHERE f.status = 'accepted' AND (f.requester IN ({marks}) OR f.addressee IN ({marks}))"
         );
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::ToSql> = keys.iter().chain(keys.iter()).map(|k| k as &dyn rusqlite::ToSql).collect();
-        let rows = st.query_map(params.as_slice(), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-        })?;
+        let both: Vec<_> = keys.iter().chain(keys.iter()).map(ToValue::to_value).collect();
+        let rows = db.query(&sql, both, |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?, r.get::<String>(2)?, r.get::<String>(3)?)))?;
         let mut out = vec![];
-        for row in rows {
-            let (rk, ak, rn, an) = row?;
+        for (rk, ak, rn, an) in rows {
             out.push((rk, an));
             out.push((ak, rn));
         }
@@ -1701,7 +1476,7 @@ impl Registry {
         db.query_row(
             "SELECT privacy_version, privacy_at FROM profiles WHERE key = ?1 AND privacy_version IS NOT NULL",
             [names::key(name)],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0) as u64)),
+            |r| Ok((r.get::<String>(0)?, r.get::<Option<i64>>(1)?.unwrap_or(0) as u64)),
         )
         .optional()
         .ok()
@@ -1743,16 +1518,17 @@ impl Registry {
     /// The accepted friends of the account `uid`, as (name, uid), alphabetical. `None`: no such account (any more).
     pub fn friends_of_uid(&self, uid: &str) -> Result<Option<Vec<(String, String)>>, RegistryError> {
         let db = self.db.lock().unwrap();
-        let Some(key) = db.query_row("SELECT key FROM profiles WHERE uid = ?1", [uid], |r| r.get::<_, String>(0)).optional()? else {
+        let Some(key) = db.query_row("SELECT key FROM profiles WHERE uid = ?1", [uid], |r| r.get::<String>(0)).optional()? else {
             return Ok(None);
         };
-        let mut st = db.prepare(
+        let rows = db.query(
             "SELECT p.name, p.uid FROM friendships f JOIN profiles p
                ON p.key = CASE WHEN f.requester = ?1 THEN f.addressee ELSE f.requester END
              WHERE f.status = 'accepted' AND (f.requester = ?1 OR f.addressee = ?1) ORDER BY p.key",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let rows = st.query_map([&key], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(Some(rows.collect::<Result<_, _>>()?))
+        Ok(Some(rows))
     }
 
     /// Which of the accounts `among` are friends of the account `uid`. `None`: no such account (any more).
@@ -1765,10 +1541,9 @@ impl Registry {
     /// Which of these account ids no account has (any more: deleted, expired, released).
     pub fn which_are_gone(&self, uids: &[String]) -> Result<Vec<String>, RegistryError> {
         let db = self.db.lock().unwrap();
-        let mut there = db.prepare("SELECT 1 FROM profiles WHERE uid = ?1")?;
         let mut gone = Vec::new();
         for uid in uids {
-            if !there.exists([uid])? {
+            if db.query_row("SELECT 1 FROM profiles WHERE uid = ?1", [uid], |_| Ok(())).optional()?.is_none() {
                 gone.push(uid.clone());
             }
         }
@@ -1787,17 +1562,17 @@ const MINE: &str = "reporter = ?1 AND reporter_created = (SELECT created FROM pr
 const REPORT_COLS: &str =
     "id, reporter_name, reported_name, reported_created, reason, details, created, status, closed, outcome, kind";
 
-fn report_row(r: &rusqlite::Row) -> rusqlite::Result<Report> {
+fn report_row(r: &db::Row) -> db::Result<Report> {
     Ok(Report {
         id: r.get(0)?,
         reporter: r.get(1)?,
         reported: r.get(2)?,
-        reported_created: r.get::<_, i64>(3)? as u64,
+        reported_created: r.get::<i64>(3)? as u64,
         reason: r.get(4)?,
         details: r.get(5)?,
-        created: r.get::<_, i64>(6)? as u64,
+        created: r.get::<i64>(6)? as u64,
         status: r.get(7)?,
-        closed: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        closed: r.get::<Option<i64>>(8)?.map(|v| v as u64),
         outcome: r.get(9)?,
         kind: r.get(10)?,
     })
@@ -1850,12 +1625,12 @@ impl Registry {
                 format!("you already have a report waiting for review (about {about}); withdraw it first"),
             ));
         }
-        tx.execute(
+        let id = tx.query_row(
             "INSERT INTO reports (reporter, reporter_created, reporter_name, reported, reported_name, reported_created, reason, details, created, status, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10) RETURNING id",
             params![mk, me_created, me_name, ok, other_name, other_created, reason, details, now as i64, kind],
+            |r| r.get(0),
         )?;
-        let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(Report {
             id,
@@ -1897,9 +1672,7 @@ impl Registry {
             _ => return Err(report_err("REPORT_INVALID", "status: open | closed | all")),
         };
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare(&format!("SELECT {REPORT_COLS} FROM reports {filter} ORDER BY created, id"))?;
-        let rows = st.query_map([status], report_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        Ok(db.query(&format!("SELECT {REPORT_COLS} FROM reports {filter} ORDER BY created, id"), [status], report_row)?)
     }
 
     /// Admin: mark a report reviewed, with a short note of what was done.
@@ -1934,7 +1707,7 @@ impl Registry {
 
 // ---- bans ----------------------------------------------------------------------------------
 
-fn ban_row(r: &rusqlite::Row) -> rusqlite::Result<Ban> {
+fn ban_row(r: &db::Row) -> db::Result<Ban> {
     let (kind, created): (String, i64) = (r.get(1)?, r.get(6)?);
     let created = created as u64;
     let expires = (kind == "ip").then(|| created + IP_BAN_DAYS * DAY);
@@ -1949,8 +1722,8 @@ impl Registry {
         let spelling: Option<String> = db.query_row("SELECT name FROM profiles WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
         // With the profile's Discord account, if it has one: that account makes no other gamertag.
         let n = db.execute(
-            "INSERT OR IGNORE INTO bans (kind, value, name, reason, detail, created, discord_id)
-             VALUES ('name', ?1, ?2, ?3, ?4, ?5, (SELECT discord_id FROM profiles WHERE key = ?1))",
+            "INSERT INTO bans (kind, value, name, reason, detail, created, discord_id)
+             VALUES ('name', ?1, ?2, ?3, ?4, ?5, (SELECT discord_id FROM profiles WHERE key = ?1)) ON CONFLICT DO NOTHING",
             params![key, spelling.as_deref().unwrap_or(name.trim()), clean_text(reason, 100), clean_text(detail, 300), now as i64],
         )?;
         Ok(n > 0)
@@ -1963,7 +1736,7 @@ impl Registry {
         let db = self.db.lock().unwrap();
         let value = format!("discord:{discord}");
         let n = db.execute(
-            "INSERT OR IGNORE INTO bans (kind, value, name, reason, detail, created, discord_id) VALUES ('name', ?1, ?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO bans (kind, value, name, reason, detail, created, discord_id) VALUES ('name', ?1, ?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
             params![value, clean_text(reason, 100), clean_text(detail, 300), now as i64, discord],
         )?;
         Ok(n > 0)
@@ -1973,12 +1746,15 @@ impl Registry {
     /// profile it is banned with. `false`: not an address that can be banned ([`ip_key`]).
     pub fn ban_ip(&self, ip: &str, name: &str, reason: &str, detail: &str, now: u64) -> Result<bool, RegistryError> {
         let Some(ip) = ip_key(ip) else { return Ok(false) };
-        let db = self.db.lock().unwrap();
-        // REPLACE: a renewed ban is a new row (and id), so the lobby's revision moves.
-        db.execute(
-            "INSERT OR REPLACE INTO bans (kind, value, name, reason, detail, created) VALUES ('ip', ?1, ?2, ?3, ?4, ?5)",
+        let mut db = self.db.lock().unwrap();
+        // A renewed ban is a new row (and id), so the lobby's revision moves.
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM bans WHERE kind = 'ip' AND value = ?1", [&ip])?;
+        tx.execute(
+            "INSERT INTO bans (kind, value, name, reason, detail, created) VALUES ('ip', ?1, ?2, ?3, ?4, ?5)",
             params![ip, name.trim(), clean_text(reason, 100), clean_text(detail, 300), now as i64],
         )?;
+        tx.commit()?;
         Ok(true)
     }
 
@@ -2003,8 +1779,7 @@ impl Registry {
     /// Every ban in force at `now`, oldest first.
     pub fn bans(&self, now: u64) -> Result<Vec<Ban>, RegistryError> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT id, kind, value, name, reason, detail, created FROM bans ORDER BY id")?;
-        let rows = st.query_map([], ban_row)?.collect::<Result<Vec<_>, _>>()?;
+        let rows = db.query("SELECT id, kind, value, name, reason, detail, created FROM bans ORDER BY id", (), ban_row)?;
         Ok(rows.into_iter().filter(|b| !b.expires.is_some_and(|e| now >= e)).collect())
     }
 
@@ -2041,7 +1816,10 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::Connection; // databases that older versions made
+
     use super::*;
+    use crate::db::sqlite::SCHEMA;
 
     #[test]
     fn bans_names_for_good_and_addresses_for_fourteen_days() {
@@ -2465,7 +2243,7 @@ mod tests {
             c.execute(
                 "INSERT INTO reports (reporter, reporter_created, reporter_name, reported, reported_name, reported_created, reason, details, created, status)
                  VALUES ('ana', 1, 'ana', 'bia', 'bia', 1, 'hate', '', 1, 'open')",
-                [],
+                (),
             )
             .unwrap();
         }
@@ -2549,8 +2327,8 @@ mod tests {
         {
             let c = Connection::open(&path).unwrap();
             c.execute_batch(SCHEMA).unwrap(); // SCHEMA has no discord_id: that is the ALTER in open
-            c.execute("INSERT INTO profiles (key, name, pin_hash, created, last_seen) VALUES ('ana', 'Ana', 'x', 1, 1)", []).unwrap();
-            c.execute("INSERT INTO bans (kind, value, name, reason, detail, created) VALUES ('name', 'bob', 'Bob', 'r', '', 1)", []).unwrap();
+            c.execute("INSERT INTO profiles (key, name, pin_hash, created, last_seen) VALUES ('ana', 'Ana', 'x', 1, 1)", ()).unwrap();
+            c.execute("INSERT INTO bans (kind, value, name, reason, detail, created) VALUES ('name', 'bob', 'Bob', 'r', '', 1)", ()).unwrap();
         }
         let r = Registry::open(Some(&path), &[], 0).unwrap();
         assert_eq!(r.discord_of("Ana"), None);
@@ -2688,7 +2466,7 @@ mod tests {
                              ALTER TABLE profiles ADD COLUMN uid TEXT; ALTER TABLE profiles ADD COLUMN discord_id TEXT;
                              ALTER TABLE bans ADD COLUMN discord_id TEXT;
                              ALTER TABLE reports ADD COLUMN kind TEXT NOT NULL DEFAULT 'voice';").unwrap();
-            c.execute("INSERT INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id) VALUES ('old', 'Old', 'x', 1, 1, 'u1', NULL)", []).unwrap();
+            c.execute("INSERT INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id) VALUES ('old', 'Old', 'x', 1, 1, 'u1', NULL)", ()).unwrap();
             c.execute("INSERT INTO profiles (key, name, pin_hash, created, last_seen, uid, discord_id) VALUES ('kept', 'Kept', 'x', 1, 1, 'u2', ?1)", [DA]).unwrap();
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -2710,7 +2488,7 @@ mod tests {
         r.register_discord("Ana", DA, 1000).unwrap();
         let first = r.face_of("Ana").unwrap().picture.unwrap();
         assert_eq!((first.len(), r.face_of_picture(&first).unwrap().discord.as_str()), (32, DA));
-        let db = |sql: &str| r.db.lock().unwrap().execute_batch(sql).unwrap();
+        let db = |sql: &str| assert_eq!(r.db.lock().unwrap().execute(sql, ()).unwrap(), 1);
         // What an older program does to it: it knows nothing of the column.
         db("UPDATE profiles SET last_seen = 2, discord_avatar = NULL WHERE key = 'ana'");
         assert_eq!(r.face_of("Ana").unwrap().picture.unwrap(), first, "nothing changed");
@@ -2737,12 +2515,9 @@ mod tests {
         {
             let mut db = r.db.lock().unwrap();
             let tx = db.transaction().unwrap();
-            tx.execute_batch(
-                "PRAGMA defer_foreign_keys = ON;
-                 UPDATE profiles SET key = 'annika', name = 'Annika' WHERE key = 'anna';
-                 UPDATE device_keys SET key = 'annika' WHERE key = 'anna';",
-            )
-            .unwrap();
+            tx.links_at_the_end().unwrap();
+            tx.execute("UPDATE profiles SET key = 'annika', name = 'Annika' WHERE key = 'anna'", ()).unwrap();
+            tx.execute("UPDATE device_keys SET key = 'annika' WHERE key = 'anna'", ()).unwrap();
             tx.commit().unwrap();
         }
         assert!(made.iter().all(|k| cred("Annika", k).is_ok()));

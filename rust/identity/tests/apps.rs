@@ -176,7 +176,7 @@ impl Idp {
     /// The app every test starts from: its app key.
     async fn star_blazer(&self) -> String {
         let fields = json!({"name": "Star Blazer", "contact": "dev@example.net", "description": "Ships.", "rooms": true, "servers": "listed",
-            "gameSource": "https://git.example.net/game", "serverSource": "https://git.example.net/server"});
+            "gameSource": "https://git.example.net/game", "serverSource": "https://git.example.net/server", "steamgriddb": 1234});
         let made = self.site(DEV, "apps", json!({"id": "starblazer", "kind": "game", "fields": fields})).await.ok();
         assert_eq!((made["app"]["state"].as_str(), made["app"]["developer"].as_str()), (Some("test"), Some("Dev")));
         let server = self.site(DEV, "apps/starblazer/servers", json!({"name": "Europe", "address": OURS})).await.ok();
@@ -535,7 +535,7 @@ async fn anyone_s_server_is_not_another_game_s() {
     let here = t.here("Ana", &t.sign_in(&key, PLAYER).await).await;
     let (server, records) = ("https://eu.moonracer.example", "https://records.moonracer.example");
     let fields = json!({"name": "Moon Racer", "contact": "dev@example.net", "description": "Karts.", "servers": "anyone", "records": records,
-        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server"});
+        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server", "steamgriddb": 1234});
     t.site(DEV, "apps", json!({"id": "moonracer", "kind": "game", "fields": fields})).await.ok();
     let added = t.site(DEV, "apps/moonracer/servers", json!({"name": "Europe", "address": server})).await.ok();
     // Until it is public, naming an address takes it from nobody.
@@ -573,7 +573,7 @@ async fn a_ban_that_ends_takes_no_address_back() {
     let ban = async |ban: bool| t.site(BOSS, "developers", json!({"name": "Dev", "ban": ban, "reason": "Sells seats."})).await;
     act("ban").await.ok();
     let fields = json!({"name": "Moon Racer", "contact": "ana@example.net", "description": "Karts.", "servers": "listed",
-        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server"});
+        "gameSource": "https://git.example.net/moon", "serverSource": "https://git.example.net/moon-server", "steamgriddb": 1234});
     t.site(PLAYER, "apps", json!({"id": "moonracer", "kind": "game", "fields": fields})).await.ok();
     let added = t.site(PLAYER, "apps/moonracer/servers", json!({"name": "Europe", "address": OURS})).await.ok();
     t.publish_app(PLAYER, "moonracer").await;
@@ -719,6 +719,53 @@ async fn a_launcher_gives_each_game_a_key_of_its_own() {
     t.site(DEV, "connected/end", json!({"key": own})).await;
     assert_eq!(t.post("presence", "", json!({"name": "Dev", "pin": second})).await.code(), "PIN_WRONG");
     assert_eq!(t.site_get(DEV, "connected").await.ok()["apps"].as_array().unwrap().len(), 1, "the game's own stays");
+}
+
+/// A patch that nobody approved names any app it likes. It gets a key from those alone who test that one.
+#[tokio::test]
+async fn a_key_for_testing_is_for_those_who_test_that_app() {
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    let fields = json!({"name": "Dock", "contact": "https://dock.example", "description": "Starts games.", "gameSource": "https://git.example.net/dock"});
+    let dock = t.site(DEV, "apps",json!({"id": "dock", "kind": "launcher", "fields": fields})).await.ok()["appKey"].as_str().unwrap().to_string();
+    t.publish_app(DEV, "dock").await;
+    let signed_in = async |name: &str, who: &str| {
+        let v = t.post("discord/oauth/begin", "", json!({"appKey": dock})).await.ok();
+        t.site(who, "authorize", json!({"code": v["code"], "allow": true})).await.ok();
+        t.here(name, t.poll(v["pollToken"].as_str().unwrap()).await["playKey"].as_str().unwrap()).await
+    };
+    let (dev, ana) = (signed_in("Dev", DEV).await, signed_in("Ana", PLAYER).await);
+    let ask = async |here: &str, body: Value| {
+        let r = t.post("play-keys", here, body).await;
+        if r.status == StatusCode::CREATED { "made".to_string() } else { r.code() }
+    };
+    let testing = |game: &str| json!({"game": game, "testing": true});
+
+    // In test: its developer. Ana gets a key without the word, as before, and no pass with it.
+    assert_eq!((ask(&dev, testing("starblazer")).await, ask(&ana, testing("starblazer")).await), ("made".into(), "APP_TEST_ONLY".into()));
+    assert_eq!(ask(&ana, json!({"game": "starblazer"})).await, "made");
+    // Public: everybody plays it, and still only who tests it gets a key for something that nobody looked at.
+    t.publish().await;
+    assert_eq!((ask(&dev, testing("starblazer")).await, ask(&ana, testing("starblazer")).await), ("made".into(), "APP_TEST_ONLY".into()));
+    assert_eq!(ask(&ana, json!({"game": "starblazer", "testing": false})).await, "made");
+    let link = t.site(DEV, "apps/starblazer/test-link", json!({})).await.ok()["testCode"].as_str().unwrap().to_string();
+    t.site(PLAYER, &format!("test/{link}"), json!({})).await.ok();
+    let r = t.post("play-keys", &ana, testing("starblazer")).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let game = t.here("Ana", r.json()["key"].as_str().unwrap()).await;
+    assert_eq!((t.pass(&game, OURS, None).await.as_str(), t.pass(&game, OURS, Some("oldgame")).await.as_str()), ("ok", "KEY_LIMITED"));
+    t.site(DEV, "apps/starblazer/testers/end", json!({"name": "Ana"})).await;
+    assert_eq!(ask(&ana, testing("starblazer")).await, "APP_TEST_ONLY");
+
+    // It opens nothing that is closed without it, whoever asks: also with the player's own sign-in.
+    assert_eq!(ask(&dev, json!({"testing": true})).await, "GAME_INVALID");
+    assert_eq!((ask(&dev, testing("nobodys")).await, ask(&dev, testing("dock")).await), ("APP_UNKNOWN".into(), "APP_UNKNOWN".into()));
+    let own = |name: &'static str| t.registry.add_device(name, "PC", NOW_MS / 1000).unwrap();
+    let (dev_s, ana_s) = (t.here("Dev", &own("Dev")).await, t.here("Ana", &own("Ana")).await);
+    assert_eq!((ask(&dev_s, testing("starblazer")).await, ask(&ana_s, testing("starblazer")).await), ("made".into(), "APP_TEST_ONLY".into()));
+    assert_eq!(ask(&dev_s, json!({"testing": true})).await, "GAME_INVALID", "none for every game");
+    t.site(MODERATOR, "apps/starblazer/act", json!({"as": "moderator", "what": "pause", "reason": "It keeps passwords."})).await.ok();
+    assert_eq!(ask(&dev, testing("starblazer")).await, "APP_PAUSED");
 }
 
 #[tokio::test]
@@ -1096,6 +1143,35 @@ async fn the_site_alone_puts_nothing_on_a_list_under_a_seal() {
     assert_eq!(t.post("seals", "", json!({"platform": "switch", "app": "nobody", "version": "0.3.0", "seal": "x"})).await.code(), "APP_NOT_FOUND");
 }
 
+const MANIFEST: &str = r#"{"game": "blazer", "mod": {"id": "starblazer"}}"#;
+
+fn sha256(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A game described whole takes far more room than anything else the site sends, and its quotes twice theirs.
+#[tokio::test]
+async fn a_whole_game_fits_into_its_infinity_json() {
+    let t = idp(Some(apps()), &[]);
+    t.star_blazer().await;
+    let add = async |version: &str, manifest: String| {
+        let file = |system: &str, name: &str, size: usize, sha256: String| json!({"system": system, "name": name, "size": size, "sha256": sha256});
+        let files = [file("manifest", "infinity.json", manifest.len(), sha256(&manifest)), file("windows-x64", "blazer.zip", 9, sha256(version))];
+        let patch = json!({"repo": "dev/blazer", "tag": version, "version": version, "files": files, "manifest": manifest});
+        t.site(DEV, "apps/starblazer/patches", json!({"platform": "pc", "patch": patch})).await
+    };
+    let of = |size: usize| {
+        let (start, end) = (r#"{"game": "blazer", "mod": {"id": "starblazer"}, "options": [""#, "\"]}");
+        let more = "\",\"".repeat((size - start.len() - end.len()) / 3);
+        let rest = "x".repeat(size - start.len() - end.len() - more.len());
+        format!("{start}{more}{rest}{end}")
+    };
+    assert_eq!(add("0.1.0", of(128 << 10)).await.status, StatusCode::CREATED);
+    assert_eq!(add("0.2.0", of((128 << 10) + 1)).await.code(), "PATCH_INVALID", "and it is told");
+    assert_eq!(add("0.3.0", of(1 << 20)).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 /// Files for the PC take the same way, from the form to the launcher's list.
 #[tokio::test]
 async fn a_launcher_reads_the_files_that_were_approved() {
@@ -1106,7 +1182,9 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!(list().await, json!({"format": 1, "platform": "pc", "builds": []}));
     let build = |version: &str, hash: &str| {
         let file = |system: &str, name: &str, hash: &str| json!({"system": system, "name": name, "size": 4000, "sha256": hash.repeat(64)});
-        json!({"repo": "dev/blazer", "tag": format!("v{version}"), "version": version, "files": [file("windows-x64", "blazer.zip", hash), file("linux-x64", "blazer-linux.zip", "e")]})
+        let said = json!({"system": "manifest", "name": "infinity.json", "size": MANIFEST.len(), "sha256": sha256(MANIFEST)});
+        let files = [said, file("windows-x64", "blazer.zip", hash), file("linux-x64", "blazer-linux.zip", "e")];
+        json!({"repo": "dev/blazer", "tag": format!("v{version}"), "version": version, "files": files, "manifest": MANIFEST})
     };
     let add = async |platform: &str, content: Value| t.site(DEV, "apps/starblazer/patches", json!({"platform": platform, "patch": content})).await;
     assert_eq!(add("switch", build("0.3.0", "a")).await.code(), "PATCH_INVALID", "each to its own platform");
@@ -1118,6 +1196,8 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!((made["patch"]["state"].as_str(), made["patch"]["repo"].as_str()), (Some("waiting"), Some("dev/blazer")));
     assert_eq!(t.site_get(BOSS, "review").await.ok()["apps"][0]["patchesWaiting"], 1);
     assert_eq!(list().await["builds"], json!([]));
+    let said = format!("builds/pc/starblazer/{}.json", sha256(MANIFEST));
+    assert_eq!(t.get(&said, "").await.code(), "MANIFEST_NOT_FOUND", "nobody has looked at it");
 
     // An operator approves, and nobody else.
     let act = async |who: &str, role: &str, what: &str| t.site(who, "apps/starblazer/patches/act", json!({"as": role, "patch": made["patch"]["id"], "what": what, "reason": "It loses saves."})).await;
@@ -1128,13 +1208,26 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     let v = list().await;
     let b = &v["builds"][0];
     assert_eq!((b["state"].as_str(), b["app"].as_str(), b["tag"].as_str(), &b["files"]), (Some("ok"), Some("starblazer"), Some("v0.3.0"), &build("0.3.0", "a")["files"]));
+    assert_eq!(b["files"][0]["system"], "manifest");
+    assert_eq!(t.get(&said, "").await.ok(), serde_json::from_str::<Value>(MANIFEST).unwrap());
+    // The site reads who was ever there with its own token, and nobody else does.
+    let theirs = said.replace("builds/pc/", "site/builds/");
+    for (path, token) in [("site/builds", ""), (theirs.as_str(), ""), ("site/builds", STATS_TOKEN)] {
+        assert_eq!(t.get(path, token).await.status, StatusCode::UNAUTHORIZED);
+    }
+    let there = t.get("site/builds", SITE_TOKEN).await.ok();
+    assert_eq!((there["builds"].as_array().unwrap().len(), there["builds"][0]["app"].as_str()), (1, Some("starblazer")));
+    assert!(t.get(&theirs, SITE_TOKEN).await.ok()["mod"].is_object());
+    for odd in ["builds/pc/starblazer/x.json".to_string(), said.replace(".json", ""), said.replace("starblazer", "nobody"), format!("builds/pc/starblazer/{}.json", "a".repeat(64))] {
+        assert_eq!(t.get(&odd, "").await.code(), "MANIFEST_NOT_FOUND", "{odd}");
+    }
     assert_eq!(t.get("apps", "").await.ok()["apps"][0]["platforms"], json!(["pc"]));
     assert_eq!(t.get("crossplay/switch", "").await.ok()["patches"], json!([]), "a console hears nothing of it");
 
     // Others in their place are another version, which waits; and the same release is none.
     assert_eq!(add("pc", build("0.3.0", "b")).await.code(), "PATCH_THERE", "one of its files players have");
     let mut other = build("0.3.0", "b");
-    other["files"].as_array_mut().unwrap().truncate(1);
+    other["files"].as_array_mut().unwrap().truncate(2);
     assert_eq!(add("pc", other.clone()).await.code(), "PATCH_VERSION");
     other["version"] = json!("0.4.0");
     other["tag"] = json!("0.4.0");
@@ -1142,9 +1235,11 @@ async fn a_launcher_reads_the_files_that_were_approved() {
     assert_eq!(list().await, v, "players keep the approved ones");
 
     assert_eq!(act(MODERATOR, "moderator", "withdraw").await.status, StatusCode::NO_CONTENT);
+    assert_eq!(t.get(&said, "").await.code(), "MANIFEST_NOT_FOUND");
     let v = list().await;
     assert_eq!((v["builds"][0]["state"].as_str(), &v["builds"][0]["sha256"]), (Some("withdrawn"), &json!(["a".repeat(64), "e".repeat(64)])));
     let whole = t.site_get(DEV, "apps/starblazer").await.ok();
     assert_eq!((&whole["platformsOn"], &whole["releasedElsewhere"]), (&json!(["pc"]), &Value::Null));
-    assert_eq!(t.site_get(MODERATOR, "apps/starblazer").await.ok()["releasedElsewhere"], json!([]));
+    let seen = t.site_get(MODERATOR, "apps/starblazer").await.ok();
+    assert_eq!((&seen["releasedElsewhere"], &seen["gameElsewhere"]), (&json!([]), &json!([])));
 }

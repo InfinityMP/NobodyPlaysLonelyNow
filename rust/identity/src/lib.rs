@@ -13,6 +13,7 @@
 pub mod admin;
 pub mod apps;
 pub mod crossplay;
+pub mod db;
 pub mod discord;
 pub mod first_apps;
 pub mod guessing;

@@ -24,6 +24,8 @@
 //!   test-link, testers/end, act}`: a developer's apps.
 //! - `POST apps/<id>/{patches, patches/act, crossplay}`: its patches for a console and its files for the PC ([`crate::crossplay`]).
 //! - `GET|POST test/<code>`: a test link.
+//! - `GET builds`, `GET builds/<app>/<SHA-256>.json`: every app with an approved version for the PC, now or before, and its
+//!   `infinity.json`. About nobody, so without a `discordId`.
 //! - `POST appeals`, `POST appeals/<id>`, `GET review`, `POST developers`: appeals and moderation, and who is verified.
 
 #![allow(clippy::result_large_err)]
@@ -69,9 +71,10 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .route(&s("apps/:id/test-link"), post(test_link))
         .route(&s("apps/:id/testers/end"), post(tester_end))
         .route(&s("apps/:id/act"), post(act))
-        .route(&s("apps/:id/patches"), post(patch_add))
         .route(&s("apps/:id/patches/act"), post(patch_act))
         .route(&s("apps/:id/crossplay"), post(crossplay_set))
+        .route(&s("builds"), get(builds))
+        .route(&s("builds/:app/:file"), get(manifest))
         .route(&s("test/:code"), get(test_shown).post(test_join))
         .route(&s("appeals"), post(appeal))
         .route(&s("appeals/:id"), post(decide))
@@ -80,7 +83,8 @@ pub fn router(accounts: Accounts, prefix: &str) -> Router {
         .with_state(accounts)
 }
 
-/// The one with a body of its own size.
+/// Those with a body of their own size: a picture, and a version with its infinity.json, whose quotes and line ends take
+/// two bytes each in the JSON around it.
 pub fn upload_router(accounts: Accounts, prefix: &str) -> Router {
     if accounts.apps().is_none() {
         return Router::new();
@@ -88,6 +92,7 @@ pub fn upload_router(accounts: Accounts, prefix: &str) -> Router {
     Router::new()
         .route(&format!("{prefix}/site/apps/:id/image"), put(image_set))
         .layer(DefaultBodyLimit::max(MAX_IMAGE + 1024))
+        .merge(Router::new().route(&format!("{prefix}/site/apps/:id/patches"), post(patch_add)).layer(DefaultBodyLimit::max(2 * crossplay::MAX_MANIFEST + 16 * 1024)))
         .with_state(accounts)
 }
 
@@ -95,11 +100,13 @@ fn apps_of(a: &Accounts) -> &Arc<Apps> {
     a.apps().expect("routed only with apps")
 }
 
+fn the_site(a: &Accounts, h: &HeaderMap) -> Result<(), Response> {
+    if discord::sent(h, &apps_of(a).token) { Ok(()) } else { Err(error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "the site's token only")) }
+}
+
 /// The caller is the site, for this person.
 fn from_site(a: &Accounts, h: &HeaderMap, discord: &str) -> Result<(), Response> {
-    if !discord::sent(h, &apps_of(a).token) {
-        return Err(error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "the site's token only"));
-    }
+    the_site(a, h)?;
     discord::discord_id(discord)?;
     a.limiter().lock().unwrap().take(&format!("site:{discord}"), limits::SITE_PER_DISCORD, a.now()).map_err(too_many)
 }
@@ -291,7 +298,7 @@ async fn asked(State(a): State<Accounts>, h: HeaderMap, Query(q): Query<AskedQue
     let mut v = terms(&a, o, player.as_deref(), &q.discord_id, &q.username);
     v["app"] = json!({
         "id": app.id, "name": name, "kind": app.kind, "description": description, "image": image, "developer": app.developer,
-        "verified": app.verified(), "state": app.state(), "source": app.game_source,
+        "verified": app.verified(), "state": app.state(), "source": app.shown().game_source,
     });
     v["device"] = json!(clean_text(&asking.device, 40));
     v["shownCode"] = json!(shown_code(&asking.code));
@@ -592,8 +599,8 @@ async fn make(State(a): State<Accounts>, h: HeaderMap, Json(b): Json<MakeBody>) 
 
 /// One app whole, for its developer, a moderator or an operator: `{"app", "mine", "keys": [{"key", "created"}], "serverList",
 /// "testers": [{"name", "added"}], "most", "testCode", "history", "appeals", "patches", "platformsOn", "signedElsewhere",
-/// "releasedElsewhere"}`; keys and test link for its developer and operators alone, and `signedElsewhere`, the apps of others with a patch by the same
-/// signer, and `releasedElsewhere`, with files of the same repository, for whoever looks after it.
+/// "releasedElsewhere", "gameElsewhere"}`; keys and test link for its developer and operators alone, and `signedElsewhere`, the apps of others with a
+/// patch by the same signer, `releasedElsewhere`, with files of the same repository, and `gameElsewhere`, for the same game, for whoever looks after it.
 async fn whole(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<WhoQuery>) -> Answer {
     from_site(&a, &h, &q.discord_id)?;
     let (r, apps) = (a.registry(), apps_of(&a));
@@ -613,6 +620,7 @@ async fn whole(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<String>, 
     if !mine || operator {
         v["signedElsewhere"] = json!(r.signed_elsewhere(&app)?);
         v["releasedElsewhere"] = json!(r.released_elsewhere(&app)?);
+        v["gameElsewhere"] = json!(r.game_elsewhere(&app)?);
     }
     if mine || operator {
         v["keys"] = r.app_keys(&id)?.into_iter().map(|(key, created)| json!({"key": key, "created": created})).collect();
@@ -832,6 +840,19 @@ async fn crossplay_set(State(a): State<Accounts>, h: HeaderMap, Path(id): Path<S
     a.registry().set_crossplay(&id, &b.platform, b.on, &by, a.now() / 1000)?;
     apps_of(&a).changed();
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `{"builds": [{"app", "repo", "files"}]}`, in the order of the launcher's list.
+async fn builds(State(a): State<Accounts>, h: HeaderMap) -> Answer {
+    the_site(&a, &h)?;
+    Ok(no_store(json!({"builds": a.registry().been_there()?})))
+}
+
+async fn manifest(State(a): State<Accounts>, h: HeaderMap, Path((app, file)): Path<(String, String)>) -> Answer {
+    the_site(&a, &h)?;
+    let text = a.registry().manifest(&app, file.strip_suffix(".json").unwrap_or_default(), true)?;
+    let text = text.ok_or_else(|| error(StatusCode::NOT_FOUND, "MANIFEST_NOT_FOUND", "no version of it has such a file"))?;
+    Ok(([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], text).into_response())
 }
 
 // ---- a test link

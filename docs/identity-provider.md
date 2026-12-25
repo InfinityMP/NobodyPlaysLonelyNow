@@ -346,6 +346,9 @@ signed its player in asks for a **play key**, and hands the games that one:
   holds a key that plays this game alone. Those keys are the launcher's: their tokens say so in `app`, they play nothing while
   it is paused, and they end when the player signs it out. It may end them itself, and has one for each game: a new one ends the
   one before. Like any game's, they get no token for what the network serves its launchers.
+- **For something that nobody approved**, such as a console's patch that a player added by its own link, the launcher adds `"testing": true`. Then only that app's developer
+  and its testers get a key, also once the app is public; everybody else `403 APP_TEST_ONLY`, and the patch plays without a sign-in. Anybody can write any app's id into
+  a file: without the word, that file would get a key for the app from everyone who tries it.
 - **It ends with what made it:** with the device that asked for it, or, asked for by a device signed in with the PIN, when
   the PIN changes. `GET /identity/v1/play-keys` lists them (`parent`: the launcher's key that made it), `DELETE /identity/v1/play-keys/{id}`
   ends one, and those it made; a game may end its own. A gamertag holds 8 for one game and 128 in all, and one more drops the
@@ -367,7 +370,10 @@ first, as an **app**, on the network's own site. It needs sign-in with Discord, 
 **What an app is.** An id (3 to 24 of `a-z 0-9`, never changed, the `game` its passes name), a name, a description, a square
 picture, a contact, whether it has rooms and which servers it has (`none`, `listed`: those registered, `anyone`: whoever runs
 one), the links to its source code, and its developer. `kind` is `game` or `launcher`: a launcher signs a player in to every
-game and is played on nothing itself.
+game and is played on nothing itself. A game's app also says what it is, `form`: a multiplayer `mod` for a game that is there
+without it, or a whole `recomp` that has multiplayer built in. It has the number of its game on SteamGridDB (`steamgriddb`), from which the
+site takes the game's cover, and up to 8 `authors`, each a name and a page if they have one: whoever made it, when that isn't the
+developer alone.
 
 **Its keys.** They are two things, and only one is a secret:
 
@@ -383,8 +389,8 @@ did it, never the name), and can be appealed once within 30 days; whoever did it
 developer deleted their account is paused. A developer's ban is on their Discord account too, whatever gamertag that has next.
 All of it is in the app's history, a table that takes no change and no deletion; a developer makes 300 changes a day at most.
 
-**What players see of it.** Once it is public: the name, the description and the picture an operator last looked at. A change
-waits to be looked at (`"changedSince"`), and players see the old ones until then. No app takes a name that reads like that of a
+**What players see of it.** Once it is public: the name, the description, the picture, the authors, the game and the source links
+an operator last looked at. A change waits to be looked at (`"changedSince"`), and players see the old ones until then. No app takes a name that reads like that of a
 public one, or of a game in `[games]`; the ids in `[games]` and `[game_aliases]` are the operators' to give.
 
 **A sign-in to an app.** The game sends its key along: `POST discord/oauth/begin {"device", "appKey"}`. The `url` it gets is on
@@ -423,7 +429,8 @@ asks of the Identity Provider and of `site_url` itself is for no game, and alway
 every address they ask a token for.
 
 **What anybody may read.** `GET /identity/v1/apps` lists them: id, kind, state, rooms, servers and their public keys; for those
-approved also the name, description, picture, developer and whether they are verified, records server, source links, servers' addresses
+approved also the name, description, picture, developer and whether they are verified, records server, source links, servers' addresses,
+`authors` (`[{"name", "link"}]`, the developer if they named nobody), a game's `form` and `steamgriddb`,
 and `platforms`, where players can get something of it: `pc` ("Files for the PC") and `switch` ("Crossplay with a console").
 `GET /identity/v1/apps/<id>/image` is the picture.
 
@@ -454,6 +461,9 @@ servers = "listed"                             # none, listed or anyone
 game_source = "https://git.example.net/game"
 server_source = "https://git.example.net/server"
 records = ""                                   # its records server, if it has one
+form = "mod"                                   # or recomp: a whole one with multiplayer built in
+steamgriddb = 1234                             # its game's number on SteamGridDB
+authors = [{ name = "Dev", link = "https://dev.example" }]  # none: its developer
 image = "starblazer.png"                       # beside this file
 approved = true                                # false: in test
 
@@ -466,7 +476,7 @@ public_key = "..."                             # as this server's log says it
 ## Crossplay with a console
 
 An app can have crossplay with a console, for now `switch`. Its developer makes a **patch** for the console's own copy of the
-game, puts it on any website and gives the site its link. An operator approves it. The console's app loads the list of all
+game, puts it on any website and gives the site its link (`https`, on the usual port). An operator approves it. The console's app loads the list of all
 patches and shows whoever has a game the apps that have one for it: nothing is built into that app. A launcher has none, and an
 app has patches for 8 games at most.
 
@@ -482,7 +492,8 @@ app has patches for 8 games at most.
 
 It installs 1 to 48 files in at most 16 folders, with `exefs` and `romfs` themselves counted, and with `login` or `servers` also `romfs/infinity`. A name has at most 122 characters of ASCII, without `\ : * ? " < > |`, no part of it
 begins or ends with a space or ends with a dot, and no two differ by capitals alone: every reader and the console's file system take
-such a name in one way.
+such a name in one way. No file has the name of a folder, where `romfs/infinity/login.txt` and `romfs/infinity/server.txt` always count as files, whatever
+`login` and `servers` say, and capitals make no difference: a card can't have both.
 
 ```json
 {"infinity_patch": 1, "name": "Star Blazer", "version": "0.3.0", "game_id": "0123456789ABCDEF",
@@ -490,7 +501,7 @@ such a name in one way.
 ```
 
 `infinity_patch` is the format. `name` has at most 63 bytes in UTF-8, where an accented letter takes two. `version` is a semantic version without a `+`, at most 47 characters,
-and higher each time. `game_id` is the game's 16 digits; another number in another region needs another zip. `game_versions` are 1 to 8, each as
+and higher each time. `game_id` is the game's 16 digits, not all of them zero; another number in another region needs another zip. `game_versions` are 1 to 8, each as
 the console shows it, at most 16 characters of ASCII. `login`: it plays as the player (absent: no). `servers`: the
 app's own id, for a patch that lets the player choose among the app's servers (absent: its server is built in). The site takes no other field.
 
@@ -540,7 +551,8 @@ developer's is for the app's history, since nobody looked at it. Turning crosspl
 And for what is installed already, each time it reads the list: `withdrawn` with `scope` `version` and this zip's hash is for good: turn it off and
 say why. `withdrawn` or `paused` with `scope` `app` can end, for its developer may turn crossplay on again: turn it off, say why, and offer it again
 once the app is back. An app that isn't in the list at all says nothing. Without the list (no connection), what is installed stays as it is.
-A patch that the player added by its own link isn't from the list. If its hash is one of a withdrawn version, tell them why, and leave it to them.
+A patch that the player added by its own link isn't from the list. If its hash is one of a withdrawn version, tell them why, and leave it to them. With `login` it gets a key only as one
+for testing ("Keys that only play"), for the app that its `servers` names.
 
 A reader skips an entry that it doesn't know: one with another `state`, or without a field that is named here. Other kinds may follow.
 
@@ -549,7 +561,7 @@ A reader skips an entry that it doesn't know: one with another `state`, or witho
 ```json
 {"format": 1, "platform": "switch", "patches": [
   {"state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "Races for up to eight players.",
-   "developer": "Dev", "verified": true, "picture": "<SHA-256>",
+   "developer": "Dev", "verified": true, "authors": [{"name": "Ann", "link": "https://github.com/ann"}], "picture": "<SHA-256>",
    "gameId": "0123456789ABCDEF", "gameVersions": ["4.0.1"], "version": "0.3.0", "patchFormat": 1,
    "url": "https://files.example.net/starblazer-0.3.0.zip", "size": 1048576, "sha256": "<of the zip>",
    "signer": "<public key>", "login": true, "servers": "starblazer", "approved": 1798070400, "seal": "<the network's>"},
@@ -559,6 +571,7 @@ A reader skips an entry that it doesn't know: one with another `state`, or witho
 ]}
 ```
 
+- The apps come in the order in which each was first approved.
 - `ok`: one entry per app and game, and only of public apps. `app` is the id to ask a key for (`POST play-keys {"game"}`, "Keys that only play")
   when `login` is true. `servers` is that id or `""`. `size` is the zip's as it is downloaded. Several apps can have the same `gameId`.
 - `withdrawn` or `paused`: for whoever has it installed. With `scope` `version` it is about the zips in `sha256`; with `app`, about everything
@@ -577,16 +590,25 @@ What an app has for the PC, such as a mod, takes the same way: its developer add
 the launcher takes no others. The states, the higher version each time, who may do what, and what players read of a withdrawal are
 those of a patch ("Crossplay with a console").
 
-**A version** is a release on GitHub with a file for Windows, one for Linux, or both. The site reads there what GitHub tells of each
-file (its size and SHA-256) and downloads nothing. The Identity Provider takes that word for it and checks the rest:
+**A version** is a release on GitHub with a file for Windows, one for Linux, or both, and its `infinity.json`. The site reads there what GitHub tells of each
+file (its size and SHA-256) and downloads only the last one. The Identity Provider takes that word for it and checks the rest:
 
 - The release's tag is the version, with or without a `v` before it: a semantic version without a `+`. It goes up each time.
-- A file is a `.zip`, `.7z` or `.rar` of at most 4 GB, which the launcher unpacks. It takes no AppImage. Its name has letters, digits, `.`, `-` and `_`.
+- A file is a `.zip`, `.7z` or `.rar` of at most 4 GB, which the launcher unpacks. A whole game for Linux can be an `.AppImage`. Its name has letters, digits, `.`, `-` and `_`.
   One file can be for both systems.
 - A file that players had once never comes again in a later version, so none is good and withdrawn at the same time.
+- **Two apps can have the same file**, such as a recomp that both name. So a `withdrawn` entry speaks for the players of its own `app`, by the hash: a developer can't take back what is
+  somebody else's. When a moderator or an operator withdraws such a version, the app's history names the other apps that have the file, or name it as their recomp's: if the file was what was wrong, withdraw it there too.
+  A mod that is withdrawn is withdrawn by its own files: its recomp's aren't in the entry.
+- **A whole game that somebody else publishes** has no file for a system in the app's release: its `infinity.json` has no `mod`, and names that recomp's own
+  files in `packages`, each with its SHA-256. The seal is about them through the hash of `infinity.json`. Several versions can name the same file, until a version
+  with it is withdrawn while no good one names it.
+- **`infinity.json`** is how the launcher knows the app: how it is set up and how it starts, so a game or a mod gets into its library without an update of the
+  launcher. It is a JSON object of at most 128 KB. What is in it is the launcher's to define and to check. Which game an app belongs to isn't in it: that is `steamgriddb`, which its
+  developer gives with the app. It is kept here whole, approved with the version, and can be the same in the next one.
 
 If somebody puts another file into the release later, its hash is another one, and nobody gets it. An operator is told when another
-developer's app has files of the same repository, but nothing here proves whose a repository is. Whoever decides gets each file through the
+developer's app has files of the same repository, but nothing here proves whose a repository is. They also read which other apps are for the same game, which is no fault. Whoever decides gets each file through the
 site, which asks GitHub first whether the release still has it, and keeps the end back until the whole has the right hash.
 
 **The list**: `GET /identity/v1/builds/pc`, for anybody, with an `ETag` and good for a minute.
@@ -595,9 +617,11 @@ site, which asks GitHub first whether the release still has it, and keeps the en
 {"format": 1, "platform": "pc", "builds": [
   {"state": "ok", "app": "starblazer", "name": "Star Blazer", "about": "Races for up to eight players.",
    "developer": "Dev", "verified": true, "picture": "<SHA-256>", "version": "0.3.0",
+   "form": "mod", "steamgriddb": 5269, "authors": [{"name": "Ann", "link": "https://github.com/ann"}],
    "repo": "dev/starblazer", "tag": "v0.3.0", "approved": 1798070400, "seal": "<the network's>", "files": [
      {"system": "windows-x64", "name": "starblazer-0.3.0-windows.zip", "size": 52428800, "sha256": "<of the file>"},
-     {"system": "linux-x64", "name": "starblazer-0.3.0-linux.zip", "size": 62914560, "sha256": "<of the file>"}]},
+     {"system": "linux-x64", "name": "starblazer-0.3.0-linux.zip", "size": 62914560, "sha256": "<of the file>"},
+     {"system": "manifest", "name": "infinity.json", "size": 2048, "sha256": "<of the file>"}]},
   {"state": "withdrawn", "scope": "version", "app": "spaceracer", "name": "Space Racer",
    "sha256": ["<of each file of each version>"], "reason": "It breaks saved games."},
   {"state": "paused", "scope": "app", "app": "moonwalker", "name": "Moonwalker", "reason": "…"}
@@ -607,13 +631,19 @@ site, which asks GitHub first whether the release still has it, and keeps the en
 - A file is at `https://github.com/<repo>/releases/download/<tag>/<name>`. A reader uses it only with exactly this `size` and `sha256`,
   whatever GitHub says of it by then, and never takes a newer release by itself: the next version is the one that is listed. If the file
   isn't there any more, or is another one, it says so and leaves what is installed as it is.
+- The apps come in the order in which each was first approved, whatever became of that version. Apps with the same `steamgriddb` are for the same game: a reader shows them together, and the player chooses.
+- The file of the system `manifest` is the version's `infinity.json`. A reader gets it at `GET /identity/v1/builds/pc/<app>/<its SHA-256>.json`, where it stays while that version is on the
+  list, and uses it only if it has that hash. Because the seal is about it too, nobody who only has the server can change how something is started. A `withdrawn` entry doesn't name it.
+- An entry whose only file is `manifest` is a whole game that somebody else publishes: its files are those that `packages` in `infinity.json` names, and a `withdrawn` entry has their hashes.
+- The site compares a new version with those that are there already, such as the folder of a mod. For that it reads `GET /identity/v1/site/builds`, with its token: the same
+  apps in the same order, and also those that players don't get at the moment, because they come back in their old place.
+- `form`, `steamgriddb` and `authors` are those of `GET /identity/v1/apps`. They are for show: the seal is not about them.
 - A reader that is built with the network's public key takes only an entry whose `seal` is good (below): one with an empty, missing or bad seal is skipped.
 - An entry with a system that a reader doesn't know is still good for the others, and the seal is about all of its files.
 - What `keep` lists in the mod's own `mod.json` stays from the version before, over the files of the new one. So it is part of what is approved, and
   should name settings and saves, never code.
 - It keeps the hash of what it installed. What a file says of its own version is its developer's word, and `withdrawn` goes by the hash.
-- It ignores a field that it doesn't know: more will come, such as the game an entry belongs to and how it is installed. The links to an
-  app's source code are in `GET /identity/v1/apps`.
+- It ignores a field that it doesn't know: more will come. The links to an app's source code are in `GET /identity/v1/apps`.
 - `withdrawn`, `paused` and `scope` mean the same as for a patch, and so do `picture`, the length of the texts and of the list, and the
   entries a reader doesn't know.
 
@@ -636,7 +666,7 @@ infinity seal 1
 ```
 
 The platform is `pc` or `switch`. There is a line for each file, sorted by its bytes, with two spaces between its parts. The size is in plain decimal digits. The
-target is what the file is for: for the PC its system (`windows-x64`, `linux-x64`), and a file for both has two lines; for a console the game, as in
+target is what the file is for: for the PC its system (`windows-x64`, `linux-x64`, and `manifest` for `infinity.json`), and a file for both has two lines; for a console the game, as in
 `gameId`, so there is one line. Every other field is copied from the entry as it stands, in the same letters.
 
 A reader makes the text from the entry itself. It refuses an id that isn't 3 to 24 of `a-z 0-9`, a version with more than 47 characters or anything but letters, digits, `.` and
@@ -685,7 +715,8 @@ Until a version has its seal, players keep the one before.
 **What it doesn't do.** Names, texts, pictures and links aren't signed; the hash says which bytes they lead to. Neither are `withdrawn` and `paused`, nor their reasons:
 whoever has the server can hide or make up either, and can offer a sealed version that is no longer the newest, also one that was withdrawn. So a reader
 
-- never goes from a version to an older one, also not when the newer one is said to be withdrawn: it remembers the highest version it installed of an app, and takes nothing below;
+- never goes from a version to an older one, also not when the newer one is said to be withdrawn: it remembers the highest version it installed of an app (on a console, of an app for each
+  `gameId`, since each game's patch has versions of its own), and takes nothing below;
 - keeps the last list it got, so that what was withdrawn stays so without a connection.
 
 That leaves a player who never had the app: a server that was broken into can give them an old sealed version. And a program that fetches its own updates goes around all of
