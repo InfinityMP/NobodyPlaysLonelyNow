@@ -11,7 +11,7 @@ game's mod only adds what is its own. A game's mod takes it as a git submodule.
 | --- | --- | --- |
 | Protocol | `contracts/`: the wire contracts | - |
 | Server | `rust/`: the crates of the seat server, the lobby, its transport (TLS, HTTP/2, TURN, NAT probes, the voice relay), the server directory and the server program | its server binary: the product's identity and the game's rules |
-| Mod core | `mod-core/`: the platform layer, the seat API client, the server list, updates and the updater program, the bug report | hooks into the game, its UI, the product's names |
+| Mod core | `mod-core/`: the platform layer, the seat API client, the server list, updates and the updater program, the bug report. [For the mods that are built on it](#the-mod-core-mod-core) | hooks into the game, its UI, the product's names |
 
 Nothing here names a game or a product.
 
@@ -59,6 +59,10 @@ place; `server/tests/own_players.rs` is a whole one. A game that speaks NEX has 
     cargo run -p npln-server -- host --help     # the reference server
 
 ## The mod core (`mod-core/`)
+
+**A new mod needs only a part of it.** Accounts, friends, servers and invitations are in the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk)'s
+`infinity.h`, and the account page, the updater and the bug report in its [`parts/`](https://github.com/InfinityMP/infinity-sdk/tree/main/parts), under the MIT.
+What stays here is the client of the seat server, `src/seatapi.h`, with the platform layer under it. The rest is for the mods that were released with it, and goes once they have moved.
 
 C11, built with `zig cc` for Windows and Linux. `mod-core/modcore.py` lists the sources a mod links and builds the
 updater program; `src/product.h` says which names a mod gives the compiler (`modcore.product_defines`).

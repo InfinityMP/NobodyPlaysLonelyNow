@@ -15,7 +15,9 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
   only addresses that are this server's: a token for an address someone else runs could be replayed here. An
   Identity Provider with `[token] audiences` needs both.
 - `[identity] also_issuer`: the Identity Provider's other public URLs, whose tokens the server takes too (same keys,
-  another issuer name): for a move, every server gets this first, then the Identity Provider signs as the new one.
+  another issuer name): for a move, every server gets this first, then the Identity Provider signs as the new one. The server's status and
+  announcement name the new one, which mods follow; mods on this repository's `a566c7b` or later keep their saved accounts through it
+  (`mod-core/src/online/store.c`, `kSameIdp`).
 - `server host --identity <url>` (or the product's `_IDENTITY` variable) sets this up for a self-hosted server;
   `--identity none` goes back to its own accounts. Tokens are addressed to `--endpoint` (by default
   `http://<public ip>:<seat port>`), so players must add the server by exactly that address: another host name, a LAN
@@ -42,7 +44,8 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
 
 - The lobby roster gives the game each player's friends. The server reads their names once per seat with the player's token, and again
   (at most once a minute) when the mod brings a fresh one: `PUT /seat/v1/sessions/:id/identity {"identityToken"}` (bearer: the session
-  key; 204; a token for another player is 401 `TOKEN_INVALID`). Which of those friends are seated here is the server's own knowledge.
+  key; 204; a token for another player is 401 `TOKEN_INVALID`). A route rather than a header, because the mods' HTTP client sends no headers of
+  its own. Which of those friends are seated here is the server's own knowledge.
 - A game server without a lobby of this kind has its launcher carry them instead: `PUT /seat/v1/sessions/:id/presence
   {"data"}` (bearer: the session key) leaves what the game shows of where its player is, at most 1024 printable
   characters only that game understands, and answers `{"friends": [{"name", "data"}]}` for the friends seated here.
@@ -51,7 +54,7 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
 ## Bans, and players who no longer play
 
 - The Identity Provider's bans are network bans: a banned player gets no token. The bans a server's lobby makes (name spoofing) are
-  the server's own, kept in its `[registry]`.
+  the server's own, kept in its `[registry]`. Sending those on to the Identity Provider isn't built.
 - A token is checked once, at the seat, and the seat then lives on heartbeats. So every 30 s (`seat::recheck`) the server sends the
   Identity Provider each session's token, and it answers which of those players are gone: deleted, banned, or no longer tied to a
   Discord account where that is asked for. The server ends those sessions, and the lobby, which sees the seat dead at its next roster
@@ -60,6 +63,28 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
   check that finds them playing again, or the end of their last ticket lifts that. Nobody's seat ends when the
   Identity Provider can't be reached or has no seat check, nor when it says more than half the seats at once (and
   more than 5) are gone.
+
+## The mod's side
+
+What a mod built on `mod-core/` does. One that uses the Infinity SDK's `infinity.h` has all of this there, and gives the seat server the
+pass it gets (`infinity_server_pass`) as its `identityToken`.
+
+- **The Identity Provider always comes from the server the player chose.** The mod has none of its own and never asks the player to pick
+  one. The server's Beholder listing names it (`identity`), and so does the server's own status, which counts when the two differ.
+  Registering and signing in needs no free seat.
+- **Accounts are kept for each identity origin** (`acct.<key>`): the Identity Provider that a server names, or the server itself when it keeps its
+  own accounts. Servers that name the same Identity Provider share one account, and nothing is asked again. A PIN only goes to the
+  origin that issued it: a server that claims another network's Identity Provider gets a token addressed to itself, never the PIN.
+- **Choosing a server** writes both the server and its identity (`ONLINE_IDENTITY_KEY`): `servers_on_selected(base, identity)`,
+  `account_set_server(server, identity)`. `same_accounts` says whether a server in the list uses the account that is in use.
+- **`servers_follow()`**, called once after `online_core_start()`, asks the chosen server's status and follows what it names. It is for a server
+  that took up an Identity Provider later, and for a mod updated from a version that knew none. The account of that server is then carried over: an
+  Identity Provider that answers `PROFILE_NOT_FOUND` gets the name registered with the saved PIN, if the name is free. Friends don't come along.
+- **The accounts address** (`seatapi_accounts_base`) is the Identity Provider's base address tagged `#identity`, or the server's own. Every account
+  call takes it as it is, and sends a tagged one's `/seat/v1/...` routes to `/identity/v1/...`. `online_core_accounts` and
+  `OnlineSnapshot.accounts` give the one in use.
+- **A seat:** `seatapi_join_account(server, accounts, name, pin)` takes a token for that server and joins with it, or with name and PIN where
+  the server keeps its own accounts. `seatapi_session_identity` brings a fresh token, and `seatapi_activity` tells what the player plays.
 
 ## Released mods that know no Identity Provider
 

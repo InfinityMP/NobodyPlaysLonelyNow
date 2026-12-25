@@ -884,7 +884,7 @@ dependencies = [
 [[package]]
 name = "identity"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/identity?rev=4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a#4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a"
+source = "git+https://github.com/InfinityMP/identity?rev=679a732b5bcc2414d61a050a4441f69b55a63f7e#679a732b5bcc2414d61a050a4441f69b55a63f7e"
 dependencies = [
  "argon2",
  "axum",
@@ -907,7 +907,7 @@ dependencies = [
 [[package]]
 name = "identity-config"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/identity?rev=4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a#4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a"
+source = "git+https://github.com/InfinityMP/identity?rev=679a732b5bcc2414d61a050a4441f69b55a63f7e#679a732b5bcc2414d61a050a4441f69b55a63f7e"
 dependencies = [
  "serde",
  "toml",
@@ -916,7 +916,7 @@ dependencies = [
 [[package]]
 name = "identity-token"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/identity?rev=4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a#4df5a24d76120e00f5e5b4d46d1c5ce76bd1705a"
+source = "git+https://github.com/InfinityMP/identity?rev=679a732b5bcc2414d61a050a4441f69b55a63f7e#679a732b5bcc2414d61a050a4441f69b55a63f7e"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1632,7 +1632,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror",
  "tokio",
  "tracing",
@@ -1670,7 +1670,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]
