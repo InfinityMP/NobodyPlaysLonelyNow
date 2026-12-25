@@ -10,7 +10,7 @@ game's mod only adds what is its own. A game's mod takes it as a git submodule.
 | Layer | Here | In each game's mod |
 | --- | --- | --- |
 | Protocol | `contracts/`: the wire contracts | - |
-| Server | `rust/`: the crates of the seat server, the lobby, its transport (TLS, HTTP/2, TURN, NAT probes, the voice relay), the server directory and the server program | its server binary: the product's identity and the game's rules |
+| Server | `rust/`: the crates of the seat server, the lobby, its transport (TLS, HTTP/2, TURN, NAT probes, the voice relay) and the server program | its server binary: the product's identity and the game's rules |
 | Mod core | `mod-core/`: the platform layer, the seat API client, the server list, updates and the updater program, the bug report. [For the mods that are built on it](#the-mod-core-mod-core) | hooks into the game, its UI, the product's names |
 
 Nothing here names a game or a product.
@@ -20,17 +20,17 @@ Nothing here names a game or a product.
 | Crate | What it is |
 | --- | --- |
 | `product` | the product identity (`Product`: name, id, the directory's game id, ticket prefix, environment prefix, version), installed once per process |
-| `config` | the server's config files (`config/server.toml`, `config/beholder.toml` are examples) |
+| `config` | the server's config file (`config/server.toml` is an example) |
 | `contracts` | the protocol's messages, generated from `contracts/` |
 | `ticket` | seat tickets (Ed25519) |
 | `seat` | the seat server: seats and the queue, seat tickets, and Identity's accounts over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`); what a player's game says it is played on and the rooms they may know of, for that game's menu (`PUT /seat/v1/sessions/:id/game`; a game whose released clients know other words for it names them in `seat::Options`) |
 | `lobby` | the game-facing lobby as a transport-free state machine (`Core`), and `GameRules`, what a game adds to it |
 | `gateway` | the lobby's transport: TLS, HTTP/2 and gRPC framing, TURN, the NAT probe responder, the voice and video relay |
-| `beholder` | the public directory of a product's servers |
 | `server` | the server program as a library (`npln_server::run(product, rules)`), and a reference binary with no game's rules |
 
 The players' accounts are not here: `seat` and `server` take the crates of https://github.com/InfinityMP/identity, at the commit that
 `rust/Cargo.toml` names. `docs/remote-identity.md` says how a server uses an Identity Provider.
+Nor is the public list of servers: a seat server announces itself to a https://github.com/InfinityMP/beholder (`[announce]`).
 
 A game's server is a small binary:
 

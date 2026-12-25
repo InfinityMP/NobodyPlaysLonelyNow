@@ -17,7 +17,6 @@ product.workspace = true
 config.workspace = true
 seat = { path = "../seat" }
 identity.workspace = true
-beholder = { path = "../beholder" }
 lobby = { path = "../lobby" }
 gateway = { path = "../gateway" }
 nex = { path = "../nex" }

@@ -10,7 +10,6 @@
 //!   server nex   [config/server.toml]   the lobby of a game that speaks NEX ([nex])
 //!   server host [--public-ip IP] ...    both parts in one process, set up
 //!                                       on first run (also: no arguments)
-//!   server beholder [config/beholder.toml] the public server directory
 //!   server identity [config/identity.toml] the Identity Provider: the gamertags,
 //!                                       PINs and friends game servers trust; the program of its
 //!                                       own repository (`identity-server serve`) does the same
@@ -64,7 +63,7 @@ pub const ATTRIBUTION: &str = "Built on NobodyPlaysLonelyNow by anarqz, https://
 pub const LICENSE_NOTICE: &str =
     "Free software under the GNU AGPL, version 3 or later, with additional terms (ADDITIONAL-TERMS.md); no warranty.";
 
-const USAGE: &str = "usage: server --version | server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server beholder [beholder.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
+const USAGE: &str = "usage: server --version | server host [options] (see server host --help) | server <seat|lobby|nex> [config.toml] | server identity [identity.toml] | server keygen [kid] | server admin <list|register|reset-pin|release|unlink-discord> [name] [--config file] | server admin <reports [open|closed|all]|close-report <id> [outcome...]|delete-report <id>> [--config file] | server admin <bans|unban <name|ip>|ban <name|ip> [reason...]> [--config file]";
 
 /// Run the server program for `product`, with the game's `rules`, on the process's arguments. Returns when the
 /// command is done; exits the process on a usage error or a failure.
@@ -116,10 +115,6 @@ pub async fn run_game(product: product::Product, game: Game, seats: seat::Option
             Ok(())
         }
         Some("admin") => admin(&args[1..]).await,
-        Some("beholder") => match config::BeholderConfig::load(arg.unwrap_or("config/beholder.toml")) {
-            Ok(b) => beholder::http::serve(&b.bind, b.trust_cf_connecting_ip).await,
-            Err(e) => Err(e.into()),
-        },
         Some("identity") => match config::IdentityConfig::load(arg.unwrap_or("config/identity.toml")) {
             Ok(cfg) => identity::serve::serve(&cfg).await,
             Err(e) => Err(e.into()),

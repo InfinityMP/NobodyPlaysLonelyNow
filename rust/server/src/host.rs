@@ -164,7 +164,7 @@ impl Host {
             )
             .into());
         }
-        if !beholder::wire::valid_endpoint(&self.endpoint(ip)) {
+        if !seat::listing::valid_endpoint(&self.endpoint(ip)) {
             return Err(format!("{} can't be listed: the endpoint must be a public http(s)://host[:port]", self.endpoint(ip)).into());
         }
         Ok(())

@@ -84,25 +84,6 @@ pub struct AnnounceCfg {
     pub key_file: Option<PathBuf>,
 }
 
-/// `server beholder [config/beholder.toml]`: the public server directory.
-#[derive(Debug, Deserialize)]
-pub struct BeholderConfig {
-    #[serde(default = "d_beholder_bind")]
-    pub bind: String,
-    /// Believe CF-Connecting-IP for the per-address limits. Only behind a Cloudflare tunnel
-    /// (anyone can send the header to a directly reachable beholder).
-    #[serde(default)]
-    pub trust_cf_connecting_ip: bool,
-}
-
-fn d_beholder_bind() -> String { "127.0.0.1:7100".into() }
-
-impl BeholderConfig {
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        parse(path.as_ref())
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct Server {
     pub name: String,
@@ -474,12 +455,10 @@ mod tests {
     }
 
     #[test]
-    fn privacy_announce_and_beholder_defaults() {
+    fn privacy_and_announce_defaults() {
         let cfg = ServerConfig::load(format!("{REPO}/config/server.toml")).unwrap();
         assert!(!cfg.privacy.enforce && cfg.privacy.file.is_none());
         assert!(cfg.announce.beholder_url.is_empty());
-        let b = BeholderConfig::load(format!("{REPO}/config/beholder.toml")).unwrap();
-        assert_eq!((b.bind.as_str(), b.trust_cf_connecting_ip), ("127.0.0.1:7100", false));
     }
 
     #[test]

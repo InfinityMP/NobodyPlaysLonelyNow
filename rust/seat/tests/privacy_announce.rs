@@ -2,7 +2,7 @@
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! Privacy consent on the seat API (GET /privacy, PUT /seat/v1/privacy, the PRIVACY_REQUIRED gate),
-//! GET /ping, and the announcer posting to a real beholder over HTTP.
+//! GET /ping, and the announcer posting to a directory over HTTP.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -219,14 +219,23 @@ fn old_databases_gain_the_privacy_columns() {
 }
 
 #[tokio::test]
-async fn announcer_lists_this_server_in_a_real_beholder() {
-    // A beholder on a loopback port, with the real clock (the announce is signed with it).
-    let beholder = beholder::http::AppState::new(false, beholder::http::system_clock());
+async fn the_announcer_signs_what_it_sends_and_waits_when_it_is_told_to() {
+    // A directory of three answers: listed, slow down, and a game that it doesn't have (yet).
+    let heard: Arc<std::sync::Mutex<Vec<(String, axum::body::Bytes)>>> = Arc::default();
+    let hear = heard.clone();
+    let answer = move |headers: HeaderMap, body: axum::body::Bytes| async move {
+        let mut h = hear.lock().unwrap();
+        h.push((headers["beholder-signature"].to_str().unwrap().to_owned(), body));
+        match h.len() {
+            1 => (StatusCode::OK, HeaderMap::new(), "{}".to_owned()),
+            2 => (StatusCode::TOO_MANY_REQUESTS, HeaderMap::from_iter([(axum::http::header::RETRY_AFTER, "77".parse().unwrap())]), String::new()),
+            _ => (StatusCode::NOT_FOUND, HeaderMap::new(), json!({"error": {"code": "UNKNOWN_GAME"}}).to_string()),
+        }
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, beholder::http::router(beholder).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
-    });
+    let app = axum::Router::new().route("/v2/npln/announce", axum::routing::post(answer));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let seat = state(Policy::default(), Arc::new(AtomicU64::new(now)));
@@ -238,32 +247,31 @@ async fn announcer_lists_this_server_in_a_real_beholder() {
         capacity: 5,
         identity: None,
         key: SigningKey::from_bytes(&[9; 32]),
-        v1_only: Default::default(),
     };
     let http = reqwest::Client::new();
     let (outcome, wait) = seat::announce::once(&http, &settings, &seat).await;
     assert_eq!(outcome, "listed");
-    // this beholder (rust/beholder) only knows v1: the v2 404 switched the announcer over
-    assert!(settings.v1_only.load(std::sync::atomic::Ordering::Relaxed));
+    assert!((27..=33).contains(&wait.as_secs()), "{wait:?}");
+    let (outcome, wait) = seat::announce::once(&http, &settings, &seat).await;
+    assert_eq!((outcome.as_str(), wait.as_secs()), ("429", 77));
+    // no other way is tried: the directory may know the game the next time
+    let (outcome, wait) = seat::announce::once(&http, &settings, &seat).await;
+    assert_eq!(outcome, "HTTP 404 UNKNOWN_GAME");
     assert!((27..=33).contains(&wait.as_secs()), "{wait:?}");
 
-    let list: Value = http.get(format!("http://{addr}/beholder/v1/servers")).send().await.unwrap().json().await.unwrap();
-    let item = &list["items"][0];
-    assert_eq!(item["publicKey"], settings.public_key().as_str());
-    assert_eq!(item["endpoint"], "https://play.example.net");
-    assert_eq!((item["capacity"].as_u64(), item["seated"].as_u64(), item["queued"].as_u64()), (Some(5), Some(0), Some(0)));
-    assert_eq!(item["version"], beholder::version());
-
-    // Past the key's 12 announces a minute the beholder says 429 and the announcer waits its Retry-After.
-    let mut last = String::new();
-    for _ in 0..12 {
-        last = seat::announce::once(&http, &settings, &seat).await.0;
-    }
-    assert_eq!(last, "429");
+    let heard = heard.lock().unwrap();
+    assert_eq!(heard.len(), 3);
+    let (sig, body) = &heard[0];
+    let item: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(item, json!({"publicKey": settings.public_key(), "issuedAt": now / 1000, "name": "Example", "region": "sa-east", "version": product::get().version,
+        "players": 0, "capacity": 5, "meta": {"queued": 0}, "endpoint": "https://play.example.net"}));
+    let sig: [u8; 64] = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sig).unwrap().try_into().unwrap();
+    let signed = [b"beholder-v2\nannounce\nnpln\n\n", &body[..]].concat();
+    settings.key.verifying_key().verify_strict(&signed, &ed25519_dalek::Signature::from_bytes(&sig)).unwrap();
 }
 
-/// Against a Beholder v2 (InfinityMP/beholder) on BEHOLDER_V2_URL, e.g. `beholder` run with
-/// BEHOLDER_BIND=127.0.0.1:7199: `BEHOLDER_V2_URL=http://127.0.0.1:7199 cargo test -p seat -- --ignored`.
+/// Against a Beholder (InfinityMP/beholder) on BEHOLDER_V2_URL that knows a game `npln`, e.g. `beholder` run with
+/// BEHOLDER_BIND=127.0.0.1:7199 and a BEHOLDER_GAMES file of that game: `BEHOLDER_V2_URL=http://127.0.0.1:7199 cargo test -p seat -- --ignored`.
 #[tokio::test]
 #[ignore]
 async fn announcer_lists_this_server_in_beholder_v2() {
@@ -278,17 +286,12 @@ async fn announcer_lists_this_server_in_beholder_v2() {
         capacity: 5,
         identity: None,
         key: SigningKey::from_bytes(&[7; 32]),
-        v1_only: Default::default(),
     };
     let http = reqwest::Client::new();
     let (outcome, _) = seat::announce::once(&http, &settings, &seat).await;
     assert_eq!(outcome, "listed");
-    assert!(!settings.v1_only.load(std::sync::atomic::Ordering::Relaxed));
     let list: Value = http.get(format!("{base}/v2/npln/listings")).send().await.unwrap().json().await.unwrap();
     let item = list["items"].as_array().unwrap().iter().find(|i| i["name"] == "Example v2").expect("listed");
     assert_eq!(item["endpoint"], "https://play.example.net");
     assert_eq!((item["capacity"].as_u64(), item["players"].as_u64(), item["meta"]["queued"].as_u64()), (Some(5), Some(0), Some(0)));
-    // and the v1 list of the same beholder shows it too (what released mods read)
-    let v1: Value = http.get(format!("{base}/beholder/v1/servers")).send().await.unwrap().json().await.unwrap();
-    assert!(v1["items"].as_array().unwrap().iter().any(|i| i["name"] == "Example v2" && i["seated"] == 0));
 }

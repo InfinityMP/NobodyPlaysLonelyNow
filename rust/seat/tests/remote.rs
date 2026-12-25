@@ -382,12 +382,11 @@ fn the_announcement_carries_the_identity_provider() {
         capacity: 5,
         identity: Some("https://id.example.net".into()),
         key: SigningKey::from_bytes(&[9; 32]),
-        v1_only: Default::default(),
     };
-    let body: Value = serde_json::from_slice(&s.v2(0, 0, 1_800_000_000).0).unwrap();
+    let body: Value = serde_json::from_slice(&s.signed(0, 0, 1_800_000_000).0).unwrap();
     assert_eq!(body["identity"], "https://id.example.net");
     s.identity = None;
-    let body: Value = serde_json::from_slice(&s.v2(0, 0, 1_800_000_000).0).unwrap();
+    let body: Value = serde_json::from_slice(&s.signed(0, 0, 1_800_000_000).0).unwrap();
     assert!(body.get("identity").is_none());
 }
 
