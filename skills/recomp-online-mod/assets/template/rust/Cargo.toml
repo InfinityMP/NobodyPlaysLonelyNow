@@ -1,4 +1,4 @@
-# The __NAME__ server: the game's rules and __NAME__'s identity on the shared NPLN engine (../npln, a git submodule).
+# The __NAME__ server: the game's rules and __NAME__'s identity on the shared NPLN server (../npln, a git submodule).
 [workspace]
 resolver = "2"
 members = ["rules", "server"]
@@ -9,7 +9,8 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
-product = { path = "../npln/rust/product" }
-lobby = { path = "../npln/rust/lobby" }
+# npln-protocol at the commit that ../npln/rust/Cargo.toml names: when the submodule moves, so do these.
+product = { git = "https://github.com/anarqz/npln-protocol", rev = "__NPLN_PROTOCOL__" }
+lobby = { git = "https://github.com/anarqz/npln-protocol", rev = "__NPLN_PROTOCOL__" }
 npln-server = { path = "../npln/rust/server" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

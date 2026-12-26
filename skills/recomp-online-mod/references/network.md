@@ -40,7 +40,8 @@ A games file for Beholder (`BEHOLDER_GAMES=<path>`; `crates/server/games.example
 
 An operator can use the same two settings on a live network, for a game with rules that an app can't say.
 
-If the mod needs a new generic feature (a `GameRules` method, a mod-core entry), send that as a PR to npln-protocol, with a test. No
+If the mod needs a new generic feature (a `GameRules` method, a mod-core entry), send that as a PR with a test: `GameRules` to
+npln-protocol, the mod core to NobodyPlaysLonelyNow. No
 game's rules or names go in there: examples use `ExampleMP`, `examplemp`, `exmp1` and `example.net`.
 
 ## The order that avoids broken windows

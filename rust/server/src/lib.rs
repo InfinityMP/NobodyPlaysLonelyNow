@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! The server program of a game on the NPLN protocol, as a library: a game's own binary calls [`run`] with its
 //! product identity and its rules, and is then `server` (`server.exe` on Windows). One VM can run both parts:
@@ -24,12 +24,12 @@
 mod host;
 mod lobby;
 mod nex;
+pub mod seats;
 
-pub use ::nex::seats::Watch;
+pub use seats::Watch;
 pub use ::nex::types::MatchmakeSession;
 pub use ::nex::{NameCheck, Named};
-pub use host::certificate;
-pub use lobby::{serve_core as serve_lobby, Voice};
+pub use npln::{certificate, serve_core as serve_lobby, Voice};
 pub use nex::Follow;
 
 /// A game that speaks NEX: `server nex` serves it, and `server host` runs that in place of the lobby.
@@ -67,7 +67,7 @@ pub struct RoomNow<'a> {
 pub type Look = Box<dyn Fn(&[RoomNow<'_>]) + Send + Sync>;
 
 /// What a server is built on, said at its start and with `--version`: where its players find the source.
-pub const ATTRIBUTION: &str = "Built on npln-protocol by anarqz, https://github.com/anarqz/npln-protocol";
+pub const ATTRIBUTION: &str = "Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow";
 /// Its license, on the next line.
 pub const LICENSE_NOTICE: &str =
     "Free software under the GNU AGPL, version 3 or later, with additional terms (ADDITIONAL-TERMS.md); no warranty.";
@@ -105,10 +105,10 @@ pub async fn run_game(product: product::Product, game: Game, seats: seat::Option
     let cmd = args.first().map(String::as_str);
     let arg = args.get(1).map(String::as_str);
     if matches!(cmd, Some("--version") | Some("version")) {
-        // The game's own name and release first: a program built on npln-protocol is marked as its own
+        // The game's own name and release first: a program built on NobodyPlaysLonelyNow is marked as its own
         // (ADDITIONAL-TERMS.md, section 2.1).
         let p = product::get();
-        println!("{} server {}\nnpln-protocol server {}\n{ATTRIBUTION}\n{LICENSE_NOTICE}", p.name, p.version, env!("CARGO_PKG_VERSION"));
+        println!("{} server {}\nNobodyPlaysLonelyNow server {}\n{ATTRIBUTION}\n{LICENSE_NOTICE}", p.name, p.version, env!("CARGO_PKG_VERSION"));
         return;
     }
     // Every command that serves says what it is built on.

@@ -1,8 +1,9 @@
 # NOTICE
 
-npln-protocol is free software under the **GNU Affero General Public License, version 3 or later** (`LICENSE`),
+NobodyPlaysLonelyNow is free software under the **GNU Affero General Public License, version 3 or later** (`LICENSE`),
 with the additional terms in `ADDITIONAL-TERMS.md` (SPDX: `AGPL-3.0-or-later`). Copyright (C) 2026 anarqz and
-contributors. It was called NobodyPlaysLonelyNow until December 2026, and was at github.com/InfinityMP/NobodyPlaysLonelyNow.
+contributors. The protocols it held until December 2026 are libraries of their own: github.com/anarqz/npln-protocol and
+github.com/anarqz/nex-protocol, under the same license.
 
 ## Your changes
 
@@ -22,10 +23,10 @@ core vendors, `qrcodegen` (Project Nayuki), stays under its own MIT license.
 ## Code from MKWMP
 
 The server crates (`rust/`), the example configs (`config/`) and the mod core (`mod-core/`) are adapted from MKWMP
-(github.com/InfinityMP/mkwmp), Copyright (C) 2026 Alexandre and contributors, GNU General Public License,
+(now github.com/anarqz/MKWRecompMP), Copyright (C) 2026 Alexandre (anarqz) and contributors, GNU General Public License,
 version 3 or later, at its commit 7d3682a (release 1.9.1). Each file of the mod core names the file it comes from in
-the first line after its license header. The changes: nothing here is one game's or one product's (a product's names come from `rust/product` and
-`mod-core/src/product.h`), a game's rules are a trait the game implements (`rust/lobby/src/rules.rs`), and the lobby
+the first line after its license header. The changes: nothing here is one game's or one product's (a product's names come from `Product` and
+`mod-core/src/product.h`), a game's rules are a trait the game implements (`lobby::GameRules`), and the lobby
 carries the services other games ask for (messaging, two sessions at once, external ids, game invitations, short user
 ids).
 
@@ -33,5 +34,5 @@ ids).
 
 | Component | Where | License |
 | --- | --- | --- |
-| NintendoClients (github.com/kinnay/NintendoClients), Copyright (c) 2017 Yannik Marchand: the NEX wire formats | `rust/nex`, written from its documentation and code | MIT |
+| NintendoClients (github.com/kinnay/NintendoClients), Copyright (c) 2017 Yannik Marchand: the NEX wire formats | nex-protocol, written from its documentation and code | MIT |
 | Rust crates (tokio, axum, reqwest, rustls, ed25519-dalek, serde and others) | the server crates | MIT and/or Apache-2.0 (each crate's own license; `rust/Cargo.lock` lists them) |

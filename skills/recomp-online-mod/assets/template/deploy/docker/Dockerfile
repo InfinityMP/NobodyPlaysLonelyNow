@@ -5,7 +5,6 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY rust/ rust/
 COPY npln/rust/ npln/rust/
-COPY npln/contracts/ npln/contracts/
 RUN --mount=type=cache,id=__MOD_ID__-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=__MOD_ID__-cargo-target,target=/src/rust/target \
     cargo build --release --locked --manifest-path rust/Cargo.toml -p __MOD_ID__-server \

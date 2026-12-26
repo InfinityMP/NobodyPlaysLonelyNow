@@ -1,12 +1,14 @@
 # Phase 5: the server
 
 The server is the shared NPLN server program with two things of the game's own: its identity (`Product`) and its
-rules (`lobby::GameRules`). Everything else comes from `npln/rust/` unchanged: the seat server, Identity Provider
-client, lobby, TLS and gRPC gateway, TURN, NAT probe, voice relay and Beholder announce.
+rules (`lobby::GameRules`). Everything else comes unchanged: the seat server, Identity Provider client
+and Beholder announce from `npln/rust/`, and the lobby, TLS and gRPC gateway, TURN, NAT probe and voice relay from
+https://github.com/anarqz/npln-protocol.
 
 ## Workspace (`rust/`, from the template)
 
-    rust/Cargo.toml            workspace: members rules, server; path deps on ../npln/rust/{product,lobby,server}
+    rust/Cargo.toml            workspace: members rules, server; ../npln/rust/server; product and lobby from npln-protocol,
+                               at the commit ../npln/rust/Cargo.toml names (move them together)
     rust/rules/src/lib.rs      PRODUCT and the GameRules impl
     rust/rules/tests/flow.rs   lobby::testkit tests of the game's flow
     rust/server/src/main.rs    npln_server::run(PRODUCT, Arc::new(Rules)).await
@@ -23,7 +25,7 @@ Keep the workspace `version` equal to `VERSION`.
 
 ## GameRules: add only what the game proves it needs
 
-Every method has a "game adds nothing" default (`NoRules`). Read `npln/rust/lobby/src/rules.rs`: it documents each
+Every method has a "game adds nothing" default (`NoRules`). Read `rust/lobby/src/rules.rs` of npln-protocol: it documents each
 method. Start empty. Run the game against the server with `traces_documents` returning true, read what the game
 sends, and add rules one at a time, each with a `testkit` test.
 
@@ -67,8 +69,8 @@ then `server seat` and `server lobby` on an edited copy of the config.
 
 ## Self-hosting files (template)
 
-- `deploy/docker/Dockerfile`: `rust:1-bookworm` builds `-p <id>-server` from `rust/`, `npln/rust/` and
-  `npln/contracts/`. The runtime image is `debian:bookworm-slim`, with a non-root user, `/data`, and
+- `deploy/docker/Dockerfile`: `rust:1-bookworm` builds `-p <id>-server` from `rust/` and `npln/rust/`.
+  The runtime image is `debian:bookworm-slim`, with a non-root user, `/data`, and
   `CMD ["server","host"]`.
 - `compose.yaml`: service `server`, `network_mode: host` (the lobby must see players' real addresses), and a data
   volume. An optional `https` profile puts Caddy in front of the seat API.
@@ -78,7 +80,7 @@ then `server seat` and `server lobby` on an edited copy of the config.
 ## Tests
 
     cargo test --manifest-path rust/Cargo.toml
-    cargo test --manifest-path npln/rust/Cargo.toml     # the engine, when the submodule moved
+    cargo test --manifest-path npln/rust/Cargo.toml     # the shared server, when the submodule moved
 
 `lobby::testkit` (feature `testkit`, a dev-dependency) is a game-like client. Write the game's real flow as a test:
 sign in, create or search, join, write documents, finish a match, and leave.

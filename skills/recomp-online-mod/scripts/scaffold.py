@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
+# Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 # Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 """Make a new InfinityMP mod repo from assets/template, with the product's names filled in.
 
     python scaffold.py --out ../ExampleMP --name ExampleMP --mod-id examplemp --game-id examplemp \
         --runtime ExampleRecomp --repo InfinityMP/ExampleMP --env EXMP --server-env EXAMPLEMP --ticket exmp1
 
-Refuses to write into a folder that has files. Copies npln-protocol's LICENSE (AGPL-3.0-or-later). Then:
-git init, git submodule add https://github.com/anarqz/npln-protocol.git npln, and the first build.
+Refuses to write into a folder that has files. Copies NobodyPlaysLonelyNow's LICENSE (AGPL-3.0-or-later). Then:
+git init, git submodule add https://github.com/InfinityMP/NobodyPlaysLonelyNow.git npln, and the first build.
 """
 import argparse
 import pathlib
@@ -38,6 +38,14 @@ def check(a):
         sys.exit("\n".join(bad))
 
 
+def protocol():
+    """The commit of npln-protocol that NobodyPlaysLonelyNow's own crates take: a mod's have to be the same."""
+    revs = set(re.findall(r'anarqz/npln-protocol", rev = "([0-9a-f]{40})"', (NPLN_ROOT / "rust" / "Cargo.toml").read_text(encoding="utf-8")))
+    if len(revs) != 1:
+        sys.exit(f"rust/Cargo.toml names {len(revs)} commits of npln-protocol, not one")
+    return revs.pop()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -56,7 +64,7 @@ def main():
 
     tokens = {
         "__NAME__": a.name, "__MOD_ID__": a.mod_id, "__GAME_ID__": a.game_id, "__RUNTIME__": a.runtime,
-        "__REPO__": a.repo, "__SERVER_ENV__": a.server_env, "__ENV__": a.env, "__TICKET__": a.ticket,
+        "__NPLN_PROTOCOL__": protocol(), "__REPO__": a.repo, "__SERVER_ENV__": a.server_env, "__ENV__": a.env, "__TICKET__": a.ticket,
     }
     out = pathlib.Path(a.out).resolve()
     if out.exists() and any(out.iterdir()):
@@ -77,7 +85,7 @@ def main():
         dest.write_text(text, encoding="utf-8", newline="\n")
     shutil.copy2(NPLN_ROOT / "LICENSE", out / "LICENSE")
     print(f"wrote {out}")
-    print("next: git init; git submodule add https://github.com/anarqz/npln-protocol.git npln;"
+    print("next: git init; git submodule add https://github.com/InfinityMP/NobodyPlaysLonelyNow.git npln;"
           " cargo build --manifest-path rust/Cargo.toml; python native/build_plugin.py --target all")
 
 

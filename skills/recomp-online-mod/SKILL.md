@@ -1,6 +1,6 @@
 ---
 name: recomp-online-mod
-description: Build an online-multiplayer mod for a static recompilation ("recomp") of a game, end to end, on npln-protocol (NPLN) and Beholder. Covers surveying the recomp, forking it to load native mods when it can't, writing the C mod on the NPLN mod core, writing the Rust server on the NPLN server crates, registering the game with an Identity Provider and Beholder, proving it with two game instances on one PC against a local stack, and shipping the repo with tag-triggered CI releases. Use this whenever someone wants to add online play, netplay, multiplayer, lobbies, friends or matchmaking to a recomp or port, to add a game to NPLN and Beholder, start a new "GameMP" repo, fork a recomp for mods or plugins, or run NPLN plus Beholder locally for a game, even if they don't say "skill" or name every step.
+description: Build an online-multiplayer mod for a static recompilation ("recomp") of a game, end to end, on NobodyPlaysLonelyNow (its server and mod core for the NPLN protocol) and Beholder. Covers surveying the recomp, forking it to load native mods when it can't, writing the C mod on the NPLN mod core, writing the Rust server on the NPLN server crates, registering the game with an Identity Provider and Beholder, proving it with two game instances on one PC against a local stack, and shipping the repo with tag-triggered CI releases. Use this whenever someone wants to add online play, netplay, multiplayer, lobbies, friends or matchmaking to a recomp or port, to add a game to NPLN and Beholder, start a new "GameMP" repo, fork a recomp for mods or plugins, or run NPLN plus Beholder locally for a game, even if they don't say "skill" or name every step.
 ---
 
 # Recomp online mod
@@ -74,7 +74,7 @@ Run the scaffold script. It copies `assets/template/` with your names filled in:
         --name ExampleMP --mod-id examplemp --game-id examplemp --runtime ExampleRecomp \
         --repo InfinityMP/ExampleMP --env EXMP --server-env EXAMPLEMP --ticket exmp1
 
-Then `git init`, `git submodule add https://github.com/anarqz/npln-protocol.git npln`, and commit. `references/mod.md` and `references/server.md` explain every file.
+Then `git init`, `git submodule add https://github.com/InfinityMP/NobodyPlaysLonelyNow.git npln`, and commit. `references/mod.md` and `references/server.md` explain every file.
 
 **Check:** `cargo build --manifest-path rust/Cargo.toml` succeeds, and `python native/build_plugin.py --target all` builds both a `.dll` and a `.so`. They do nothing yet.
 

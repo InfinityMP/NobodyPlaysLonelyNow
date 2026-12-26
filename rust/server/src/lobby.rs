@@ -1,85 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! `server lobby`: the gateway (TLS/h2, gRPC framing, TURN, Pia NAT) in front
 //! of the lobby Core (the game protocol), plus the lobby-count report to the
 //! seat server.
 
 use std::error::Error;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
-
-/// The gateway's view of the Core. The two crates don't depend on each
-/// other; this converts their call and reply types.
-struct Adapter(lobby::Core);
-
-impl gateway::Backend for Adapter {
-    fn open(&self, call: &gateway::Call, out: UnboundedSender<gateway::Out>) {
-        let (tx, mut rx) = unbounded_channel::<lobby::Out>();
-        self.0.open(
-            &lobby::Call {
-                conn: call.conn,
-                stream: call.stream,
-                path: call.path,
-                authority: call.authority,
-                bearer: call.bearer,
-                peer: call.peer,
-            },
-            tx,
-        );
-        // Ends when the Core drops the stream's sender (after End, or never
-        // for a stream it keeps open).
-        tokio::spawn(async move {
-            while let Some(o) = rx.recv().await {
-                let g = match o {
-                    lobby::Out::Message(m) => gateway::Out::Message(m),
-                    lobby::Out::End { grpc_status, message } => gateway::Out::End { grpc_status, message },
-                };
-                if out.send(g).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    fn message(&self, conn: u64, stream: u64, body: &[u8]) {
-        self.0.message(conn, stream, body)
-    }
-    fn half_closed(&self, conn: u64, stream: u64) {
-        self.0.half_closed(conn, stream)
-    }
-    fn reset(&self, conn: u64, stream: u64) {
-        self.0.reset(conn, stream)
-    }
-    fn connection_closed(&self, conn: u64) {
-        self.0.connection_closed(conn)
-    }
-    fn rtt(&self, conn: u64, rtt: Duration) {
-        self.0.rtt(conn, rtt)
-    }
-    fn relay(&self, client: std::net::SocketAddr, live: bool) {
-        self.0.relay(client, live)
-    }
-}
-
-/// The voice relay's view of the Core: ticket check, rooms, account ids.
-struct VoiceRooms(lobby::Core);
-
-impl gateway::voice::Rooms for VoiceRooms {
-    fn user(&self, ticket: &str) -> Option<String> {
-        self.0.voice_user(ticket)
-    }
-    fn room(&self, uid: &str) -> Option<(u128, Vec<String>)> {
-        self.0.voice_room(uid).map(|r| (r.lobby.as_u128(), r.members))
-    }
-    fn account(&self, uid: &str) -> u64 {
-        lobby::account_id(uid)
-    }
-    fn friends(&self, a: &str, b: &str) -> bool {
-        self.0.voice_friends(a, b)
-    }
-}
+use npln::{serve_core, Voice};
 
 /// The config's policy, without what the game's rules fix: the size of lobbies that fill before another opens.
 fn policy(p: &config::LobbyPolicy, rules: &dyn lobby::GameRules) -> lobby::Policy {
@@ -219,43 +148,6 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
         video_budget: l.video_budget,
     });
     serve_core(core, gw, voice).await
-}
-
-/// The voice relay beside a lobby.
-#[derive(Clone, Copy, Debug)]
-pub struct Voice {
-    pub listen: std::net::SocketAddr,
-    /// Whether it carries cameras too, and past how many bytes per second of them senders are told to slow down.
-    pub video: bool,
-    pub video_budget: usize,
-}
-
-/// Serves `core` to games until something fails. `server lobby` runs this with what its config says; a server program
-/// that knows its players itself ([`lobby::Core::with_players`]) runs it with a Core and addresses of its own, and
-/// keeps the Core's roster and bans itself ([`lobby::players`]). The TURN credentials the Core tells games are
-/// [`lobby::ice`]'s.
-pub async fn serve_core(core: lobby::Core, games: gateway::GatewayConfig, voice: Option<Voice>) -> Result<(), Box<dyn Error>> {
-    let rooms = Arc::new(VoiceRooms(core.clone()));
-    let voice = match voice {
-        Some(v) => {
-            let sock = tokio::net::UdpSocket::bind(v.listen).await.map_err(|e| format!("voice relay on {}: {e}", v.listen))?;
-            gateway::log::line(format!("voice relay on {} (udp)", v.listen));
-            Some((sock, v))
-        }
-        None => None,
-    };
-    let stats_secs = std::env::var(product::get().env("VOICE_STATS")).ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    let voice = async move {
-        match voice {
-            Some((sock, v)) => gateway::voice::run(sock, rooms, gateway::voice::Options { video: v.video, video_budget: v.video_budget, stats_secs }).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::select! {
-        r = gateway::serve(games, Arc::new(Adapter(core))) => r?,
-        r = voice => r?,
-    }
-    Ok(())
 }
 
 /// Every `roster_secs`: the seat server learns the live lobby counts, and the Core

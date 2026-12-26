@@ -1,18 +1,16 @@
-# npln-protocol
+# NobodyPlaysLonelyNow
 
-The NPLN and NEX online protocols, for multiplayer mods of games that speak one of them: the contracts, a server, and the
-client of its seats. It is a library for such a game's server, and knows no game. (Until December 2026 it was called
-NobodyPlaysLonelyNow.)
+What the InfinityMP mods that came out by 2026 are built on: their game server's program with its seats, and the mod core that is linked
+into the game. A mod takes it as a git submodule. It knows no game.
 
-NPLN: several games ship the same platform client for their online play: sign-in, matchmaking, game sessions, Gamesync
-documents, friends, messaging and app config, over gRPC and TLS. NEX is what earlier games of that platform speak.
-This repository holds what those games share, so each game's mod only adds what is its own. A mod takes it as a git submodule.
+**The protocols are libraries of their own now**, for any mod and any network of players: [npln-protocol](https://github.com/anarqz/npln-protocol)
+and [nex-protocol](https://github.com/anarqz/nex-protocol). A new game with its own way to know its players starts there, and doesn't need this repository.
 
-| Layer | Here | In each game's mod |
+| Layer | Where | In each game's mod |
 | --- | --- | --- |
-| Protocol | `contracts/`: NPLN's wire contracts; `rust/nex`: NEX's wire formats | - |
-| Server | `rust/`: the crates of the seat server, the lobby, its transport (TLS, HTTP/2, TURN, NAT probes, the voice relay) and the server program | its server binary: the product's identity and the game's rules |
-| Mod core | `mod-core/`: the platform layer, the seat API client, the server list, updates and the updater program, the bug report. [For the mods that are built on it](#the-mod-core-mod-core) | hooks into the game, its UI, the product's names |
+| Protocol | npln-protocol: NPLN's contracts, the lobby and its transport (TLS, HTTP/2, TURN, NAT probes, the voice relay); nex-protocol: a NEX 4 server | - |
+| Server | here, `rust/`: the seat server, and the server program that puts it beside the protocol | its server binary: the product's identity and the game's rules |
+| Mod core | here, `mod-core/`: the platform layer, the seat API client, the server list, updates and the updater program, the bug report. [For the mods that are built on it](#the-mod-core-mod-core) | hooks into the game, its UI, the product's names |
 
 No game's rules or names are in what this does. Where only a game could show what a client of the protocol does, a comment says which one.
 
@@ -24,17 +22,14 @@ what an older mod does is still in `mod-core`.
 
 | Crate | What it is |
 | --- | --- |
-| `product` | the product identity (`Product`: name, id, the directory's game id, ticket prefix, environment prefix, version), installed once per process |
 | `config` | the server's config file (`config/server.toml` is an example) |
-| `contracts` | the protocol's messages, generated from `contracts/` |
-| `ticket` | seat tickets (Ed25519) |
 | `seat` | the seat server: seats and the queue, seat tickets, and Identity's accounts over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`); what a player's game says it is played on and the rooms they may know of, for that game's menu (`PUT /seat/v1/sessions/:id/game`; a game whose released clients know other words for it names them in `seat::Options`) |
-| `lobby` | the game-facing lobby as a transport-free state machine (`Core`), and `GameRules`, what a game adds to it |
-| `gateway` | the lobby's transport: TLS, HTTP/2 and gRPC framing, TURN, the NAT probe responder, the voice and video relay |
-| `nex` | a NEX 4 game server: PRUDP over UDP and WebSocket, sign-in, matchmaking, NAT traversal, a relay |
 | `server` | the server program as a library (`npln_server::run(product, rules)`), and a reference binary with no game's rules |
 
-The players' accounts are not here: `seat` and `server` take the crates of https://github.com/InfinityMP/identity, at the commit that
+From npln-protocol, at the commit `rust/Cargo.toml` names: `product` (the product identity), `ticket` (seat tickets), `lobby`, `gateway` and `npln`.
+From nex-protocol: `nex`.
+
+The players' accounts are not here either: `seat` and `server` take the crates of https://github.com/InfinityMP/identity, at the commit that
 `rust/Cargo.toml` names. `docs/remote-identity.md` says how a server uses an Identity Provider.
 Nor is the public list of servers: a seat server announces itself to a https://github.com/InfinityMP/beholder (`[announce]`).
 
@@ -54,11 +49,8 @@ at once, the documents its members may write, the name it shows, its groups, and
 is a game-like client for tests of a game's rules.
 
 A server program that knows its players some other way than by the seat server's tickets (accounts of its own, a
-network's) uses the parts by themselves: `lobby::Core::with_players` asks the program who a sign-in token belongs to
-(`lobby::Players`), and `npln_server::serve_lobby` serves that Core to games. Such players are known by a key that never
-changes, so a new name is the same player. `lobby/src/players.rs` says what the program then does in the seat server's
-place; `server/tests/own_players.rs` is a whole one. A game that speaks NEX has the same in `nex::Accounts`, with
-`nex::Server`, and answers calls the server does not speak itself (`nex::Extension`, `npln_server::run_nex_with`).
+network's) takes npln-protocol or nex-protocol by itself: their READMEs say how. A NEX game on the seat server answers
+calls that the server does not speak itself with `nex::Extension` (`npln_server::run_nex_with`).
 
     cd rust
     cargo test
@@ -66,6 +58,17 @@ place; `server/tests/own_players.rs` is a whole one. A game that speaks NEX has 
 
 ### Moving from an older commit
 
+- **The protocols' crates are no longer in this repository.** Where a mod's `Cargo.toml` says `path = "../npln/rust/lobby"` (or `product`, `ticket`, `gateway`,
+  `contracts`), it takes the crate from npln-protocol, with the same `rev` as in `npln/rust/Cargo.toml`, all 40 characters, and `nex` from nex-protocol. With another `rev`
+  there are two of it, which don't fit together. `path` stays for `server`, `seat` and `config`.
+
+  ```toml
+  product = { git = "https://github.com/anarqz/npln-protocol", rev = "<as in npln/rust/Cargo.toml>" }
+  lobby = { git = "https://github.com/anarqz/npln-protocol", rev = "<the same>" }
+  npln-server = { path = "../npln/rust/server" }
+  ```
+
+  A Dockerfile that copies `npln/contracts/` leaves that line out, and its build needs git's servers. `nex::seats` is `npln_server::seats`.
 - **A game whose released clients or status page read other words** (`racing`, `raceStartedAt`, `course` were this server's own until
   December 2026) gives them, and answers as before. Without them it says `playing`, `startedAt` and `map`, and refuses a client that says another word than `map`:
 

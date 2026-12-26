@@ -36,7 +36,7 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
   renewed past half its life like the server's own. Such a server needs an Identity Provider, and seats no token
   without a `uid` (403 `ACCOUNT_REQUIRED`). Its lobby, which knows players by account, asks the roster call about
   them with `"accounts": [...]`; each seated one comes back with its session and `"account"`. `server::Follow`
-  keeps a NEX game's players in step that way (`nex::Accounts::admit`, `nex::seats::Seats`).
+  keeps a NEX game's players in step that way (`nex::Accounts::admit`, `npln_server::seats::Seats`).
 - `/seat/v1/status` has `"identity": "<url>"` and the Identity Provider's privacy version, and the announcement to the directory
   carries `identity`. The admin routes stay the server's own (its bans).
 

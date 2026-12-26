@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["product", "config", "contracts", "ticket", "seat", "lobby", "gateway", "nex", "server"]
+members = ["config", "seat", "server"]
 
 [workspace.package]
 version = "0.1.1"
@@ -8,14 +8,16 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
-tonic = "0.12"
-tonic-build = "0.12"
-prost = "0.13"
-prost-types = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-contracts = { path = "contracts" }
 config = { path = "config" }
-product = { path = "product" }
+# The protocols games speak, each a library of its own. All of npln-protocol at one commit: a mod that takes one of its crates itself names
+# the same `rev`, all 40 characters, or it has two of it.
+product = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
+ticket = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
+lobby = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
+gateway = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
+npln = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
+nex = { git = "https://github.com/anarqz/nex-protocol", rev = "c73e8d70dd138685a1761dc30dc9bba6a10947ed" }
 # The players' accounts, and the passes that carry them. All at one commit.
 identity = { git = "https://github.com/InfinityMP/identity", rev = "a92f88c817fd61be124c78de0acb81cb126a4996" }
 identity-config = { git = "https://github.com/InfinityMP/identity", rev = "a92f88c817fd61be124c78de0acb81cb126a4996" }

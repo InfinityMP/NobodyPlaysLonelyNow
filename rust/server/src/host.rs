@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! `server host`: a whole server in one command, for a PC or a VM.
 //!
@@ -300,27 +300,6 @@ fn random_hex(n: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// A certificate and its key (PEM) for the hosts `names` ([`::lobby::GameRules::host_names`]: a game still asks for the
-/// official names, its patch redirects the connection), and for this computer. Same profile as the built-in
-/// certificate: RSA 2048, self-signed, its own CA. `title` is what it is called.
-pub fn certificate(names: &[String], title: &str) -> Res<(String, String)> {
-    use rsa::pkcs8::EncodePrivateKey;
-    let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?;
-    let der = key.to_pkcs8_der()?;
-    let pkcs8 = rustls_pki_types::PrivatePkcs8KeyDer::from(der.as_bytes().to_vec());
-    let kp = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &rcgen::PKCS_RSA_SHA256)?;
-    let names: Vec<String> = names.iter().cloned().chain(["localhost".to_owned()]).collect();
-    let mut p = rcgen::CertificateParams::new(names)?;
-    p.distinguished_name = rcgen::DistinguishedName::new();
-    p.distinguished_name.push(rcgen::DnType::CommonName, title);
-    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let now = time::OffsetDateTime::now_utc();
-    p.not_before = now - time::Duration::days(1);
-    p.not_after = now + time::Duration::days(3650);
-    let cert = p.self_signed(&kp)?;
-    Ok((cert.pem(), kp.serialize_pem()))
-}
-
 /// Create whatever is missing in the data folder; return the ticket public
 /// key entry (`kid:base64url`).
 fn ensure_keys(data: &Path, server_name: &str, hosts: &[String]) -> Res<String> {
@@ -347,7 +326,7 @@ fn ensure_keys(data: &Path, server_name: &str, hosts: &[String]) -> Res<String> 
     }
     let (cert, key) = (keys.join("lobby-cert.pem"), keys.join("lobby-key.pem"));
     if !cert.exists() || !key.exists() {
-        let (c, k) = certificate(hosts, &format!("{} lobby ({server_name})", product::get().id))?;
+        let (c, k) = npln::certificate(hosts, &format!("{} lobby ({server_name})", product::get().id))?;
         write_secret(&key, k.as_bytes())?;
         std::fs::write(&cert, c)?;
         println!("created the lobby certificate");

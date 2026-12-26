@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! Players with a seat: they sign in with the ticket the game's seat server signed for them, and play while that
 //! server says so ([`Seats::ended`], [`Seats::refuse`]).
@@ -16,8 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use ticket::{TicketError, TicketVerifier};
 
-use crate::service::{Accounts, Admitted};
-use crate::types::MatchmakeSession;
+use nex::{Accounts, Admitted, MatchmakeSession};
 
 /// Told of every player who looks for others: their gamertag, their id and the room their game asks for.
 pub type Watch = Box<dyn Fn(&str, u64, &MatchmakeSession) + Send + Sync>;

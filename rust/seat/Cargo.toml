@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 product.workspace = true
 config.workspace = true
-ticket = { path = "../ticket" }
+ticket.workspace = true
 identity.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "time"] }
 axum = "0.7"
