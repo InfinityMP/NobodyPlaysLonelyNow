@@ -114,11 +114,14 @@ impl Settings {
                 write_secret(&copy, text.as_bytes()).map_err(|e| format!("{}: {e}", copy.display()))?;
             }
         }
+        // The game is listed under the id it has there, and an app's secret may be of its short one (another app's is refused).
+        let (id, listed) = (product::get().id, product::get().game);
+        let short = secret.as_ref().is_some_and(|s| s.starts_with(&format!("secret_{id}_")));
         // A server that keeps its own accounts has no use for the network's keys, nor for its list of apps.
         let own_accounts = self.identity.is_none();
         Server::open(Config {
             secret_key: secret.unwrap_or_default(),
-            game: product::get().game.into(),
+            game: if short { id } else { listed }.into(),
             version: product::get().version.into(),
             address: self.endpoint.clone(),
             key_file: copy,
