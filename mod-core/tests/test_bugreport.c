@@ -102,7 +102,12 @@ int main(void) {
     char url[2048];
     bugreport_url(&in, NPLN_PRODUCT_ID "-bug-20261202-170000.zip", "2026-12-02 17:00:00", url, sizeof url);
     assert(!strncmp(url, "https://github.com/" NPLN_PRODUCT_REPO "/issues/new?template=bug_report.yml&labels=bug&version=" NPLN_PRODUCT_NAME "%201.7.3%2C%20" NPLN_RUNTIME_NAME "%200.1.21", 120));
-    assert(strstr(url, "&platform=Windows%20PC") && strstr(url, "&server=Example%20Network"));
+#ifdef _WIN32
+    assert(strstr(url, "&platform=Windows%20PC"));
+#else
+    assert(!strstr(url, "&platform="));   // the player picks it in the form
+#endif
+    assert(strstr(url, "&server=Example%20Network"));
     assert(strstr(url, NPLN_PRODUCT_ID "-bug-20261202-170000.zip") && strstr(url, "with%20the%20performance%20log"));
     printf("link: %.100s...\n", url);
 
