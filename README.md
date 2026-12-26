@@ -85,6 +85,10 @@ calls that the server does not speak itself with `nex::Extension` (`npln_server:
   files. The Infinity SDK has what took their place, but for the sockets and TLS, which a mod that needs them copies. `modcore.product_defines` takes `id`, `game`, `app_key`,
   `default_server` and `retired_server`. The skill for new mods, `skills/recomp-online-mod`, is gone too. The last commit with all of it is `b46fc63`: a mod that stays on it or
   on an earlier one builds as before.
+- The seat server checks passes and announces itself with the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk), at the commit in `rust/Cargo.toml`. Settings, keys
+  and calls stay as they were, and going back to the version before works; beside the announce key are new files (`.sdk`, `.sdk.network`). An app's
+  secret goes into `[announce] key_file`, whole (`secret_<app>_...`). A pass that names no account (`uid`) takes no seat any more: Identity's all do.
+  Building needs Rust 1.89 or newer.
 - Identity's crates and documents are in https://github.com/InfinityMP/identity. `server identity` and `server admin` work as before,
   but for a provider with `[apps]`: an app has one secret for all of its servers instead of a list of addresses, so the site it works with has to be of the same time. A game that takes
   `identity-token` itself takes it from there, at the commit in `rust/Cargo.toml`: two copies of it don't fit together.

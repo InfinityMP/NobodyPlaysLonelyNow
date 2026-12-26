@@ -372,24 +372,6 @@ async fn a_server_with_its_own_accounts_refuses_identity_tokens() {
     assert!(s.get("identity").is_none() && s["privacy"]["version"].is_string());
 }
 
-#[test]
-fn the_announcement_carries_the_identity_provider() {
-    let mut s = seat::announce::Settings {
-        beholder: "https://beholder.example.net".into(),
-        endpoint: AUD.into(),
-        name: "Infinity Official".into(),
-        region: "sa-east".into(),
-        capacity: 5,
-        identity: Some("https://id.example.net".into()),
-        key: SigningKey::from_bytes(&[9; 32]),
-    };
-    let body: Value = serde_json::from_slice(&s.signed(0, 0, 1_800_000_000).0).unwrap();
-    assert_eq!(body["identity"], "https://id.example.net");
-    s.identity = None;
-    let body: Value = serde_json::from_slice(&s.signed(0, 0, 1_800_000_000).0).unwrap();
-    assert!(body.get("identity").is_none());
-}
-
 /// Who the lobby's roster call says is alive, by session id.
 async fn alive(h: &H, sids: &[&str]) -> Vec<bool> {
     let (st, v) = h.seat("POST", "/seat/v1/lobby/roster", Some(LOBBY), Some(json!({"sessionIds": sids})), &[]).await;
@@ -575,7 +557,7 @@ async fn a_server_on_the_identity_providers_new_name_takes_its_old_one_too() {
     assert_eq!((both.url(), both.also_issuers()), (NEW, &[h.idp.clone()][..]));
     both.refresh(now_ms()).await.unwrap();
     let c = both.check(&token, now_ms()).await.unwrap();
-    assert_eq!((c.iss.as_str(), c.name.as_str(), c.aud.as_str()), (h.idp.as_str(), "Ana", AUD));
+    assert_eq!((c.name.as_str(), both.addressed_to(&token)), ("Ana", AUD));
     // Its seated players are still checked with the Identity Provider (which reads its own tokens).
     let check = both.seats_check(AUD, &[token]).await.unwrap();
     assert!(check.gone.is_empty() && check.unread.is_empty(), "{check:?}");

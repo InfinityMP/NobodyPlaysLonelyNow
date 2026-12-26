@@ -4,8 +4,8 @@
 //! Remote identity: a game server whose players' accounts live at an Identity Provider (docs/remote-identity.md).
 //!
 //! - Taking a seat: the launcher brings an identity token addressed to this server's public endpoint; the server
-//!   checks it with the Identity Provider's keys, fetched at start and again when a token names an unknown key.
-//!   Checking a token never calls the Identity Provider.
+//!   checks it as Infinity's SDK does, with the Identity Provider's keys, fetched at start and again when a token names an
+//!   unknown key. Checking a token never calls the Identity Provider.
 //! - Friends in the lobby: the server reads the player's friend names with that token, at the seat and when a
 //!   heartbeat brings a fresh token.
 //! - Released launchers still send a name and PIN: the server signs them in at the Identity Provider for a token,
@@ -19,7 +19,7 @@ use axum::extract::{ConnectInfo, OriginalUri, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use identity::http::{client_ip, error};
-use identity::token::{Claims, TokenError, Verifier};
+use infinity::token::{Bad, Keyring, Player};
 use serde_json::{json, Value};
 
 /// How long a call to the Identity Provider may take (a friends long poll waits up to 25 s).
@@ -38,18 +38,46 @@ pub struct IdPrivacy {
 }
 
 struct Known {
-    verifier: Verifier,
-    /// The ids tokens for this server's game may name it by ([`own_games`]).
-    games: Vec<String>,
+    /// The Identity Provider's keys, once for each URL it may sign as.
+    rings: Vec<Keyring>,
     privacy: Option<IdPrivacy>,
     /// When keys were last fetched (ms), whatever came of it.
     fetched_at: Option<u64>,
 }
 
-/// This server's game: its own ids, and the ones the Identity Provider keeps it under (`aliases`, from its keys).
-fn own_games(aliases: &Value) -> Vec<String> {
-    let own = [product::get().id, product::get().game];
-    own.iter().flat_map(|id| [Some(*id), aliases[*id].as_str()]).flatten().map(String::from).collect()
+impl Known {
+    /// Whose token this is, or was: `now` (ms) when it also has to be good. Of several reasons against it, the nearest to a good one.
+    fn read<'a>(&mut self, token: &str, auds: impl Iterator<Item = &'a str> + Clone, now: Option<u64>) -> Result<Player, Bad> {
+        let near = |b: &Bad| [Bad::Invalid, Bad::UnknownKey, Bad::OtherPlace, Bad::Expired].iter().position(|x| x == b);
+        let mut why = Bad::Invalid;
+        for ring in &mut self.rings {
+            for aud in auds.clone() {
+                // Tokens name the game by either of its ids, or by the one the Identity Provider keeps it under.
+                for game in [product::get().game, product::get().id] {
+                    let r = match now {
+                        Some(ms) => ring.check(token, aud, game, ms / 1000),
+                        None => ring.signed(token, aud, game),
+                    };
+                    match r {
+                        Ok(p) => return Ok(p),
+                        Err(b) if near(&b) > near(&why) => why = b,
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        Err(why)
+    }
+}
+
+/// Why a token is not taken, for the player.
+pub fn why(b: Bad) -> &'static str {
+    match b {
+        Bad::Invalid => "not an identity token of this server's Identity Provider",
+        Bad::UnknownKey => "identity token signed with an unknown key",
+        Bad::OtherPlace => "identity token for another server or game",
+        Bad::Expired => "identity token expired, or not good yet",
+    }
 }
 
 /// The Identity Provider this server trusts.
@@ -102,7 +130,7 @@ impl Remote {
             also: Vec::new(),
             also_iss: Vec::new(),
             http,
-            known: Mutex::new(Known { verifier: Verifier::new(url), games: own_games(&Value::Null), privacy: None, fetched_at: None }),
+            known: Mutex::new(Known { rings: vec![Keyring::new(url)], privacy: None, fetched_at: None }),
         }
     }
 
@@ -116,8 +144,12 @@ impl Remote {
     /// or the one it moves to. Either way the Identity Provider may sign as `url` or as one of these.
     pub fn also_issuer(mut self, also: &[String]) -> Self {
         self.also_iss = also.iter().filter(|a| **a != self.url).cloned().collect();
-        self.known.lock().unwrap().verifier = Verifier::new(&self.url).also_issuers(&self.also_iss);
+        self.known.lock().unwrap().rings = self.empty_rings();
         self
+    }
+
+    fn empty_rings(&self) -> Vec<Keyring> {
+        std::iter::once(&self.url).chain(&self.also_iss).map(|url| Keyring::new(url)).collect()
     }
 
     /// The Identity Provider's other public URLs whose tokens it takes.
@@ -144,21 +176,14 @@ impl Remote {
         if self.also.is_empty() {
             return &self.aud;
         }
-        let aud = self.known.lock().unwrap().verifier.verify_signed(token, None).map(|c| c.aud);
-        self.also.iter().find(|a| aud.as_ref() == Ok(*a)).unwrap_or(&self.aud)
+        let mut known = self.known.lock().unwrap();
+        self.also.iter().find(|a| known.read(token, std::iter::once(a.as_str()), None).is_ok()).unwrap_or(&self.aud)
     }
 
-    fn verify(&self, token: &str, now: u64) -> Result<Claims, TokenError> {
-        let known = self.known.lock().unwrap();
-        let mut r = known.verifier.verify(token, Some(&self.aud), now / 1000);
-        for aud in &self.also {
-            if r != Err(TokenError::WrongAudience) {
-                break;
-            }
-            r = known.verifier.verify(token, Some(aud), now / 1000);
-        }
-        // A token made for another game takes no seat here, even when it was addressed to this server.
-        r.and_then(|c| c.for_game(&known.games.iter().map(String::as_str).collect::<Vec<_>>()))
+    /// A token made for another game takes no seat here, even when it was addressed to this server.
+    fn verify(&self, token: &str, now: u64) -> Result<Player, Bad> {
+        let auds = std::iter::once(&self.aud).chain(&self.also).map(String::as_str);
+        self.known.lock().unwrap().read(token, auds, Some(now))
     }
 
     /// The Identity Provider's privacy policy, once it was read.
@@ -175,12 +200,10 @@ impl Remote {
         if signs_as != self.url && !self.also_iss.iter().any(|a| a == signs_as) {
             return Err(format!("the Identity Provider at {} signs as {}, not {}", self.base, keys["issuer"], self.url));
         }
-        let mut v = Verifier::new(&self.url).also_issuers(&self.also_iss);
-        for k in keys["keys"].as_array().into_iter().flatten() {
-            let (Some(kid), Some(pk)) = (k["kid"].as_str(), k["publicKey"].as_str()) else { continue };
-            v.add(kid, pk).map_err(|e| format!("key {kid}: {e}"))?;
+        let mut rings = self.empty_rings();
+        if !rings.iter_mut().all(|r| r.fill(&keys)) {
+            return Err(format!("the Identity Provider at {} gave no key that can be read", self.base));
         }
-        let games = own_games(&keys["gameAliases"]);
         let privacy = match self.get_json(&format!("{}{ID_PREFIX}/status", self.base)).await {
             Ok(s) => s["privacy"]["version"].as_str().map(|version| IdPrivacy {
                 version: version.to_string(),
@@ -189,8 +212,7 @@ impl Remote {
             Err(_) => None,
         };
         let mut k = self.known.lock().unwrap();
-        k.verifier = v;
-        k.games = games;
+        k.rings = rings;
         if privacy.is_some() {
             k.privacy = privacy;
         }
@@ -205,11 +227,11 @@ impl Remote {
         r.json().await.map_err(|e| format!("{url}: {e}"))
     }
 
-    /// The claims of a token addressed to this server. A token signed by a key not known yet fetches the keys again
+    /// The player of a token addressed to this server. A token signed by a key not known yet fetches the keys again
     /// (at most every 30 s).
-    pub async fn check(&self, token: &str, now: u64) -> Result<Claims, TokenError> {
+    pub async fn check(&self, token: &str, now: u64) -> Result<Player, Bad> {
         let first = self.verify(token, now);
-        if first != Err(TokenError::UnknownKey) {
+        if first != Err(Bad::UnknownKey) {
             return first;
         }
         let due = self.known.lock().unwrap().fetched_at.is_none_or(|at| now.saturating_sub(at) >= REFRESH_MS);

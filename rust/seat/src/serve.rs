@@ -104,7 +104,10 @@ pub async fn serve_with(cfg: &config::ServerConfig, options: Options) -> Result<
         None => None,
     };
     let policy = crate::privacy::Policy::load(&cfg.privacy)?;
-    let announce = crate::announce::Settings::from_config(cfg)?;
+    let announce = match crate::announce::Settings::from_config(cfg)? {
+        Some(s) => Some((s.open()?, s)),
+        None => None,
+    };
     let mods = Arc::new(
         crate::modver::ModGate::new(s.min_mod_version.as_deref())?
             .with_server(crate::modver::server_floor())
@@ -203,8 +206,8 @@ pub async fn serve_with(cfg: &config::ServerConfig, options: Options) -> Result<
             if p.enforce { "enforced" } else { "not enforced" }
         );
     }
-    if let Some(a) = announce {
-        crate::announce::spawn(a, state.clone());
+    if let Some((server, settings)) = announce {
+        crate::announce::spawn(server, settings, state.clone());
     }
     axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {

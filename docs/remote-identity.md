@@ -22,6 +22,9 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
   `http://<public ip>:<seat port>`), so players must add the server by exactly that address: another host name, a LAN
   address or 127.0.0.1 gets 401 `TOKEN_INVALID`.
 
+Passes are checked by the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk), which also keeps the server in the list
+(`[announce]`): with a key of its own, or, for a game's official servers, with the app's secret in `[announce] key_file`.
+
 ## Taking a seat
 
 - `POST /seat/v1/sessions {"identityToken": "..."}` instead of `{name, pin}`. The server checks the token, then its own bans, then

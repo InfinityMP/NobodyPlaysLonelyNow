@@ -218,75 +218,108 @@ fn old_databases_gain_the_privacy_columns() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-#[tokio::test]
-async fn the_announcer_signs_what_it_sends_and_waits_when_it_is_told_to() {
-    // A directory of four answers: listed, slow down, a game that it doesn't have (yet), and one from before /v2.
-    let heard: Arc<std::sync::Mutex<Vec<(String, axum::body::Bytes)>>> = Arc::default();
+/// What the directory's stand-in hears: each path, signature and body.
+type Heard = Arc<std::sync::Mutex<Vec<(String, String, axum::body::Bytes)>>>;
+
+async fn directory() -> (String, Heard) {
+    let heard = Heard::default();
     let hear = heard.clone();
-    let answer = move |headers: HeaderMap, body: axum::body::Bytes| async move {
-        let mut h = hear.lock().unwrap();
-        h.push((headers["beholder-signature"].to_str().unwrap().to_owned(), body));
-        match h.len() {
-            1 => (StatusCode::OK, HeaderMap::new(), "{}".to_owned()),
-            2 => (StatusCode::TOO_MANY_REQUESTS, HeaderMap::from_iter([(axum::http::header::RETRY_AFTER, "77".parse().unwrap())]), String::new()),
-            3 => (StatusCode::NOT_FOUND, HeaderMap::new(), json!({"error": {"code": "UNKNOWN_GAME"}}).to_string()),
-            _ => (StatusCode::NOT_FOUND, HeaderMap::new(), String::new()),
-        }
+    let answer = move |uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| async move {
+        hear.lock().unwrap().push((uri.path().to_owned(), headers["beholder-signature"].to_str().unwrap().to_owned(), body));
+        "{}"
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = axum::Router::new().route("/v2/npln/announce", axum::routing::post(answer));
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/v2/npln/:what", axum::routing::post(answer));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, heard)
+}
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    let seat = state(Policy::default(), Arc::new(AtomicU64::new(now)));
-    let settings = seat::announce::Settings {
-        beholder: format!("http://{addr}"),
+fn key_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("npln-announce-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn settings(beholder: &str, key_file: std::path::PathBuf) -> seat::announce::Settings {
+    seat::announce::Settings {
+        beholder: beholder.into(),
         endpoint: "https://play.example.net".into(),
         name: "Example".into(),
         region: "sa-east".into(),
         capacity: 5,
         identity: None,
-        key: SigningKey::from_bytes(&[9; 32]),
-    };
-    let http = reqwest::Client::new();
-    let (outcome, wait) = seat::announce::once(&http, &settings, &seat).await;
-    assert_eq!(outcome, "listed");
-    assert!((27..=33).contains(&wait.as_secs()), "{wait:?}");
-    let (outcome, wait) = seat::announce::once(&http, &settings, &seat).await;
-    assert_eq!((outcome.as_str(), wait.as_secs()), ("429", 77));
-    // no other way is tried: the directory may know the game the next time
-    let (outcome, wait) = seat::announce::once(&http, &settings, &seat).await;
-    assert_eq!(outcome, "HTTP 404 UNKNOWN_GAME");
-    assert!((27..=33).contains(&wait.as_secs()), "{wait:?}");
+        key_file,
+    }
+}
 
-    assert!(seat::announce::once(&http, &settings, &seat).await.0.contains("no Beholder that knows /v2"));
-
-    let heard = heard.lock().unwrap();
-    assert_eq!(heard.len(), 4);
-    let (sig, body) = &heard[0];
-    let item: Value = serde_json::from_slice(body).unwrap();
-    assert_eq!(item, json!({"publicKey": settings.public_key(), "issuedAt": now / 1000, "name": "Example", "region": "sa-east", "version": product::get().version,
-        "players": 0, "capacity": 5, "meta": {"queued": 0}, "endpoint": "https://play.example.net"}));
-    let sig: [u8; 64] = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sig).unwrap().try_into().unwrap();
-    let signed = [b"beholder-v2\nannounce\nnpln\n\n", &body[..]].concat();
-    settings.key.verifying_key().verify_strict(&signed, &ed25519_dalek::Signature::from_bytes(&sig)).unwrap();
+/// With a key of before, made by the servers without the SDK, and with an app's secret: the same announce, signed with that key.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_is_listed_with_the_key_it_has() {
+    use base64::Engine;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let seat = state(Policy::default(), Arc::new(AtomicU64::new(now)));
+    let dir = key_dir("listed");
+    let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xff; 32]); // all `_` but its end
+    let key = SigningKey::from_bytes(&[0xff; 32]).verifying_key();
+    let public = base64::engine::general_purpose::STANDARD.encode(key.as_bytes());
+    for (n, text) in [seed.clone(), format!("{seed}\n"), format!("secret_npln_{seed}\n")].into_iter().enumerate() {
+        let (url, heard) = directory().await;
+        let file = dir.join(format!("{n}.key"));
+        std::fs::write(&file, &text).unwrap();
+        let mut s = settings(&url, file.clone());
+        // Under remote identity the announce names the Identity Provider (this one is nowhere).
+        let identity = (n == 2).then_some("https://id.nowhere.invalid");
+        s.identity = identity.map(String::from);
+        let server = s.open().unwrap();
+        assert!(seat::announce::tell(&server, &s, &seat));
+        for _ in 0..200 {
+            if !heard.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (path, sig, body) = heard.lock().unwrap().first().cloned().expect("an announce");
+        assert_eq!(path, "/v2/npln/announce");
+        let mut item: Value = serde_json::from_slice(&body).unwrap();
+        assert!(item["issuedAt"].take().as_u64().unwrap().abs_diff(now / 1000) < 60);
+        let mut want = json!({"publicKey": public, "issuedAt": null, "name": "Example", "region": "sa-east", "version": product::get().version,
+            "players": 0, "capacity": 5, "meta": {"queued": 0}, "endpoint": "https://play.example.net"});
+        if let Some(id) = identity {
+            want["identity"] = json!(id);
+        }
+        assert_eq!(item, want);
+        let sig: [u8; 64] = base64::engine::general_purpose::STANDARD.decode(sig).unwrap().try_into().unwrap();
+        key.verify_strict(&[b"beholder-v2\nannounce\nnpln\n\n", &body[..]].concat(), &ed25519_dalek::Signature::from_bytes(&sig)).unwrap();
+        // Going down, it says goodbye; the key file is as it was.
+        tokio::task::spawn_blocking(move || drop(server)).await.unwrap();
+        assert!(heard.lock().unwrap().last().unwrap().0.ends_with("/withdraw"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
-fn a_key_from_the_network_s_site_is_taken_as_it_is_given() {
+fn a_key_that_is_none_or_another_app_s_stops_the_start() {
     use base64::Engine;
-    let file = std::env::temp_dir().join(format!("npln-announce-key-{}", std::process::id()));
-    let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xff; 32]); // all `_` but its end
-    for text in [seed.clone(), format!("secret_examplemp_{seed}\n")] {
-        std::fs::write(&file, text).unwrap();
-        assert_eq!(seat::announce::load_or_create_key(&file).unwrap().to_bytes(), [0xff; 32]);
+    let dir = key_dir("wrong");
+    let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7; 32]);
+    for (n, text) in ["secret_examplemp".to_string(), format!("secret_examplemp_{seed}"), "what".into(), String::new()].into_iter().enumerate() {
+        let file = dir.join(format!("{n}.key"));
+        std::fs::write(&file, &text).unwrap();
+        let why = settings("http://127.0.0.1:9", file.clone()).open().err().expect("no key of this server");
+        assert!(!why.contains(&seed), "{why}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
-    std::fs::write(&file, "secret_examplemp").unwrap();
-    assert!(seat::announce::load_or_create_key(&file).is_err());
-    std::fs::remove_file(&file).unwrap();
+    // None yet: it is made, and the next start has the same.
+    let file = dir.join("new.key");
+    drop(settings("http://127.0.0.1:9", file.clone()).open().unwrap());
+    let first = std::fs::read_to_string(&file).unwrap();
+    drop(settings("http://127.0.0.1:9", file.clone()).open().unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
-
 /// Against a Beholder (InfinityMP/beholder) on BEHOLDER_V2_URL that knows a game `npln`, e.g. `beholder` run with
 /// BEHOLDER_BIND=127.0.0.1:7199 and a BEHOLDER_GAMES file of that game: `BEHOLDER_V2_URL=http://127.0.0.1:7199 cargo test -p seat -- --ignored`.
 #[tokio::test]
@@ -295,19 +328,13 @@ async fn announcer_lists_this_server_in_beholder_v2() {
     let base = std::env::var("BEHOLDER_V2_URL").expect("BEHOLDER_V2_URL");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let seat = state(Policy::default(), Arc::new(AtomicU64::new(now)));
-    let settings = seat::announce::Settings {
-        beholder: base.clone(),
-        endpoint: "https://play.example.net".into(),
-        name: "Example v2".into(),
-        region: "sa-east".into(),
-        capacity: 5,
-        identity: None,
-        key: SigningKey::from_bytes(&[7; 32]),
-    };
-    let http = reqwest::Client::new();
-    let (outcome, _) = seat::announce::once(&http, &settings, &seat).await;
-    assert_eq!(outcome, "listed");
-    let list: Value = http.get(format!("{base}/v2/npln/listings")).send().await.unwrap().json().await.unwrap();
+    let dir = key_dir("live");
+    let mut s = settings(&base, dir.join("k.key"));
+    s.name = "Example v2".into();
+    let server = s.open().unwrap();
+    assert!(seat::announce::tell(&server, &s, &seat));
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let list: Value = reqwest::Client::new().get(format!("{base}/v2/npln/listings")).send().await.unwrap().json().await.unwrap();
     let item = list["items"].as_array().unwrap().iter().find(|i| i["name"] == "Example v2").expect("listed");
     assert_eq!(item["endpoint"], "https://play.example.net");
     assert_eq!((item["capacity"].as_u64(), item["players"].as_u64(), item["meta"]["queued"].as_u64()), (Some(5), Some(0), Some(0)));

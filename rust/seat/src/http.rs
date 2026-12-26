@@ -288,12 +288,12 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, now
     };
     let claims = match remote.check(&token, now).await {
         Ok(c) => c,
-        Err(e) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", e),
+        Err(e) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", crate::remote::why(e)),
     };
     if let Err(r) = s.accounts.ban_gate(ip, &claims.name) {
         return r;
     }
-    let created = s.roster.lock().unwrap().join_as(&claims.name, claims.uid.as_deref(), now);
+    let created = s.roster.lock().unwrap().join_as(&claims.name, Some(&claims.id), now);
     let c = match created {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -398,19 +398,19 @@ async fn session_identity(State(s): State<AppState>, Path(id): Path<String>, h: 
         }
         (r.name_of(&id).map(crate::names::key), r.account_of(&id), r.friends_due(&id, now, FRIENDS_REFRESH_MS))
     };
-    // The same name, and the same account when both say one: a name freed and taken again is another player.
-    let same = |c: &identity::token::Claims| {
-        name.as_deref() == Some(c.sub.as_str()) && (account.is_none() || c.uid.is_none() || account == c.uid)
+    // The same name, and the same account when the seat has one: a name freed and taken again is another player.
+    let same = |c: &infinity::token::Player| {
+        name.as_deref() == Some(crate::names::key(&c.name).as_str()) && account.as_ref().is_none_or(|a| *a == c.id)
     };
     let claims = match remote.check(&b.identity_token, now).await {
         Ok(c) if same(&c) => c,
         Ok(_) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", "identity token of another player"),
-        Err(e) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", e),
+        Err(e) => return error(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", crate::remote::why(e)),
     };
     {
         let mut r = s.roster.lock().unwrap();
         r.set_identity(&id, &b.identity_token);
-        r.set_account(&id, claims.uid.as_deref());
+        r.set_account(&id, Some(&claims.id));
     }
     if due {
         match remote.friend_names(&b.identity_token).await {

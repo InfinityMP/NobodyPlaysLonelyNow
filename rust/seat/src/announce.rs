@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
-//! Announcing this seat server to a beholder: a signed announce at start, then every 30 s ± 3 s.
-//! (`POST /v2/<product game>/announce`, https://github.com/InfinityMP/beholder). A 429 waits its Retry-After (default 60 s, at most
-//! 300 s); any other answer or a network failure keeps the cadence. Logs the outcome when it
-//! changes, never the key.
+//! This seat server's place in a server directory (a beholder: https://github.com/InfinityMP/beholder), kept by Infinity's SDK: it signs the
+//! announces, renews them every 30 s, sooner when the counts change, and logs what comes of them when that changes, never the key.
+//!
+//! The key is in `[announce] key_file`: an app's secret as the network's site shows it (`secret_<app>_...`, the same on all of its
+//! developer's servers, which makes them the app's own), or a seed of this server's own, made on the first start.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as B64STD, URL_SAFE_NO_PAD as B64};
 use base64::Engine;
-use ed25519_dalek::{Signer, SigningKey};
-use rand::Rng;
+use ed25519_dalek::SigningKey;
+use infinity::server::{Config, Info, MetaValue, Server};
 
 use crate::http::AppState;
 use crate::listing::{Listing, MAX_COUNT};
 
-pub const INTERVAL_SECS: u64 = 30;
-const JITTER_SECS: u64 = 3;
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the SDK is told the live counts.
+const TELL_EVERY: Duration = Duration::from_secs(5);
 
 /// Everything an announce needs but the live counts.
 pub struct Settings {
@@ -31,7 +31,8 @@ pub struct Settings {
     pub capacity: u32,
     /// The Identity Provider's URL, under remote identity: the players' accounts are kept there.
     pub identity: Option<String>,
-    pub key: SigningKey,
+    /// What [`load_or_create_key`] reads. The SDK's own files are beside it.
+    pub key_file: PathBuf,
 }
 
 impl Settings {
@@ -59,7 +60,7 @@ impl Settings {
             region: a.region.trim().to_string(),
             capacity: u32::try_from(cfg.seats.capacity).unwrap_or(u32::MAX),
             identity: cfg.identity.is_remote().then(|| cfg.identity.url.clone()),
-            key: load_or_create_key(&key_file)?,
+            key_file,
         };
         if let Err(field) = s.listing(0, 0).check() {
             let setting = match field {
@@ -87,50 +88,71 @@ impl Settings {
         }
     }
 
-    pub fn public_key(&self) -> String {
-        B64STD.encode(self.key.verifying_key().as_bytes())
+    /// What the list says of this server now.
+    pub fn info(&self, seated: usize, queued: usize) -> Info {
+        let l = self.listing(seated, queued);
+        Info {
+            name: l.name,
+            region: l.region,
+            players: l.seated,
+            max: l.capacity,
+            details: [("queued".to_string(), MetaValue::Int(l.queued.into()))].into(),
+        }
     }
 
-    /// An announce: its body and the `Beholder-Signature` over
-    /// "beholder-v2\nannounce\n<product game>\n\n" + body (the key is standard base64 there).
-    pub fn signed(&self, seated: usize, queued: usize, issued_at: u64) -> (Vec<u8>, String) {
-        let f = self.listing(seated, queued);
-        let mut body = serde_json::json!({
-            "publicKey": self.public_key(),
-            "issuedAt": issued_at,
-            "name": f.name,
-            "region": f.region,
-            "version": f.version,
-            "players": f.seated,
-            "capacity": f.capacity,
-            "meta": {"queued": f.queued},
-            "endpoint": f.endpoint,
-        });
-        // Beholders that know it list it; a mod then keeps one account for every server naming the same URL.
-        if let Some(id) = &self.identity {
-            body["identity"] = serde_json::json!(id);
+    /// The SDK's server, with this server's key. It says nothing to the directory before it is told what to say.
+    pub fn open(&self) -> Result<Server, String> {
+        let secret = app_secret(&self.key_file)?;
+        // The SDK writes its own keys in another form: it gets a copy, so that a server of before still reads the first.
+        let mut copy = self.key_file.clone().into_os_string();
+        copy.push(".sdk");
+        let copy = PathBuf::from(copy);
+        if secret.is_none() {
+            let text = format!("{}\n", B64STD.encode(load_or_create_key(&self.key_file)?.to_bytes()));
+            if std::fs::read_to_string(&copy).ok().as_ref() != Some(&text) {
+                let _ = std::fs::remove_file(&copy);
+                write_secret(&copy, text.as_bytes()).map_err(|e| format!("{}: {e}", copy.display()))?;
+            }
         }
-        let body = serde_json::to_vec(&body).expect("plain JSON");
-        let mut msg = format!("beholder-v2\nannounce\n{}\n\n", product::get().game).into_bytes();
-        msg.extend_from_slice(&body);
-        let sig = B64STD.encode(self.key.sign(&msg).to_bytes());
-        (body, sig)
+        // A server that keeps its own accounts has no use for the network's keys, nor for its list of apps.
+        let own_accounts = self.identity.is_none();
+        Server::open(Config {
+            secret_key: secret.unwrap_or_default(),
+            game: product::get().game.into(),
+            version: product::get().version.into(),
+            address: self.endpoint.clone(),
+            key_file: copy,
+            identity: self.identity.clone().unwrap_or_default(),
+            beholder: self.beholder.clone(),
+            log: infinity::Log::new(move |line| {
+                if !(own_accounts && line.starts_with("the network's ")) {
+                    println!("announce: {line}");
+                }
+            }),
+            ..Config::default()
+        })
     }
 }
 
-/// The announce key: read the base64url seed, or make one (0600) on first start.
+/// The app's secret, when that is what the key file holds.
+fn app_secret(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim().to_string()).filter(|t| t.starts_with("secret_"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// This server's own announce key: read the base64url seed, or make one (0600) on first start.
 pub fn load_or_create_key(path: &Path) -> Result<SigningKey, String> {
     let shown = |e: std::io::Error| format!("{}: {e}", path.display());
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            // An app's secret, as the network's site shows it: `secret_<app>_<seed>`, the same on all of its developer's servers.
-            let text = text.trim();
-            let seed = text.strip_prefix("secret_").and_then(|t| t.split_once('_')).map_or(text, |(_, seed)| seed);
             let seed: [u8; 32] = B64
-                .decode(seed)
+                .decode(text.trim())
                 .ok()
                 .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| format!("{}: not a base64url Ed25519 seed", path.display()))?;
+                .ok_or_else(|| format!("{}: not an app's secret, nor a base64url Ed25519 seed", path.display()))?;
             Ok(SigningKey::from_bytes(&seed))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -155,70 +177,27 @@ fn write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     o.open(path)?.write_all(bytes)
 }
 
-/// One announce now: the outcome (`listed`, `429`, `HTTP <code> <error>`, `timeout`, `connect`,
-/// `other`) and the wait before the next.
-pub async fn once(http: &reqwest::Client, s: &Settings, state: &AppState) -> (String, Duration) {
+/// Tells the SDK the live counts now. False: it won't list what these settings say.
+pub fn tell(server: &Server, s: &Settings, state: &AppState) -> bool {
     let (seated, queued) = {
         let st = state.roster().lock().unwrap().status(state.now());
         (st.seated, st.queued)
     };
-    let now = state.now() / 1000;
-    let normal = Duration::from_secs(INTERVAL_SECS - JITTER_SECS + rand::thread_rng().gen_range(0..=2 * JITTER_SECS));
-    let (body, sig) = s.signed(seated, queued, now);
-    let sent = http
-        .post(format!("{}/v2/{}/announce", s.beholder, product::get().game))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header("Beholder-Signature", sig)
-        .body(body)
-        .timeout(TIMEOUT)
-        .send()
-        .await;
-    match sent {
-        Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-            let wait = r
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-                .unwrap_or(60)
-                .clamp(1, 300);
-            ("429".into(), Duration::from_secs(wait))
-        }
-        Ok(r) if r.status().is_success() => ("listed".into(), normal),
-        Ok(r) => {
-            let code = r.status().as_u16();
-            let text = r.text().await.unwrap_or_default();
-            if code == 404 && !text.contains("UNKNOWN_GAME") {
-                return ("this address is no Beholder that knows /v2 (https://github.com/InfinityMP/beholder); this server is not listed".into(), normal);
-            }
-            let why = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| {
-                    let e = &v["error"];
-                    Some(format!("{} {}", e["code"].as_str()?, e["field"].as_str().unwrap_or("")).trim().to_string())
-                })
-                .unwrap_or_default();
-            (format!("HTTP {code} {why}").trim().to_string(), normal)
-        }
-        Err(e) if e.is_timeout() => ("timeout".into(), normal),
-        Err(e) if e.is_connect() => ("connect".into(), normal),
-        Err(_) => ("other".into(), normal),
-    }
+    server.announce(s.info(seated, queued)) == infinity::code::OK
 }
 
 /// Announce until the process ends.
-pub fn spawn(s: Settings, state: AppState) {
-    println!("announce: to a beholder as \"{}\" ({}), every {INTERVAL_SECS} s", s.name, s.endpoint);
-    println!("announce: this server's public key is {}", s.public_key());
+pub fn spawn(server: Server, s: Settings, state: AppState) {
+    println!("announce: to a beholder as \"{}\" ({})", s.name, s.endpoint);
     tokio::spawn(async move {
-        let http = reqwest::Client::builder().user_agent(format!("{}-seat/{}", product::get().id, product::get().version)).build().unwrap_or_default();
-        let mut last = String::new();
+        let mut refused = false;
         loop {
-            let (outcome, wait) = once(&http, &s, &state).await;
-            if outcome != last {
-                println!("announce: {outcome}");
-                last = outcome;
+            let ok = tell(&server, &s, &state);
+            if !ok && !refused {
+                eprintln!("announce: these settings can't be listed: name, region, endpoint or capacity");
             }
-            tokio::time::sleep(wait).await;
+            refused = !ok;
+            tokio::time::sleep(TELL_EVERY).await;
         }
     });
 }
