@@ -1176,7 +1176,7 @@ dependencies = [
 [[package]]
 name = "nex"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/nex-protocol?rev=c73e8d70dd138685a1761dc30dc9bba6a10947ed#c73e8d70dd138685a1761dc30dc9bba6a10947ed"
+source = "git+https://github.com/anarqz/nex-protocol?rev=7e207a0844f84e1764db5b32651257f8b10ddfcc#7e207a0844f84e1764db5b32651257f8b10ddfcc"
 dependencies = [
  "base64 0.22.1",
  "hmac",
