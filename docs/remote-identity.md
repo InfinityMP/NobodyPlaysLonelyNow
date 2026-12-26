@@ -8,7 +8,7 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
 
 - `[identity] url` (the issuer) and `internal_url` (where the server calls it: `http://127.0.0.1:7999` on the same
   machine, so the Identity Provider's per-address limits see each player's address, which the server forwards).
-  The server's audience is `[announce] endpoint`. Keys and the privacy policy are fetched at start, every 5
+  The server's audience is `[announce] endpoint`: it takes only passes addressed to it, and refuses one that names another game. Keys and the privacy policy are fetched at start, every 5
   minutes, and when a token names an unknown key (at most every 30 s).
 - `[identity] also_accept`: other addresses of this server whose tokens it takes too. A server that moves to another
   address lists the old one here while players still have it in their settings; it announces only its endpoint. List
@@ -16,8 +16,7 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
   Identity Provider with `[token] audiences` needs both.
 - `[identity] also_issuer`: the Identity Provider's other public URLs, whose tokens the server takes too (same keys,
   another issuer name): for a move, every server gets this first, then the Identity Provider signs as the new one. The server's status and
-  announcement name the new one, which mods follow; mods on this repository's `a566c7b` or later keep their saved accounts through it
-  (`mod-core/src/online/store.c`, `kSameIdp`).
+  announcement name the new one, which mods follow.
 - `server host --identity <url>` (or the product's `_IDENTITY` variable) sets this up for a self-hosted server;
   `--identity none` goes back to its own accounts. Tokens are addressed to `--endpoint` (by default
   `http://<public ip>:<seat port>`), so players must add the server by exactly that address: another host name, a LAN
@@ -66,26 +65,15 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
 
 ## The mod's side
 
-What a mod built on `mod-core/` does. One that uses the Infinity SDK's `infinity.h` has all of this there, and gives the seat server the
-pass it gets (`infinity_server_pass`) as its `identityToken`.
-
-- **The Identity Provider always comes from the server the player chose.** The mod has none of its own and never asks the player to pick
-  one. The server's Beholder listing names it (`identity`), and so does the server's own status, which counts when the two differ.
-  Registering and signing in needs no free seat.
-- **Accounts are kept for each identity origin** (`acct.<key>`): the Identity Provider that a server names, or the server itself when it keeps its
-  own accounts. Servers that name the same Identity Provider share one account, and nothing is asked again. A PIN only goes to the
-  origin that issued it: a server that claims another network's Identity Provider gets a token addressed to itself, never the PIN.
-- **Choosing a server** writes both the server and its identity (`ONLINE_IDENTITY_KEY`): `servers_on_selected(base, identity)`,
-  `account_set_server(server, identity)`. `same_accounts` says whether a server in the list uses the account that is in use.
-- **`servers_follow()`**, called once after `online_core_start()`, asks the chosen server's status and follows what it names. It is for a server
-  that took up an Identity Provider later, and for a mod updated from a version that knew none. The account of that server is then carried over: an
-  Identity Provider that answers `PROFILE_NOT_FOUND` gets the name registered with the saved PIN, if the name is free. Friends don't come along.
-- **The accounts address** (`seatapi_accounts_base`) is the Identity Provider's base address tagged `#identity`, or the server's own. Every account
-  call takes it as it is, and sends a tagged one's `/seat/v1/...` routes to `/identity/v1/...`. `online_core_accounts` and
-  `OnlineSnapshot.accounts` give the one in use.
-- **A seat:** `seatapi_join_account(server, accounts, name, pin)` takes a token for that server and joins with it, or with name and PIN where
-  the server keeps its own accounts. `seatapi_session_identity` brings a fresh token, and `seatapi_activity` tells what the player plays.
-
+- **With the Infinity SDK**, its `infinity.h` has the accounts, friends, servers and invitations. The mod asks it for a pass for the server the
+  player chose (`infinity_server_pass`), and gives that to `seatapi_join_token` (`mod-core/src/seatapi.h`). `seatapi_session_identity` brings a fresh
+  one, from which the server reads the player's friends again.
+- **With `seatapi.h` alone:** `seatapi_status` names the server's Identity Provider (`identity`), and `seatapi_accounts_base(server, identity)` makes
+  the accounts address of it: the Identity Provider's base address tagged `#identity`, or the server's own when it keeps its accounts itself.
+  Every account call takes that address as it is. `seatapi_join_account(server, accounts, name, pin)` takes a pass for that server and joins with
+  it, or with name and PIN on a server with accounts of its own.
+- **The Identity Provider always comes from the server the player chose**, and a PIN only goes to the one that issued it: a server that claims
+  another network's Identity Provider gets a pass addressed to itself, never the PIN.
 ## Released mods that know no Identity Provider
 
 They send a name and PIN to the seat server. A server with remote identity signs those in at the Identity Provider for a token (its

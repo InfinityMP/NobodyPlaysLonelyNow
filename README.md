@@ -1,7 +1,7 @@
 # NobodyPlaysLonelyNow
 
-What the InfinityMP mods that came out by 2026 are built on: their game server's program with its seats, and the mod core that is linked
-into the game. A mod takes it as a git submodule. It knows no game.
+A game server's program with its seats, for games that speak NPLN or NEX, and the client that a mod asks it for a seat with. A mod takes it as a
+git submodule. It knows no game.
 
 **The protocols are libraries of their own now**, for any mod and any network of players: [npln-protocol](https://github.com/anarqz/npln-protocol)
 and [nex-protocol](https://github.com/anarqz/nex-protocol). A new game with its own way to know its players starts there, and doesn't need this repository.
@@ -10,13 +10,12 @@ and [nex-protocol](https://github.com/anarqz/nex-protocol). A new game with its 
 | --- | --- | --- |
 | Protocol | npln-protocol: NPLN's contracts, the lobby and its transport (TLS, HTTP/2, TURN, NAT probes, the voice relay); nex-protocol: a NEX 4 server | - |
 | Server | here, `rust/`: the seat server, and the server program that puts it beside the protocol | its server binary: the product's identity and the game's rules |
-| Mod core | here, `mod-core/`: the platform layer, the seat API client, the server list, updates and the updater program, the bug report. [For the mods that are built on it](#the-mod-core-mod-core) | hooks into the game, its UI, the product's names |
+| Seat server's client | here, `mod-core/`: the seat API in C, for the mod | hooks into the game, its UI, the product's names |
 
 No game's rules or names are in what this does. Where only a game could show what a client of the protocol does, a comment says which one.
 
 The accounts, the friends and the list of servers that players have beyond one game are not protocol, and kept elsewhere: by
-[Infinity](https://github.com/InfinityMP), or whoever's network a server trusts. What a server says to such a network is in `seat`, and
-what an older mod does is still in `mod-core`.
+[Infinity](https://github.com/InfinityMP), or whoever's network a server trusts. What a server says to such a network is in `seat`.
 
 ## The server crates (`rust/`)
 
@@ -31,7 +30,8 @@ From nex-protocol: `nex`.
 
 The players' accounts are not here either: `seat` and `server` take the crates of https://github.com/InfinityMP/identity, at the commit that
 `rust/Cargo.toml` names. `docs/remote-identity.md` says how a server uses an Identity Provider.
-Nor is the public list of servers: a seat server announces itself to a https://github.com/InfinityMP/beholder (`[announce]`).
+Nor is the public list of servers: a seat server announces itself to a https://github.com/InfinityMP/beholder (`[announce]`). Where the network has apps, a game's
+own servers sign that with the app's secret, the same on each of them, and are listed as official (`key_file` in `config/server.toml`).
 
 A game's server is a small binary:
 
@@ -81,38 +81,30 @@ calls that the server does not speak itself with `nex::Extension` (`npln_server:
 - `SessionRules::course` is `SessionRules::map`.
 - `server beholder`, `config/beholder.toml` and the crate `beholder` are gone, and a server announces to a directory with `/v2` alone: run
   https://github.com/InfinityMP/beholder, with a games file.
+- **Most of the mod core is gone:** the account store, sign-in, friends, server list, account page with its texts, updater, bug report, sockets, TLS and
+  files. The Infinity SDK has what took their place, but for the sockets and TLS, which a mod that needs them copies. `modcore.product_defines` takes `id`, `game`, `app_key`,
+  `default_server` and `retired_server`. The skill for new mods, `skills/recomp-online-mod`, is gone too. The last commit with all of it is `b46fc63`: a mod that stays on it or
+  on an earlier one builds as before.
 - Identity's crates and documents are in https://github.com/InfinityMP/identity. `server identity` and `server admin` work as before. A game that takes
   `identity-token` itself takes it from there, at the commit in `rust/Cargo.toml`: two copies of it don't fit together.
 
-## The mod core (`mod-core/`)
+## The seat server's client (`mod-core/`)
 
-**A new mod needs only a part of it.** Accounts, friends, servers and invitations are in the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk)'s
-`infinity.h`, and the account page, the updater and the bug report in its [`parts/`](https://github.com/InfinityMP/infinity-sdk/tree/main/parts), under the MIT.
-What stays here is the client of the seat server, `src/seatapi.h`, with the platform layer under it. The rest is for the mods that were released with it, and goes once they have moved.
-
-C11, built with `zig cc` for Windows and Linux. `mod-core/modcore.py` lists the sources a mod links and builds the
-updater program; `src/product.h` says which names a mod gives the compiler (`modcore.product_defines`).
+`src/seatapi.h`, in C11, for the game's mod: a seat, its heartbeat and its ticket, the server's status, and the accounts, friends and consent of a server
+that keeps its own. Under it, HTTP by the system's own means (`plat_http.h`) and a small layer over Windows and Linux that a mod can use too (`plat.h`).
+Built with `zig cc`; `mod-core/modcore.py` lists the sources a mod links and what they need, and `src/product.h` says which names a mod gives the compiler.
 
     python mod-core/modcore.py --test
 
-The tests reach no real server: fakes on 127.0.0.1 and files in a temporary folder.
+The test reaches no real server: `tests/fake_seat.py` on 127.0.0.1, which a mod's own tests can use as well.
 
-What a mod does itself, because nothing in the mod core does it:
+Accounts, friends, servers and invitations beyond one server are in the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk)'s `infinity.h`, and an
+account page, an updater and a bug report in its [`parts/`](https://github.com/InfinityMP/infinity-sdk/tree/main/parts).
 
-- **Trust the lobby's certificate.** A server's lobby usually has a self-signed certificate, and its
-  `/seat/v1/status` carries it (`lobbyCa`; `seatapi_status` gives it as `lobby_ca`). Read it from the chosen server and
-  add it to what the game trusts before the game connects to the lobby; until that has worked, the seat isn't usable.
-  Test it on a fresh install: a certificate file copied there by a script hides a missing step.
-- **Follow the server's Identity Provider.** Call `servers_follow()` once after `online_core_start()` (`docs/remote-identity.md`).
-
-## Adding a game (`skills/`)
-
-`skills/recomp-online-mod/` is an agent skill (`SKILL.md` and its references) for bringing a new game onto these
-services: surveying a recompilation, giving it a native mod API when it has none, scaffolding the game's repo (the
-C mod on `mod-core/`, the Rust server on `rust/`, CI that drafts a release for a tag), listing the game with an
-Identity Provider and Beholder, and testing two instances on one PC against a local stack. Its
-`scripts/scaffold.py` writes a new mod repo from `assets/template/`. People can follow the same pages by hand.
-
+What a mod does itself, because nothing here does it: **trust the lobby's certificate.** A server's lobby usually has a self-signed certificate, and its
+`/seat/v1/status` carries it (`lobbyCa`; `seatapi_status` gives it as `lobby_ca`). Read it from the chosen server and add it to what the game trusts
+before the game connects to the lobby; until that has worked, the seat isn't usable. Test it on a fresh install: a certificate file copied there by a
+script hides a missing step.
 ## Rules
 
 - No game data, decompiler output, symbol tables or reverse-engineering notes in this repository: code only.
@@ -121,7 +113,7 @@ Identity Provider and Beholder, and testing two instances on one PC against a lo
   and services are used only to say what this software works with.
 
 License: GNU AGPL, version 3 or later (`LICENSE`), with the additional terms in `ADDITIONAL-TERMS.md`. Nothing built on
-this code has to credit it; a server whose code you changed must offer its source to its players. The mod core
+this code has to credit it; a server whose code you changed must offer its source to its players. The seat server's client
 (`mod-core/`) may be linked into a game's own program (a recompilation) without that program becoming AGPL
-(`ADDITIONAL-TERMS.md`, section 3). Versions up to 144f092 stay under their earlier licenses (GPL-3.0-or-later; the mod core also MIT). `NOTICE.md` says where the
+(`ADDITIONAL-TERMS.md`, section 3). Versions up to 144f092 stay under their earlier licenses (GPL-3.0-or-later; `mod-core/` also MIT). `NOTICE.md` says where the
 code comes from.

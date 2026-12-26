@@ -104,7 +104,9 @@ beholder_url = ""
 # endpoint = "https://play.example.net"   # public seat API base URL (required to announce)
 # name = ""                    # empty: [server] name
 # region = "sa-east"
-# key_file = "../scratch/keys/beholder-ed25519.key"  # made on first start; default: next to the ticket key
+# key_file = "../scratch/keys/beholder-ed25519.key"  # made on first start; default: next to the ticket key. A game's own
+                                                     # servers, listed as official: a file with the app's secret from the
+                                                     # network's site (secret_<app>_...), the same on each of them
 
 [identity]
 # Whose accounts players use. Unset: this server's own ([registry], [privacy]). Set: an Identity Provider's

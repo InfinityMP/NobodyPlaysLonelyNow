@@ -12,13 +12,12 @@ it (the AGPL, section 13).
 
 ## The mod core
 
-The mod core (`mod-core/`) is under the same license, with an additional permission (`ADDITIONAL-TERMS.md`, section 3):
+What is left of the mod core (`mod-core/`: the seat server's client in C, with its system layer) is under the same license, with an additional permission (`ADDITIONAL-TERMS.md`, section 3):
 a game's own program that can't be under the AGPL, for example a recompilation that ships code translated from the
 game, may link it, if the mod core and the mod's code based on it stay AGPL with their source offered.
 
 Until commit 144f092 this repository was under the GNU GPL, version 3 or later, and the mod core also under the MIT
-License: those versions keep those licenses. Every contributor agreed to the change. The third-party file the mod
-core vendors, `qrcodegen` (Project Nayuki), stays under its own MIT license.
+License: those versions keep those licenses. Every contributor agreed to the change.
 
 ## Code from MKWMP
 

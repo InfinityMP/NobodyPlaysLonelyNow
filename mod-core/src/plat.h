@@ -5,15 +5,12 @@
 // Adapted from MKWMP 7d3682a (native/probe/src/plat.h).
 // The mod's only view of the operating system.
 //
-// The platform-neutral core (npln.c, seat.c, friends.c, voice.c, notify.c, log.c, ...) uses these instead of Win32,
-// so the same sources build as the Windows winmm.dll proxy today and as a native Linux .so for the runtime's plugin
-// API later. Small primitives are inline below, per platform; the rest is in plat_win.c / plat_posix.c.
-//
-// Windows-only by design, and not behind this header: the loader (dllmain.c, winmm.def), the COFF backend (coff.c).
+// A mod's own sources use these instead of Win32 or POSIX, so that the same ones build for both. Small primitives are inline
+// below, per platform; the rest is in plat_win.c / plat_posix.c, and plat_secret_win.c / plat_secret_posix.c. The seat server's
+// client (seatapi.c) needs the clocks alone.
 #ifndef NPLN_PLAT_H
 #define NPLN_PLAT_H
 
-#include "product.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -144,18 +141,6 @@ void plat_dl_close(void *lib);
 // A library the process already loaded, by base name: "SDL3" is SDL3.dll on Windows, libSDL3.so.0 elsewhere. NULL
 // when it is not loaded (on Linux also when the program links it statically).
 void *plat_dl_loaded(const char *base);
-// The voice chat library beside the game: <id>-voice.dll on Windows, lib<id>-voice.so elsewhere.
-#ifdef _WIN32
-#define PLAT_VOICE_LIB NPLN_PRODUCT_ID "-voice.dll"
-#else
-#define PLAT_VOICE_LIB "lib" NPLN_PRODUCT_ID "-voice.so"
-#endif
-// The camera capture library, in the same folder.
-#ifdef _WIN32
-#define PLAT_CAMERA_LIB NPLN_PRODUCT_ID "-camera.dll"
-#else
-#define PLAT_CAMERA_LIB "lib" NPLN_PRODUCT_ID "-camera.so"
-#endif
 
 // ---- memory
 // Readable bytes from p to the end of its mapping (committed, not guard / no-access); 0 when p is not readable.

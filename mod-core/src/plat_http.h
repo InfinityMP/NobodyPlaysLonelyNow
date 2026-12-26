@@ -3,8 +3,7 @@
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 // The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
 // Adapted from MKWMP 7d3682a (native/probe/src/plat_http.h).
-// HTTP(S) requests for the plugin build, which talks to the seat server itself when no a launcher runs
-// (seatapi.c). Windows: WinHTTP (the system's TLS and proxy settings). Linux: libcurl, loaded at run time
+// HTTP(S) requests, for the seat server's client (seatapi.c) and a mod's own. Windows: WinHTTP (the system's TLS and proxy settings). Linux: libcurl, loaded at run time
 // (libcurl.so.4; SteamOS and the desktop distributions ship it), so the plugin links nothing new.
 #ifndef NPLN_PLAT_HTTP_H
 #define NPLN_PLAT_HTTP_H

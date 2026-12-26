@@ -3,11 +3,9 @@
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 // The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
 // Adapted from MKWMP 7d3682a (native/probe/src/seatapi.h).
-// The seat server's API, called directly by the plugin: what a launcher does for
-// the probe when it runs, done here when it does not (the game started without the launcher, with the account
-// the launcher wrote into the mod's settings). Users: seatd.c (the game: seat, heartbeat, friends) and, in the native
-// UI, online/account.c (register, sign-in, delete, the consent).
-// Blocking calls (plat_http); any thread.
+// The seat server's API, called by the mod: a seat and its heartbeat, and the accounts, friends and consent of a server that
+// keeps its own or forwards them to an Identity Provider. A mod with the Infinity SDK takes a pass from there (infinity_server_pass)
+// and gives it to seatapi_join_token. Blocking calls (plat_http); any thread.
 #ifndef NPLN_SEATAPI_H
 #define NPLN_SEATAPI_H
 
@@ -106,7 +104,7 @@ typedef struct {
     int voice_port;        // 0: the server has voice off
     int nat_port;          // UDP port of its NAT check responder; 0: off, or an older server (then the stock 10025)
     // The certificate the lobby's TLS answers with: PEM, malloc'd (free it), NULL when the server has none. The mod
-    // itself must make the game trust it before the game's first connection; nothing in the mod core does (README.md)
+    // itself must make the game trust it before the game's first connection; nothing here does (README.md)
     char *lobby_ca;
     int seats_total, seated, queued;
     int report_kinds;      // SEATAPI_KIND_* bits: the kinds of report the server takes a `kind` for (0: an older server)
@@ -299,9 +297,6 @@ SeatApiResult seatapi_signin_begin(const char *accounts, const char *device, Sea
 // that is: an https address), which says whose app asks, and DONE brings a play key (only_plays): a game's plays that game, a
 // launcher's every one. Elsewhere it is the sign-in above. 403 before any page: APP_UNKNOWN, APP_KEY_ENDED, APP_PAUSED,
 // APP_BANNED; 400 APP_KEY_INVALID before any call.
-// The overlay's own sign-in (online/signin.h) doesn't use it yet: what it signs in with goes to the store that every game
-// reads (online/store.h), and a key that plays one game is no use to the others. So it gets a device's own key as ever, until
-// the Identity Provider takes no sign-in without an app any more (403 APP_REQUIRED).
 SeatApiResult seatapi_signin_begin_app(const char *accounts, const char *device, const char *app_key, SeatApiSignin *out);
 // Link Discord: the same, {"mode":"link", name, pin} - the gamertag (made with a PIN) is tied to the Discord account
 // that logs in. 401 PIN_WRONG, 409 GAMERTAG_HAS_DISCORD (tied already) before any page.

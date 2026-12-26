@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
+// Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
+// The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
+// The seat server's client: src/seatapi.c. Never a real server: tests/fake_seat.py listens on 127.0.0.1.
+//
+//   test_seatapi PORTFILE
+//
+// Parts:
+//   - pure: a name, a PIN, a device key, a server's address, the accounts address, a report's body, the kinds of report;
+//   - a server with accounts of its own: its status, a registration, the refusals, a seat from its start to its end, the
+//     privacy policy and the consent to it, friends and requests, the profile restored and deleted;
+//   - a server that trusts an Identity Provider: a seat with a pass addressed to it;
+//   - apps and play keys, and players' profiles.
+#undef NDEBUG
+#include "../src/plat.h"
+#include "../src/plat_http.h"
+#include "../src/seatapi.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define DEAD "http://127.0.0.1:9"   // nothing listens there: a server that does not answer
+
+static char g_server[64];   // the fake seat server: http://127.0.0.1:port
+
+// A call of the fake's own, or any other; its answer.
+static const char *fake(const char *method, const char *path, const char *json) {
+    static char out[8192];
+    char url[200];
+    snprintf(url, sizeof url, "%s%s", g_server, path);
+    out[0] = 0;
+    PlatHttpResult h = plat_http(method, url, NULL, json, out, sizeof out, 5000);
+    assert(h.status == 200 || h.status == 204);
+    return out;
+}
+static int calls_say(const char *what, const char *value) {
+    char want[120];
+    snprintf(want, sizeof want, "\"%s\": \"%s\"", what, value);
+    return strstr(fake("GET", "/test/v1/state", NULL), want) != NULL;
+}
+static int is(const SeatApiResult *r, int status, const char *code) { return r->status == status && !strcmp(r->code, code); }
+
+static void test_pure(void) {
+    char out[200];
+    assert(seatapi_name_ok("Rafa") && seatapi_name_ok("a_-") && seatapi_name_ok("0123456789abcdef"));
+    assert(!seatapi_name_ok(NULL) && !seatapi_name_ok("ab") && !seatapi_name_ok("0123456789abcdefg") && !seatapi_name_ok("a b c"));
+    assert(seatapi_pin_ok("012345") && !seatapi_pin_ok("12345") && !seatapi_pin_ok("1234567") && !seatapi_pin_ok("12345a"));
+    const char *key = "d.0123abcd.0123456789abcdef0123456789abcdef";
+    assert(strlen(key) == SEATAPI_DEVICE_KEY_LEN && seatapi_is_device_key(key) && seatapi_pin_ok(key));
+    assert(!seatapi_is_device_key("012345") && !seatapi_is_device_key("d.0123ABCD.0123456789abcdef0123456789abcdef"));
+
+    assert(seatapi_base(" play.example.net/ ", out, sizeof out) && !strcmp(out, "https://play.example.net"));
+    assert(seatapi_base("http://127.0.0.1:7000", out, sizeof out) && !strcmp(out, "http://127.0.0.1:7000"));
+    assert(!seatapi_base("", out, sizeof out));   // this product has no server of its own
+
+    assert(seatapi_accounts_base("https://play.example.net", "", out, sizeof out) && !strcmp(out, "https://play.example.net") && !seatapi_is_identity(out));
+    assert(seatapi_accounts_base("https://play.example.net", "https://play.example.net/", out, sizeof out) && !seatapi_is_identity(out));   // names itself
+    assert(seatapi_accounts_base("https://play.example.net", "https://id.example.net", out, sizeof out) && seatapi_is_identity(out));
+    char url[200], plain[200];
+    assert(seatapi_url(out, "/seat/v1/friends", url, sizeof url) && !strcmp(url, "https://id.example.net/identity/v1/friends"));
+    seatapi_untag(out, plain, sizeof plain);
+    assert(!strcmp(plain, "https://id.example.net"));
+    assert(seatapi_url("https://play.example.net", "/seat/v1/friends", url, sizeof url) && !strcmp(url, "https://play.example.net/seat/v1/friends"));
+
+    assert(seatapi_report_kinds("{\"reportKinds\":[\"voice\",\"camera\"]}") == (SEATAPI_KIND_VOICE | SEATAPI_KIND_CAMERA));
+    assert(seatapi_report_kinds("{\"name\":\"voice\"}") == 0);
+    char body[400];
+    assert(seatapi_report_body(body, sizeof body, "Luz", "hate", "said \"x\"", NULL) && strstr(body, "said \\\"x\\\"") && !strstr(body, "\"kind\""));
+    assert(seatapi_report_body(body, sizeof body, "Luz", "other", "", "camera") && strstr(body, "\"kind\":\"camera\""));
+    assert(!seatapi_report_body(body, sizeof body, "Luz", "because", "", NULL) && !seatapi_report_body(body, sizeof body, "a b", "hate", "", NULL));
+    printf("pure: names, PINs, keys, addresses, a report's body\n");
+}
+
+static void test_server(void) {
+    SeatApiStatus st;
+    assert(seatapi_status(g_server, &st).status == 200 && !strcmp(st.name, "fake") && !strcmp(st.lobby, "lobby.example:443"));
+    assert(st.seats_total == 24 && !st.identity[0] && strlen(st.privacy_version) == 64 && !st.privacy_enforced);
+    // the certificate a mod makes its game trust, and a server without one
+    assert(st.lobby_ca && strstr(st.lobby_ca, "MIIBC8r+AQIDBAUG") && strstr(st.lobby_ca, "-----END CERTIFICATE-----"));
+    free(st.lobby_ca);
+    fake("POST", "/test/v1/config", "{\"lobbyCa\":\"\"}");
+    assert(seatapi_status(g_server, &st).status == 200 && !st.lobby_ca);
+    int ms = -1;
+    assert(seatapi_ping(g_server, 5000, &ms).status == 204 && ms >= 0);
+    SeatApiResult r = seatapi_status(DEAD, &st);
+    assert(r.status == 0 && r.message[0]);
+
+    // a registration, and what the server refuses
+    char pin[SEATAPI_PIN_LEN + 1], other[SEATAPI_PIN_LEN + 1];
+    SeatApiProfile who;
+    assert(seatapi_profile_get(g_server, "Fox", &who).status == 200 && !who.registered && !who.reserved);
+    assert(seatapi_register(g_server, "Fox", pin).status == 201 && strlen(pin) == SEATAPI_PIN_LEN && seatapi_pin_ok(pin));
+    assert(seatapi_profile_get(g_server, "Fox", &who).status == 200 && who.registered);
+    r = seatapi_register(g_server, "Fox", other);
+    assert(is(&r, 409, "NAME_REGISTERED"));
+    r = seatapi_register(g_server, "admin", other);
+    assert(is(&r, 403, "NAME_RESERVED"));
+    r = seatapi_register(g_server, "t_limited", other);
+    assert(is(&r, 429, "RATE_LIMITED") && r.retry_after == 120);
+
+    // a seat: joined, polled, left
+    SeatApiView v;
+    r = seatapi_join(g_server, "Fox", strcmp(pin, "000000") ? "000000" : "000001", &v);
+    assert(is(&r, 401, "PIN_WRONG"));
+    r = seatapi_join(g_server, "Fox", pin, &v);
+    assert(r.status == 201 && !strcmp(v.state, "seated") && v.seats_total == 24 && !strncmp(v.ticket, "t1.fake.", 8) && !strcmp(v.ticket_lobby, "lobby.example:443"));
+    char id[sizeof v.session_id], key[sizeof v.session_key];
+    snprintf(id, sizeof id, "%s", v.session_id), snprintf(key, sizeof key, "%s", v.session_key);
+    assert(id[0] && key[0] && seatapi_poll(g_server, id, key, &v).status == 200 && !strcmp(v.state, "seated") && v.next_poll_ms == 20000);
+    r = seatapi_poll(g_server, id, "another", &v);
+    assert(is(&r, 404, "SESSION_NOT_FOUND"));
+    assert(seatapi_leave(g_server, id, key).status == 204);
+    r = seatapi_poll(g_server, id, key, &v);
+    assert(is(&r, 404, "SESSION_NOT_FOUND"));
+
+    // the privacy policy: read, refused without it, accepted, changed
+    static char text[4096];
+    SeatApiPrivacy policy;
+    SeatApiPresence me;
+    fake("POST", "/test/v1/config", "{\"enforce\":true}");
+    assert(seatapi_privacy_get(g_server, text, sizeof text, &policy).status == 200 && strstr(text, "# Privacy") == text && policy.enforced && !policy.truncated);
+    r = seatapi_join(g_server, "Fox", pin, &v);
+    assert(is(&r, 403, "PRIVACY_REQUIRED"));
+    assert(seatapi_sign_in(g_server, "fox", pin, &me).status == 200 && !strcmp(me.name, "Fox") && me.privacy_known && !me.privacy_accepted);
+    assert(seatapi_privacy_put(g_server, me.token, 1, policy.version).status == 204);
+    assert(seatapi_join(g_server, "Fox", pin, &v).status == 201 && seatapi_leave(g_server, v.session_id, v.session_key).status == 204);
+    fake("POST", "/test/v1/config", "{\"text\":\"# New\\n\"}");
+    r = seatapi_privacy_put(g_server, me.token, 1, policy.version);
+    assert(is(&r, 409, "PRIVACY_VERSION"));
+    fake("POST", "/test/v1/config", "{\"enforce\":false}");
+
+    // friends: asked, seen from both sides, accepted, ended
+    static SeatApiFriends f;
+    SeatApiPresence luz;
+    char cursor[80];
+    assert(seatapi_sign_in(g_server, "Luz", "333333", &luz).status == 200);
+    assert(seatapi_friend_request(g_server, me.token, "Luz").status == 201);
+    r = seatapi_friend_request(g_server, me.token, "Nobody");
+    assert(is(&r, 404, "FRIEND_UNKNOWN"));
+    assert(seatapi_friends(g_server, me.token, &f).status == 200 && f.nfriends == 0 && f.noutgoing == 1 && !strcmp(f.outgoing[0].name, "Luz"));
+    assert(seatapi_friends(g_server, luz.token, &f).status == 200 && f.nincoming == 1 && !strcmp(f.incoming[0].name, "Fox"));
+    assert(seatapi_friend_accept(g_server, luz.token, "Fox").status == 204);
+    assert(seatapi_friends_wait(g_server, me.token, "", cursor, sizeof cursor, &f).status == 200 && cursor[0] && f.nfriends == 1 && !strcmp(f.friends[0].state, "online"));
+    assert(seatapi_friend_remove(g_server, me.token, "Luz").status == 204);
+    assert(seatapi_friends(g_server, me.token, &f).status == 200 && f.nfriends == 0);
+    assert(seatapi_presence_end(g_server, me.token).status == 204 && seatapi_presence_end(g_server, luz.token).status == 204);
+    r = seatapi_friends(g_server, me.token, &f);
+    assert(is(&r, 401, "PRESENCE_NOT_FOUND"));
+
+    // the profile deleted, and back with the PIN its player has
+    assert(seatapi_profile_delete(g_server, "Fox", pin).status == 204);
+    r = seatapi_sign_in(g_server, "Fox", pin, &me);
+    assert(is(&r, 404, "PROFILE_NOT_FOUND"));
+    assert(seatapi_restore(g_server, "Fox", pin).status == 201 && seatapi_sign_in(g_server, "Fox", pin, &me).status == 200);
+    seatapi_presence_end(g_server, me.token);
+    assert(seatapi_profile_delete(g_server, "Fox", pin).status == 204);
+    printf("server: its status, a registration, a seat, the privacy policy, friends, a profile deleted and restored\n");
+}
+
+static void test_identity(void) {
+    char idp[160], json[200], accounts[200], token[SEATAPI_TOKEN_MAX + 1];
+    snprintf(idp, sizeof idp, "http://localhost:%s", strrchr(g_server, ':') + 1);   // another address: another identity origin
+    snprintf(json, sizeof json, "{\"identity\":\"%s\"}", idp);
+    fake("POST", "/test/v1/config", json);
+    SeatApiStatus st;
+    assert(seatapi_status(g_server, &st).status == 200 && !strcmp(st.identity, idp));
+    free(st.lobby_ca);
+    assert(seatapi_accounts_base(g_server, st.identity, accounts, sizeof accounts) && seatapi_is_identity(accounts));
+    SeatApiView v;
+    SeatApiResult r = seatapi_join_account(g_server, accounts, "Rafa", "222222", &v);
+    assert(r.status == 201 && !strcmp(v.state, "seated") && calls_say("aud", g_server));   // a pass for this server alone
+    assert(strstr(fake("GET", "/test/v1/state", NULL), "\"presences\": []"));                // and that sign-in ended
+    seatapi_leave(g_server, v.session_id, v.session_key);
+    r = seatapi_identity_token_for(accounts, "Rafa", "222222", g_server, token, sizeof token);
+    assert(r.status == 200 && seatapi_join_token(g_server, token, &v).status == 201);
+    seatapi_leave(g_server, v.session_id, v.session_key);
+    r = seatapi_join_token(g_server, "nplnid1.none.none", &v);
+    assert(is(&r, 401, "TOKEN_INVALID"));
+    r = seatapi_join_account(g_server, accounts, "Rafa", "000000", &v);
+    assert(is(&r, 401, "PIN_WRONG"));
+    fake("POST", "/test/v1/config", "{\"identity\":\"\"}");
+    printf("identity: a seat with a pass from the Identity Provider that the server names\n");
+}
+
+// ---- apps: a sign-in that ends with a play key, tokens that name their game, a launcher's keys for its games
+#define DOCK "app_dock_0123456789abcdef01234567"
+
+static void test_apps(void) {
+    char id[180], token[SEATAPI_TOKEN_MAX + 1];
+    const char *aud = "https://play.example.net";
+    snprintf(id, sizeof id, "http://localhost:%s" SEATAPI_IDENTITY_TAG, strrchr(g_server, ':') + 1);
+    SeatApiSignin b;
+    SeatApiSigninState st;
+    SeatApiPresence dock, game;
+    SeatApiPlayKey k;
+    SeatApiResult r;
+
+    static const char *const bad[] = {NULL, "", "app_dock", "app__0123456789abcdef01234567", "app_dock_0123456789ABCDEF01234567", "secret_dock_0123456789abcdef01234567",
+                                      "app_do\"ck_0123456789abcdef01234567", "app_dock_0123456789abcdef012345678", "app_abcdefghijklmnopqrstuvwxy_0123456789abcdef01234567",
+                                      "app_ab_0123456789abcdef01234567", "app_a-1_0123456789abcdef01234567", "app_Dock_0123456789abcdef01234567"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        assert(!seatapi_app_key_ok(bad[i]));
+        r = seatapi_signin_begin_app(id, "PC", bad[i], &b);
+        assert(is(&r, 400, "APP_KEY_INVALID"));
+    }
+    assert(seatapi_app_key_ok(DOCK) && seatapi_app_key_ok("app_abcdefghijklmnopqrstuvwx_0123456789abcdef01234567") && seatapi_app_key_ok("app_ab1_0123456789abcdef01234567"));
+
+    // no apps there: the key is no matter, the page is its own, the key is the device's; tokens name nothing
+    fake("POST", "/test/v1/config", "{\"discord\":true}");
+    r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
+    assert(r.status == 200 && !strncmp(b.url, "http://localhost:", 17));
+    fake("POST", "/test/v1/discord", "{\"as\":\"Rafa\"}");
+    r = seatapi_signin_poll(id, b.poll_token, &st);
+    assert(r.status == 200 && st.state == SEATAPI_SIGNIN_DONE && !st.only_plays && seatapi_is_device_key(st.secret));
+    r = seatapi_sign_in(id, "Rafa", st.secret, &dock);
+    assert(r.status == 200 && !dock.apps && !dock.only_plays && !dock.only_game[0]);
+    r = seatapi_identity_token_as(id, &dock, "somegame", DOCK, aud, token, sizeof token);
+    assert(r.status == 200 && token[0] && calls_say("game", "") && calls_say("appKey", ""));
+
+    // an answer that is too long is none: cut, it would be another key, PIN, name or page
+    SeatApiSigninState cut;
+    char body[160];
+    static const char *const longer[] = {"\"pin\":\"1234567\"", "\"playKey\":\"d.0123abcd.0123456789abcdef0123456789abcdef0\"",
+                                         "\"deviceKey\":\"d.0123abcd.0123456789abcdef0123456789abcdef0\""};
+    assert(seatapi_signin_parse("{\"state\":\"done\",\"name\":\"Rafa\",\"pin\":\"123456\"}", &cut) && !strcmp(cut.secret, "123456"));
+    assert(!seatapi_signin_parse("{\"state\":\"done\",\"name\":\"Rafa567890123456789\",\"pin\":\"123456\"}", &cut));
+    for (size_t i = 0; i < sizeof longer / sizeof *longer; i++) {
+        snprintf(body, sizeof body, "{\"state\":\"done\",\"name\":\"Rafa\",%s}", longer[i]);
+        assert(!seatapi_signin_parse(body, &cut) && !cut.secret[0]);
+    }
+    char page[400] = "{\"apps\":\"https://play.example.net/";
+    memset(page + strlen(page), 'a', 300);
+    snprintf(page + strlen(page), 4, "\"}");
+    fake("POST", "/test/v1/config", page);
+    r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
+    assert(is(&r, 0, "BAD_ANSWER") && !b.url[0]);
+
+    // with apps, the page is on the network's site, and nowhere that a browser shouldn't go
+    static const char *const nowhere[] = {"file:///C:", "javascript:alert(1)//", "https://a b", "https://", "https:///x", "https://play.example.net@elsewhere.example",
+                                          "HTTPS:play.example.net", "https://a<b"};
+    for (size_t i = 0; i < sizeof nowhere / sizeof *nowhere; i++) {
+        char json[100];
+        snprintf(json, sizeof json, "{\"apps\":\"%s\"}", nowhere[i]);
+        fake("POST", "/test/v1/config", json);
+        r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
+        assert(is(&r, 0, "BAD_ANSWER") && !b.url[0]);
+    }
+    fake("POST", "/test/v1/config", "{\"apps\":\"https://play.example.net\"}");
+    r = seatapi_signin_begin_app(id, "Handheld", "app_gone_0123456789abcdef01234567", &b);
+    assert(is(&r, 403, "APP_KEY_ENDED"));
+    r = seatapi_signin_begin(id, "Handheld", &b);
+    assert(r.status == 200 && !strncmp(b.url, "http://localhost:", 17));   // no app's: as ever
+    r = seatapi_signin_begin_app(id, "Handheld", NULL, &b);
+    assert(is(&r, 400, "APP_KEY_INVALID"));   // this product has no key
+    r = seatapi_signin_begin_app(id, "Handheld", DOCK, &b);
+    assert(r.status == 200 && !strncmp(b.url, "https://play.example.net/authorize?code=", 40) && strlen(b.code) == 9);
+    r = seatapi_signin_poll(id, b.poll_token, &st);
+    assert(r.status == 200 && st.state == SEATAPI_SIGNIN_WAITING);
+    fake("POST", "/test/v1/discord", "{\"as\":\"Rafa\"}");
+    r = seatapi_signin_poll(id, b.poll_token, &st);
+    assert(r.status == 200 && st.state == SEATAPI_SIGNIN_DONE && st.only_plays && !strcmp(st.name, "Rafa") && !st.pin[0] && !st.created);
+    r = seatapi_sign_in(id, st.name, st.secret, &dock);
+    assert(r.status == 200 && dock.apps && dock.only_plays && !dock.only_game[0] && !dock.keeps_friends);
+
+    // a token names a game, this one unless told another, and whose copy asks
+    r = seatapi_identity_token(id, dock.token, aud, token, sizeof token);
+    assert(is(&r, 403, "APP_REQUIRED") && !token[0]);
+    r = seatapi_identity_token_as(id, &dock, "somegame", DOCK, aud, token, sizeof token);
+    assert(r.status == 200 && token[0] && calls_say("game", "somegame") && calls_say("appKey", DOCK));
+    r = seatapi_identity_token_as(id, &dock, "some\"game", DOCK, aud, token, sizeof token);
+    assert(is(&r, 400, "GAME_INVALID"));
+    r = seatapi_identity_token_as(id, &dock, "somegame", "app_gone_0123456789abcdef01234567", aud, token, sizeof token);
+    assert(is(&r, 403, "APP_KEY_ENDED") && !token[0]);
+    r = seatapi_identity_token_as(id, &dock, "somegame", "dock", aud, token, sizeof token);
+    assert(is(&r, 400, "APP_KEY_INVALID"));
+    r = seatapi_identity_token_for(id, "Rafa", "222222", aud, token, sizeof token);
+    assert(r.status == 200 && calls_say("game", NPLN_PRODUCT_GAME) && calls_say("appKey", ""));
+
+    // the launcher gives a game a key of its own: it plays that game, and makes none itself
+    r = seatapi_play_key(id, dock.token, NULL, &k);
+    assert(is(&r, 400, "GAME_INVALID"));
+    SeatApiPlayKey first, none;
+    r = seatapi_play_key(id, dock.token, "nobodys", &none);
+    assert(is(&r, 403, "APP_UNKNOWN") && !none.id[0]);
+    r = seatapi_play_key(id, dock.token, "somegame", &first);
+    assert(r.status == 201);
+    r = seatapi_play_key(id, dock.token, "somegame", &k);
+    assert(r.status == 201 && seatapi_is_device_key(k.key) && strlen(k.id) == 8 && strcmp(k.key, st.secret));
+    r = seatapi_sign_in(id, "Rafa", first.key, &game);
+    assert(is(&r, 401, "PIN_WRONG"));   // one for each game: the last
+    r = seatapi_sign_in(id, "Rafa", k.key, &game);
+    assert(r.status == 200 && game.apps && game.only_plays && !strcmp(game.only_game, "somegame") && game.keeps_friends);
+    fake("POST", "/test/v1/friends", "{\"a\":\"Luz\",\"b\":\"Rafa\",\"kind\":\"friends\"}");
+    r = seatapi_friend_remove(id, game.token, "Luz");
+    assert(is(&r, 403, "KEY_LIMITED"));       // a game removes no friend ...
+    r = seatapi_friend_remove(id, dock.token, "Luz");
+    assert(r.status == 204);                  // ... and the launcher does
+    fake("POST", "/test/v1/friends", "{\"a\":\"Luz\",\"b\":\"Rafa\",\"kind\":\"request\"}");
+    r = seatapi_friend_remove(id, game.token, "Luz");
+    assert(r.status == 204);
+    r = seatapi_identity_token_as(id, &game, NULL, NULL, aud, token, sizeof token);
+    assert(r.status == 200 && calls_say("game", "somegame"));
+    r = seatapi_identity_token_as(id, &game, "othergame", NULL, aud, token, sizeof token);
+    assert(is(&r, 403, "KEY_LIMITED"));
+    r = seatapi_play_key(id, game.token, "somegame", &none);
+    assert(is(&r, 403, "KEY_LIMITED") && !none.key[0]);
+    char own[9] = "";
+    memcpy(own, st.secret + 2, 8);   // the launcher's own
+    r = seatapi_play_key_end(id, game.token, own);
+    assert(is(&r, 403, "KEY_LIMITED"));
+    r = seatapi_play_key_end(id, dock.token, "../../x");
+    assert(is(&r, 404, "KEY_NOT_FOUND"));
+    r = seatapi_play_key_end(id, dock.token, k.id);
+    assert(r.status == 204);
+    r = seatapi_play_key_end(id, dock.token, k.id);
+    assert(is(&r, 404, "KEY_NOT_FOUND"));
+    r = seatapi_sign_in(id, "Rafa", k.key, &game);
+    assert(is(&r, 401, "PIN_WRONG"));
+    fake("POST", "/test/v1/config", "{\"apps\":\"\",\"discord\":false}");
+    printf("apps: a sign-in with a play key, passes that name their game, a launcher's keys for its games\n");
+}
+
+// ---- players' profiles
+static void test_players(void) {
+    static SeatApiPlayer P1;
+    SeatApiPresence rafa, luz;
+    assert(seatapi_sign_in(g_server, "Rafa", "222222", &rafa).status == 200);
+    assert(seatapi_sign_in(g_server, "Luz", "333333", &luz).status == 200);
+    fake("POST", "/test/v1/friends", "{\"a\":\"Rafa\",\"b\":\"Luz\",\"kind\":\"friends\"}");
+    fake("POST", "/test/v1/avatar", "{\"name\":\"Luz\",\"avatarUrl\":\"https://cdn.discordapp.com/avatars/5/l.png\"}");
+    fake("POST", "/test/v1/activity", "{\"name\":\"Luz\",\"activity\":{\"game\":\"starfoxmp\",\"gameName\":\"Star Fox\","
+                              "\"server\":\"https://play.example.net:8001\",\"joinable\":true}}");
+
+    // A friend's: presence, what they play, their list; the friends' names never taken for theirs.
+    assert(seatapi_player(g_server, rafa.token, "luz", &P1).status == 200);
+    assert(!strcmp(P1.name, "Luz") && !strcmp(P1.relation, "friend") && P1.online == 1 && P1.playing);
+    assert(!strcmp(P1.game, "starfoxmp") && !strcmp(P1.game_name, "Star Fox"));
+    assert(!strcmp(P1.avatar_url, "https://cdn.discordapp.com/avatars/5/l.png"));
+    assert(!strcmp(P1.friends_visibility, "members") && P1.friends_shown && P1.nfriends == 1);
+    assert(!strcmp(P1.friends[0].name, "Rafa") && !P1.friends[0].state[0]);
+
+    // Your own: each friend's state and game.
+    assert(seatapi_player(g_server, rafa.token, NULL, &P1).status == 200);
+    assert(!strcmp(P1.name, "Rafa") && !strcmp(P1.relation, "owner") && !P1.playing && !P1.avatar_url[0]);
+    assert(P1.nfriends == 1 && !strcmp(P1.friends[0].name, "Luz") && !strcmp(P1.friends[0].state, "playing"));
+    assert(!strcmp(P1.friends[0].game, "starfoxmp") && !strcmp(P1.friends[0].avatar_url, "https://cdn.discordapp.com/avatars/5/l.png"));
+
+    // Only me: the friend no longer sees the list, the owner does.
+    assert(seatapi_friends_visibility(g_server, luz.token, "me").status == 200);
+    assert(seatapi_player(g_server, rafa.token, "Luz", &P1).status == 200);
+    assert(!strcmp(P1.friends_visibility, "me") && !P1.friends_shown && P1.nfriends == 0 && P1.online == 1);
+    assert(seatapi_player(g_server, luz.token, "me", &P1).status == 200 && P1.friends_shown && P1.nfriends == 1);
+    assert(seatapi_friends_visibility(g_server, luz.token, "members").status == 200);
+
+    // Refused before any call, and by the server.
+    SeatApiResult r = seatapi_friends_visibility(g_server, luz.token, "friends");
+    assert(r.status == 400 && !strcmp(r.code, "VISIBILITY_INVALID"));
+    r = seatapi_player(g_server, rafa.token, "a b", &P1);
+    assert(r.status == 400 && !strcmp(r.code, "NAME_INVALID"));
+    r = seatapi_player(g_server, rafa.token, "Nobody", &P1);
+    assert(r.status == 404 && !strcmp(r.code, "PROFILE_NOT_FOUND") && P1.online == -1 && !P1.name[0]);
+    r = seatapi_player(g_server, "not-a-token", "me", &P1);
+    assert(r.status == 401 && !strcmp(r.code, "PRESENCE_NOT_FOUND"));
+    fake("POST", "/test/v1/activity", "{\"name\":\"Luz\",\"activity\":null}");
+    seatapi_presence_end(g_server, rafa.token);
+    seatapi_presence_end(g_server, luz.token);
+    printf("players: your own profile, a friend's, who sees a friends list, the refusals\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return fprintf(stderr, "usage: test_seatapi PORTFILE\n"), 2;
+    FILE *f = fopen(argv[1], "r");
+    int port = 0;
+    if (!f || fscanf(f, "%d", &port) != 1 || port <= 0) return fprintf(stderr, "%s: no port\n", argv[1]), 2;
+    fclose(f);
+    snprintf(g_server, sizeof g_server, "http://127.0.0.1:%d", port);
+    test_pure();
+    test_server();
+    test_identity();
+    test_apps();
+    test_players();
+    printf("test_seatapi: OK\n");
+    return 0;
+}

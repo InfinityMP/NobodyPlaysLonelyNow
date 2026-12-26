@@ -123,7 +123,7 @@ pub fn load_or_create_key(path: &Path) -> Result<SigningKey, String> {
     let shown = |e: std::io::Error| format!("{}: {e}", path.display());
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            // An Identity Provider's site gives a registered server its key as `secret_<app>_<seed>`.
+            // An app's secret, as the network's site shows it: `secret_<app>_<seed>`, the same on all of its developer's servers.
             let text = text.trim();
             let seed = text.strip_prefix("secret_").and_then(|t| t.split_once('_')).map_or(text, |(_, seed)| seed);
             let seed: [u8; 32] = B64

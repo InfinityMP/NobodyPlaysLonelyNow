@@ -3,13 +3,13 @@
 # Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 # The mod core's additional permission to link a game program applies (ADDITIONAL-TERMS.md, section 3).
 """Adapted from MKWMP 33f39f3 (native/probe/tests/fake_seat.py).
-A fake seat server for the account's tests (tests/test_account.c) and a mod's own: profiles with PINs, sign-ins
+A fake seat server for the client's test (tests/test_seatapi.c) and a mod's own: profiles with PINs, sign-ins
 (presence tokens), seats with a ticket, friends and friend requests, the privacy policy and the consent to it, in memory, over plain HTTP on
 127.0.0.1.
 
     python fake_seat.py PORTFILE      prints nothing; writes the port it listens on into PORTFILE, serves until killed
 
-Only what src/online/account.c calls through src/seatapi.c, with the seat API's answers and error codes. Names that
+Only what src/seatapi.c calls, with the seat API's answers and error codes. Names that
 make the server answer what a test cannot provoke otherwise are in TRAPS. POST /test/v1/config {enforce?, text?,
 legacy?, identity?, lobbyCa?} changes the policy (legacy: a server that says nothing of privacy; identity: the Identity
 Provider its status names; lobbyCa: the certificate in its status, "" for none), POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other, and POST
