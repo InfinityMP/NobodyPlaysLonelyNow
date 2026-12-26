@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
+// Copyright (C) 2026 anarqz and contributors. Part of NobodyPlaysLonelyNow: https://github.com/InfinityMP/NobodyPlaysLonelyNow
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! Smoke test of the real `server lobby` process: two game-like clients sign
 //! in over TLS (NPLN), matchmake, both get the same assignment, open their
@@ -47,12 +47,17 @@ impl Drop for Lobby {
     }
 }
 
+/// A port nothing has, TCP or UDP, for a server started later. Below those the system gives out by itself (from 32768 on Linux, 49152 on
+/// Windows): one of those can go to anybody's connection before the server has it.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-fn free_udp() -> u16 {
-    UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let port = 20_000 + ((std::process::id() * 64 + N.fetch_add(1, Ordering::Relaxed)) % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() && UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn start() -> (Lobby, rcgen::CertifiedKey) {
@@ -71,8 +76,8 @@ fn start_with(with_seat: bool) -> (Lobby, rcgen::CertifiedKey) {
     std::fs::write(dir.join("cert.pem"), cert.cert.pem()).unwrap();
     std::fs::write(dir.join("key.pem"), cert.key_pair.serialize_pem()).unwrap();
     std::fs::write(dir.join("secret"), [7u8; 32]).unwrap();
-    let (npln, gamesync, turn, nat, seat_port) = (free_port(), free_port(), free_udp(), free_udp(), free_port());
-    let voice = free_udp();
+    let (npln, gamesync, turn, nat, seat_port) = (free_port(), free_port(), free_port(), free_port(), free_port());
+    let voice = free_port();
     std::fs::write(dir.join("lobby-tokens.txt"), "lt-smoke\n").unwrap();
     std::fs::write(dir.join("stats-token.txt"), "st-smoke\n").unwrap();
     // A fixed test key pair (`server keygen t1`).
