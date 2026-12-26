@@ -17,5 +17,5 @@ contracts = { path = "contracts" }
 config = { path = "config" }
 product = { path = "product" }
 # The players' accounts, and the passes that carry them. All at one commit.
-identity = { git = "https://github.com/InfinityMP/identity", rev = "679a732b5bcc2414d61a050a4441f69b55a63f7e" }
-identity-config = { git = "https://github.com/InfinityMP/identity", rev = "679a732b5bcc2414d61a050a4441f69b55a63f7e" }
+identity = { git = "https://github.com/InfinityMP/identity", rev = "a92f88c817fd61be124c78de0acb81cb126a4996" }
+identity-config = { git = "https://github.com/InfinityMP/identity", rev = "a92f88c817fd61be124c78de0acb81cb126a4996" }

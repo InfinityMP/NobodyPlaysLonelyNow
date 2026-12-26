@@ -869,7 +869,7 @@ dependencies = [
 [[package]]
 name = "identity"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/identity?rev=679a732b5bcc2414d61a050a4441f69b55a63f7e#679a732b5bcc2414d61a050a4441f69b55a63f7e"
+source = "git+https://github.com/InfinityMP/identity?rev=a92f88c817fd61be124c78de0acb81cb126a4996#a92f88c817fd61be124c78de0acb81cb126a4996"
 dependencies = [
  "argon2",
  "axum",
@@ -892,7 +892,7 @@ dependencies = [
 [[package]]
 name = "identity-config"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/identity?rev=679a732b5bcc2414d61a050a4441f69b55a63f7e#679a732b5bcc2414d61a050a4441f69b55a63f7e"
+source = "git+https://github.com/InfinityMP/identity?rev=a92f88c817fd61be124c78de0acb81cb126a4996#a92f88c817fd61be124c78de0acb81cb126a4996"
 dependencies = [
  "serde",
  "toml",
@@ -901,7 +901,7 @@ dependencies = [
 [[package]]
 name = "identity-token"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/identity?rev=679a732b5bcc2414d61a050a4441f69b55a63f7e#679a732b5bcc2414d61a050a4441f69b55a63f7e"
+source = "git+https://github.com/InfinityMP/identity?rev=a92f88c817fd61be124c78de0acb81cb126a4996#a92f88c817fd61be124c78de0acb81cb126a4996"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
