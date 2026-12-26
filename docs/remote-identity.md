@@ -74,6 +74,7 @@ https://github.com/InfinityMP/identity; this is a server's side of it.
   it, or with name and PIN on a server with accounts of its own.
 - **The Identity Provider always comes from the server the player chose**, and a PIN only goes to the one that issued it: a server that claims
   another network's Identity Provider gets a pass addressed to itself, never the PIN.
+
 ## Released mods that know no Identity Provider
 
 They send a name and PIN to the seat server. A server with remote identity signs those in at the Identity Provider for a token (its

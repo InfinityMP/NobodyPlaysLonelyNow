@@ -11,8 +11,9 @@ A fake seat server for the client's test (tests/test_seatapi.c) and a mod's own:
 
 Only what src/seatapi.c calls, with the seat API's answers and error codes. Names that
 make the server answer what a test cannot provoke otherwise are in TRAPS. POST /test/v1/config {enforce?, text?,
-legacy?, identity?, lobbyCa?} changes the policy (legacy: a server that says nothing of privacy; identity: the Identity
-Provider its status names; lobbyCa: the certificate in its status, "" for none), POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other, and POST
+legacy?, identity?, lobbyCa?, queue?} changes the policy (legacy: a server that says nothing of privacy; identity: the Identity
+Provider its status names; lobbyCa: the certificate in its status, "" for none; queue: every
+seat waits at this place, 0: none does), POST /test/v1/friends {a, b, kind} makes two names friends or one ask the other, and POST
 /test/v1/activity {name, activity} says what one plays (null: nothing); they are the fake's own, no server has them.
 
 It is an Identity Provider too (Identity's docs/identity-provider.md): the same account routes under /identity/v1, its status,
@@ -46,11 +47,12 @@ PROFILES = {"Rafa": "222222", "Luz": "333333"}   # name -> PIN; two players alre
 PRESENCE = {}    # token -> name
 SESSIONS = {}    # id -> {key, name}: the seats
 POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a PIN.\n", "enforce": False, "legacy": False,
-          "identity": "", "discord": False, "apps": "",
+          "identity": "", "discord": False, "apps": "", "queue": 0,
           # what a mod must make its game trust; not a real certificate, only bytes a test can compare
           "lobbyCa": "-----BEGIN CERTIFICATE-----\nMIIBC8r+AQIDBAUG\n-----END CERTIFICATE-----\n"}
 TOKENS = {}      # identity token -> (name, aud)
-CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0, "game": "", "appKey": ""}   # what the tests look at
+CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0, "game": "", "appKey": "", "modVersion": "",
+         "activity": "", "fresh": 0}   # what the tests look at
 ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invites|players)(/|\?|$)")
 
 
@@ -67,6 +69,7 @@ ACCEPTED = {}    # name -> the policy version it accepted
 FRIENDS = set()  # frozenset({a, b}): two names that are friends
 REQUESTS = set() # (from, to): a friend request waiting
 AVATAR = {}      # name -> the avatarUrl an Identity Provider's list gives a friend tied to Discord
+REPORTS = {}     # name -> the open report it filed
 ACTIVITY = {}    # name -> what an Identity Provider's list says of a friend who plays: {game, gameName?, server, joinable}
 DEVICES = {}     # device key -> name: the keys Discord sign-ins gave
 SIGNINS = {}     # poll token -> {code, device, state, link, ...}: the Discord sign-ins that run, the newest last
@@ -210,6 +213,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def view(self, sid):
         s = SESSIONS[sid]
+        if POLICY["queue"]:
+            return {"bootId": "boot", "sessionId": sid, "name": s["name"], "state": "queued", "position": POLICY["queue"],
+                    "seatsTotal": 24, "seatsFree": 0, "queued": POLICY["queue"], "nextPollMs": 5000, "ticket": None, "room": None}
         return {"bootId": "boot", "sessionId": sid, "name": s["name"], "state": "seated", "seatsTotal": 24,
                 "seatsFree": 23, "queued": 0, "nextPollMs": 20000,
                 "ticket": {"token": "t1.fake." + sid[:8], "expiresAt": 0, "lobby": "lobby.example:443"}, "room": None}
@@ -236,6 +242,9 @@ class Handler(BaseHTTPRequestHandler):
                 if POLICY["lobbyCa"]:
                     status["lobbyCa"] = POLICY["lobbyCa"]
                 return self.send(200, status)
+            if p == "/seat/v1/reports":
+                me = self.friend_caller()
+                return me and self.send(200, {"report": REPORTS.get(me)})
             if p == "/ping":
                 return self.send(204)
             if p == "/privacy" and not POLICY["legacy"]:
@@ -297,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             p, b = self.route(), self.body()
             if p == "/test/v1/config":   # the fake's own: the tests set the policy
-                for k in ("text", "enforce", "legacy", "identity", "lobbyCa", "discord", "apps"):
+                for k in ("text", "enforce", "legacy", "identity", "lobbyCa", "discord", "apps", "queue"):
                     if k in b:
                         POLICY[k] = b[k]
                 return self.send(204)
@@ -405,6 +414,19 @@ class Handler(BaseHTTPRequestHandler):
                     ACTIVITY[b["name"]] = b["activity"]
                 touch()
                 return self.send(204)
+            if p == "/seat/v1/reports":
+                me = self.friend_caller()
+                if not me:
+                    return
+                other = canon(b.get("name", ""))
+                if not other:
+                    return self.error(404, "REPORT_UNKNOWN")
+                if other == me:
+                    return self.error(400, "REPORT_SELF")
+                if me in REPORTS:
+                    return self.error(409, "REPORT_ACTIVE")
+                REPORTS[me] = {"reported": other, "reason": b.get("reason"), "status": "open", "kind": b.get("kind", "voice"), "created": 1}
+                return self.send(201, {"report": REPORTS[me]})
             if p == "/seat/v1/friends":
                 me = self.friend_caller()
                 if not me:
@@ -507,6 +529,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not secret_ok(name, b.get("pin")):
                     return self.error(401, "PIN_WRONG")
                 if p == "/seat/v1/sessions":   # a seat, for a mod's own tests of its sign-in
+                    CALLS["modVersion"] = str(b.get("modVersion", ""))
                     if POLICY["enforce"] and not POLICY["legacy"] and not accepted(name):
                         return self.error(403, "PRIVACY_REQUIRED")
                     sid = uuid.uuid4().hex
@@ -547,6 +570,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(409, {"error": {"code": "PRIVACY_VERSION", "message": "the policy changed; show the current one",
                                                      "privacyVersion": version()}})
                 ACCEPTED[me] = b["version"]
+                return self.send(204)
+            if p == "/seat/v1/presence/activity":
+                me = self.friend_caller()
+                if not me:
+                    return
+                CALLS["activity"] = "%s %s %s" % (b.get("game"), b.get("server"), b.get("joinable"))
+                return self.send(204)
+            m = re.match(r"^/seat/v1/sessions/([^/]+)/identity$", p)
+            if m:
+                s = SESSIONS.get(m.group(1))
+                if not s or s["key"] != self.bearer():
+                    return self.error(404, "SESSION_NOT_FOUND")
+                if b.get("identityToken") not in TOKENS:
+                    return self.error(401, "TOKEN_INVALID")
+                CALLS["fresh"] += 1
                 return self.send(204)
             if p == "/seat/v1/players/me/friends-visibility":
                 me = self.friend_caller()
@@ -595,6 +633,16 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/seat/v1/sessions/([^/]+)$", p)
             if m:
                 SESSIONS.pop(m.group(1), None)
+                return self.send(204)
+            if p == "/seat/v1/presence/activity":
+                CALLS["activity"] = ""
+                return self.send(204)
+            if p == "/seat/v1/reports":
+                me = self.friend_caller()
+                if not me:
+                    return
+                if not REPORTS.pop(me, None):
+                    return self.error(404, "REPORT_NOT_FOUND")
                 return self.send(204)
             if p == "/seat/v1/presence":
                 PRESENCE.pop(self.bearer(), None)

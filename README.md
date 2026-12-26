@@ -85,7 +85,8 @@ calls that the server does not speak itself with `nex::Extension` (`npln_server:
   files. The Infinity SDK has what took their place, but for the sockets and TLS, which a mod that needs them copies. `modcore.product_defines` takes `id`, `game`, `app_key`,
   `default_server` and `retired_server`. The skill for new mods, `skills/recomp-online-mod`, is gone too. The last commit with all of it is `b46fc63`: a mod that stays on it or
   on an earlier one builds as before.
-- Identity's crates and documents are in https://github.com/InfinityMP/identity. `server identity` and `server admin` work as before. A game that takes
+- Identity's crates and documents are in https://github.com/InfinityMP/identity. `server identity` and `server admin` work as before,
+  but for a provider with `[apps]`: an app has one secret for all of its servers instead of a list of addresses, so the site it works with has to be of the same time. A game that takes
   `identity-token` itself takes it from there, at the commit in `rust/Cargo.toml`: two copies of it don't fit together.
 
 ## The seat server's client (`mod-core/`)
@@ -105,6 +106,7 @@ What a mod does itself, because nothing here does it: **trust the lobby's certif
 `/seat/v1/status` carries it (`lobbyCa`; `seatapi_status` gives it as `lobby_ca`). Read it from the chosen server and add it to what the game trusts
 before the game connects to the lobby; until that has worked, the seat isn't usable. Test it on a fresh install: a certificate file copied there by a
 script hides a missing step.
+
 ## Rules
 
 - No game data, decompiler output, symbol tables or reverse-engineering notes in this repository: code only.

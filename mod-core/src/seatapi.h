@@ -333,7 +333,8 @@ int seatapi_signin_parse(const char *body, SeatApiSigninState *out);
 
 // ---- the account and voice-chat reports (seat server 1.2.0)
 // DELETE /seat/v1/profiles/{name} {pin}: the profile, its PIN, friendships, presences and seats, and the reports it
-// filed, gone; the name is free again. 204 deleted; 404 PROFILE_NOT_FOUND is as good (nothing left); 403/401 wrong PIN.
+// filed, gone; the name is free again. 204 deleted; 404 PROFILE_NOT_FOUND is as good (nothing left); 403/401 wrong PIN;
+// 409 (403 before December 2026): an Identity Provider that has this done on its site, or a sign-in with a play key.
 SeatApiResult seatapi_profile_delete(const char *base, const char *name, const char *pin);
 
 enum { SEATAPI_REPORT_DETAILS_MAX = 500 };

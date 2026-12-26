@@ -11,7 +11,9 @@
 //   - a server with accounts of its own: its status, a registration, the refusals, a seat from its start to its end, the
 //     privacy policy and the consent to it, friends and requests, the profile restored and deleted;
 //   - a server that trusts an Identity Provider: a seat with a pass addressed to it;
-//   - apps and play keys, and players' profiles.
+//   - apps and play keys, and players' profiles;
+//   - what goes wrong elsewhere (a ban, a seat held already, a broken answer), an older server, the queue, a seat's fresh pass, what
+//     a player plays, a report, and Discord: a gamertag chosen and one tied.
 #undef NDEBUG
 #include "../src/plat.h"
 #include "../src/plat_http.h"
@@ -323,6 +325,120 @@ static void test_apps(void) {
     printf("apps: a sign-in with a play key, passes that name their game, a launcher's keys for its games\n");
 }
 
+// ---- what goes wrong, and the calls that a game makes less often
+static void test_rest(void) {
+    SeatApiView v;
+    SeatApiPresence me;
+    char pin[SEATAPI_PIN_LEN + 1], got[SEATAPI_PIN_LEN + 1], token[200];
+    SeatApiResult r = seatapi_register(g_server, "t_banned", pin);
+    assert(is(&r, 403, "BANNED") && !pin[0]);
+    r = seatapi_register(g_server, "t_broken", pin);
+    assert(is(&r, 500, "REGISTRY_ERROR"));
+    r = seatapi_register(g_server, "t_refused", pin);
+    assert(is(&r, 400, "REQUEST_INVALID") && r.message[0]);
+    r = seatapi_register(g_server, "t_garbage", pin);   // something else on that address
+    assert(r.status != 201 && !pin[0]);
+    r = seatapi_join(g_server, "t_inuse", "555555", &v);
+    assert(is(&r, 409, "NAME_TAKEN") && !v.session_id[0]);
+    r = seatapi_sign_in(g_server, "t_banned", "555555", &me);
+    assert(is(&r, 403, "BANNED") && !me.token[0]);
+    r = seatapi_restore(g_server, "t_lapsed", "555555");   // somebody took the name meanwhile
+    assert(is(&r, 409, "NAME_REGISTERED"));
+    r = seatapi_register_with(g_server, "Mia", "12", got);
+    assert(is(&r, 400, "NAME_INVALID"));
+    assert(seatapi_register_with(g_server, "Mia", "121212", got).status == 201 && !strcmp(got, "121212"));
+    r = seatapi_profile_delete(g_server, "Mia", "000000");
+    assert(is(&r, 403, "PIN_WRONG"));
+    assert(seatapi_profile_delete(g_server, "Mia", "121212").status == 204);
+    assert(seatapi_presence(g_server, "Rafa", "222222", token, sizeof token).status == 200 && token[0]);
+    seatapi_presence_end(g_server, token);
+    assert(!seatapi_retired("https://play.example.net") && !seatapi_retired(NULL));   // this product never moved
+
+    // a server of before the privacy policy: it has none, and takes nobody's consent
+    static char text[4096];
+    SeatApiPrivacy policy;
+    SeatApiStatus st;
+    fake("POST", "/test/v1/config", "{\"legacy\":true}");
+    assert(seatapi_status(g_server, &st).status == 200 && !st.privacy_version[0] && !st.privacy_enforced);
+    free(st.lobby_ca);
+    assert(seatapi_privacy_get(g_server, text, sizeof text, &policy).status == 404);
+    assert(seatapi_sign_in(g_server, "Rafa", "222222", &me).status == 200 && !me.privacy_known);
+    seatapi_presence_end(g_server, me.token);
+    fake("POST", "/test/v1/config", "{\"legacy\":false}");
+
+    // in line for a seat; and the mod says its version, when it is one
+    seatapi_set_mod_version("1.2.3-rc.1");
+    fake("POST", "/test/v1/config", "{\"queue\":3}");
+    assert(seatapi_join(g_server, "Rafa", "222222", &v).status == 201 && !strcmp(v.state, "queued") && v.position == 3 && !v.ticket[0] && v.next_poll_ms == 5000);
+    assert(calls_say("modVersion", "1.2.3-rc.1"));
+    char id[sizeof v.session_id], key[sizeof v.session_key];
+    snprintf(id, sizeof id, "%s", v.session_id), snprintf(key, sizeof key, "%s", v.session_key);
+    fake("POST", "/test/v1/config", "{\"queue\":0}");
+    assert(seatapi_poll(g_server, id, key, &v).status == 200 && !strcmp(v.state, "seated") && v.ticket[0]);
+    seatapi_leave(g_server, id, key);
+    seatapi_set_mod_version("1.2\"3");
+    assert(seatapi_join(g_server, "Rafa", "222222", &v).status == 201 && calls_say("modVersion", ""));
+
+    // a fresh pass for the seat, and what the player plays
+    char idp[160], pass[SEATAPI_TOKEN_MAX + 1];
+    snprintf(idp, sizeof idp, "http://localhost:%s" SEATAPI_IDENTITY_TAG, strrchr(g_server, ':') + 1);
+    assert(seatapi_identity_token_for(idp, "Rafa", "222222", g_server, pass, sizeof pass).status == 200);
+    assert(seatapi_session_identity(g_server, v.session_id, v.session_key, pass).status == 204);
+    r = seatapi_session_identity(g_server, v.session_id, v.session_key, "nplnid1.none.none");
+    assert(is(&r, 401, "TOKEN_INVALID"));
+    r = seatapi_session_identity(g_server, v.session_id, "another", pass);
+    assert(is(&r, 404, "SESSION_NOT_FOUND"));
+    seatapi_leave(g_server, v.session_id, v.session_key);
+    assert(seatapi_sign_in(idp, "Rafa", "222222", &me).status == 200);
+    assert(seatapi_activity(idp, me.token, "somegame", "https://play.example.net", 1).status == 204);
+    assert(calls_say("activity", "somegame https://play.example.net True"));
+    r = seatapi_activity(idp, me.token, "Some Game", "https://play.example.net", 1);
+    assert(is(&r, 400, "ACTIVITY_INVALID"));
+    assert(seatapi_activity(idp, me.token, NULL, NULL, 0).status == 204 && calls_say("activity", ""));
+
+    // a report: one at a time, seen, withdrawn
+    SeatApiReport report;
+    int has = 1;
+    assert(seatapi_report_get(g_server, me.token, &report, &has).status == 200 && !has);
+    r = seatapi_report_file(g_server, me.token, "Nobody", "hate", "", NULL, &report);
+    assert(is(&r, 404, "REPORT_UNKNOWN"));
+    assert(seatapi_report_file(g_server, me.token, "Luz", "hate", "said \"x\"", "camera", &report).status == 201);
+    assert(!strcmp(report.reported, "Luz") && !strcmp(report.reason, "hate") && !strcmp(report.kind, "camera") && !strcmp(report.status, "open"));
+    r = seatapi_report_file(g_server, me.token, "Luz", "other", "", NULL, &report);
+    assert(is(&r, 409, "REPORT_ACTIVE"));
+    assert(seatapi_report_get(g_server, me.token, &report, &has).status == 200 && has && !strcmp(report.reported, "Luz"));
+    assert(seatapi_report_withdraw(g_server, me.token).status == 204);
+    r = seatapi_report_withdraw(g_server, me.token);
+    assert(is(&r, 404, "REPORT_NOT_FOUND"));
+    seatapi_presence_end(idp, me.token);
+
+    // Discord: a new player chooses a gamertag; one made with a PIN is tied, once
+    SeatApiSignin b;
+    SeatApiSigninState s;
+    fake("POST", "/test/v1/config", "{\"discord\":true}");
+    assert(seatapi_signin_begin(idp, "PC", &b).status == 200);
+    fake("POST", "/test/v1/discord", "{\"username\":\"nova\"}");
+    assert(seatapi_signin_poll(idp, b.poll_token, &s).status == 200 && s.state == SEATAPI_SIGNIN_CHOOSE && !strcmp(s.suggested, "nova"));
+    r = seatapi_signin_finish(idp, b.poll_token, "Luz", &s);
+    assert(is(&r, 409, "NAME_REGISTERED"));   // and it may choose again
+    assert(seatapi_signin_finish(idp, b.poll_token, "Nova", &s).status == 200 && s.state == SEATAPI_SIGNIN_DONE && s.created);
+    assert(!strcmp(s.name, "Nova") && strlen(s.pin) == SEATAPI_PIN_LEN && !strcmp(s.secret, s.pin));
+    snprintf(pin, sizeof pin, "%s", s.pin);
+    r = seatapi_signin_begin_link(idp, "PC", "Nova", strcmp(pin, "000000") ? "000000" : "000001", &b);
+    assert(is(&r, 401, "PIN_WRONG"));
+    assert(seatapi_signin_begin_link(idp, "PC", "Nova", pin, &b).status == 200);
+    fake("POST", "/test/v1/discord", "{\"as\":\"Rafa\"}");   // that Discord account has another
+    assert(seatapi_signin_poll(idp, b.poll_token, &s).status == 200 && s.state == SEATAPI_SIGNIN_FAILED && !strcmp(s.code, "DISCORD_HAS_GAMERTAG") && !strcmp(s.gamertag, "Rafa"));
+    assert(seatapi_signin_begin_link(idp, "PC", "Nova", pin, &b).status == 200);
+    fake("POST", "/test/v1/discord", "{\"as\":\"Nova\"}");
+    assert(seatapi_signin_poll(idp, b.poll_token, &s).status == 200 && s.state == SEATAPI_SIGNIN_DONE && s.linked && !s.secret[0]);
+    r = seatapi_signin_begin_link(idp, "PC", "Nova", pin, &b);
+    assert(is(&r, 409, "GAMERTAG_HAS_DISCORD"));
+    fake("POST", "/test/v1/config", "{\"discord\":false}");
+    assert(seatapi_profile_delete(g_server, "Nova", pin).status == 204);
+    printf("the rest: refusals, an older server, the queue, a fresh pass, an activity, a report, Discord\n");
+}
+
 // ---- players' profiles
 static void test_players(void) {
     static SeatApiPlayer P1;
@@ -382,6 +498,7 @@ int main(int argc, char **argv) {
     test_identity();
     test_apps();
     test_players();
+    test_rest();
     printf("test_seatapi: OK\n");
     return 0;
 }

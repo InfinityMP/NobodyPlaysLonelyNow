@@ -32,7 +32,7 @@ SOURCES = ["seatapi.c"]
 # its system layer per target, with what it links (Windows: WinHTTP, DPAPI; Linux loads libcurl at run time). plat_secret
 # is what a mod keeps a sign-in with: the client itself doesn't need it.
 PLAT = {
-    "windows": (["plat_win.c", "plat_http_win.c", "plat_secret_win.c"], ["-lws2_32", "-lwinhttp", "-lcrypt32"]),
+    "windows": (["plat_win.c", "plat_http_win.c", "plat_secret_win.c"], ["-lwinhttp", "-lcrypt32"]),
     "linux": (["plat_posix.c", "plat_http_posix.c", "plat_secret_posix.c"], ["-lpthread", "-ldl"]),
 }
 

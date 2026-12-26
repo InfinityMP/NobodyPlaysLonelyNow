@@ -3,8 +3,7 @@
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! Typed config for the npln server services. Mirrors `config/server.toml`.
 //! Path fields resolve relative to the file's directory so configs are
-//! portable. The client config (`config/client.toml`) is read by the C probe,
-//! not here.
+//! portable.
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};

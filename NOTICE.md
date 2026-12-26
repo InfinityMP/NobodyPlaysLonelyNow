@@ -23,11 +23,10 @@ License: those versions keep those licenses. Every contributor agreed to the cha
 
 The server crates (`rust/`), the example configs (`config/`) and the mod core (`mod-core/`) are adapted from MKWMP
 (now github.com/anarqz/MKWRecompMP), Copyright (C) 2026 Alexandre (anarqz) and contributors, GNU General Public License,
-version 3 or later, at its commit 7d3682a (release 1.9.1). Each file of the mod core names the file it comes from in
+version 3 or later, at its commit 7d3682a (release 1.9.1). A file of the mod core that comes from there names it in
 the first line after its license header. The changes: nothing here is one game's or one product's (a product's names come from `Product` and
-`mod-core/src/product.h`), a game's rules are a trait the game implements (`lobby::GameRules`), and the lobby
-carries the services other games ask for (messaging, two sessions at once, external ids, game invitations, short user
-ids).
+`mod-core/src/product.h`), a game's rules are a trait the game implements (`lobby::GameRules`). The lobby
+that was here is in npln-protocol.
 
 ## Third-party components
 

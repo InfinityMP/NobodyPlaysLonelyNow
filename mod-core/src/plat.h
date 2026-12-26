@@ -113,14 +113,13 @@ unsigned long plat_thread_id(void);   // for logs
 
 // ---- files. Paths are UTF-8 (wide on Windows inside plat_win.c, so any folder name works).
 // <home>/name: where <id>.toml, <id>.env, <id>.log and the voice library live. Home is the folder of the game
-// executable (the winmm.dll proxy), unless plat_set_home moved it (the plugin build: the plugin's own folder,
-//). 1 on success.
+// executable (the winmm.dll proxy), unless plat_set_home moved it (the plugin build: the plugin's own folder). 1 on success.
 int plat_home_path(char *out, size_t cap, const char *name);
 // <the game executable's folder>/name, wherever home is (the plugin build looks there for what a launcher
 // writes: <id>.toml, the lobby CA). 1 on success.
 int plat_exe_path(char *out, size_t cap, const char *name);
 // Home is dir (UTF-8, with or without a trailing separator) from now on; NULL or "" goes back to the game's folder.
-// Call before log_init, while no other probe thread runs.
+// Call before anything of the mod reads a path, while no other thread of it runs.
 void plat_set_home(const char *dir);
 long plat_read_file(const char *path, void *buf, size_t cap);   // bytes read (at most cap); -1 if it cannot be opened
 typedef struct PlatFile PlatFile;
