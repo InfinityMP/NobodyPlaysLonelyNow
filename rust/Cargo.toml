@@ -19,7 +19,7 @@ gateway = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b821
 npln = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
 nex = { git = "https://github.com/anarqz/nex-protocol", rev = "7e207a0844f84e1764db5b32651257f8b10ddfcc" }
 # Infinity's SDK: how a server checks passes, and how it is listed.
-infinity = { git = "https://github.com/InfinityMP/infinity-sdk", rev = "010776530639cff92054ad651bb4f305c12b19a4" }
+infinity = { git = "https://github.com/InfinityMP/infinity-sdk", rev = "6205cf753b51c71ddde233211afa53c8fe72b218" }
 # The players' accounts. All at one commit.
 identity = { git = "https://github.com/InfinityMP/identity", rev = "57da0acbb42606c7f1cda7cbacb3b88c9d8be4fe" }
 identity-config = { git = "https://github.com/InfinityMP/identity", rev = "57da0acbb42606c7f1cda7cbacb3b88c9d8be4fe" }
