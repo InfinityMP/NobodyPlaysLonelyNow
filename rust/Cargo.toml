@@ -12,11 +12,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 config = { path = "config" }
 # The protocols games speak, each a library of its own. All of npln-protocol at one commit: a mod that takes one of its crates itself names
 # the same `rev`, all 40 characters, or it has two of it.
-product = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
-ticket = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
-lobby = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
-gateway = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
-npln = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b82195077e0d5eaca018f10bed2da68a" }
+product = { git = "https://github.com/anarqz/npln-protocol", rev = "2674468371b6d645fbe7114737faeef50579f888" }
+ticket = { git = "https://github.com/anarqz/npln-protocol", rev = "2674468371b6d645fbe7114737faeef50579f888" }
+lobby = { git = "https://github.com/anarqz/npln-protocol", rev = "2674468371b6d645fbe7114737faeef50579f888" }
+gateway = { git = "https://github.com/anarqz/npln-protocol", rev = "2674468371b6d645fbe7114737faeef50579f888" }
+npln = { git = "https://github.com/anarqz/npln-protocol", rev = "2674468371b6d645fbe7114737faeef50579f888" }
 nex = { git = "https://github.com/anarqz/nex-protocol", rev = "7e207a0844f84e1764db5b32651257f8b10ddfcc" }
 # Infinity's SDK: how a server checks passes, and how it is listed.
 infinity = { git = "https://github.com/InfinityMP/infinity-sdk", rev = "6205cf753b51c71ddde233211afa53c8fe72b218" }
