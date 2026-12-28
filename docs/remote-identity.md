@@ -40,10 +40,6 @@ Passes are checked by the [Infinity SDK](https://github.com/InfinityMP/infinity-
   token. `GET /seat/v1/lobbies` gives it back on each entry of `players` and `idle`. It is what the game says of itself, signed or
   not: for showing only, never for a rule. A seat that says none, or anything else, is taken all the same, and has no `platform`
   there: not known. The server never says 1 for it; how a list shows a player it doesn't know is the list's own choice.
-- `GET /seat/v1/sessions/:id/room` (bearer: the session key; `seatapi_room`) gives the same for the player's own room, for a mod's
-  page of it: `{"players": [{"ussid", "platform"}]}`, by the ids the game has too, and nobody when in no room. It is as the lobby last
-  said (`roster_secs`): who just came in is missing until then, and a mod asks again while somebody is. A server older than this
-  answers an empty 404 (`HTTP_404` in mod-core): stop asking it, the seat stands; `SESSION_NOT_FOUND` is a seat that is gone.
 - A game whose lobby reads tickets of its own gives the seat server their format (`seat::Options::ticket_format`,
   with `seat::serve_with`): each seat's ticket is then made from the player's account (`uid`), gamertag and times,
   renewed past half its life like the server's own. Such a server needs an Identity Provider, and seats no token

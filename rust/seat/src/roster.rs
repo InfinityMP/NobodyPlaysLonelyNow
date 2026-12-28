@@ -375,15 +375,6 @@ pub struct RoomView {
     pub at: u64,
 }
 
-/// A member of the asker's own room ([`Roster::roommates`]).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct Roommate {
-    pub ussid: u32,
-    /// As in [`LobbyPlayer`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub platform: Option<u8>,
-}
-
 /// A room older than this (the lobby stopped reporting) is no longer shown.
 pub const ROOM_STALE_MS: u64 = 60_000;
 /// Members a reported room may list.
@@ -859,22 +850,6 @@ impl Roster {
             })
         });
         RoomsView { known: view.at.is_some(), online: view.players.online, rooms: rooms.collect() }
-    }
-
-    /// Everyone in the room of a session, itself too, by ussid, as the lobby last said; nobody when it is in none. Who came in since
-    /// then is not here yet, which is not the same as being here without a platform.
-    pub fn roommates(&self, sid: &str) -> Vec<Roommate> {
-        let room = |s: &Session| s.room.as_ref().filter(|r| self.now.saturating_sub(r.at) < ROOM_STALE_MS).cloned();
-        let Some(mine) = self.sessions.get(sid).and_then(room) else { return vec![] };
-        // A ussid that two sessions still claim (one gone without a word, its room not yet stale) is the newest report's.
-        let mut on: HashMap<u32, (u64, Option<u8>)> = HashMap::new();
-        for (r, platform) in self.sessions.values().filter_map(|s| room(s).filter(|r| r.lobby == mine.lobby).map(|r| (r, s.platform))) {
-            let e = on.entry(r.ussid).or_insert((r.at, platform));
-            if r.at > e.0 {
-                *e = (r.at, platform);
-            }
-        }
-        mine.ussids.iter().map(|u| Roommate { ussid: *u, platform: on.get(u).and_then(|e| e.1) }).collect()
     }
 
     /// What this server's answers call a match that is being played.

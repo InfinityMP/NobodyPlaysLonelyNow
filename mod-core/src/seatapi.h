@@ -142,19 +142,6 @@ typedef struct {
 SeatApiResult seatapi_join(const char *base, const char *name, const char *pin, SeatApiView *out);
 SeatApiResult seatapi_poll(const char *base, const char *session_id, const char *session_key, SeatApiView *out);
 SeatApiResult seatapi_leave(const char *base, const char *session_id, const char *session_key);
-// Who is in the session's own room and what each plays on: the room's ids (ussid), ascending, and platform 0 when it is not
-// known. count 0: in no room. The server hears who came in some seconds later: ask again while somebody is missing here,
-// not for a platform that is 0. Two 404s differ by their code: HTTP_404 is a server older than this, so stop asking it and keep
-// the seat; SESSION_NOT_FOUND is a seat that is gone, as from seatapi_poll.
-enum { SEATAPI_ROOM_MAX = 64 };
-typedef struct {
-    int count;
-    struct {
-        unsigned ussid;
-        int platform;                        // SEATAPI_PC, SEATAPI_SWITCH, SEATAPI_PS5 or 0
-    } players[SEATAPI_ROOM_MAX];
-} SeatApiRoom;
-SeatApiResult seatapi_room(const char *base, const char *session_id, const char *session_key, SeatApiRoom *out);
 
 // ---- seats on a server that trusts an Identity Provider
 enum { SEATAPI_TOKEN_MAX = 1024 };

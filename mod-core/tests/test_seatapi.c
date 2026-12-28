@@ -114,13 +114,6 @@ static void test_server(void) {
     assert(id[0] && key[0] && seatapi_poll(g_server, id, key, &v).status == 200 && !strcmp(v.state, "seated") && v.next_poll_ms == 20000);
     r = seatapi_poll(g_server, id, "another", &v);
     assert(is(&r, 404, "SESSION_NOT_FOUND"));
-    // its room, and what each in it plays on
-    SeatApiRoom room;
-    assert(seatapi_room(g_server, id, key, &room).status == 200 && room.count == 4);
-    assert(room.players[0].ussid == 3 && room.players[0].platform == SEATAPI_PS5 && room.players[1].ussid == 5 && !room.players[1].platform);
-    assert(room.players[2].ussid == 8 && !room.players[2].platform && room.players[3].ussid == 4294967295u && room.players[3].platform == SEATAPI_SWITCH);
-    r = seatapi_room(g_server, id, "another", &room);
-    assert(is(&r, 404, "SESSION_NOT_FOUND") && !room.count);
     assert(seatapi_leave(g_server, id, key).status == 204);
     r = seatapi_poll(g_server, id, key, &v);
     assert(is(&r, 404, "SESSION_NOT_FOUND"));

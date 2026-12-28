@@ -156,7 +156,6 @@ pub fn router(state: AppState) -> Router {
         .route(&p("/sessions/:id/identity"), axum::routing::put(session_identity))
         .route(&p("/sessions/:id/presence"), axum::routing::put(session_presence))
         .route(&p("/sessions/:id/game"), axum::routing::put(session_game))
-        .route(&p("/sessions/:id/room"), get(session_room))
         .route(&p("/lobbies"), get(lobbies))
         .route(&p("/lobby/roster"), post(lobby_roster).layer(DefaultBodyLimit::max(MAX_ROSTER_BODY)))
         .route(&p("/lobby/bans"), post(lobby_bans))
@@ -512,20 +511,6 @@ async fn session_game(State(s): State<AppState>, Path(id): Path<String>, h: Head
     };
     r.play(&id, map);
     no_store(r.rooms_for(&id, now))
-}
-
-/// `GET /seat/v1/sessions/:id/room` (bearer: the session key): who is in the player's own room and what each plays on, for the mod's
-/// page of it ([`crate::roster::Roster::roommates`]). Not in the poll's `room`: released mods take only a short one.
-async fn session_room(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> Response {
-    let now = s.now();
-    if let Err(w) = s.limiter().lock().unwrap().take(&format!("room:{id}"), limits::POLL_PER_SESSION, now) {
-        return too_many(w);
-    }
-    let mut r = s.roster.lock().unwrap();
-    if let Err(e) = r.touch(&id, bearer(&h).unwrap_or(""), now) {
-        return e.into_response();
-    }
-    no_store(json!({"players": r.roommates(&id)}))
 }
 
 async fn leave(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> StatusCode {

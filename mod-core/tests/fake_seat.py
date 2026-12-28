@@ -229,13 +229,6 @@ class Handler(BaseHTTPRequestHandler):
                 if not s or s["key"] != self.bearer():
                     return self.error(404, "SESSION_NOT_FOUND")
                 return self.send(200, self.view(m.group(1)))
-            m = re.match(r"^/seat/v1/sessions/([^/]+)/room$", p)
-            if m:   # the player, somebody on what this client does not know, somebody not known, and the largest id
-                s = SESSIONS.get(m.group(1))
-                if not s or s["key"] != self.bearer():
-                    return self.error(404, "SESSION_NOT_FOUND")
-                return self.send(200, {"players": [{"ussid": 3, "platform": 3}, {"ussid": 5, "platform": 9}, {"ussid": 8},
-                                                   {"ussid": 4294967295, "platform": 2}]})
             if p == "/seat/v1/status":
                 CALLS["status"] += 1
                 status = {"bootId": "boot", "name": "fake", "lobbyEndpoint": "lobby.example:443", "seatsTotal": 24,

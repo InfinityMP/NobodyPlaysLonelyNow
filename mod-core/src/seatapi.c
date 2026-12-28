@@ -437,33 +437,6 @@ SeatApiResult seatapi_leave(const char *base, const char *session_id, const char
     return call("DELETE", base, path, session_key, NULL, out, sizeof out);
 }
 
-SeatApiResult seatapi_room(const char *base, const char *session_id, const char *session_key, SeatApiRoom *room) {
-    char path[160], out[4096];   // 64 players of some 33 characters
-    memset(room, 0, sizeof *room);
-    snprintf(path, sizeof path, "/seat/v1/sessions/%s/room", session_id);
-    SeatApiResult r = call("GET", base, path, session_key, NULL, out, sizeof out);
-    const char *b, *e;
-    if (r.status != 200 || !seatapi_json_span(out, "players", &b, &e)) return r;
-    while (room->count < SEATAPI_ROOM_MAX && (b = strchr(b, '{')) && b < e) {
-        const char *end = strchr(b, '}');
-        char one[96];
-        long long ussid, platform = 0;
-        if (!end) break;
-        size_t n = (size_t)(end - b) + 1;
-        if (n < sizeof one) {
-            memcpy(one, b, n);
-            one[n] = 0;
-            seatapi_json_int(one, "platform", &platform);
-            if (seatapi_json_int(one, "ussid", &ussid) && ussid >= 0 && ussid <= 0xffffffffLL) {
-                room->players[room->count].ussid = (unsigned)ussid;
-                room->players[room->count++].platform = platform_of(platform);
-            }
-        }
-        b = end;
-    }
-    return r;
-}
-
 // ---- seats on a server that trusts an Identity Provider
 // A token as it may go into a JSON body: the base64url alphabet and its dots, nothing else.
 static int token_ok(const char *t) {
