@@ -51,7 +51,7 @@ POLICY = {"text": "# Privacy\n\nThe fake server keeps a name and the hash of a P
           # what a mod must make its game trust; not a real certificate, only bytes a test can compare
           "lobbyCa": "-----BEGIN CERTIFICATE-----\nMIIBC8r+AQIDBAUG\n-----END CERTIFICATE-----\n"}
 TOKENS = {}      # identity token -> (name, aud)
-CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0, "game": "", "appKey": "", "modVersion": "",
+CALLS = {"identity": 0, "seat_accounts": 0, "token_seats": 0, "aud": "", "status": 0, "game": "", "appKey": "", "modVersion": "", "platform": "",
          "activity": "", "fresh": 0}   # what the tests look at
 ACCOUNT_ROUTES = re.compile(r"^/(profiles|presence|privacy|friends|reports|invites|players)(/|\?|$)")
 
@@ -516,6 +516,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not held:
                     return self.error(401, "TOKEN_INVALID")
                 CALLS["token_seats"] += 1
+                CALLS["platform"] = str(b.get("platform", ""))
                 CALLS["aud"] = held[1]
                 sid = uuid.uuid4().hex
                 SESSIONS[sid] = {"key": uuid.uuid4().hex, "name": held[0]}
@@ -530,6 +531,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error(401, "PIN_WRONG")
                 if p == "/seat/v1/sessions":   # a seat, for a mod's own tests of its sign-in
                     CALLS["modVersion"] = str(b.get("modVersion", ""))
+                    CALLS["platform"] = str(b.get("platform", ""))
                     if POLICY["enforce"] and not POLICY["legacy"] and not accepted(name):
                         return self.error(403, "PRIVACY_REQUIRED")
                     sid = uuid.uuid4().hex

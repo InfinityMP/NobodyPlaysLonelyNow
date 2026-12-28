@@ -822,6 +822,53 @@ async fn the_live_lobbies_for_a_status_page() {
     assert_eq!((&v["at"], &v["lobbies"], &v["idle"]), (&Value::Null, &json!([]), &json!([])));
 }
 
+/// The lists say what each player plays on, as their game said it with the join; whoever said nothing, or no word for it, has none.
+#[tokio::test]
+async fn the_live_lobbies_say_what_each_player_plays_on() {
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let rules = Rules { capacity: 8, ..Rules::default() };
+    let h = Harness::with(Roster::new(rules, Issuer::new("k1", SigningKey::from_bytes(&[3; 32]))), "127.0.0.1:5000", clock.clone(), clock);
+    let agent = |a: &'static str| Some(("user-agent", a));
+    let mut sids = vec![];
+    for (name, said, from, want) in [
+        ("Ana", json!("ps5"), None, Some("ps5")),
+        ("Bia", Value::Null, agent("infinity-switch-game"), Some("switch")),
+        ("Cid", json!("pc"), agent("infinity-switch-game"), Some("pc")),
+        ("Dora", Value::Null, agent("mkwmp"), None),
+        ("Edu", json!("toaster"), None, None),
+        ("Fia", json!({"os": 5}), None, None),
+        ("Gil", json!("PS5"), agent("not-infinity-switch-game"), None),
+    ] {
+        // each from an address of their own: one registers only so many
+        let ip = format!("198.51.100.{}", sids.len() + 1);
+        let (st, v) = h.call_h("POST", "/seat/v1/profiles", None, Some(json!({"name": name})), &[("cf-connecting-ip", &ip)]).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        let mut body = json!({"name": name, "pin": v["pin"]});
+        if !said.is_null() {
+            body["platform"] = said;
+        }
+        let (st, v) = h.call_h("POST", "/seat/v1/sessions", None, Some(body), from.as_slice()).await;
+        assert_eq!(st, StatusCode::CREATED, "{name} is seated whatever the game says: {v}");
+        sids.push((sid_key(&v).0, name, want));
+    }
+    let member = |players: usize, (_, name, want): &(String, &str, Option<&str>)| {
+        let mut p = json!({"name": name, "players": players});
+        if let Some(want) = want {
+            p["platform"] = json!(want);
+        }
+        p
+    };
+    // Half of them in a lobby, one of those with a second player beside them; the others in none.
+    let members: Vec<Value> = sids[..4].iter().enumerate().map(|(i, s)| json!([s.0, if i == 0 { 2 } else { 1 }])).collect();
+    let report = json!({"sessionIds": [], "lobbyList": {"lobbies": [{"kind": "race", "state": "open", "capacity": 12, "members": members}]}});
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(report)).await;
+    let (_, v) = h.call("GET", LOBBIES, Some("admin-secret"), None).await;
+    let seated: Vec<Value> = sids[..4].iter().enumerate().map(|(i, s)| member(if i == 0 { 2 } else { 1 }, s)).collect();
+    assert_eq!(v["lobbies"][0]["players"], json!(seated));
+    let idle: Vec<Value> = sids[4..].iter().map(|s| member(1, s)).map(|mut p| { p["searching"] = json!(false); p }).collect();
+    assert_eq!(v["idle"], json!(idle));
+}
+
 /// A player's launcher says what is played on, and reads the rooms its player may know of: in the general words, and in
 /// those a game's released clients know.
 #[tokio::test]

@@ -29,10 +29,19 @@ void seatapi_set_mod_version(const char *version) {
     memcpy(g_mod_version, version, n + 1);
 }
 
-// ,"modVersion":"..." for a join's body, or "" when no version was set.
-static const char *mod_version_field(char *out, size_t cap) {
-    if (g_mod_version[0]) snprintf(out, cap, ",\"modVersion\":\"%s\"", g_mod_version);
-    else if (cap) out[0] = 0;
+static const char *g_platform = "";
+
+void seatapi_set_platform(const char *platform) {
+    static const char *const known[] = {"pc", "ps5", "switch"};
+    g_platform = "";
+    for (size_t i = 0; platform && i < sizeof known / sizeof *known; i++)
+        if (!strcmp(platform, known[i])) g_platform = known[i];
+}
+
+// ,"modVersion":"...","platform":"..." for a join's body, each only when it was set.
+static const char *mod_fields(char *out, size_t cap) {
+    snprintf(out, cap, "%s%s%s%s%s%s", g_mod_version[0] ? ",\"modVersion\":\"" : "", g_mod_version, g_mod_version[0] ? "\"" : "",
+             g_platform[0] ? ",\"platform\":\"" : "", g_platform, g_platform[0] ? "\"" : "");
     return out;
 }
 
@@ -401,13 +410,13 @@ static void parse_view(const char *out, SeatApiView *v) {
 }
 
 SeatApiResult seatapi_join(const char *base, const char *name, const char *pin, SeatApiView *v) {
-    char json[SEATAPI_NAME_MAX + SEATAPI_SECRET_MAX + 160], out[2048], ver[64];
+    char json[SEATAPI_NAME_MAX + SEATAPI_SECRET_MAX + 160], out[2048], mod[96];
     memset(v, 0, sizeof *v);
     if (!seatapi_name_ok(name) || !seatapi_pin_ok(pin)) {
         SeatApiResult r = {400, 0, "NAME_INVALID", "the name or the PIN is not valid"};
         return r;
     }
-    snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"%s}", name, pin, mod_version_field(ver, sizeof ver));
+    snprintf(json, sizeof json, "{\"name\":\"%s\",\"pin\":\"%s\"%s}", name, pin, mod_fields(mod, sizeof mod));
     SeatApiResult r = call("POST", base, "/seat/v1/sessions", NULL, json, out, sizeof out);
     wipe(json, sizeof json);
     if (r.status == 201 || r.status == 200) parse_view(out, v);
@@ -539,13 +548,13 @@ SeatApiResult seatapi_identity_token_for(const char *accounts, const char *name,
 }
 
 SeatApiResult seatapi_join_token(const char *base, const char *identity_token, SeatApiView *v) {
-    char json[SEATAPI_TOKEN_MAX + 96], out[2048], ver[64];
+    char json[SEATAPI_TOKEN_MAX + 128], out[2048], mod[96];
     memset(v, 0, sizeof *v);
     if (!token_ok(identity_token)) {
         SeatApiResult r = {401, 0, "TOKEN_INVALID", "no identity token"};
         return r;
     }
-    snprintf(json, sizeof json, "{\"identityToken\":\"%s\"%s}", identity_token, mod_version_field(ver, sizeof ver));
+    snprintf(json, sizeof json, "{\"identityToken\":\"%s\"%s}", identity_token, mod_fields(mod, sizeof mod));
     SeatApiResult r = call("POST", base, "/seat/v1/sessions", NULL, json, out, sizeof out);
     if (r.status == 201 || r.status == 200) parse_view(out, v);
     return r;

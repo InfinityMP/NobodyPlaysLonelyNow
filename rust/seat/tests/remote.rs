@@ -211,6 +211,26 @@ async fn a_game_s_own_ticket_names_the_player_s_account() {
     assert_eq!(r["sessions"], json!([]));
 }
 
+/// What a player plays on comes with the token's seat too, said by the mod or by how the Switch's module names itself.
+#[tokio::test]
+async fn a_token_s_seat_says_what_its_player_plays_on() {
+    let h = H::new(Policy::default()).await;
+    let agent = [("user-agent", "infinity-switch-game")];
+    for (name, said, from) in [("Ana", Some("ps5"), &[][..]), ("Bia", None, &agent[..]), ("Cid", None, &[][..])] {
+        let mut body = json!({"identityToken": h.token(&h.sign_up(name).await, AUD).await});
+        if let Some(said) = said {
+            body["platform"] = json!(said);
+        }
+        let (st, v) = h.seat("POST", "/seat/v1/sessions", None, Some(body), from).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+    let nobody = json!({"sessionIds": [], "lobbyList": {}});
+    assert_eq!(h.seat("POST", "/seat/v1/lobby/roster", Some(LOBBY), Some(nobody), &[]).await.0, StatusCode::OK);
+    let view = h.state.roster().lock().unwrap().lobbies(h.clock.load(Ordering::SeqCst));
+    let on: Vec<_> = view.idle.iter().map(|p| (p.name.as_str(), p.platform)).collect();
+    assert_eq!(on, [("Ana", Some("ps5")), ("Bia", Some("switch")), ("Cid", None)]);
+}
+
 #[tokio::test]
 async fn a_token_takes_a_seat_and_brings_its_friends_to_the_lobby() {
     let h = H::new(Policy::default()).await;

@@ -33,6 +33,10 @@ Passes are checked by the [Infinity SDK](https://github.com/InfinityMP/infinity-
   "latest release" URL read every 10 minutes: only the newest release plays online; the server's own release, when its program called
   `seat::modver::deny_mods_older_than_server`), an older mod, or one that sends none, is refused 403 `UPDATE_REQUIRED`
   (`allow_dev_mods`: "dev" is let in), and `GET /seat/v1/status` names the minimum as `minModVersion`.
+- Either body may carry `"platform"`: `"pc"`, `"ps5"` or `"switch"`, what the mod runs on (`seatapi_set_platform`). The seat of a
+  Switch, whose calls name themselves `infinity-switch-game`, is one without it. `GET /seat/v1/lobbies` gives it back on each entry of
+  `players` and `idle`. It is what the game says of itself, for showing only. A seat that says none, or another word, is taken all the
+  same, and has no `platform` there: not known, never "pc".
 - A game whose lobby reads tickets of its own gives the seat server their format (`seat::Options::ticket_format`,
   with `seat::serve_with`): each seat's ticket is then made from the player's account (`uid`), gamertag and times,
   renewed past half its life like the server's own. Such a server needs an Identity Provider, and seats no token

@@ -123,6 +123,14 @@ impl From<NameError> for RosterError {
     }
 }
 
+/// The words for what a player plays on.
+const PLATFORMS: [&str; 3] = ["pc", "ps5", "switch"];
+
+/// One of the words for what a player plays on, as a game says it. Any other is no word at all: not known, which is never taken for a PC.
+pub fn platform(word: &str) -> Option<&'static str> {
+    PLATFORMS.into_iter().find(|p| *p == word)
+}
+
 struct Session {
     key: String,
     name: String,
@@ -143,6 +151,8 @@ struct Session {
     identity: Option<String>,
     /// The player's account id, when its sign-in gave one ([`Seated::account`]).
     account: Option<String>,
+    /// What the player plays on, as their game says of itself ([`platform`]).
+    platform: Option<&'static str>,
 }
 
 impl Session {
@@ -159,6 +169,7 @@ impl Session {
             map: None,
             identity: None,
             account: account.map(str::to_string),
+            platform: None,
         }
     }
 }
@@ -285,6 +296,9 @@ pub struct LobbyPlayer {
     pub name: String,
     /// Local players on that console.
     pub players: usize,
+    /// `pc`, `ps5` or `switch`, as the player's game says of itself: to be shown, never to be relied on. Left out when not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -293,6 +307,9 @@ pub struct IdlePlayer {
     /// Local players on that console; known only while it searches, else 1.
     pub players: usize,
     pub searching: bool,
+    /// As in [`LobbyPlayer`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<&'static str>,
 }
 
 /// What a seated player's launcher reads of the rooms ([`Roster::rooms_for`]).
@@ -845,6 +862,13 @@ impl Roster {
         }
     }
 
+    /// Note what the player of a session plays on ([`platform`]).
+    pub fn set_platform(&mut self, sid: &str, platform: Option<&'static str>) {
+        if let Some(s) = self.sessions.get_mut(sid) {
+            s.platform = platform;
+        }
+    }
+
     /// The address the live session of `name` was created from.
     pub fn ip_of(&self, name: &str) -> Option<String> {
         self.sessions.get(self.by_name.get(&names::key(name))?)?.ip.clone()
@@ -1068,7 +1092,7 @@ impl Roster {
                 kind: if is_word(&l.kind) { l.kind.clone() } else { "match".to_string() },
                 state,
                 capacity: l.capacity,
-                players: members.iter().map(|(s, n)| LobbyPlayer { name: s.name.clone(), players: *n }).collect(),
+                players: members.iter().map(|(s, n)| LobbyPlayer { name: s.name.clone(), players: *n, platform: s.platform }).collect(),
                 started_at: l.started_at.filter(|_| playing),
                 ended_at: l.ended_at,
                 map: l.map.or(said).filter(|_| playing),
@@ -1089,7 +1113,7 @@ impl Roster {
             .filter(|(sid, s)| s.seat.is_some() && !inside.contains_key(sid.as_str()))
             .map(|(sid, s)| {
                 let n = seeking.get(sid.as_str());
-                IdlePlayer { name: s.name.clone(), players: n.copied().unwrap_or(1), searching: n.is_some() }
+                IdlePlayer { name: s.name.clone(), players: n.copied().unwrap_or(1), searching: n.is_some(), platform: s.platform }
             })
             .collect();
         idle.sort_by_cached_key(|p| (!p.searching, names::key(&p.name)));

@@ -44,6 +44,9 @@ void seatapi_set_timeout_ms(int ms);
 // ([seats] min_mod_version / latest_mod_url) refuses an older mod, and one that says none, with UPDATE_REQUIRED.
 // Only [0-9A-Za-z.+-], at most 31 characters; anything else (or NULL) sends none. Call it before the first seat.
 void seatapi_set_mod_version(const char *version);
+// What this build of the mod runs on: "pc", "ps5" or "switch", sent as platform when it asks for a seat, so that the lists of who
+// plays can show it. Anything else (or NULL) sends none. Call it before the first seat.
+void seatapi_set_platform(const char *platform);
 
 // A player's name by the server's rules: 3-16 of [A-Za-z0-9_-]. 1 when valid.
 int seatapi_name_ok(const char *name);

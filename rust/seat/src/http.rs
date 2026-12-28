@@ -240,6 +240,19 @@ struct JoinBody {
     /// The mod's own version (mods before the version check send none).
     #[serde(default)]
     mod_version: Option<String>,
+    /// What the mod runs on ([`crate::roster::platform`]). Whatever else is here is read as nothing, and refuses nobody a seat.
+    #[serde(default)]
+    platform: Option<serde_json::Value>,
+}
+
+/// How the Infinity SDK's module for the Switch names itself in every call. It says no `platform`.
+const SWITCH_AGENT: &str = "infinity-switch-game";
+
+impl JoinBody {
+    fn platform(&self, h: &HeaderMap) -> Option<&'static str> {
+        let said = self.platform.as_ref().and_then(|p| p.as_str()).and_then(crate::roster::platform);
+        said.or_else(|| h.get(header::USER_AGENT).filter(|a| *a == SWITCH_AGENT).and(crate::roster::platform("switch")))
+    }
 }
 
 /// Friends are read again with a session's fresh token at most this often.
@@ -266,19 +279,20 @@ async fn create(
             &format!("Update {name} to play online: this server needs {} or newer, you have {have}. Offline play still works.", min.as_str()),
         );
     }
+    let platform = b.platform(&h);
     match s.remote.clone() {
-        Some(remote) => create_remote(&s, &remote, &ip, b, now).await,
+        Some(remote) => create_remote(&s, &remote, &ip, b, platform, now).await,
         None if b.identity_token.is_some() => {
             error(StatusCode::BAD_REQUEST, "IDENTITY_LOCAL", "this server keeps its own accounts: sign in with name and PIN")
         }
-        None => create_local(&s, &ip, b, now).await,
+        None => create_local(&s, &ip, b, platform, now).await,
     }
 }
 
 /// A seat for an identity token addressed to this server, or for a released launcher's name and PIN, which the
 /// Identity Provider exchanges for one. This server's own bans still apply; consent is the Identity Provider's (it
 /// gives no token without it).
-async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, now: u64) -> Response {
+async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, platform: Option<&'static str>, now: u64) -> Response {
     let token = match b.identity_token {
         Some(t) => t,
         None => match remote.sign_in(&b.name, &b.pin, ip).await {
@@ -302,6 +316,7 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, now
     {
         let mut r = s.roster.lock().unwrap();
         r.set_ip(&sid, ip);
+        r.set_platform(&sid, platform);
         r.set_identity(&sid, &token);
     }
     // The lobby gives the game its players' friends. Without them the seat still stands; a heartbeat's token tries
@@ -316,7 +331,7 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, now
 }
 
 /// A seat for a name and PIN of this server's own registry.
-async fn create_local(s: &AppState, ip: &str, b: JoinBody, now: u64) -> Response {
+async fn create_local(s: &AppState, ip: &str, b: JoinBody, platform: Option<&'static str>, now: u64) -> Response {
     let a = &s.accounts;
     let ip = ip.to_string();
     if let Err(r) = a.pin_wait(&ip, &b.name, now) {
@@ -343,6 +358,7 @@ async fn create_local(s: &AppState, ip: &str, b: JoinBody, now: u64) -> Response
     match roster.join(&name, now) {
         Ok(c) => {
             roster.set_ip(&c.view.session_id, &ip);
+            roster.set_platform(&c.view.session_id, platform);
             let mut v = serde_json::to_value(&c.view).unwrap();
             v["sessionKey"] = json!(c.session_key);
             (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
