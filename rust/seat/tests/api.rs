@@ -209,6 +209,45 @@ async fn lobby_reported_rooms_reach_only_their_own_seat() {
 }
 
 #[tokio::test]
+async fn a_player_reads_what_their_own_room_plays_on() {
+    let h = Harness::new(5);
+    let mut seats = vec![];
+    for (name, platform) in [("ana", json!(1)), ("bia", json!(3)), ("cid", Value::Null), ("dora", json!(2))] {
+        let (_, v) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": name}))).await;
+        let body = json!({"name": name, "pin": v["pin"], "platform": platform});
+        seats.push(sid_key(&h.call("POST", "/seat/v1/sessions", None, Some(body)).await.1));
+    }
+    let room = |i: usize| {
+        let (h, (sid, key)) = (&h, seats[i].clone());
+        async move { h.call("GET", &format!("/seat/v1/sessions/{sid}/room"), Some(&key), None).await }
+    };
+    assert_eq!(room(0).await, (StatusCode::OK, json!({"players": []})), "in no room");
+
+    // Ana, Bia and Cid are in one room, with somebody whose seat is not known. Dora is in another, under a ussid of the first.
+    let (one, other) = ("80379bc5-c904-43af-b02d-cfd4f1452697", "11111111-c904-43af-b02d-cfd4f1452697");
+    let of = |lobby: &str, ussid: u32, ussids: &[u32]| json!({"lobby": lobby, "ussid": ussid, "ussids": ussids});
+    let sids: Vec<&String> = seats.iter().map(|(sid, _)| sid).collect();
+    let all = [3, 5, 8, 9];
+    let rooms = json!({sids[0]: of(one, 3, &all), sids[1]: of(one, 5, &all), sids[2]: of(one, 8, &all), sids[3]: of(other, 9, &[9])});
+    let body = json!({"sessionIds": sids, "rooms": rooms});
+    assert_eq!(h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body)).await.0, StatusCode::OK);
+    let told = json!([{"ussid": 3, "platform": 1}, {"ussid": 5, "platform": 3}, {"ussid": 8}, {"ussid": 9}]);
+    assert_eq!(room(0).await.1["players"], told);
+    assert_eq!(room(2).await.1["players"], told);
+    assert_eq!(room(3).await.1["players"], json!([{"ussid": 9, "platform": 2}]), "only the asker's own room");
+
+    // Only with the session's own key, and only while the lobby still says it.
+    let other_key = h.call("GET", &format!("/seat/v1/sessions/{}/room", sids[0]), Some(&seats[1].1), None).await;
+    let no_seat = h.call("GET", &format!("/seat/v1/sessions/{}", sids[0]), Some(&seats[1].1), None).await;
+    assert_eq!(other_key, no_seat);
+    assert!(other_key.0.is_client_error());
+    h.advance(30_000);
+    assert_eq!(room(0).await.1["players"], told);
+    h.advance(31_000);
+    assert_eq!(room(0).await.1["players"], json!([]));
+}
+
+#[tokio::test]
 async fn lobby_roster_reports_liveness_and_mutual_friends() {
     let h = Harness::new(5);
     let (_, a) = h.join("ana", &[]).await;
@@ -831,13 +870,13 @@ async fn the_live_lobbies_say_what_each_player_plays_on() {
     let agent = |a: &'static str| Some(("user-agent", a));
     let mut sids = vec![];
     for (name, said, from, want) in [
-        ("Ana", json!("ps5"), None, Some("ps5")),
-        ("Bia", Value::Null, agent("infinity-switch-game"), Some("switch")),
-        ("Cid", json!("pc"), agent("infinity-switch-game"), Some("pc")),
+        ("Ana", json!(3), None, Some(3)),
+        ("Bia", Value::Null, agent("infinity-switch-game"), Some(2)),
+        ("Cid", json!(1), agent("infinity-switch-game"), Some(1)),
         ("Dora", Value::Null, agent("mkwmp"), None),
-        ("Edu", json!("toaster"), None, None),
+        ("Edu", json!(9), None, None),
         ("Fia", json!({"os": 5}), None, None),
-        ("Gil", json!("PS5"), agent("not-infinity-switch-game"), None),
+        ("Gil", json!("3"), agent("not-infinity-switch-game"), None),
     ] {
         // each from an address of their own: one registers only so many
         let ip = format!("198.51.100.{}", sids.len() + 1);
@@ -851,7 +890,7 @@ async fn the_live_lobbies_say_what_each_player_plays_on() {
         assert_eq!(st, StatusCode::CREATED, "{name} is seated whatever the game says: {v}");
         sids.push((sid_key(&v).0, name, want));
     }
-    let member = |players: usize, (_, name, want): &(String, &str, Option<&str>)| {
+    let member = |players: usize, (_, name, want): &(String, &str, Option<u8>)| {
         let mut p = json!({"name": name, "players": players});
         if let Some(want) = want {
             p["platform"] = json!(want);

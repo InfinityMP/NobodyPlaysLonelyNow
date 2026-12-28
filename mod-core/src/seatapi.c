@@ -29,19 +29,18 @@ void seatapi_set_mod_version(const char *version) {
     memcpy(g_mod_version, version, n + 1);
 }
 
-static const char *g_platform = "";
+static int g_platform;
 
-void seatapi_set_platform(const char *platform) {
-    static const char *const known[] = {"pc", "ps5", "switch"};
-    g_platform = "";
-    for (size_t i = 0; platform && i < sizeof known / sizeof *known; i++)
-        if (!strcmp(platform, known[i])) g_platform = known[i];
-}
+// What a player plays on, or 0 for a number that is none of them.
+static int platform_of(long long said) { return said >= SEATAPI_PC && said <= SEATAPI_PS5 ? (int)said : 0; }
 
-// ,"modVersion":"...","platform":"..." for a join's body, each only when it was set.
+void seatapi_set_platform(int platform) { g_platform = platform_of(platform); }
+
+// ,"modVersion":"...","platform":3 for a join's body, each only when it was set.
 static const char *mod_fields(char *out, size_t cap) {
-    snprintf(out, cap, "%s%s%s%s%s%s", g_mod_version[0] ? ",\"modVersion\":\"" : "", g_mod_version, g_mod_version[0] ? "\"" : "",
-             g_platform[0] ? ",\"platform\":\"" : "", g_platform, g_platform[0] ? "\"" : "");
+    char on[24] = "";
+    if (g_platform) snprintf(on, sizeof on, ",\"platform\":%d", g_platform);
+    snprintf(out, cap, "%s%s%s%s", g_mod_version[0] ? ",\"modVersion\":\"" : "", g_mod_version, g_mod_version[0] ? "\"" : "", on);
     return out;
 }
 
@@ -436,6 +435,33 @@ SeatApiResult seatapi_leave(const char *base, const char *session_id, const char
     char path[160], out[256];
     snprintf(path, sizeof path, "/seat/v1/sessions/%s", session_id);
     return call("DELETE", base, path, session_key, NULL, out, sizeof out);
+}
+
+SeatApiResult seatapi_room(const char *base, const char *session_id, const char *session_key, SeatApiRoom *room) {
+    char path[160], out[4096];   // 64 players of some 33 characters
+    memset(room, 0, sizeof *room);
+    snprintf(path, sizeof path, "/seat/v1/sessions/%s/room", session_id);
+    SeatApiResult r = call("GET", base, path, session_key, NULL, out, sizeof out);
+    const char *b, *e;
+    if (r.status != 200 || !seatapi_json_span(out, "players", &b, &e)) return r;
+    while (room->count < SEATAPI_ROOM_MAX && (b = strchr(b, '{')) && b < e) {
+        const char *end = strchr(b, '}');
+        char one[96];
+        long long ussid, platform = 0;
+        if (!end) break;
+        size_t n = (size_t)(end - b) + 1;
+        if (n < sizeof one) {
+            memcpy(one, b, n);
+            one[n] = 0;
+            seatapi_json_int(one, "platform", &platform);
+            if (seatapi_json_int(one, "ussid", &ussid) && ussid >= 0 && ussid <= 0xffffffffLL) {
+                room->players[room->count].ussid = (unsigned)ussid;
+                room->players[room->count++].platform = platform_of(platform);
+            }
+        }
+        b = end;
+    }
+    return r;
 }
 
 // ---- seats on a server that trusts an Identity Provider

@@ -123,12 +123,14 @@ impl From<NameError> for RosterError {
     }
 }
 
-/// The words for what a player plays on.
-const PLATFORMS: [&str; 3] = ["pc", "ps5", "switch"];
+/// What a player plays on: the network's numbers.
+pub const PC: u8 = 1;
+pub const SWITCH: u8 = 2;
+pub const PS5: u8 = 3;
 
-/// One of the words for what a player plays on, as a game says it. Any other is no word at all: not known, which is never taken for a PC.
-pub fn platform(word: &str) -> Option<&'static str> {
-    PLATFORMS.into_iter().find(|p| *p == word)
+/// What a player plays on, as a game says it ([`PC`], [`SWITCH`], [`PS5`]). Anything else says nothing: not known.
+pub fn platform(said: &serde_json::Value) -> Option<u8> {
+    [PC, SWITCH, PS5].into_iter().find(|p| said.as_u64() == Some(u64::from(*p)))
 }
 
 struct Session {
@@ -152,7 +154,7 @@ struct Session {
     /// The player's account id, when its sign-in gave one ([`Seated::account`]).
     account: Option<String>,
     /// What the player plays on, as their game says of itself ([`platform`]).
-    platform: Option<&'static str>,
+    platform: Option<u8>,
 }
 
 impl Session {
@@ -296,9 +298,9 @@ pub struct LobbyPlayer {
     pub name: String,
     /// Local players on that console.
     pub players: usize,
-    /// `pc`, `ps5` or `switch`, as the player's game says of itself: to be shown, never to be relied on. Left out when not known.
+    /// [`PC`], [`SWITCH`] or [`PS5`], as the player's game says of itself: to be shown, never to be relied on. Left out when not known.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub platform: Option<&'static str>,
+    pub platform: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -309,7 +311,7 @@ pub struct IdlePlayer {
     pub searching: bool,
     /// As in [`LobbyPlayer`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub platform: Option<&'static str>,
+    pub platform: Option<u8>,
 }
 
 /// What a seated player's launcher reads of the rooms ([`Roster::rooms_for`]).
@@ -371,6 +373,15 @@ pub struct RoomView {
     /// When the seat server got it (ms since 1970).
     #[serde(default)]
     pub at: u64,
+}
+
+/// A member of the asker's own room ([`Roster::roommates`]).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Roommate {
+    pub ussid: u32,
+    /// As in [`LobbyPlayer`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<u8>,
 }
 
 /// A room older than this (the lobby stopped reporting) is no longer shown.
@@ -850,6 +861,20 @@ impl Roster {
         RoomsView { known: view.at.is_some(), online: view.players.online, rooms: rooms.collect() }
     }
 
+    /// Everyone in the room of a session, itself too, by ussid, as the lobby last said; nobody when it is in none. Who came in since
+    /// then is not here yet, which is not the same as being here without a platform.
+    pub fn roommates(&self, sid: &str) -> Vec<Roommate> {
+        let room = |s: &Session| s.room.as_ref().filter(|r| self.now.saturating_sub(r.at) < ROOM_STALE_MS).cloned();
+        let Some(mine) = self.sessions.get(sid).and_then(room) else { return vec![] };
+        let on: HashMap<u32, u8> = self
+            .sessions
+            .values()
+            .filter_map(|s| s.platform.zip(room(s).filter(|r| r.lobby == mine.lobby)))
+            .map(|(platform, r)| (r.ussid, platform))
+            .collect();
+        mine.ussids.iter().map(|u| Roommate { ussid: *u, platform: on.get(u).copied() }).collect()
+    }
+
     /// What this server's answers call a match that is being played.
     pub fn words(&self) -> Words {
         self.rules.words
@@ -863,7 +888,7 @@ impl Roster {
     }
 
     /// Note what the player of a session plays on ([`platform`]).
-    pub fn set_platform(&mut self, sid: &str, platform: Option<&'static str>) {
+    pub fn set_platform(&mut self, sid: &str, platform: Option<u8>) {
         if let Some(s) = self.sessions.get_mut(sid) {
             s.platform = platform;
         }

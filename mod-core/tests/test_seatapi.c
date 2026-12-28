@@ -114,6 +114,13 @@ static void test_server(void) {
     assert(id[0] && key[0] && seatapi_poll(g_server, id, key, &v).status == 200 && !strcmp(v.state, "seated") && v.next_poll_ms == 20000);
     r = seatapi_poll(g_server, id, "another", &v);
     assert(is(&r, 404, "SESSION_NOT_FOUND"));
+    // its room, and what each in it plays on
+    SeatApiRoom room;
+    assert(seatapi_room(g_server, id, key, &room).status == 200 && room.count == 4);
+    assert(room.players[0].ussid == 3 && room.players[0].platform == SEATAPI_PS5 && room.players[1].ussid == 5 && !room.players[1].platform);
+    assert(room.players[2].ussid == 8 && !room.players[2].platform && room.players[3].ussid == 4294967295u && room.players[3].platform == SEATAPI_SWITCH);
+    r = seatapi_room(g_server, id, "another", &room);
+    assert(is(&r, 404, "SESSION_NOT_FOUND") && !room.count);
     assert(seatapi_leave(g_server, id, key).status == 204);
     r = seatapi_poll(g_server, id, key, &v);
     assert(is(&r, 404, "SESSION_NOT_FOUND"));
@@ -366,20 +373,20 @@ static void test_rest(void) {
     seatapi_presence_end(g_server, me.token);
     fake("POST", "/test/v1/config", "{\"legacy\":false}");
 
-    // in line for a seat; and the mod says its version, when it is one, and what it runs on, when that is a word for it
+    // in line for a seat; and the mod says its version, when it is one, and what it runs on, when that has a number
     seatapi_set_mod_version("1.2.3-rc.1");
-    seatapi_set_platform("ps5");
+    seatapi_set_platform(SEATAPI_PS5);
     fake("POST", "/test/v1/config", "{\"queue\":3}");
     assert(seatapi_join(g_server, "Rafa", "222222", &v).status == 201 && !strcmp(v.state, "queued") && v.position == 3 && !v.ticket[0] && v.next_poll_ms == 5000);
-    assert(calls_say("modVersion", "1.2.3-rc.1") && calls_say("platform", "ps5"));
+    assert(calls_say("modVersion", "1.2.3-rc.1") && calls_say("platform", "3"));
     char id[sizeof v.session_id], key[sizeof v.session_key];
     snprintf(id, sizeof id, "%s", v.session_id), snprintf(key, sizeof key, "%s", v.session_key);
     fake("POST", "/test/v1/config", "{\"queue\":0}");
     assert(seatapi_poll(g_server, id, key, &v).status == 200 && !strcmp(v.state, "seated") && v.ticket[0]);
     seatapi_leave(g_server, id, key);
     seatapi_set_mod_version("1.2\"3");
-    assert(seatapi_join(g_server, "Rafa", "222222", &v).status == 201 && calls_say("modVersion", "") && calls_say("platform", "ps5"));
-    seatapi_set_platform("toaster");
+    assert(seatapi_join(g_server, "Rafa", "222222", &v).status == 201 && calls_say("modVersion", "") && calls_say("platform", "3"));
+    seatapi_set_platform(9);
 
     // a fresh pass for the seat, and what the player plays
     char idp[160], pass[SEATAPI_TOKEN_MAX + 1];
@@ -393,10 +400,10 @@ static void test_rest(void) {
     seatapi_leave(g_server, v.session_id, v.session_key);
     assert(seatapi_join_token(g_server, pass, &v).status == 201 && calls_say("platform", ""));
     seatapi_leave(g_server, v.session_id, v.session_key);
-    seatapi_set_platform("switch");
-    assert(seatapi_join_token(g_server, pass, &v).status == 201 && calls_say("platform", "switch"));
+    seatapi_set_platform(SEATAPI_SWITCH);
+    assert(seatapi_join_token(g_server, pass, &v).status == 201 && calls_say("platform", "2"));
     seatapi_leave(g_server, v.session_id, v.session_key);
-    seatapi_set_platform(NULL);
+    seatapi_set_platform(0);
     assert(seatapi_sign_in(idp, "Rafa", "222222", &me).status == 200);
     assert(seatapi_activity(idp, me.token, "somegame", "https://play.example.net", 1).status == 204);
     assert(calls_say("activity", "somegame https://play.example.net True"));

@@ -44,9 +44,11 @@ void seatapi_set_timeout_ms(int ms);
 // ([seats] min_mod_version / latest_mod_url) refuses an older mod, and one that says none, with UPDATE_REQUIRED.
 // Only [0-9A-Za-z.+-], at most 31 characters; anything else (or NULL) sends none. Call it before the first seat.
 void seatapi_set_mod_version(const char *version);
-// What this build of the mod runs on: "pc", "ps5" or "switch", sent as platform when it asks for a seat, so that the lists of who
-// plays can show it. Anything else (or NULL) sends none. Call it before the first seat.
-void seatapi_set_platform(const char *platform);
+// What a player plays on: the network's numbers. 0: not known.
+enum { SEATAPI_PC = 1, SEATAPI_SWITCH = 2, SEATAPI_PS5 = 3 };
+// What this build of the mod runs on, one of those, sent as platform when it asks for a seat, so that the lists of who plays can
+// show it. Any other number sends none. Call it before the first seat.
+void seatapi_set_platform(int platform);
 
 // A player's name by the server's rules: 3-16 of [A-Za-z0-9_-]. 1 when valid.
 int seatapi_name_ok(const char *name);
@@ -140,6 +142,18 @@ typedef struct {
 SeatApiResult seatapi_join(const char *base, const char *name, const char *pin, SeatApiView *out);
 SeatApiResult seatapi_poll(const char *base, const char *session_id, const char *session_key, SeatApiView *out);
 SeatApiResult seatapi_leave(const char *base, const char *session_id, const char *session_key);
+// Who is in the session's own room and what each plays on: the room's ids (ussid), ascending, and platform 0 when it is not
+// known. count 0: in no room. The server hears who came in some seconds later: ask again while somebody is missing here,
+// not for a platform that is 0. 404 from a server that is older than this.
+enum { SEATAPI_ROOM_MAX = 64 };
+typedef struct {
+    int count;
+    struct {
+        unsigned ussid;
+        int platform;                        // SEATAPI_PC, SEATAPI_SWITCH, SEATAPI_PS5 or 0
+    } players[SEATAPI_ROOM_MAX];
+} SeatApiRoom;
+SeatApiResult seatapi_room(const char *base, const char *session_id, const char *session_key, SeatApiRoom *out);
 
 // ---- seats on a server that trusts an Identity Provider
 enum { SEATAPI_TOKEN_MAX = 1024 };

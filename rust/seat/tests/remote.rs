@@ -229,11 +229,11 @@ async fn a_token_s_seat_says_what_its_player_plays_on() {
     let agent = [("user-agent", "infinity-switch-game")];
     let mut token = String::new();
     for (name, signed, said, from) in [
-        ("Ana", Value::Null, Some("ps5"), &[][..]),
+        ("Ana", Value::Null, Some(3), &[][..]),
         ("Bia", Value::Null, None, &agent[..]),
         ("Cid", Value::Null, None, &[][..]),
-        ("Dora", json!("ps5"), Some("pc"), &agent[..]),
-        ("Edu", json!("toaster"), None, &agent[..]),
+        ("Dora", json!(3), Some(1), &agent[..]),
+        ("Edu", json!(9), None, &agent[..]),
     ] {
         token = h.token(&h.sign_up(name).await, AUD).await;
         if !signed.is_null() {
@@ -250,10 +250,10 @@ async fn a_token_s_seat_says_what_its_player_plays_on() {
     assert_eq!(h.seat("POST", "/seat/v1/lobby/roster", Some(LOBBY), Some(nobody), &[]).await.0, StatusCode::OK);
     let view = h.state.roster().lock().unwrap().lobbies(h.clock.load(Ordering::SeqCst));
     let on: Vec<_> = view.idle.iter().map(|p| (p.name.as_str(), p.platform)).collect();
-    assert_eq!(on, [("Ana", Some("ps5")), ("Bia", Some("switch")), ("Cid", None), ("Dora", Some("ps5")), ("Edu", Some("switch"))]);
+    assert_eq!(on, [("Ana", Some(3)), ("Bia", Some(2)), ("Cid", None), ("Dora", Some(3)), ("Edu", Some(2))]);
 
     // One changed by anybody else is no token at all.
-    let (forged, sig) = (saying(&token, json!("ps5")), token.rsplit('.').next().unwrap());
+    let (forged, sig) = (saying(&token, json!(3)), token.rsplit('.').next().unwrap());
     let forged = format!("{}.{sig}", forged.rsplit_once('.').unwrap().0);
     let (st, v) = h.seat("POST", "/seat/v1/sessions", None, Some(json!({"identityToken": forged})), &[]).await;
     assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("TOKEN_INVALID")), "{v}");

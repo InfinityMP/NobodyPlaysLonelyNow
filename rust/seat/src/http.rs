@@ -156,6 +156,7 @@ pub fn router(state: AppState) -> Router {
         .route(&p("/sessions/:id/identity"), axum::routing::put(session_identity))
         .route(&p("/sessions/:id/presence"), axum::routing::put(session_presence))
         .route(&p("/sessions/:id/game"), axum::routing::put(session_game))
+        .route(&p("/sessions/:id/room"), get(session_room))
         .route(&p("/lobbies"), get(lobbies))
         .route(&p("/lobby/roster"), post(lobby_roster).layer(DefaultBodyLimit::max(MAX_ROSTER_BODY)))
         .route(&p("/lobby/bans"), post(lobby_bans))
@@ -249,9 +250,9 @@ struct JoinBody {
 const SWITCH_AGENT: &str = "infinity-switch-game";
 
 impl JoinBody {
-    fn platform(&self, h: &HeaderMap) -> Option<&'static str> {
-        let said = self.platform.as_ref().and_then(|p| p.as_str()).and_then(crate::roster::platform);
-        said.or_else(|| h.get(header::USER_AGENT).filter(|a| *a == SWITCH_AGENT).and(crate::roster::platform("switch")))
+    fn platform(&self, h: &HeaderMap) -> Option<u8> {
+        let said = self.platform.as_ref().and_then(crate::roster::platform);
+        said.or_else(|| h.get(header::USER_AGENT).filter(|a| *a == SWITCH_AGENT).map(|_| crate::roster::SWITCH))
     }
 }
 
@@ -292,7 +293,7 @@ async fn create(
 /// A seat for an identity token addressed to this server, or for a released launcher's name and PIN, which the
 /// Identity Provider exchanges for one. This server's own bans still apply; consent is the Identity Provider's (it
 /// gives no token without it).
-async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, platform: Option<&'static str>, now: u64) -> Response {
+async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, platform: Option<u8>, now: u64) -> Response {
     let token = match b.identity_token {
         Some(t) => t,
         None => match remote.sign_in(&b.name, &b.pin, ip).await {
@@ -332,7 +333,7 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, pla
 }
 
 /// A seat for a name and PIN of this server's own registry.
-async fn create_local(s: &AppState, ip: &str, b: JoinBody, platform: Option<&'static str>, now: u64) -> Response {
+async fn create_local(s: &AppState, ip: &str, b: JoinBody, platform: Option<u8>, now: u64) -> Response {
     let a = &s.accounts;
     let ip = ip.to_string();
     if let Err(r) = a.pin_wait(&ip, &b.name, now) {
@@ -511,6 +512,20 @@ async fn session_game(State(s): State<AppState>, Path(id): Path<String>, h: Head
     };
     r.play(&id, map);
     no_store(r.rooms_for(&id, now))
+}
+
+/// `GET /seat/v1/sessions/:id/room` (bearer: the session key): who is in the player's own room and what each plays on, for the mod's
+/// page of it ([`crate::roster::Roster::roommates`]). Not in the poll's `room`: released mods take only a short one.
+async fn session_room(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> Response {
+    let now = s.now();
+    if let Err(w) = s.limiter().lock().unwrap().take(&format!("room:{id}"), limits::POLL_PER_SESSION, now) {
+        return too_many(w);
+    }
+    let mut r = s.roster.lock().unwrap();
+    if let Err(e) = r.touch(&id, bearer(&h).unwrap_or(""), now) {
+        return e.into_response();
+    }
+    no_store(json!({"players": r.roommates(&id)}))
 }
 
 async fn leave(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> StatusCode {

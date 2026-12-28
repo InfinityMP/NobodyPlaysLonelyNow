@@ -229,6 +229,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not s or s["key"] != self.bearer():
                     return self.error(404, "SESSION_NOT_FOUND")
                 return self.send(200, self.view(m.group(1)))
+            m = re.match(r"^/seat/v1/sessions/([^/]+)/room$", p)
+            if m:   # the player, somebody on what this client does not know, somebody not known, and the largest id
+                s = SESSIONS.get(m.group(1))
+                if not s or s["key"] != self.bearer():
+                    return self.error(404, "SESSION_NOT_FOUND")
+                return self.send(200, {"players": [{"ussid": 3, "platform": 3}, {"ussid": 5, "platform": 9}, {"ussid": 8},
+                                                   {"ussid": 4294967295, "platform": 2}]})
             if p == "/seat/v1/status":
                 CALLS["status"] += 1
                 status = {"bootId": "boot", "name": "fake", "lobbyEndpoint": "lobby.example:443", "seatsTotal": 24,
@@ -516,7 +523,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not held:
                     return self.error(401, "TOKEN_INVALID")
                 CALLS["token_seats"] += 1
-                CALLS["platform"] = str(b.get("platform", ""))
+                CALLS["platform"] = json.dumps(b["platform"]) if "platform" in b else ""
                 CALLS["aud"] = held[1]
                 sid = uuid.uuid4().hex
                 SESSIONS[sid] = {"key": uuid.uuid4().hex, "name": held[0]}
@@ -531,7 +538,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error(401, "PIN_WRONG")
                 if p == "/seat/v1/sessions":   # a seat, for a mod's own tests of its sign-in
                     CALLS["modVersion"] = str(b.get("modVersion", ""))
-                    CALLS["platform"] = str(b.get("platform", ""))
+                    CALLS["platform"] = json.dumps(b["platform"]) if "platform" in b else ""
                     if POLICY["enforce"] and not POLICY["legacy"] and not accepted(name):
                         return self.error(403, "PRIVACY_REQUIRED")
                     sid = uuid.uuid4().hex

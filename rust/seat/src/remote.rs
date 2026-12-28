@@ -41,9 +41,9 @@ pub struct IdPrivacy {
 
 /// What the player of `token` plays on ([`crate::roster::platform`]), as the software that asked the Identity Provider for it said of
 /// itself. For a token that [`Remote::check`] took: this reads it and checks nothing. (The SDK's [`Player`] doesn't have it.)
-pub fn plays_on(token: &str) -> Option<&'static str> {
+pub fn plays_on(token: &str) -> Option<u8> {
     let claims: Value = serde_json::from_slice(&B64.decode(token.split('.').nth(1)?).ok()?).ok()?;
-    crate::roster::platform(claims["platform"].as_str()?)
+    crate::roster::platform(&claims["platform"])
 }
 
 struct Known {
