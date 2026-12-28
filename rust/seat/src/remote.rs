@@ -18,6 +18,8 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, OriginalUri, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine;
 use identity::http::{client_ip, error};
 use infinity::token::{Bad, Keyring, Player};
 use serde_json::{json, Value};
@@ -35,6 +37,13 @@ const ID_PREFIX: &str = "/identity/v1";
 pub struct IdPrivacy {
     pub version: String,
     pub enforced: bool,
+}
+
+/// What the player of `token` plays on ([`crate::roster::platform`]), as the software that asked the Identity Provider for it said of
+/// itself. For a token that [`Remote::check`] took: this reads it and checks nothing. (The SDK's [`Player`] doesn't have it.)
+pub fn plays_on(token: &str) -> Option<&'static str> {
+    let claims: Value = serde_json::from_slice(&B64.decode(token.split('.').nth(1)?).ok()?).ok()?;
+    crate::roster::platform(claims["platform"].as_str()?)
 }
 
 struct Known {

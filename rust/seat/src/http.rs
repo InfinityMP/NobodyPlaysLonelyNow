@@ -307,6 +307,7 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, pla
     if let Err(r) = s.accounts.ban_gate(ip, &claims.name) {
         return r;
     }
+    let platform = crate::remote::plays_on(&token).or(platform);
     let created = s.roster.lock().unwrap().join_as(&claims.name, Some(&claims.id), now);
     let c = match created {
         Ok(c) => c,

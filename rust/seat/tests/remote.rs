@@ -12,7 +12,9 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, StatusCode};
-use ed25519_dalek::SigningKey;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey};
 use http_body_util::BodyExt;
 use identity::http::{system_clock, Accounts, NoSeats};
 use identity::privacy::Policy;
@@ -211,13 +213,33 @@ async fn a_game_s_own_ticket_names_the_player_s_account() {
     assert_eq!(r["sessions"], json!([]));
 }
 
-/// What a player plays on comes with the token's seat too, said by the mod or by how the Switch's module names itself.
+/// `token` as the Identity Provider signs one that says more: `platform` too, in its own key.
+fn saying(token: &str, platform: Value) -> String {
+    let mut claims: Value = serde_json::from_slice(&B64.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap();
+    claims["platform"] = platform;
+    let input = format!("nplnid1.{}", B64.encode(claims.to_string()));
+    let sig = SigningKey::from_bytes(&[5; 32]).sign(input.as_bytes());
+    format!("{input}.{}", B64.encode(sig.to_bytes()))
+}
+
+/// What a player plays on: the token's word first, then the mod's, then how the Switch's module names itself.
 #[tokio::test]
 async fn a_token_s_seat_says_what_its_player_plays_on() {
     let h = H::new(Policy::default()).await;
     let agent = [("user-agent", "infinity-switch-game")];
-    for (name, said, from) in [("Ana", Some("ps5"), &[][..]), ("Bia", None, &agent[..]), ("Cid", None, &[][..])] {
-        let mut body = json!({"identityToken": h.token(&h.sign_up(name).await, AUD).await});
+    let mut token = String::new();
+    for (name, signed, said, from) in [
+        ("Ana", Value::Null, Some("ps5"), &[][..]),
+        ("Bia", Value::Null, None, &agent[..]),
+        ("Cid", Value::Null, None, &[][..]),
+        ("Dora", json!("ps5"), Some("pc"), &agent[..]),
+        ("Edu", json!("toaster"), None, &agent[..]),
+    ] {
+        token = h.token(&h.sign_up(name).await, AUD).await;
+        if !signed.is_null() {
+            token = saying(&token, signed);
+        }
+        let mut body = json!({"identityToken": token});
         if let Some(said) = said {
             body["platform"] = json!(said);
         }
@@ -228,7 +250,13 @@ async fn a_token_s_seat_says_what_its_player_plays_on() {
     assert_eq!(h.seat("POST", "/seat/v1/lobby/roster", Some(LOBBY), Some(nobody), &[]).await.0, StatusCode::OK);
     let view = h.state.roster().lock().unwrap().lobbies(h.clock.load(Ordering::SeqCst));
     let on: Vec<_> = view.idle.iter().map(|p| (p.name.as_str(), p.platform)).collect();
-    assert_eq!(on, [("Ana", Some("ps5")), ("Bia", Some("switch")), ("Cid", None)]);
+    assert_eq!(on, [("Ana", Some("ps5")), ("Bia", Some("switch")), ("Cid", None), ("Dora", Some("ps5")), ("Edu", Some("switch"))]);
+
+    // One changed by anybody else is no token at all.
+    let (forged, sig) = (saying(&token, json!("ps5")), token.rsplit('.').next().unwrap());
+    let forged = format!("{}.{sig}", forged.rsplit_once('.').unwrap().0);
+    let (st, v) = h.seat("POST", "/seat/v1/sessions", None, Some(json!({"identityToken": forged})), &[]).await;
+    assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("TOKEN_INVALID")), "{v}");
 }
 
 #[tokio::test]
