@@ -212,7 +212,7 @@ async fn lobby_reported_rooms_reach_only_their_own_seat() {
 async fn a_player_reads_what_their_own_room_plays_on() {
     let h = Harness::new(5);
     let mut seats = vec![];
-    for (name, platform) in [("ana", json!(1)), ("bia", json!(3)), ("cid", Value::Null), ("dora", json!(2))] {
+    for (name, platform) in [("ana", json!(1)), ("bia", json!(3)), ("cid", Value::Null), ("dora", json!(2)), ("eve", json!(2))] {
         let (_, v) = h.call("POST", "/seat/v1/profiles", None, Some(json!({"name": name}))).await;
         let body = json!({"name": name, "pin": v["pin"], "platform": platform});
         seats.push(sid_key(&h.call("POST", "/seat/v1/sessions", None, Some(body)).await.1));
@@ -228,8 +228,12 @@ async fn a_player_reads_what_their_own_room_plays_on() {
     let of = |lobby: &str, ussid: u32, ussids: &[u32]| json!({"lobby": lobby, "ussid": ussid, "ussids": ussids});
     let sids: Vec<&String> = seats.iter().map(|(sid, _)| sid).collect();
     let all = [3, 5, 8, 9];
+    // Eve had ussid 8 in the first room and went quiet: her room is not stale yet when Cid, newer, has 8 and says no platform.
+    let eve = json!({"sessionIds": [sids[4]], "rooms": {sids[4]: of(one, 8, &all)}});
+    assert_eq!(h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(eve)).await.0, StatusCode::OK);
+    h.advance(1_000);
     let rooms = json!({sids[0]: of(one, 3, &all), sids[1]: of(one, 5, &all), sids[2]: of(one, 8, &all), sids[3]: of(other, 9, &[9])});
-    let body = json!({"sessionIds": sids, "rooms": rooms});
+    let body = json!({"sessionIds": sids[..4], "rooms": rooms});
     assert_eq!(h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body)).await.0, StatusCode::OK);
     let told = json!([{"ussid": 3, "platform": 1}, {"ussid": 5, "platform": 3}, {"ussid": 8}, {"ussid": 9}]);
     assert_eq!(room(0).await.1["players"], told);
@@ -865,7 +869,7 @@ async fn the_live_lobbies_for_a_status_page() {
 #[tokio::test]
 async fn the_live_lobbies_say_what_each_player_plays_on() {
     let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
-    let rules = Rules { capacity: 8, ..Rules::default() };
+    let rules = Rules { capacity: 12, ..Rules::default() };
     let h = Harness::with(Roster::new(rules, Issuer::new("k1", SigningKey::from_bytes(&[3; 32]))), "127.0.0.1:5000", clock.clone(), clock);
     let agent = |a: &'static str| Some(("user-agent", a));
     let mut sids = vec![];
@@ -877,6 +881,9 @@ async fn the_live_lobbies_say_what_each_player_plays_on() {
         ("Edu", json!(9), None, None),
         ("Fia", json!({"os": 5}), None, None),
         ("Gil", json!("3"), agent("not-infinity-switch-game"), None),
+        ("Hugo", json!(2.5), None, None),
+        ("Ivo", json!(-1), None, None),
+        ("Joa", json!(u64::MAX), None, None),
     ] {
         // each from an address of their own: one registers only so many
         let ip = format!("198.51.100.{}", sids.len() + 1);

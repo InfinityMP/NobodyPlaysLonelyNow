@@ -866,13 +866,15 @@ impl Roster {
     pub fn roommates(&self, sid: &str) -> Vec<Roommate> {
         let room = |s: &Session| s.room.as_ref().filter(|r| self.now.saturating_sub(r.at) < ROOM_STALE_MS).cloned();
         let Some(mine) = self.sessions.get(sid).and_then(room) else { return vec![] };
-        let on: HashMap<u32, u8> = self
-            .sessions
-            .values()
-            .filter_map(|s| s.platform.zip(room(s).filter(|r| r.lobby == mine.lobby)))
-            .map(|(platform, r)| (r.ussid, platform))
-            .collect();
-        mine.ussids.iter().map(|u| Roommate { ussid: *u, platform: on.get(u).copied() }).collect()
+        // A ussid that two sessions still claim (one gone without a word, its room not yet stale) is the newest report's.
+        let mut on: HashMap<u32, (u64, Option<u8>)> = HashMap::new();
+        for (r, platform) in self.sessions.values().filter_map(|s| room(s).filter(|r| r.lobby == mine.lobby).map(|r| (r, s.platform))) {
+            let e = on.entry(r.ussid).or_insert((r.at, platform));
+            if r.at > e.0 {
+                *e = (r.at, platform);
+            }
+        }
+        mine.ussids.iter().map(|u| Roommate { ussid: *u, platform: on.get(u).and_then(|e| e.1) }).collect()
     }
 
     /// What this server's answers call a match that is being played.

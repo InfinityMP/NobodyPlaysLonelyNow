@@ -34,13 +34,16 @@ Passes are checked by the [Infinity SDK](https://github.com/InfinityMP/infinity-
   `seat::modver::deny_mods_older_than_server`), an older mod, or one that sends none, is refused 403 `UPDATE_REQUIRED`
   (`allow_dev_mods`: "dev" is let in), and `GET /seat/v1/status` names the minimum as `minModVersion`.
 - What the player plays on is a number, 1 for a PC, 2 for a Switch, 3 for a PlayStation 5: the token's `platform`, which the Identity Provider has from the software that
-  asked for it; without one, the body's `"platform"` (`seatapi_set_platform`), which either body may carry; without that, a Switch
-  is known by its calls, which name themselves `infinity-switch-game`. `GET /seat/v1/lobbies` gives it back on each entry of `players`
-  and `idle`. It is what the game says of itself, signed or not: for showing only, never for a rule. A seat that says none, or
-  anything else, is taken all the same, and has no `platform` there: not known, which is shown as a PC is.
+  asked for it; when the token has none of those numbers, the body's `"platform"` (`seatapi_set_platform`), which either body may
+  carry; without that, a Switch is known by its calls, which name themselves `infinity-switch-game`. It is read once, when the seat
+  is taken: a fresh token by `PUT .../identity` leaves it as it was. Servers with their own accounts read it the same way, less the
+  token. `GET /seat/v1/lobbies` gives it back on each entry of `players` and `idle`. It is what the game says of itself, signed or
+  not: for showing only, never for a rule. A seat that says none, or anything else, is taken all the same, and has no `platform`
+  there: not known. The server never says 1 for it; how a list shows a player it doesn't know is the list's own choice.
 - `GET /seat/v1/sessions/:id/room` (bearer: the session key; `seatapi_room`) gives the same for the player's own room, for a mod's
   page of it: `{"players": [{"ussid", "platform"}]}`, by the ids the game has too, and nobody when in no room. It is as the lobby last
-  said (`roster_secs`): who just came in is missing until then, and a mod asks again while somebody is.
+  said (`roster_secs`): who just came in is missing until then, and a mod asks again while somebody is. A server older than this
+  answers an empty 404 (`HTTP_404` in mod-core): stop asking it, the seat stands; `SESSION_NOT_FOUND` is a seat that is gone.
 - A game whose lobby reads tickets of its own gives the seat server their format (`seat::Options::ticket_format`,
   with `seat::serve_with`): each seat's ticket is then made from the player's account (`uid`), gamertag and times,
   renewed past half its life like the server's own. Such a server needs an Identity Provider, and seats no token
