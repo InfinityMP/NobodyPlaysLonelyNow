@@ -361,9 +361,10 @@ const MAX_LISTED_MEMBERS: usize = 64;
 /// Local players one console can have, whatever a report says.
 const MAX_LOCAL_PLAYERS: usize = 8;
 
-/// A seat's room as the lobby knows it (sent with the roster call). Shown to that seat's own
-/// launcher only (`room` in [`View`]), for its crash records: which lobby, its ussid, everyone's.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A seat's room as the lobby knows it (sent with the roster call). Shown to that seat's own launcher and mod only
+/// (`room` in [`View`]): which lobby, its ussid and everyone's for the launcher's crash records; what kind of lobby, its
+/// state, its capacity and the player's role in it for the mod, which tells friends what the player does.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomView {
     pub lobby: String,
@@ -373,6 +374,18 @@ pub struct RoomView {
     /// When the seat server got it (ms since 1970).
     #[serde(default)]
     pub at: u64,
+    /// As in `GET /seat/v1/lobbies`: the lobby's kind, and its state in this server's words (`waiting`,
+    /// [`Words::playing`], `choosing`), which the lobby reports as its own (`in_event`, ...). Optional (older lobbies
+    /// send none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<usize>,
+    /// What this player is in it by the game's rules (Splatoon Raiders: `caller`, who called for help). Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// A room older than this (the lobby stopped reporting) is no longer shown.
@@ -974,6 +987,9 @@ impl Roster {
     /// The lobby's rooms for the seats of its roster call: each of `sids` gets its entry in
     /// `rooms`, or none (not in a room). Malformed entries count as none.
     pub fn report_rooms(&mut self, sids: &[String], rooms: &HashMap<String, RoomView>, now: u64) {
+        let words = self.rules.words;
+        // A word the lobby says, kept only when it is one (a kind or a role it made up badly is left out).
+        let word = |w: &Option<String>| w.clone().filter(|w| is_word(w) && w.len() <= 24);
         for sid in sids {
             if let Some(s) = self.sessions.get_mut(sid) {
                 s.room = rooms
@@ -983,7 +999,21 @@ impl Roster {
                         let mut ussids = r.ussids.clone();
                         ussids.sort_unstable();
                         ussids.dedup();
-                        RoomView { lobby: r.lobby.clone(), ussid: r.ussid, ussids, at: now }
+                        let state = r.state.as_deref().map(|s| match s {
+                            "in_event" => words.playing,
+                            "intermission" => "choosing",
+                            _ => "waiting",
+                        });
+                        RoomView {
+                            lobby: r.lobby.clone(),
+                            ussid: r.ussid,
+                            ussids,
+                            at: now,
+                            kind: word(&r.kind),
+                            state: state.map(str::to_owned),
+                            capacity: r.capacity.filter(|&c| c <= MAX_ROOM_USSIDS),
+                            role: word(&r.role),
+                        }
                     });
             }
         }
@@ -1288,10 +1318,40 @@ mod tests {
         let b = r.join("Bia", 0).unwrap().view.session_id;
         let line = |r: &Roster, sid: &str| end_line(&r.sessions[sid], 60_100, "no heartbeat");
         assert_eq!(line(&r, &a).unwrap(), "seat: Ana ended: no heartbeat (last heard 60.1 s ago, in a lobby: no)");
-        let room = RoomView { lobby: "l".into(), ussid: 1, ussids: vec![1], at: 0 };
+        let room = RoomView { lobby: "l".into(), ussid: 1, ussids: vec![1], ..RoomView::default() };
         r.report_rooms(&[a.clone()], &HashMap::from([(a.clone(), room)]), 50_000);
         assert!(line(&r, &a).unwrap().ends_with("in a lobby: yes)"));
         assert_eq!(line(&r, &b), None, "a place in line is no seat");
+    }
+
+    /// A seat's own room says what kind of lobby it is, its state in this server's words, its capacity and the player's
+    /// role, as the lobby reports them; a word that is not one is left out, and an older lobby's room shows none.
+    #[test]
+    fn a_seat_s_room_says_its_kind_state_and_role() {
+        let mut r = roster(2);
+        let a = r.join("Ana", 0).unwrap().view.session_id;
+        let room = |state: &str, role: &str| RoomView {
+            lobby: "l".into(),
+            ussid: 1,
+            ussids: vec![2, 1],
+            kind: Some("rescue".into()),
+            state: Some(state.into()),
+            capacity: Some(4),
+            role: Some(role.into()),
+            ..RoomView::default()
+        };
+        let mut report = |state: &str, role: &str, now: u64| {
+            r.report_rooms(&[a.clone()], &HashMap::from([(a.clone(), room(state, role))]), now);
+            r.sessions[&a].room.clone().unwrap()
+        };
+        let seen = report("in_event", "caller", 1_000);
+        assert_eq!((seen.kind.as_deref(), seen.state.as_deref(), seen.capacity, seen.role.as_deref()), (Some("rescue"), Some("playing"), Some(4), Some("caller")));
+        assert_eq!((seen.ussids, seen.at), (vec![1, 2], 1_000));
+        let seen = report("gathering", "not a word!", 2_000);
+        assert_eq!((seen.state.as_deref(), seen.role), (Some("waiting"), None));
+        assert_eq!(report("intermission", "caller", 3_000).state.as_deref(), Some("choosing"));
+        let older = serde_json::to_value(RoomView { lobby: "l".into(), ussid: 1, ussids: vec![1], ..RoomView::default() }).unwrap();
+        assert!(["kind", "state", "capacity", "role"].iter().all(|k| older.get(k).is_none()), "{older}");
     }
 
     #[test]

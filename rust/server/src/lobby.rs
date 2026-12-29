@@ -164,7 +164,7 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
         let lobbies: std::collections::BTreeMap<String, usize> = core.counted();
         let sids = core.live_sessions();
         let names = core.unknown_sessions();
-        let rooms = core.rooms();
+        let rooms = core.seat_rooms();
         let mut entries = vec![];
         let mut ok = true;
         // The seat server takes at most 256 ids and names per call; counts ride on the first.
@@ -173,12 +173,18 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
         for (i, chunk) in chunks.into_iter().enumerate() {
             let part = |ids: bool| -> Vec<&String> { chunk.iter().filter(|(id, _)| *id == ids).map(|(_, v)| *v).collect() };
             let chunk = part(true);
-            // Each seat's room, for the seats of this chunk only.
+            // Each seat's room, for the seats of this chunk only: its kind and state as in the list of live lobbies, and
+            // what this member is in it by the game's rules, for that player's own mod.
             let chunk_rooms: serde_json::Map<String, serde_json::Value> = chunk
                 .iter()
                 .filter_map(|sid| {
-                    let (lobby, ussid, ussids) = rooms.get(*sid)?;
-                    Some((sid.to_string(), serde_json::json!({"lobby": lobby, "ussid": ussid, "ussids": ussids})))
+                    let r = rooms.get(*sid)?;
+                    let mut room = serde_json::json!({"lobby": r.lobby, "ussid": r.ussid, "ussids": r.ussids,
+                                                      "kind": r.kind, "state": r.state.as_str(), "capacity": r.capacity});
+                    if let Some(role) = r.role {
+                        room["role"] = role.into();
+                    }
+                    Some((sid.to_string(), room))
                 })
                 .collect();
             let mut body = serde_json::json!({ "sessionIds": chunk, "names": part(false), "rooms": chunk_rooms });
