@@ -22,7 +22,7 @@ The accounts, the friends and the list of servers that players have beyond one g
 | Crate | What it is |
 | --- | --- |
 | `config` | the server's config file (`config/server.toml` is an example) |
-| `seat` | the seat server: seats and the queue, seat tickets, and Identity's accounts over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`); what a player's game says it is played on and the rooms they may know of, for that game's menu (`PUT /seat/v1/sessions/:id/game`; a game whose released clients know other words for it names them in `seat::Options`) |
+| `seat` | the seat server: seats and the queue, seat tickets, and Identity's accounts over HTTP, or an Identity Provider's (`[identity]`, `seat::remote`); the live lobbies, and who is online in none, for a status page on the same machine (`GET /seat/v1/lobbies`, `[seats] stats_token_file`); what a player's game says it is played on and the rooms they may know of, for that game's menu (`PUT /seat/v1/sessions/:id/game`; a game whose released clients know other words for it names them in `seat::Options`); what a player's game says went wrong for them, written to the seat's log as one line with their lobby room and kept nowhere else (`POST /seat/v1/sessions/:id/diag`, one a minute per player; `seat::diag`, and `seatapi_diag_*` in mod-core) |
 | `server` | the server program as a library (`npln_server::run(product, rules)`), and a reference binary with no game's rules |
 
 From npln-protocol, at the commit `rust/Cargo.toml` names: `product` (the product identity), `ticket` (seat tickets), `lobby`, `gateway` and `npln`.

@@ -789,6 +789,16 @@ impl Roster {
         self.sessions.get(sid)?.account.clone()
     }
 
+    /// The room of session `sid` as its lobby last reported it, unless that was a minute ago or more ([`ROOM_STALE_MS`]).
+    pub fn room_of(&self, sid: &str, now: u64) -> Option<RoomView> {
+        self.sessions.get(sid)?.room.clone().filter(|r| now.saturating_sub(r.at) < ROOM_STALE_MS)
+    }
+
+    /// What the player of session `sid` plays on, as their game said ([`platform`]).
+    pub fn platform_of(&self, sid: &str) -> Option<u8> {
+        self.sessions.get(sid)?.platform
+    }
+
     /// Keep a session's friends, as its player's Identity Provider gave them.
     pub fn set_friends(&mut self, sid: &str, friends: Vec<String>, now: u64) {
         if let Some(s) = self.sessions.get_mut(sid) {

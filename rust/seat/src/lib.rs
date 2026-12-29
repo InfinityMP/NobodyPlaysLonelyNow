@@ -6,6 +6,7 @@
 //! (`main.rs`) loads config and serves [`http::router`].
 
 pub mod announce;
+pub mod diag;
 pub mod http;
 pub mod listing;
 pub mod modver;

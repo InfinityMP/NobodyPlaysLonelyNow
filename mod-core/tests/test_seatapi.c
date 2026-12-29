@@ -76,6 +76,105 @@ static void test_pure(void) {
     printf("pure: names, PINs, keys, addresses, a report's body\n");
 }
 
+// What went wrong for the player: the same addresses cut out as the server's diag::redact, and a body it takes.
+static void test_diag(void) {
+    char r[200];
+    seatapi_redact("pia: peer 203.0.113.9:5000 joined", r, sizeof r);
+    assert(!strcmp(r, "pia: peer <ip> joined"));
+    seatapi_redact("at [2001:db8::1]:443 and ::ffff:10.0.0.1", r, sizeof r);
+    assert(!strcmp(r, "at <ip> and <ip>"));
+    seatapi_redact("fe80::1ff:fe23:4567:890a%eth0", r, sizeof r);
+    assert(!strcmp(r, "<ip>%eth0"));
+    seatapi_redact("id1.2.3.4 nat_d203.0.113.9 0xa1.2.3.4, ip=1.2.3.4,", r, sizeof r);   // glued to the word before
+    assert(!strcmp(r, "i<ip> nat_<ip> 0x<ip>, ip=<ip>,"));
+    seatapi_redact("bad2001:db8::1 up", r, sizeof r);
+    assert(!strcmp(r, "<ip> up"));
+    const char *kept[] = {"18:52:09.862 race 1.9.0 v2.1.3 0xdeadbeef", "error 0x8001 at main+0x1a2b3c", "999.1.1.1 is no address"};
+    for (int i = 0; i < 3; i++) {
+        seatapi_redact(kept[i], r, sizeof r);
+        assert(!strcmp(r, kept[i]));
+    }
+
+    static SeatApiDiag d;
+    const char *frames[] = {"main+0x10", "main+0x20"};
+    const char *lines[] = {"old line", "pia: peer 203.0.113.9 left", "said \"bye\"\x01"};
+    seatapi_diag_begin(&d, "comm_error");
+    seatapi_diag_str(&d, "error", "0x2b1");
+    seatapi_diag_bool(&d, "isHost", 1);
+    seatapi_diag_bool(&d, "nextRequest", -1);
+    seatapi_diag_num(&d, "raceSecs", 31.5);
+    seatapi_diag_int(&d, "suppressed", 2);
+    seatapi_diag_str(&d, "lobby", NULL);
+    seatapi_diag_strs(&d, "frames", frames, 2);
+    seatapi_diag_log(&d, lines, 3);
+    const char *j = seatapi_diag_end(&d);
+    assert(j && !strcmp(j, "{\"kind\":\"comm_error\",\"error\":\"0x2b1\",\"isHost\":true,\"nextRequest\":null,\"raceSecs\":31.500,"
+                           "\"suppressed\":2,\"lobby\":null,\"frames\":[\"main+0x10\",\"main+0x20\"],"
+                           "\"log\":[\"old line\",\"pia: peer <ip> left\",\"said \\\"bye\\\"\"]}"));
+    assert(d.log_lines == 3);
+
+    // refused: a bad kind, a bad key, a field after the log, too long a list
+    seatapi_diag_begin(&d, "Comm Error");
+    assert(!seatapi_diag_end(&d));
+    seatapi_diag_begin(&d, "x");
+    seatapi_diag_str(&d, "bad key", "v");
+    assert(!seatapi_diag_end(&d));
+    seatapi_diag_begin(&d, "x");
+    seatapi_diag_str(&d, "log", "v");
+    assert(!seatapi_diag_end(&d));
+    seatapi_diag_begin(&d, "x");
+    seatapi_diag_log(&d, lines, 1);
+    seatapi_diag_str(&d, "late", "v");
+    assert(!seatapi_diag_end(&d));
+    seatapi_diag_begin(&d, "x");
+    const char *many[SEATAPI_DIAG_LIST + 1] = {0};
+    seatapi_diag_strs(&d, "frames", many, SEATAPI_DIAG_LIST + 1);
+    assert(!seatapi_diag_end(&d));
+
+    // a long log: the newest 40 at most, each cut to 240 characters, and the whole within SEATAPI_DIAG_MAX
+    static char big[100][400];
+    const char *bl[100];
+    for (int i = 0; i < 100; i++) {
+        memset(big[i], 'z', 399);
+        big[i][399] = 0;
+        memcpy(big[i], "L", 1);
+        big[i][1] = (char)('0' + i / 10), big[i][2] = (char)('0' + i % 10), big[i][3] = ' ';
+        bl[i] = big[i];
+    }
+    seatapi_diag_begin(&d, "comm_error");
+    seatapi_diag_log(&d, bl, 100);
+    j = seatapi_diag_end(&d);
+    assert(j && strlen(j) < SEATAPI_DIAG_MAX && d.log_lines == SEATAPI_DIAG_LOG_LINES);
+    assert(strstr(j, "\"L60 ") && !strstr(j, "\"L59 ") && strstr(j, "\"L99 "));   // the newest 40, in order
+    assert(strstr(j, "\"L60 ") < strstr(j, "\"L99 "));
+    char cut[260];
+    snprintf(cut, sizeof cut, "\"L99 %.236s\"]}", big[99] + 4);   // 240 characters, then the end
+    assert(strstr(j, cut));
+
+    // an address across a line's cut is cut out before it; numbers with a dot, and the 31st field refused
+    static char across[300];
+    memset(across, 'x', SEATAPI_DIAG_LINE_MAX - 5);
+    strcpy(across + SEATAPI_DIAG_LINE_MAX - 5, "203.0.113.9 tail");
+    const char *al[] = {across};
+    seatapi_diag_begin(&d, "x");
+    seatapi_diag_num(&d, "neg", -2.0004);
+    seatapi_diag_num(&d, "pos", 0.0625);
+    seatapi_diag_log(&d, al, 1);
+    j = seatapi_diag_end(&d);
+    assert(j && !strstr(j, "203.0") && strstr(j, "\"neg\":-2.000,\"pos\":0.063"));
+    seatapi_diag_begin(&d, "x");
+    for (int i = 0; i <= SEATAPI_DIAG_FIELDS; i++) {
+        char k[8];
+        snprintf(k, sizeof k, "f%d", i);
+        seatapi_diag_int(&d, k, i);
+    }
+    assert(!seatapi_diag_end(&d));
+
+    SeatApiResult res = seatapi_diag_send(DEAD, "", "k", "{}");
+    assert(res.status == 400);
+    printf("diag: addresses cut out, a report's body, its limits\n");
+}
+
 static void test_server(void) {
     SeatApiStatus st;
     assert(seatapi_status(g_server, &st).status == 200 && !strcmp(st.name, "fake") && !strcmp(st.lobby, "lobby.example:443"));
@@ -502,6 +601,7 @@ int main(int argc, char **argv) {
     fclose(f);
     snprintf(g_server, sizeof g_server, "http://127.0.0.1:%d", port);
     test_pure();
+    test_diag();
     test_server();
     test_identity();
     test_apps();

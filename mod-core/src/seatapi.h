@@ -367,4 +367,43 @@ int seatapi_report_body(char *json, size_t cap, const char *name, const char *re
 // DELETE /seat/v1/reports: the open report withdrawn. 204; 404 REPORT_NOT_FOUND.
 SeatApiResult seatapi_report_withdraw(const char *base, const char *token);
 
+// ---- what went wrong for the player, as the game saw it (a communication error, say): servers from npln 2026-12-29
+// POST /seat/v1/sessions/{id}/diag (bearer: the session key). The seat writes the report to its log as one line, beside
+// the lobby's, with the player, their lobby room and whether they host it, and keeps it nowhere else. A report is a flat
+// JSON object: "kind" (1-32 of a-z, 0-9, _ and -), up to 30 more fields (a string of up to 256 characters, a number, true,
+// false, null, or a list of up to 16 of those) and "log", up to 40 lines of up to 240 characters: SEATAPI_DIAG_MAX bytes in
+// all. The server cuts addresses out of it too. One a minute per player.
+// 204 taken; 429 a second within the minute, or past 30 a minute from everyone (retry_after: count it in the next one);
+// 400 DATA_INVALID (400 HTTP_400 for JSON that does not parse); 404 SESSION_NOT_FOUND (the seat ended: keep it for the next
+// seat); 413 too large; 404 HTTP_404 on a server without the route.
+enum { SEATAPI_DIAG_MAX = 12 * 1024, SEATAPI_DIAG_FIELDS = 30, SEATAPI_DIAG_LIST = 16, SEATAPI_DIAG_LOG_LINES = 40,
+       SEATAPI_DIAG_LINE_MAX = 240, SEATAPI_DIAG_TEXT_MAX = 256 };
+typedef struct {
+    char json[SEATAPI_DIAG_MAX];
+    size_t len;
+    int fields, log_lines;   // log_lines: the lines that fit
+    int in_log, closed, bad;   // bad: a field refused or something did not fit; seatapi_diag_end then gives NULL
+} SeatApiDiag;
+// Build one: begin with its kind, then its fields (a key is 1-32 of A-Z, a-z, 0-9 and _, and neither "kind" nor "log"),
+// then at most once its log. Text is cut to its limit, control characters dropped and addresses cut out (seatapi_redact);
+// a game still cuts out what only it knows (account ids, other players' names). A field refused (a bad key, the 31st, one
+// after the log, a NULL list with n > 0) voids the whole report: seatapi_diag_end gives NULL. A SeatApiDiag is 12 KiB and
+// each call takes about 6 KiB of stack: keep it static or on the heap, and build it on a worker, not a small game thread.
+// Pure (tests/test_seatapi.c).
+void seatapi_diag_begin(SeatApiDiag *d, const char *kind);
+void seatapi_diag_str(SeatApiDiag *d, const char *key, const char *value);   // NULL: null
+void seatapi_diag_int(SeatApiDiag *d, const char *key, long long value);
+void seatapi_diag_num(SeatApiDiag *d, const char *key, double value);       // not finite: null
+void seatapi_diag_bool(SeatApiDiag *d, const char *key, int value);         // < 0: null
+void seatapi_diag_strs(SeatApiDiag *d, const char *key, const char *const *items, int n);
+// The log's lines, oldest first: the newest that fit (at most 40) go in, in that order.
+void seatapi_diag_log(SeatApiDiag *d, const char *const *lines, int n);
+// The body, or NULL when a field was refused or it did not fit.
+const char *seatapi_diag_end(SeatApiDiag *d);
+SeatApiResult seatapi_diag_send(const char *base, const char *session_id, const char *session_key, const char *json);
+// s with every IPv4 and IPv6 address (and its port) as <ip>, the way the server finds them: a run of hex digits, dots,
+// colons and brackets with four dot-separated numbers of at most 255, or three or more colons between hex groups (a
+// time, 18:52:09, has two). Pure.
+void seatapi_redact(const char *s, char *out, size_t cap);
+
 #endif

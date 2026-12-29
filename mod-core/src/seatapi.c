@@ -1002,6 +1002,215 @@ SeatApiResult seatapi_report_withdraw(const char *base, const char *token) {
     return call("DELETE", base, "/seat/v1/reports", token, NULL, out, sizeof out);
 }
 
+// ---- what went wrong for the player (POST /seat/v1/sessions/{id}/diag)
+// ASCII only, whatever the locale.
+static int dig(char c) { return c >= '0' && c <= '9'; }
+static int hexd(char c) { return dig(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static int addr_char(char c) { return hexd(c) || c == '.' || c == ':' || c == '[' || c == ']'; }
+static int addr_sep(char c) { return c == ':' || c == '[' || c == ']'; }
+
+// As the seat's diag::is_addr.
+static int is_addr(const char *r, size_t n) {
+    while (n && strchr("[].:", *r)) r++, n--;
+    while (n && strchr("[].:", r[n - 1])) n--;
+    if (!n) return 0;
+    // four dot-separated numbers of at most 255 wherever digits start (d203.0.113.9 too)
+    for (size_t i = 0; i < n; i++) {
+        if (!dig(r[i]) || (i && dig(r[i - 1]))) continue;
+        size_t j = i;
+        for (int group = 1; group <= 4; group++) {
+            size_t s = j;
+            int v = 0;
+            while (j < n && dig(r[j]) && j - s < 4) v = v * 10 + (r[j++] - '0');
+            if (j == s || j - s > 3 || v > 255) break;
+            if (group == 4) return 1;
+            if (j >= n || r[j] != '.') break;
+            j++;
+        }
+    }
+    // IPv6: the first group may carry hex letters of the word before it (id2001:db8::1), so only its last four count
+    size_t colons = 0, group = 0, first = 0;
+    while (first < n && !addr_sep(r[first])) first++;
+    size_t q = first > 4 ? first - 4 : 0;
+    int hex = 0;
+    for (; q < n; q++) {
+        if (addr_sep(r[q])) {
+            colons += r[q] == ':';
+            group = 0;
+        } else if (hexd(r[q])) {
+            hex = 1;
+            if (++group > 4) return 0;
+        } else return 0;
+    }
+    return colons >= 3 && hex;
+}
+
+void seatapi_redact(const char *s, char *out, size_t cap) {
+    size_t k = 0;
+    if (!cap) return;
+    for (size_t i = 0; s && s[i];) {
+        if (addr_char(s[i])) {
+            size_t j = i;
+            while (s[j] && addr_char(s[j])) j++;
+            int addr = is_addr(s + i, j - i);
+            size_t n = addr ? 4 : j - i;
+            if (k + n >= cap) break;
+            memcpy(out + k, addr ? "<ip>" : s + i, n);
+            k += n;
+            i = j;
+        } else {
+            if (k + 1 >= cap) break;
+            out[k++] = s[i++];
+        }
+    }
+    out[k] = 0;
+}
+
+static void diag_put(SeatApiDiag *d, const char *s) {
+    size_t n = strlen(s);
+    if (d->bad) return;
+    if (d->len + n + 2 > sizeof d->json) {   // room for the closing } and the NUL
+        d->bad = 1;
+        return;
+    }
+    memcpy(d->json + d->len, s, n);
+    d->len += n;
+    d->json[d->len] = 0;
+}
+
+// s as a JSON string: addresses cut out, at most max characters, control characters dropped.
+static void diag_escape(const char *s, size_t max, char *esc, size_t cap) {
+    char cut[2048], red[2048];   // a line past 2047 bytes is cut before the addresses are looked for: max is far below
+    snprintf(cut, sizeof cut, "%s", s ? s : "");
+    seatapi_redact(cut, red, sizeof red);
+    json_escape(red, max, esc, cap);
+}
+
+static void diag_text(SeatApiDiag *d, const char *s, size_t max) {
+    char esc[2 * 4 * SEATAPI_DIAG_TEXT_MAX + 3];
+    diag_escape(s, max, esc, sizeof esc);
+    diag_put(d, "\"");
+    diag_put(d, esc);
+    diag_put(d, "\"");
+}
+
+static int diag_word(const char *s, int field) {
+    size_t n = s ? strlen(s) : 0;
+    if (!n || n > 32) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int lower = c >= 'a' && c <= 'z', upper = c >= 'A' && c <= 'Z', digit = c >= '0' && c <= '9';
+        if (field ? !(lower || upper || digit || c == '_') : !(lower || digit || c == '_' || c == '-')) return 0;
+    }
+    return !field || (strcmp(s, "kind") && strcmp(s, "log"));
+}
+
+static int diag_field(SeatApiDiag *d, const char *key) {
+    if (d->closed || d->in_log || !diag_word(key, 1) || d->fields >= SEATAPI_DIAG_FIELDS) d->bad = 1;
+    if (d->bad) return 0;
+    diag_put(d, ",\"");
+    diag_put(d, key);
+    diag_put(d, "\":");
+    d->fields++;
+    return !d->bad;
+}
+
+void seatapi_diag_begin(SeatApiDiag *d, const char *kind) {
+    memset(d, 0, sizeof *d);
+    if (!diag_word(kind, 0)) {
+        d->bad = 1;
+        return;
+    }
+    diag_put(d, "{\"kind\":\"");
+    diag_put(d, kind);
+    diag_put(d, "\"");
+}
+
+void seatapi_diag_str(SeatApiDiag *d, const char *key, const char *value) {
+    if (!diag_field(d, key)) return;
+    if (value) diag_text(d, value, SEATAPI_DIAG_TEXT_MAX);
+    else diag_put(d, "null");
+}
+
+void seatapi_diag_int(SeatApiDiag *d, const char *key, long long value) {
+    char n[32];
+    if (!diag_field(d, key)) return;
+    snprintf(n, sizeof n, "%lld", value);
+    diag_put(d, n);
+}
+
+void seatapi_diag_num(SeatApiDiag *d, const char *key, double value) {
+    char n[48];
+    if (!diag_field(d, key)) return;
+    if (value != value || value > 1e15 || value < -1e15) snprintf(n, sizeof n, "null");   // NaN, infinities
+    else {   // three decimals with a dot, whatever the locale's decimal sign
+        long long m = (long long)(value < 0 ? value * 1000 - 0.5 : value * 1000 + 0.5);
+        unsigned long long a = m < 0 ? 0ULL - (unsigned long long)m : (unsigned long long)m;
+        snprintf(n, sizeof n, "%s%llu.%03llu", m < 0 ? "-" : "", a / 1000, a % 1000);
+    }
+    diag_put(d, n);
+}
+
+void seatapi_diag_bool(SeatApiDiag *d, const char *key, int value) {
+    if (!diag_field(d, key)) return;
+    diag_put(d, value < 0 ? "null" : value ? "true" : "false");
+}
+
+void seatapi_diag_strs(SeatApiDiag *d, const char *key, const char *const *items, int n) {
+    if (n < 0 || n > SEATAPI_DIAG_LIST || (n && !items)) d->bad = 1;
+    if (!diag_field(d, key)) return;
+    diag_put(d, "[");
+    for (int i = 0; i < n; i++) {
+        if (i) diag_put(d, ",");
+        if (items[i]) diag_text(d, items[i], SEATAPI_DIAG_TEXT_MAX);
+        else diag_put(d, "null");
+    }
+    diag_put(d, "]");
+}
+
+void seatapi_diag_log(SeatApiDiag *d, const char *const *lines, int n) {
+    if (d->closed || d->in_log || n < 0 || (n && !lines)) d->bad = 1;
+    if (d->bad) return;
+    d->in_log = 1;
+    int first = n > SEATAPI_DIAG_LOG_LINES ? n - SEATAPI_DIAG_LOG_LINES : 0, start = n;
+    size_t room = d->len + 16 < sizeof d->json ? sizeof d->json - d->len - 16 : 0, used = 0;   // 16: ,"log":[ ] } and the NUL
+    char esc[2 * 4 * SEATAPI_DIAG_LINE_MAX + 3];
+    for (int i = n - 1; i >= first; i--) {   // the newest that fit
+        diag_escape(lines[i], SEATAPI_DIAG_LINE_MAX, esc, sizeof esc);
+        size_t sz = strlen(esc) + 3;
+        if (used + sz > room) break;
+        used += sz;
+        start = i;
+    }
+    diag_put(d, ",\"log\":[");
+    for (int i = start; i < n; i++) {
+        if (i > start) diag_put(d, ",");
+        diag_escape(lines[i], SEATAPI_DIAG_LINE_MAX, esc, sizeof esc);
+        diag_put(d, "\"");
+        diag_put(d, esc);
+        diag_put(d, "\"");
+        d->log_lines++;
+    }
+    diag_put(d, "]");
+}
+
+const char *seatapi_diag_end(SeatApiDiag *d) {
+    if (d->closed) return d->bad ? NULL : d->json;
+    diag_put(d, "}");
+    d->closed = 1;
+    return d->bad ? NULL : d->json;
+}
+
+SeatApiResult seatapi_diag_send(const char *base, const char *session_id, const char *session_key, const char *json) {
+    char path[160], out[512];
+    if (!json || !session_id || !session_id[0] || strlen(session_id) > 100) {
+        SeatApiResult r = {400, 0, "DATA_INVALID", "no report, or no session"};
+        return r;
+    }
+    snprintf(path, sizeof path, "/seat/v1/sessions/%s/diag", session_id);
+    return call("POST", base, path, session_key, json, out, sizeof out);
+}
+
 // ---- sign in with Discord
 static int signin_token_ok(const char *t) {
     size_t n = t ? strlen(t) : 0;

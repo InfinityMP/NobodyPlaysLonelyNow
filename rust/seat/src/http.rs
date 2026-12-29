@@ -156,6 +156,7 @@ pub fn router(state: AppState) -> Router {
         .route(&p("/sessions/:id/identity"), axum::routing::put(session_identity))
         .route(&p("/sessions/:id/presence"), axum::routing::put(session_presence))
         .route(&p("/sessions/:id/game"), axum::routing::put(session_game))
+        .route(&p("/sessions/:id/diag"), post(session_diag).layer(DefaultBodyLimit::max(crate::diag::MAX_BODY)))
         .route(&p("/lobbies"), get(lobbies))
         .route(&p("/lobby/roster"), post(lobby_roster).layer(DefaultBodyLimit::max(MAX_ROSTER_BODY)))
         .route(&p("/lobby/bans"), post(lobby_bans))
@@ -511,6 +512,38 @@ async fn session_game(State(s): State<AppState>, Path(id): Path<String>, h: Head
     };
     r.play(&id, map);
     no_store(r.rooms_for(&id, now))
+}
+
+/// `POST /seat/v1/sessions/:id/diag {"kind", ...}` (bearer: the session key): what the player's game says went wrong for
+/// them, which the seat writes to its log as one line with the player and their lobby room, and keeps nowhere else
+/// ([`crate::diag`]). 204; 400 DATA_INVALID; 404 for no such session or key; 413 past [`crate::diag::MAX_BODY`]; 429 a
+/// second report of the same player within a minute, or past 30 a minute from everyone (Retry-After).
+async fn session_diag(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap, Json(b): Json<serde_json::Value>) -> Response {
+    let now = s.now();
+    if let Err(w) = s.limiter().lock().unwrap().take(&format!("diag-try:{id}"), limits::POLL_PER_SESSION, now) {
+        return too_many(w);
+    }
+    let (name, room, platform) = {
+        let mut r = s.roster.lock().unwrap();
+        if let Err(e) = r.touch(&id, bearer(&h).unwrap_or(""), now) {
+            return e.into_response();
+        }
+        (r.name_of(&id).unwrap_or("").to_string(), r.room_of(&id, now), r.platform_of(&id))
+    };
+    let (kind, report) = match crate::diag::check(b) {
+        Ok(r) => r,
+        Err(why) => return error(StatusCode::BAD_REQUEST, "DATA_INVALID", why),
+    };
+    // Per player, not per seat: a seat taken again starts no new minute.
+    if let Err(w) = s.limiter().lock().unwrap().take(&format!("diag:{}", crate::names::key(&name)), crate::diag::PER_PLAYER, now) {
+        return too_many(w);
+    }
+    // And a few a minute from everyone together, so many accounts at once cannot flood the log.
+    if let Err(w) = s.limiter().lock().unwrap().take("diag:*", crate::diag::ALL_PLAYERS, now) {
+        return too_many(w);
+    }
+    println!("{}", crate::diag::line(&name, room.as_ref(), platform, &kind, &report));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn leave(State(s): State<AppState>, Path(id): Path<String>, h: HeaderMap) -> StatusCode {

@@ -989,3 +989,54 @@ async fn a_roster_call_of_a_full_house_fits() {
     let (st, _) = h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(body)).await;
     assert_eq!(st, StatusCode::OK);
 }
+
+/// A game's report of what went wrong for its player: its own seat only, one a minute per player, bounded.
+#[tokio::test]
+async fn a_game_reports_what_went_wrong_once_a_minute() {
+    let h = Harness::new(5);
+    let (_, a) = h.join("ana", &[]).await;
+    let (sid, key) = sid_key(&a);
+    let path = format!("/seat/v1/sessions/{sid}/diag");
+    let body = json!({"kind": "comm_error", "error": "0x2b1", "isHost": true, "raceSecs": 31.5,
+                      "frames": ["main+0x10"], "log": ["pia: peer 203.0.113.9:5000 left"]});
+    let lobby = "80379bc5-c904-43af-b02d-cfd4f1452697";
+    let roster = json!({"sessionIds": [sid], "rooms": {sid.clone(): {"lobby": lobby, "ussid": 3, "ussids": [3, 12]}}});
+    h.call("POST", "/seat/v1/lobby/roster", Some("lobby-secret"), Some(roster)).await;
+
+    let (st, _) = h.call("POST", &path, Some("wrong"), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "another's key");
+    let (st, e) = h.call("POST", &path, Some(&key), Some(json!({"error": "0x2b1"}))).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("DATA_INVALID")), "no kind");
+    let (st, _) = h.call("POST", &path, Some(&key), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h.call("POST", &path, Some(&key), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "a second one in the same minute");
+
+    // A seat taken again is the same player: still the same minute.
+    h.call("DELETE", &format!("/seat/v1/sessions/{sid}"), Some(&key), None).await;
+    let (_, a2) = h.join("ana", &[]).await;
+    let (sid2, key2) = sid_key(&a2);
+    let path2 = format!("/seat/v1/sessions/{sid2}/diag");
+    let (st, _) = h.call("POST", &path2, Some(&key2), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    let beat = || async { h.call("GET", &format!("/seat/v1/sessions/{sid2}"), Some(&key2), None).await.0 };
+    h.advance(30_000);
+    assert_eq!(beat().await, StatusCode::OK);
+    h.advance(31_000);
+    let (st, _) = h.call("POST", &path2, Some(&key2), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Past 12 KiB: 413, before anything is read.
+    h.advance(30_000);
+    assert_eq!(beat().await, StatusCode::OK);
+    h.advance(31_000);
+    let big = json!({"kind": "comm_error", "log": vec!["x".repeat(400); 40]});
+    let req = Request::builder()
+        .method("POST")
+        .uri(&path2)
+        .header("authorization", format!("Bearer {key2}"))
+        .header("content-type", "application/json")
+        .body(Body::from(big.to_string()))
+        .unwrap();
+    assert_eq!(h.app.clone().oneshot(req).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
