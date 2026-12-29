@@ -150,7 +150,7 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
     serve_core(core, gw, voice).await
 }
 
-/// Every `roster_secs`: the seat server learns the live lobby counts, and the Core
+/// Every `roster_secs`: the seat server learns the live lobby counts (`lobby::Core::counted`), and the Core
 /// learns which online seats are still alive and who their mutual friends
 /// are (friend lists and presence show only those). A player whose seat session
 /// is not known (its game outlived a restart) is asked about by gamertag.
@@ -160,8 +160,8 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
     let mut failing = false;
     let signal = core.roster_signal();
     loop {
-        let lobbies: std::collections::BTreeMap<String, usize> =
-            core.counts().into_iter().map(|(mode, c)| (mode, c.lobbies)).collect();
+        // Counted under the game's words (`GameRules::counted_as`): its modes, unless its rules name others.
+        let lobbies: std::collections::BTreeMap<String, usize> = core.counted();
         let sids = core.live_sessions();
         let names = core.unknown_sessions();
         let rooms = core.rooms();
