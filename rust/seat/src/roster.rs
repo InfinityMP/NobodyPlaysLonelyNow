@@ -155,6 +155,9 @@ struct Session {
     account: Option<String>,
     /// What the player plays on, as their game says of itself ([`platform`]).
     platform: Option<u8>,
+    /// What its game plays with that others must share to meet it, as it said when it joined ([`Roster::join_with`]).
+    /// Empty: none.
+    content: String,
 }
 
 impl Session {
@@ -172,6 +175,7 @@ impl Session {
             identity: None,
             account: account.map(str::to_string),
             platform: None,
+            content: String::new(),
         }
     }
 }
@@ -608,6 +612,13 @@ impl Roster {
 
     /// [`Roster::join`] for the player of `account` ([`Seated::account`]), when the sign-in says it.
     pub fn join_as(&mut self, name: &str, account: Option<&str>, now: u64) -> Result<Created, RosterError> {
+        self.join_with(name, account, "", now)
+    }
+
+    /// [`Roster::join_as`] for a player whose game plays with `content` that others must share to meet it (a pack of
+    /// tracks, say): its tickets say it ([`ticket::Issuer::sign_content`]), and the game's server keeps it with those
+    /// whose tickets say the same. Empty: none, as for [`Roster::join_as`].
+    pub fn join_with(&mut self, name: &str, account: Option<&str>, content: &str, now: u64) -> Result<Created, RosterError> {
         if self.needs_account() && account.is_none_or(str::is_empty) {
             return Err(RosterError::NoAccount);
         }
@@ -623,14 +634,15 @@ impl Roster {
             if now.saturating_sub(s.last_seen) <= poll + STALE_GRACE_MS {
                 return Err(RosterError::NameTaken);
             }
-            return Ok(self.take_over(&old, name, account, now));
+            return Ok(self.take_over(&old, name, account, content, now));
         }
         if self.queue.len() >= self.rules.max_queue && self.seated >= self.rules.capacity {
             return Err(RosterError::QueueFull);
         }
         let sid = random_hex(16);
         let key = random_hex(32);
-        self.sessions.insert(sid.clone(), Session::new(key.clone(), name, account, now));
+        let session = Session { content: content.to_string(), ..Session::new(key.clone(), name, account, now) };
+        self.sessions.insert(sid.clone(), session);
         self.by_name.insert(names::key(name), sid.clone());
         self.queue.push_back(sid.clone());
         self.changes += 1;
@@ -640,13 +652,14 @@ impl Roster {
 
     /// Replace the stale session `old` with a new one (new id and key) in the
     /// same seat or place in line.
-    fn take_over(&mut self, old: &str, name: &str, account: Option<&str>, now: u64) -> Created {
+    fn take_over(&mut self, old: &str, name: &str, account: Option<&str>, content: &str, now: u64) -> Created {
         let prev = self.sessions.remove(old).expect("by_name points at a session");
         log_end(&prev, now, "taken over by a new session of the same player");
         let sid = random_hex(16);
         let key = random_hex(32);
         let seated = prev.seat.is_some();
-        self.sessions.insert(sid.clone(), Session::new(key.clone(), name, account, now));
+        let session = Session { content: content.to_string(), ..Session::new(key.clone(), name, account, now) };
+        self.sessions.insert(sid.clone(), session);
         self.by_name.insert(names::key(name), sid.clone());
         if seated {
             let seat = self.sign(&sid, now); // the ticket names the new session
@@ -694,15 +707,18 @@ impl Roster {
         // A seat of the game's own format always has an account (`join_as`).
         let ticket = match (&self.format, &s.account) {
             (Some(format), Some(account)) => format(&Seated { session: sid, account, name: &s.name, iat, exp }),
-            _ => self.issuer.sign(Claims {
-                v: 1,
-                iss: self.rules.server_name.clone(),
-                kid: String::new(),
-                sid: sid.to_string(),
-                name: s.name.clone(),
-                iat,
-                exp,
-            }),
+            _ => self.issuer.sign_content(
+                Claims {
+                    v: 1,
+                    iss: self.rules.server_name.clone(),
+                    kid: String::new(),
+                    sid: sid.to_string(),
+                    name: s.name.clone(),
+                    iat,
+                    exp,
+                },
+                &s.content,
+            ),
         };
         Seat { ticket, expires_at: exp }
     }
@@ -1242,6 +1258,24 @@ mod tests {
         let c = v.verify(&t.token, 1_700_000_001).unwrap();
         assert_eq!((c.sid.as_str(), c.name.as_str()), (a.view.session_id.as_str(), "Ana"));
         assert_eq!(c.exp, 1_700_000_000 + 12 * 3600);
+    }
+
+    #[test]
+    fn a_ticket_says_the_content_its_player_joined_with_also_once_seated_from_the_line() {
+        let mut r = roster(1);
+        let v = TicketVerifier::from_entries(&[format!("t:{}", r.issuer.public_key_b64())]).unwrap();
+        let content = |t: &str| v.verify_content(t, 1_700_000_001).unwrap().1;
+        let a = r.join_with("Ana", None, "aa", 1_700_000_000_000).unwrap();
+        assert_eq!(content(&a.view.ticket.unwrap().token), "aa");
+        let b = r.join_with("Bia", None, "bb", 1_700_000_000_000).unwrap();
+        assert!(b.view.ticket.is_none(), "in line");
+        let c = r.join("Cid", 1_700_000_000_000).unwrap();
+        r.leave(&a.view.session_id, &a.session_key, 1_700_000_000_000);
+        let seated = r.touch(&b.view.session_id, &b.session_key, 1_700_000_000_000).unwrap();
+        assert_eq!(content(&seated.ticket.unwrap().token), "bb");
+        r.leave(&b.view.session_id, &b.session_key, 1_700_000_000_000);
+        let seated = r.touch(&c.view.session_id, &c.session_key, 1_700_000_000_000).unwrap();
+        assert_eq!(content(&seated.ticket.unwrap().token), "", "none");
     }
 
     #[test]

@@ -549,7 +549,7 @@ dependencies = [
 [[package]]
 name = "gateway"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=4ddcd4708684c2adbc025d0c86a56a2da408cc1b#4ddcd4708684c2adbc025d0c86a56a2da408cc1b"
+source = "git+https://github.com/anarqz/npln-protocol?rev=7baeaef921bb2545d1b39579ac5a2654303b8854#7baeaef921bb2545d1b39579ac5a2654303b8854"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1060,7 +1060,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "lobby"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=4ddcd4708684c2adbc025d0c86a56a2da408cc1b#4ddcd4708684c2adbc025d0c86a56a2da408cc1b"
+source = "git+https://github.com/anarqz/npln-protocol?rev=7baeaef921bb2545d1b39579ac5a2654303b8854#7baeaef921bb2545d1b39579ac5a2654303b8854"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -1177,7 +1177,7 @@ dependencies = [
 [[package]]
 name = "nex"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/nex-protocol?rev=7e207a0844f84e1764db5b32651257f8b10ddfcc#7e207a0844f84e1764db5b32651257f8b10ddfcc"
+source = "git+https://github.com/anarqz/nex-protocol?rev=0058f14a6dd21b118988721a35f7e94df15d1c84#0058f14a6dd21b118988721a35f7e94df15d1c84"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -1194,7 +1194,7 @@ dependencies = [
 [[package]]
 name = "npln"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=4ddcd4708684c2adbc025d0c86a56a2da408cc1b#4ddcd4708684c2adbc025d0c86a56a2da408cc1b"
+source = "git+https://github.com/anarqz/npln-protocol?rev=7baeaef921bb2545d1b39579ac5a2654303b8854#7baeaef921bb2545d1b39579ac5a2654303b8854"
 dependencies = [
  "gateway",
  "lobby",
@@ -1462,7 +1462,7 @@ dependencies = [
 [[package]]
 name = "product"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=4ddcd4708684c2adbc025d0c86a56a2da408cc1b#4ddcd4708684c2adbc025d0c86a56a2da408cc1b"
+source = "git+https://github.com/anarqz/npln-protocol?rev=7baeaef921bb2545d1b39579ac5a2654303b8854#7baeaef921bb2545d1b39579ac5a2654303b8854"
 
 [[package]]
 name = "pxfm"
@@ -2099,7 +2099,7 @@ dependencies = [
 [[package]]
 name = "ticket"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=4ddcd4708684c2adbc025d0c86a56a2da408cc1b#4ddcd4708684c2adbc025d0c86a56a2da408cc1b"
+source = "git+https://github.com/anarqz/npln-protocol?rev=7baeaef921bb2545d1b39579ac5a2654303b8854#7baeaef921bb2545d1b39579ac5a2654303b8854"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

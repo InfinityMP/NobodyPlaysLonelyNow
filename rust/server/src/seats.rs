@@ -65,6 +65,9 @@ struct Player {
     friends: HashSet<u64>,
     /// Asked about by account in a roster call that has not been answered yet.
     asked: bool,
+    /// What its ticket says its game plays with ([`ticket::Issuer::sign_content`]): it meets only players whose
+    /// tickets say the same ([`Accounts::partition`]). Empty: none.
+    content: String,
 }
 
 fn now() -> u64 {
@@ -183,8 +186,8 @@ impl Seats {
 impl Accounts for Seats {
     /// The ticket says who it is: the name a game gives is not looked at.
     fn sign_in(&self, peer: IpAddr, _username: &str, token: &str) -> Option<u64> {
-        let claims = match self.0.verifier.verify(token, now()) {
-            Ok(claims) => claims,
+        let (claims, content) = match self.0.verifier.verify_content(token, now()) {
+            Ok(signed) => signed,
             Err(e) => {
                 tracing::info!(%peer, "sign-in refused: {e}");
                 return None;
@@ -197,9 +200,14 @@ impl Accounts for Seats {
             return None;
         }
         let pid = pid(&key);
-        tracing::info!(pid, name = claims.name, "signed in");
+        if content.is_empty() {
+            tracing::info!(pid, name = claims.name, "signed in");
+        } else {
+            tracing::info!(pid, name = claims.name, content = &content[..content.len().min(12)], "signed in");
+        }
         let friends = held.players.remove(&pid).map(|p| p.friends).unwrap_or_default();
-        let player = Player { name: claims.name, seat: claims.sid, account: None, expires: claims.exp, friends, asked: false };
+        let (seat, expires) = (claims.sid, claims.exp);
+        let player = Player { name: claims.name, seat, account: None, expires, friends, asked: false, content };
         held.players.insert(pid, player);
         self.0.joined.notify_one();
         Some(pid)
@@ -224,7 +232,9 @@ impl Accounts for Seats {
         };
         tracing::info!(pid, name = who.name, "vouched for");
         let account = Some(who.account.clone());
-        held.players.insert(pid, Player { name: who.name.clone(), seat, account, expires: u64::MAX, friends, asked: false });
+        // Who it meets is the host's word ([`Admitted::partition`]), not a ticket's.
+        let player = Player { name: who.name.clone(), seat, account, expires: u64::MAX, friends, asked: false, content: String::new() };
+        held.players.insert(pid, player);
         self.0.joined.notify_one();
         Some(pid)
     }
@@ -245,6 +255,12 @@ impl Accounts for Seats {
     /// The gamertag its ticket, or the host program, said: also while its seat is not known yet.
     fn name(&self, pid: u64) -> Option<String> {
         self.held().players.get(&pid).map(|p| p.name.clone())
+    }
+
+    /// The content its ticket said: players whose content differs never meet (a pack of tracks that reuses the stock
+    /// ones' ids would have them race different tracks). None, as for every ticket that says none, is one more.
+    fn partition(&self, pid: u64) -> Vec<u8> {
+        self.held().players.get(&pid).map(|p| p.content.as_bytes().to_vec()).unwrap_or_default()
     }
 
     /// Both say so: who was just removed is no longer a friend.
@@ -274,16 +290,12 @@ mod tests {
         (seats, issuer)
     }
 
+    fn claims(name: &str, sid: &str, exp: u64) -> Claims {
+        Claims { v: 1, iss: "t".into(), kid: String::new(), sid: sid.into(), name: name.into(), iat: 0, exp }
+    }
+
     fn ticket(issuer: &Issuer, name: &str, sid: &str, exp: u64) -> String {
-        issuer.sign(Claims {
-            v: 1,
-            iss: "t".into(),
-            kid: String::new(),
-            sid: sid.into(),
-            name: name.into(),
-            iat: 0,
-            exp,
-        })
+        issuer.sign(claims(name, sid, exp))
     }
 
     #[test]
@@ -334,6 +346,23 @@ mod tests {
         assert_eq!(seats.sign_in(PEER, "", &ticket(&issuer, "Ana", "b", now() + 60)), Some(pid));
         seats.ended("a");
         assert!(seats.may_play(pid), "an older seat of the same player");
+    }
+
+    #[test]
+    fn a_ticket_s_content_is_its_player_s_partition() {
+        let (seats, issuer) = seats();
+        let later = now() + 60;
+        let with = |name: &str, content: &str| issuer.sign_content(claims(name, name, later), content);
+        let ana = seats.sign_in(PEER, "", &with("Ana", "aa")).unwrap();
+        let bia = seats.sign_in(PEER, "", &with("Bia", "")).unwrap();
+        assert_eq!((seats.partition(ana), seats.partition(bia), seats.partition(ana + 100)), (b"aa".to_vec(), vec![], vec![]));
+        // A new ticket says the content now: the player's game changed packs.
+        assert_eq!(seats.sign_in(PEER, "", &with("Ana", "cc")), Some(ana));
+        assert_eq!(seats.partition(ana), b"cc");
+        // One the host vouches for is in the host's partition, whatever a ticket said before.
+        let who = Admitted { account: "acc".into(), name: "Ana".into(), partition: b"host".to_vec() };
+        assert_eq!(seats.admit(PEER, &who), Some(ana));
+        assert!(seats.partition(ana).is_empty());
     }
 
     #[test]

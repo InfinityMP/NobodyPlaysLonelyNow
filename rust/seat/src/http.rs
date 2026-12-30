@@ -244,7 +244,15 @@ struct JoinBody {
     /// What the mod runs on ([`crate::roster::platform`]). Whatever else is here is read as nothing, and refuses nobody a seat.
     #[serde(default)]
     platform: Option<serde_json::Value>,
+    /// What the player's game plays with that others must share to meet it (a pack of tracks, say), as the mod or
+    /// launcher names it: up to [`CONTENT_MAX`] hexadecimal digits. Absent or empty: none. Its tickets say it, and the
+    /// game's server keeps the player with those whose tickets say the same.
+    #[serde(default)]
+    content: Option<serde_json::Value>,
 }
+
+/// The most hexadecimal digits a join's `content` has: a SHA-256.
+const CONTENT_MAX: usize = 64;
 
 /// How the Infinity SDK's module for the Switch names itself in every call. It says no `platform`.
 const SWITCH_AGENT: &str = "infinity-switch-game";
@@ -253,6 +261,21 @@ impl JoinBody {
     fn platform(&self, h: &HeaderMap) -> Option<u8> {
         let said = self.platform.as_ref().and_then(crate::roster::platform);
         said.or_else(|| h.get(header::USER_AGENT).filter(|a| *a == SWITCH_AGENT).map(|_| crate::roster::SWITCH))
+    }
+
+    /// Its `content`, in lower case; empty when none (absent, null or ""). Anything but a string of hexadecimal digits,
+    /// or too many, is refused: taken as none, the player would meet players whose content differs.
+    fn content(&self) -> Result<String, Response> {
+        let said = match &self.content {
+            None | Some(serde_json::Value::Null) => "",
+            Some(serde_json::Value::String(s)) => s.as_str(),
+            Some(_) => "not a string",
+        };
+        if said.len() > CONTENT_MAX || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let why = format!("content must be at most {CONTENT_MAX} hexadecimal digits");
+            return Err(error(StatusCode::BAD_REQUEST, "CONTENT_INVALID", &why));
+        }
+        Ok(said.to_ascii_lowercase())
     }
 }
 
@@ -281,19 +304,31 @@ async fn create(
         );
     }
     let platform = b.platform(&h);
+    let content = match b.content() {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     match s.remote.clone() {
-        Some(remote) => create_remote(&s, &remote, &ip, b, platform, now).await,
+        Some(remote) => create_remote(&s, &remote, &ip, b, platform, &content, now).await,
         None if b.identity_token.is_some() => {
             error(StatusCode::BAD_REQUEST, "IDENTITY_LOCAL", "this server keeps its own accounts: sign in with name and PIN")
         }
-        None => create_local(&s, &ip, b, platform, now).await,
+        None => create_local(&s, &ip, b, platform, &content, now).await,
     }
 }
 
 /// A seat for an identity token addressed to this server, or for a released launcher's name and PIN, which the
 /// Identity Provider exchanges for one. This server's own bans still apply; consent is the Identity Provider's (it
 /// gives no token without it).
-async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, platform: Option<u8>, now: u64) -> Response {
+async fn create_remote(
+    s: &AppState,
+    remote: &Remote,
+    ip: &str,
+    b: JoinBody,
+    platform: Option<u8>,
+    content: &str,
+    now: u64,
+) -> Response {
     let token = match b.identity_token {
         Some(t) => t,
         None => match remote.sign_in(&b.name, &b.pin, ip).await {
@@ -309,7 +344,7 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, pla
         return r;
     }
     let platform = crate::remote::plays_on(&token).or(platform);
-    let created = s.roster.lock().unwrap().join_as(&claims.name, Some(&claims.id), now);
+    let created = s.roster.lock().unwrap().join_with(&claims.name, Some(&claims.id), content, now);
     let c = match created {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -333,7 +368,7 @@ async fn create_remote(s: &AppState, remote: &Remote, ip: &str, b: JoinBody, pla
 }
 
 /// A seat for a name and PIN of this server's own registry.
-async fn create_local(s: &AppState, ip: &str, b: JoinBody, platform: Option<u8>, now: u64) -> Response {
+async fn create_local(s: &AppState, ip: &str, b: JoinBody, platform: Option<u8>, content: &str, now: u64) -> Response {
     let a = &s.accounts;
     let ip = ip.to_string();
     if let Err(r) = a.pin_wait(&ip, &b.name, now) {
@@ -357,7 +392,7 @@ async fn create_local(s: &AppState, ip: &str, b: JoinBody, platform: Option<u8>,
         return r;
     }
     let mut roster = s.roster.lock().unwrap();
-    match roster.join(&name, now) {
+    match roster.join_with(&name, None, content, now) {
         Ok(c) => {
             roster.set_ip(&c.view.session_id, &ip);
             roster.set_platform(&c.view.session_id, platform);

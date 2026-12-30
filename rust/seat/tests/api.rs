@@ -872,6 +872,50 @@ async fn the_live_lobbies_say_what_each_player_plays_on() {
     assert_eq!(v["idle"], json!(idle));
 }
 
+/// A join may say the content its game plays with (a pack of tracks): its ticket says it, in lower case, so the game's
+/// server keeps the player with those whose tickets say the same. Anything but up to 64 hexadecimal digits is refused.
+#[tokio::test]
+async fn a_join_names_its_content_and_its_ticket_says_it() {
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let rules = Rules { capacity: 12, ..Rules::default() };
+    let h = Harness::with(Roster::new(rules, Issuer::new("k1", SigningKey::from_bytes(&[3; 32]))), "127.0.0.1:5000", clock.clone(), clock);
+    let (_, keys) = h.call("GET", "/seat/v1/keys", None, None).await;
+    let entry = format!("{}:{}", keys["keys"][0]["kid"].as_str().unwrap(), keys["keys"][0]["publicKey"].as_str().unwrap());
+    let verifier = TicketVerifier::from_entries(&[entry]).unwrap();
+    let pack = "0123456789ABCDEF".repeat(4);
+    for (i, (name, said, want)) in [
+        ("Ana", json!(pack), Ok(pack.to_ascii_lowercase())),
+        ("Bia", Value::Null, Ok(String::new())),
+        ("Cid", json!(""), Ok(String::new())),
+        ("Dora", json!("e3b0c442"), Ok("e3b0c442".to_string())),
+        ("Edu", json!(format!("{pack}0")), Err(())),
+        ("Fia", json!("not hex"), Err(())),
+        ("Gil", json!("0x1f"), Err(())),
+        ("Hugo", json!(42), Err(())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ip = format!("198.51.100.{}", i + 1);
+        let (st, v) = h.call_h("POST", "/seat/v1/profiles", None, Some(json!({"name": name})), &[("cf-connecting-ip", &ip)]).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        let mut body = json!({"name": name, "pin": v["pin"]});
+        if !said.is_null() {
+            body["content"] = said;
+        }
+        let (st, v) = h.call("POST", "/seat/v1/sessions", None, Some(body)).await;
+        match want {
+            Ok(want) => {
+                assert_eq!(st, StatusCode::CREATED, "{name}: {v}");
+                let token = v["ticket"]["token"].as_str().unwrap();
+                let (claims, content) = verifier.verify_content(token, 1_700_000_001).unwrap();
+                assert_eq!((claims.name.as_str(), content), (name, want));
+            }
+            Err(()) => assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("CONTENT_INVALID")), "{name}"),
+        }
+    }
+}
+
 /// A player's launcher says what is played on, and reads the rooms its player may know of: in the general words, and in
 /// those a game's released clients know.
 #[tokio::test]
