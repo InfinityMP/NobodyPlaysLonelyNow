@@ -43,10 +43,14 @@ Passes are checked by the [Infinity SDK](https://github.com/InfinityMP/infinity-
 - Either body may carry `"content"`: what the player's game plays with that others must share to meet it, such as a pack of tracks
   that reuses the stock ones' ids. It is up to 64 hexadecimal digits (a SHA-256, say); absent, `null` or `""` is none. Anything
   else is refused 400 `CONTENT_INVALID`, since taken as none the player would meet players whose content differs. It is kept in
-  lower case and signed into each of the seat's tickets as the claim `content` (none: no claim, and the ticket is as before). The
-  game's server puts a player whose ticket says content only with players whose tickets say the same, in searches, rooms found by
-  id, owner, participant or code, and joins; players with none stay together as ever. The game says it of itself: one that lies
-  only finds rooms whose tracks it doesn't have.
+  lower case and signed into each of the seat's npln tickets as the claim `content` (none: no claim, and the ticket is as before).
+  A game whose lobby reads tickets of its own (below) gets none of it: its host program says who meets whom. The game's server
+  puts a player whose ticket says content only with players whose tickets say the same, in searches, rooms found by id, owner,
+  participant or code, and joins; players with none stay together as ever.
+  - It holds for the seat's whole session, renewals included: a launcher whose player changes content leaves the seat and joins
+    again with the new one.
+  - The game says it of itself, unchecked. A client that claims content it doesn't have gets into rooms whose tracks it lacks,
+    and races there out of step with the others; it cannot move anyone else.
 - A game whose lobby reads tickets of its own gives the seat server their format (`seat::Options::ticket_format`,
   with `seat::serve_with`): each seat's ticket is then made from the player's account (`uid`), gamertag and times,
   renewed past half its life like the server's own. Such a server needs an Identity Provider, and seats no token

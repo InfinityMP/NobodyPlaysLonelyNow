@@ -203,7 +203,8 @@ impl Accounts for Seats {
         if content.is_empty() {
             tracing::info!(pid, name = claims.name, "signed in");
         } else {
-            tracing::info!(pid, name = claims.name, content = &content[..content.len().min(12)], "signed in");
+            let shown: String = content.chars().take(12).collect();
+            tracing::info!(pid, name = claims.name, content = shown, "signed in");
         }
         let friends = held.players.remove(&pid).map(|p| p.friends).unwrap_or_default();
         let (seat, expires) = (claims.sid, claims.exp);
@@ -258,9 +259,14 @@ impl Accounts for Seats {
     }
 
     /// The content its ticket said: players whose content differs never meet (a pack of tracks that reuses the stock
-    /// ones' ids would have them race different tracks). None, as for every ticket that says none, is one more.
+    /// ones' ids would have them race different tracks). None, as for every ticket that says none, is one more. A player
+    /// no longer here (its seat ended since it signed in) meets nobody: in the pool of those with none it could meet
+    /// players whose content differs. No content has a 0 byte, so its partition is nobody's.
     fn partition(&self, pid: u64) -> Vec<u8> {
-        self.held().players.get(&pid).map(|p| p.content.as_bytes().to_vec()).unwrap_or_default()
+        match self.held().players.get(&pid) {
+            Some(p) => p.content.as_bytes().to_vec(),
+            None => format!("\0gone:{pid}").into_bytes(),
+        }
     }
 
     /// Both say so: who was just removed is no longer a friend.
@@ -355,7 +361,10 @@ mod tests {
         let with = |name: &str, content: &str| issuer.sign_content(claims(name, name, later), content);
         let ana = seats.sign_in(PEER, "", &with("Ana", "aa")).unwrap();
         let bia = seats.sign_in(PEER, "", &with("Bia", "")).unwrap();
-        assert_eq!((seats.partition(ana), seats.partition(bia), seats.partition(ana + 100)), (b"aa".to_vec(), vec![], vec![]));
+        assert_eq!((seats.partition(ana), seats.partition(bia)), (b"aa".to_vec(), vec![]));
+        // One no longer here meets nobody, not even another such.
+        let gone = seats.partition(ana + 100);
+        assert!(gone.contains(&0) && gone != seats.partition(ana + 101));
         // A new ticket says the content now: the player's game changed packs.
         assert_eq!(seats.sign_in(PEER, "", &with("Ana", "cc")), Some(ana));
         assert_eq!(seats.partition(ana), b"cc");

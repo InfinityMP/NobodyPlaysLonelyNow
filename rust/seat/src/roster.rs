@@ -559,6 +559,24 @@ fn random_hex(bytes: usize) -> String {
 
 impl Roster {
     pub fn new(rules: Rules, issuer: Issuer) -> Self {
+        // A ticket that says content is longer: a long server name or key id could take it past what lobbies read.
+        let longest = Claims {
+            v: 1,
+            iss: rules.server_name.clone(),
+            kid: String::new(),
+            sid: random_hex(16),
+            name: "x".repeat(32),
+            iat: u64::MAX,
+            exp: u64::MAX,
+        };
+        let len = issuer.sign_content(longest, &"f".repeat(64)).len();
+        if len > ticket::MAX_LEN {
+            eprintln!(
+                "seat: a ticket that says content can be {len} characters, past the {} lobbies read: shorten the server name \
+                 or the ticket key id, or players who join with content cannot sign in",
+                ticket::MAX_LEN
+            );
+        }
         Self {
             boot_id: random_hex(8),
             rules,
