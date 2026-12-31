@@ -373,7 +373,7 @@ const MAX_LOCAL_PLAYERS: usize = 8;
 pub struct RoomView {
     pub lobby: String,
     pub ussid: u32,
-    /// Every member's ussid, ascending: the first is the game's mesh host.
+    /// Every member's ussid in join order (the lobby's `ussids_by_join`): the first is the game's mesh host.
     pub ussids: Vec<u32>,
     /// When the seat server got it (ms since 1970).
     #[serde(default)]

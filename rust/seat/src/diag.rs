@@ -166,7 +166,7 @@ fn has_quad(r: &str) -> bool {
 }
 
 /// The line the seat logs: the player, what the lobby last said of their room (`-` when it said nothing in the last
-/// minute) and whether they are its mesh host (the room's lowest ussid), then the report.
+/// minute) and whether they are its mesh host (the first of the room's ussids, which come in join order), then the report.
 pub fn line(name: &str, room: Option<&RoomView>, platform: Option<u8>, kind: &str, report: &Map<String, Value>) -> String {
     let lobby = room.map(|r| r.lobby.chars().take(8).collect::<String>()).unwrap_or_else(|| "-".into());
     let host = room.map(|r| (r.ussids.first() == Some(&r.ussid)).to_string()).unwrap_or_else(|| "-".into());

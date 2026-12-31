@@ -549,7 +549,7 @@ dependencies = [
 [[package]]
 name = "gateway"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=d5277d014e06a661375c0e40e55085460a9e14e4#d5277d014e06a661375c0e40e55085460a9e14e4"
+source = "git+https://github.com/anarqz/npln-protocol?rev=314f9254c3db2fc22f08893a5fa9ae0763015469#314f9254c3db2fc22f08893a5fa9ae0763015469"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1060,7 +1060,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "lobby"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=d5277d014e06a661375c0e40e55085460a9e14e4#d5277d014e06a661375c0e40e55085460a9e14e4"
+source = "git+https://github.com/anarqz/npln-protocol?rev=314f9254c3db2fc22f08893a5fa9ae0763015469#314f9254c3db2fc22f08893a5fa9ae0763015469"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -1194,7 +1194,7 @@ dependencies = [
 [[package]]
 name = "npln"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=d5277d014e06a661375c0e40e55085460a9e14e4#d5277d014e06a661375c0e40e55085460a9e14e4"
+source = "git+https://github.com/anarqz/npln-protocol?rev=314f9254c3db2fc22f08893a5fa9ae0763015469#314f9254c3db2fc22f08893a5fa9ae0763015469"
 dependencies = [
  "gateway",
  "lobby",
@@ -1462,7 +1462,7 @@ dependencies = [
 [[package]]
 name = "product"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=d5277d014e06a661375c0e40e55085460a9e14e4#d5277d014e06a661375c0e40e55085460a9e14e4"
+source = "git+https://github.com/anarqz/npln-protocol?rev=314f9254c3db2fc22f08893a5fa9ae0763015469#314f9254c3db2fc22f08893a5fa9ae0763015469"
 
 [[package]]
 name = "pxfm"
@@ -2099,7 +2099,7 @@ dependencies = [
 [[package]]
 name = "ticket"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=d5277d014e06a661375c0e40e55085460a9e14e4#d5277d014e06a661375c0e40e55085460a9e14e4"
+source = "git+https://github.com/anarqz/npln-protocol?rev=314f9254c3db2fc22f08893a5fa9ae0763015469#314f9254c3db2fc22f08893a5fa9ae0763015469"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
