@@ -188,7 +188,7 @@ async fn lobby_reported_rooms_reach_only_their_own_seat() {
     assert_eq!(st, StatusCode::OK);
     let room = &poll(a_sid.clone(), a_key.clone()).await["room"];
     assert_eq!((room["lobby"].as_str(), room["ussid"].as_u64()), (Some(lobby), Some(12)));
-    assert_eq!(room["ussids"], json!([3, 12, 16]), "sorted, deduplicated");
+    assert_eq!(room["ussids"], json!([16, 3, 12]), "in the lobby's join order (the mesh host first), deduplicated");
     assert_eq!(poll(b_sid.clone(), b_key.clone()).await["room"], Value::Null, "Bia is in no room");
 
     // Ana leaves the room: listed without a room.

@@ -1040,9 +1040,11 @@ impl Roster {
                     .get(sid)
                     .filter(|r| !r.lobby.is_empty() && r.lobby.len() <= 64 && r.ussids.len() <= MAX_ROOM_USSIDS)
                     .map(|r| {
+                        // the lobby's join order, the mesh host first (2026-12-31: a sort here undid it, so the
+                        // isHost flag went to the lowest ussid); a repeat is dropped where it comes again
+                        let mut seen = std::collections::HashSet::new();
                         let mut ussids = r.ussids.clone();
-                        ussids.sort_unstable();
-                        ussids.dedup();
+                        ussids.retain(|u| seen.insert(*u));
                         let state = r.state.as_deref().map(|s| match s {
                             "in_event" => words.playing,
                             "intermission" => "choosing",
@@ -1408,7 +1410,7 @@ mod tests {
         };
         let seen = report("in_event", "caller", 1_000);
         assert_eq!((seen.kind.as_deref(), seen.state.as_deref(), seen.capacity, seen.role.as_deref()), (Some("rescue"), Some("playing"), Some(4), Some("caller")));
-        assert_eq!((seen.ussids, seen.at), (vec![1, 2], 1_000));
+        assert_eq!((seen.ussids, seen.at), (vec![2, 1], 1_000), "the lobby's join order, kept");
         let seen = report("gathering", "not a word!", 2_000);
         assert_eq!((seen.state.as_deref(), seen.role), (Some("waiting"), None));
         assert_eq!(report("intermission", "caller", 3_000).state.as_deref(), Some("choosing"));
