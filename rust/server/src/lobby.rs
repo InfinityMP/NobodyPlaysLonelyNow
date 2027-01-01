@@ -449,6 +449,17 @@ impl Seen {
     ) -> Vec<lobby::RosterEntry> {
         let seated: std::collections::HashSet<String> =
             answered.iter().filter(|e| e.alive).map(|e| e.name.to_lowercase()).collect();
+        // Seated now, by session or by name: whatever was counted against them is gone (a later restart of the seat
+        // server starts a new grace, never an old one).
+        self.unseated.retain(|k, _| !seated.contains(k));
+        // A round in which the seat server seats nobody at all is its trouble (Identity away, a restart), not the
+        // players': the grace waits, and starts again from here.
+        if seated.is_empty() {
+            for (since, last, _) in self.unseated.values_mut() {
+                (*since, *last) = (now, now);
+            }
+            return vec![];
+        }
         let mut out = vec![];
         for name in asked {
             let key = name.to_lowercase();
@@ -678,5 +689,26 @@ mod tests {
         let later = t0 + grace * 4 + std::time::Duration::from_secs(3601);
         assert!(s.unseated(&[], &[], later, grace).is_empty());
         assert!(s.unseated(&asked, &[seated("Bia")], later, grace).is_empty(), "forgotten: a new grace");
+    }
+
+    #[test]
+    fn a_player_seated_by_session_loses_their_old_count_and_a_seat_server_seating_nobody_ends_nobody() {
+        let mut s = Seen::default();
+        let (t0, grace) = (std::time::Instant::now(), std::time::Duration::from_secs(120));
+        let seated = |name: &str| lobby::RosterEntry { session_id: "s".into(), name: name.into(), alive: true, friends: vec![] };
+        let (ana, bia) = (vec!["Ana".to_string()], vec!["Bia".to_string()]);
+        // Ana holds no seat for a while, then updates: the lobby knows her session, asks by it, not by name.
+        assert!(s.unseated(&ana, &[seated("Bia")], t0, grace).is_empty());
+        assert!(s.unseated(&bia, &[seated("ana"), seated("Bia")], t0 + grace / 2, grace).is_empty());
+        // The seat server restarts long after: she is asked by name once, unanswered. A new grace, not the old one.
+        assert!(s.unseated(&ana, &[seated("Bia")], t0 + grace * 3, grace).is_empty(), "no old count");
+        // A seat server that seats nobody at all (Identity away): nobody is ended, however long.
+        let both = vec!["Ana".to_string(), "Bia".to_string()];
+        for k in 4..10 {
+            assert!(s.unseated(&both, &[], t0 + grace * k, grace).is_empty(), "round {k}");
+        }
+        // It seats again: the grace starts from its last empty round.
+        assert!(s.unseated(&both, &[seated("Bia")], t0 + grace * 10 - std::time::Duration::from_secs(1), grace).is_empty());
+        assert_eq!(s.unseated(&both, &[seated("Bia")], t0 + grace * 11, grace).len(), 1);
     }
 }
