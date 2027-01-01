@@ -279,6 +279,19 @@ impl Rooms {
         want: AutoMatchmake,
         out: &mut Vec<Event>,
     ) -> Outcome<MatchmakeSession> {
+        self.matchmake_meeting(player, want, |_, _| true, out)
+    }
+
+    /// [`Rooms::matchmake`], where a room is found only if `meets(player, p)` holds for each player `p` already in it (the
+    /// host program's own rule, [`crate::service::Accounts::meets`]); else the player opens a room of its own. Only a
+    /// search asks it: rooms joined by id, owner, participant or code, and those a game creates, don't.
+    pub fn matchmake_meeting(
+        &mut self,
+        player: u64,
+        want: AutoMatchmake,
+        meets: impl Fn(u64, u64) -> bool,
+        out: &mut Vec<Event>,
+    ) -> Outcome<MatchmakeSession> {
         if want.join_message.len() > MAX_MESSAGE {
             return Err(Error::INVALID_ARGUMENT);
         }
@@ -299,6 +312,7 @@ impl Rooms {
             .rooms
             .iter()
             .filter(|(_, r)| self.meets(r, player) && criteria.iter().any(|c| r.fits(&session, c, places)))
+            .filter(|(_, r)| r.players.iter().all(|&p| p == player || meets(player, p)))
             .min_by_key(|(id, r)| (rating(&r.session).abs_diff(rating(&session)), **id))
             .map(|(id, _)| *id);
         let id = found.unwrap_or_else(|| self.open(player, session, false));
@@ -815,6 +829,26 @@ mod tests {
         rooms.owned(low, 1).unwrap().open_participation = true;
         assert_eq!(rooms.matchmake(3, rated(4000), &mut out).unwrap().id, high);
         assert_eq!(rooms.matchmake(4, rated(1100), &mut out).unwrap().id, low);
+    }
+
+    #[test]
+    fn a_search_meets_only_whom_the_host_lets_it() {
+        let (mut rooms, mut out) = (Rooms::default(), Vec::new());
+        // Player 9 is kept from meeting player 1 (a ping limit, say), by either side's word.
+        let meets = |a: u64, b: u64| !matches!((a, b), (9, 1) | (1, 9));
+        let one = rooms.matchmake_meeting(1, search(), meets, &mut out).unwrap().id;
+        let nine = rooms.matchmake_meeting(9, search(), meets, &mut out).unwrap().id;
+        assert_ne!(nine, one, "9 passes 1's room over and opens its own");
+        assert_eq!(rooms.matchmake_meeting(2, search(), meets, &mut out).unwrap().id, one, "the oldest of equals");
+        assert_eq!(rooms.players(one), [1, 2]);
+        assert_eq!(rooms.players(nine), [9]);
+        // A room with one player it may not meet is passed over, whoever else is there.
+        rooms.leave_all(9, &mut out);
+        let again = rooms.matchmake_meeting(9, search(), meets, &mut out).unwrap().id;
+        assert_ne!(again, one);
+        // Without the host's rule everyone meets, as before.
+        rooms.leave_all(9, &mut out);
+        assert_eq!(rooms.matchmake(9, search(), &mut out).unwrap().id, one);
     }
 
     #[test]

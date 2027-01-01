@@ -74,6 +74,13 @@ pub trait Accounts: Send + Sync + 'static {
     /// `pid` looks for players: the room their game would make, with what it says of the player.
     fn searching(&self, _pid: u64, _want: &MatchmakeSession) {}
 
+    /// Whether a search by `a` may put it in a room with `b` (a host's own rule: a ping limit, say). Asked only by searches,
+    /// for each player already in a room that would fit; a refused room is passed over, and `a` may open its own. Asked
+    /// while the rooms are held: keep it quick, and never take a lock here that is held around a call into this server.
+    fn meets(&self, _a: u64, _b: u64) -> bool {
+        true
+    }
+
     /// The principal id of a player the host program already knows on this connection ([`Admitted`]), or `None` to
     /// refuse. Asked in place of [`Accounts::sign_in`] when the connection came with one, and again when its secure
     /// stream opens, which must give the id its ticket names. The same rules as `sign_in` hold for the id.
@@ -717,7 +724,7 @@ fn call(
         (MATCHMAKE_EXTENSION, 40) => {
             let want = AutoMatchmake::read(r)?;
             accounts.searching(pid, &want.session);
-            state.rooms.matchmake(pid, want, events)?.write(&mut w);
+            state.rooms.matchmake_meeting(pid, want, |a, b| accounts.meets(a, b), events)?.write(&mut w);
         }
 
         // ---- rooms one knows of: by their ids, and those of friends ------------------------------
