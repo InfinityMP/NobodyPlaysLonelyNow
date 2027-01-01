@@ -44,6 +44,7 @@ pub async fn serve(cfg: &config::ServerConfig, game: NexGame) -> Result<(), Box<
             no_common_data: hex(&n.no_common_data).ok_or("nex.no_common_data is not hexadecimal")?,
             max_connections: n.max_connections,
             code_alphabet: String::new(),
+            console_stations: None,
         },
         &nex::Listen { listen: SocketAddr::new(n.host, n.port), certificate: cfg.tls.cert.clone(), key: cfg.tls.key.clone() },
         seats.clone(),

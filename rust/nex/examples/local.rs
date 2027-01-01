@@ -62,6 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_connections: 64,
         no_common_data: Vec::new(),
         code_alphabet: String::new(),
+        console_stations: None,
     };
     let server = Server::bind(&config, &listen, Anyone).await?;
     tracing::info!("ready on {}", server.local_addr()?);

@@ -56,6 +56,9 @@ pub struct Config {
     /// What room codes are made of: at least ten different digits and capital letters, as the game's keyboard takes
     /// them. Empty: numbers.
     pub code_alphabet: String,
+    /// Stations made for real consoles behind home routers ([`crate::service::ConsoleStations`]). `None`: as for PCs
+    /// on one virtual network, as before.
+    pub console_stations: Option<crate::service::ConsoleStations>,
 }
 
 /// Where [`Server`] takes connections itself: TLS WebSockets.
@@ -108,6 +111,9 @@ impl Hosted {
             .with_code_alphabet(&config.code_alphabet);
         if let Some(extension) = extension {
             service = service.with_extension(extension);
+        }
+        if let Some(console) = config.console_stations.clone() {
+            service = service.with_console_stations(console);
         }
         let service = Arc::new(service);
         let mut udp = crate::natcheck::serve(&config.nat_check, config.public_ip).await?;
@@ -398,6 +404,7 @@ mod tests {
             max_connections,
             no_common_data: Vec::new(),
             code_alphabet: String::new(),
+            console_stations: None,
         }
     }
 

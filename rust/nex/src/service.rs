@@ -152,6 +152,29 @@ pub struct Client {
     pub admitted: Option<Admitted>,
 }
 
+/// How stations are made for real consoles behind home routers (a Switch's door), where a game's seen port is not its
+/// local one and its own NAT check says what others should reach. Without it ([`Service::with_console_stations`] not
+/// called) stations are made as for PCs on one virtual network, where every player is open. Untried on consoles yet:
+/// what a console trace shows may change the defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleStations {
+    /// The public station's type (PCs: 3, public behind a NAT). Pia 5.19 titles, such as Smash: 0x0B.
+    pub public_type: u32,
+    /// A `Pa` parameter on the public station (Pia's), as is.
+    pub pa: Option<String>,
+    /// The public station keeps the port the game reported in its private one, not the NEX stream's source port.
+    pub reported_port: bool,
+    /// The kind of the relay's address in GetRelaySignatureKey (PCs: 0). 1: a name, 2: an IPv4 address.
+    pub relay_address_type: u32,
+}
+
+impl ConsoleStations {
+    /// Smash and other Pia 5.19 titles, as far as is known without a console trace.
+    pub fn pia_519() -> Self {
+        Self { public_type: 0x0B, pa: None, reported_port: true, relay_address_type: 2 }
+    }
+}
+
 struct Player {
     link: u64,
     /// The address it connects from.
@@ -165,6 +188,8 @@ struct Player {
     /// Where its relayed packets really come from: its NAT may give the relay another port than the players.
     relayed_from: Option<SocketAddrV4>,
     relayed: Bucket,
+    /// Its game said its stations itself (ReplaceURL): on consoles, those win over [`Service::plays_on`].
+    replaced: bool,
 }
 
 impl Player {
@@ -235,6 +260,7 @@ pub struct Service {
     station: String,
     relay: Option<relay::Config>,
     public_ip: Option<Ipv4Addr>,
+    console: Option<ConsoleStations>,
     /// `NEX_FLOOD` when the service was made ([`crate::flood`]).
     flood_mode: flood::Mode,
     state: Mutex<State>,
@@ -262,6 +288,7 @@ impl Service {
             ),
             relay,
             public_ip,
+            console: None,
             flood_mode: flood::Mode::from_env(std::env::var("NEX_FLOOD").ok().as_deref()),
             state: Mutex::new(State { no_common_data, ..State::default() }),
         }
@@ -281,6 +308,12 @@ impl Service {
         let rooms = &mut self.state.get_mut().unwrap_or_else(PoisonError::into_inner).rooms;
         rooms.set_shown(Arc::new(move |room: &mut MatchmakeSession| shows.shown(room)));
         self.extension = Some(extension);
+        self
+    }
+
+    /// Stations are made for real consoles ([`ConsoleStations`]); without this, as for PCs.
+    pub fn with_console_stations(mut self, console: ConsoleStations) -> Self {
+        self.console = Some(console);
         self
     }
 
@@ -323,11 +356,18 @@ impl Service {
     /// themselves (ReplaceURL). The stations others are given from now on (GetSessionURLs and any other answer with
     /// them) carry it, the public one and the private one. What it goes by on the relay and in [`Service::pid_at`]
     /// stays the address it registered from. A player not registered is not kept waiting for: say it again once its
-    /// game registered.
+    /// game registered. On consoles ([`ConsoleStations`]) only the public station takes it, the private one stays the
+    /// game's own (a joiner compares it with what the host says of itself), and once a game said its stations itself
+    /// (ReplaceURL) nothing is changed.
     pub fn plays_on(&self, pid: u64, port: u16) {
         let mut state = self.state();
         let Some(player) = state.players.get_mut(&pid) else { return };
-        for station in &mut player.stations {
+        let stations = match &self.console {
+            None => &mut player.stations[..],
+            Some(_) if player.replaced => return,
+            Some(_) => &mut player.stations[..1],
+        };
+        for station in stations {
             station.set("port", port);
         }
         tracing::debug!(pid, port, "plays on");
@@ -445,7 +485,8 @@ impl Service {
         w.u64(DateTime::now().0);
         w.string(&relay.map(|r| r.address.to_string()).unwrap_or_default());
         w.u16(relay.map_or(0, |r| r.port));
-        w.u32(0); // the address is a number (1: a name)
+        // The kind of address: PCs have always been given 0 (a number); consoles theirs (1: a name, 2: IPv4).
+        w.u32(self.console.as_ref().map_or(0, |c| c.relay_address_type));
         w.u32(relay.map_or(0, |r| r.game_server));
         w.finish()
     }
@@ -587,8 +628,21 @@ impl Service {
         public.set("natm", 0); // not known yet
         public.set("natf", 0);
         public.set("address", address);
-        public.set("port", client.peer.port());
-        public.set("type", 3); // public, behind a NAT
+        match &self.console {
+            None => {
+                public.set("port", client.peer.port());
+                public.set("type", 3); // public, behind a NAT
+            }
+            Some(console) => {
+                if !console.reported_port || local.number("port").is_none() {
+                    public.set("port", client.peer.port());
+                }
+                public.set("type", console.public_type);
+                if let Some(pa) = &console.pa {
+                    public.set("Pa", pa);
+                }
+            }
+        }
 
         let mut w = Writer::new();
         w.u32(SUCCESS);
@@ -605,6 +659,7 @@ impl Service {
                 push: client.push.clone(),
                 relayed_from: None,
                 relayed: Bucket::new(TURN_BYTES_PER_SEC, TURN_BYTES_PER_SEC),
+                replaced: false,
             },
         );
         state.readdress(pid);
@@ -844,6 +899,7 @@ fn replace_url(state: &mut State, pid: u64, r: &mut Reader<'_>) -> Result<(), Er
     new.set("RVCID", player.connection_id);
     player.stations.truncate(1);
     player.stations.push(new);
+    player.replaced = true;
     tracing::debug!(pid, public = %player.stations[0], "stations replaced");
     Ok(())
 }
@@ -1320,6 +1376,60 @@ mod tests {
         service.plays_on(99, 1234); // nobody
         service.disconnected(&ana);
         service.plays_on(7, 1234);
+    }
+
+    /// Consoles behind home routers: the public station as configured, the private one the game's own, and once a game
+    /// said its stations itself they stay as it said. PCs keep theirs as before.
+    #[test]
+    fn consoles_get_stations_of_their_own() {
+        let pc = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new());
+        let console = Service::new(Box::new(Vouched), "10.99.0.1", 60001, None, None, Vec::new())
+            .with_console_stations(ConsoleStations { pa: Some("5".into()), ..ConsoleStations::pia_519() });
+        let public = |service: &Service, pid: u64| {
+            let (push, _) = tokio::sync::mpsc::unbounded_channel();
+            let client = Client { link: pid, peer: "10.99.0.2:50000".parse().unwrap(), pid: Some(pid), push, admitted: admitted("ana", b"") };
+            let mut w = Writer::new();
+            w.list(&["prudp:/address=192.168.1.20;port=1;type=0"], |w, s| w.string(s));
+            let answer = service.call(&client, SECURE, 1, &w.finish()).unwrap().unwrap();
+            let mut r = Reader::new(&answer);
+            let _result_and_connection = (r.u32().unwrap(), r.u32().unwrap());
+            (StationUrl::parse(&r.string().unwrap()).unwrap(), client)
+        };
+        let (station, _) = public(&pc, 7);
+        assert_eq!((station.number("type"), station.number("port"), station.get("Pa")), (Some(3), Some(50000), None));
+        let (station, ana) = public(&console, 7);
+        assert_eq!((station.number("type"), station.number("port"), station.get("Pa")), (Some(11), Some(1), Some("5")));
+        assert_eq!(station.get("address"), Some("10.99.0.2"), "the address is still the one seen");
+
+        let bia = registered(&console, 8, "10.99.0.3:50000", admitted("bia", b""));
+        let want = AutoMatchmake {
+            session: MatchmakeSession { max_participants: 4, open_participation: true, ..Default::default() },
+            ..Default::default()
+        };
+        let room = console.state().rooms.create(7, want, &mut Vec::new()).unwrap().id;
+        console.state().rooms.join(8, &Join { room, players: 1, ..Default::default() }, |_| false, &mut Vec::new()).unwrap();
+        let ports = || {
+            let answer = console.call(&bia, MATCH_MAKING, 41, &room.to_le_bytes()).unwrap().unwrap();
+            let stations = Reader::new(&answer).list(|r| r.string()).unwrap();
+            stations.iter().map(|s| StationUrl::parse(s).unwrap().number("port").unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(ports(), [1, 1]);
+        console.plays_on(7, 55170);
+        assert_eq!(ports(), [55170, 1], "the private station stays the game's own");
+        let mut w = Writer::new();
+        w.string("prudp:/address=192.168.1.20;port=1;type=0");
+        w.string("prudp:/address=192.168.1.20;port=60000;natm=1;natf=2;type=0");
+        console.call(&ana, SECURE, 7, &w.finish()).unwrap().unwrap();
+        console.plays_on(7, 49850);
+        assert_eq!(ports(), [55170, 60000], "what the game said itself wins");
+
+        let kind = |service: &Service| {
+            let settings = service.relay_settings();
+            let mut r = Reader::new(&settings);
+            let _before = (r.u32().unwrap(), r.u64().unwrap(), r.string().unwrap(), r.u16().unwrap());
+            r.u32().unwrap()
+        };
+        assert_eq!((kind(&pc), kind(&console)), (0, 2));
     }
 
     #[test]
