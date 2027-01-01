@@ -204,6 +204,13 @@ pub struct Lobby {
     /// Seconds between roster syncs (seat liveness, mutual friends, counts).
     #[serde(default = "d_roster_secs")]
     pub roster_secs: u64,
+    /// Seconds a player online in the lobby may hold no seat on the seat server's current boot before the lobby
+    /// ends their search, as if their seat had ended, and does so again at each roster sync until they hold one. For a
+    /// game that outlived a seat server restart the seat now refuses (a raised `[seats] min_mod_version`): its old
+    /// ticket still signs in, and without this it would play on, and host, until it quits. Only players the seat
+    /// server is asked about by gamertag. None = never (the lobby leaves them be).
+    #[serde(default)]
+    pub unseated_grace_secs: Option<u64>,
     /// Gamesync host advertised in match assignments: a dotted name the game
     /// patch redirects here and the TLS certificate covers.
     #[serde(default = "d_gamesync_host")]

@@ -121,7 +121,13 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
         // Roster mode from the first sign-in: nobody is a friend until the seat server says so, and
         // a first friend-users answer waits for it.
         core.roster(Vec::new());
-        tokio::spawn(roster_sync(core.clone(), url.trim_end_matches('/').to_string(), token.clone(), l.roster_secs.max(1)));
+        tokio::spawn(roster_sync(
+            core.clone(),
+            url.trim_end_matches('/').to_string(),
+            token.clone(),
+            l.roster_secs.max(1),
+            l.unseated_grace_secs.map(Duration::from_secs),
+        ));
         // Bans: the ones an earlier run could not deliver, then the seat server's list.
         if let Some(file) = &l.ban_queue_file {
             core.requeue_bans(load_ban_queue(file));
@@ -153,8 +159,10 @@ pub async fn serve(cfg: &config::ServerConfig, rules: std::sync::Arc<dyn lobby::
 /// Every `roster_secs`: the seat server learns the live lobby counts (`lobby::Core::counted`), and the Core
 /// learns which online seats are still alive and who their mutual friends
 /// are (friend lists and presence show only those). A player whose seat session
-/// is not known (its game outlived a restart) is asked about by gamertag.
-async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) {
+/// is not known (its game outlived a restart) is asked about by gamertag. With `grace` (`[lobby] unseated_grace_secs`),
+/// one the seat server's current boot has held no seat for that long has its search ended, at every round until it
+/// holds one ([`Seen::unseated`]).
+async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64, grace: Option<Duration>) {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().expect("http client");
     let mut seen = Seen::default();
     let mut failing = false;
@@ -221,6 +229,10 @@ async fn roster_sync(core: lobby::Core, url: String, token: String, every: u64) 
         // kicked mid-race.
         if ok {
             entries.extend(seen.ended(&sids));
+            if let Some(grace) = grace {
+                let unseated = seen.unseated(&names, &entries, std::time::Instant::now(), grace);
+                entries.extend(unseated);
+            }
             if !(sids.is_empty() && names.is_empty() && entries.is_empty()) {
                 core.roster(entries);
             }
@@ -369,6 +381,9 @@ pub(crate) struct Seen {
     unknown: Vec<String>,
     /// Players whose confirmed seat is gone, by name key: (bootId, name, session).
     ending: std::collections::HashMap<String, (String, String, String)>,
+    /// Players asked about by gamertag whom the seat server had no seat for, by name key: (since when, last asked,
+    /// whether their first ended search was logged).
+    unseated: std::collections::HashMap<String, (std::time::Instant, std::time::Instant, bool)>,
 }
 
 impl Seen {
@@ -416,6 +431,47 @@ impl Seen {
                     .collect(),
             });
         }
+        out
+    }
+
+    /// After a round that asked about the players `asked` by gamertag and got every answer (`answered`): those the
+    /// seat server has held no seat for since `grace` or longer, each as a seat no longer alive (the Core ends its
+    /// search), at every round until one turns up. A game that outlived a seat server restart with a mod the seat now
+    /// refuses keeps signing in with its old ticket: this is what ends its play. A name that is no gamertag (a
+    /// game's own key, which the seat server can't look up) is never ended, and one not asked about for an hour is
+    /// forgotten.
+    pub(crate) fn unseated(
+        &mut self,
+        asked: &[String],
+        answered: &[lobby::RosterEntry],
+        now: std::time::Instant,
+        grace: Duration,
+    ) -> Vec<lobby::RosterEntry> {
+        let seated: std::collections::HashSet<String> =
+            answered.iter().filter(|e| e.alive).map(|e| e.name.to_lowercase()).collect();
+        let mut out = vec![];
+        for name in asked {
+            let key = name.to_lowercase();
+            if seated.contains(&key) || !seat::names::is_valid(name) {
+                self.unseated.remove(&key);
+                continue;
+            }
+            let (since, last, told) = self.unseated.entry(key).or_insert((now, now, false));
+            *last = now;
+            let held = now.saturating_duration_since(*since);
+            if held >= grace {
+                if !*told {
+                    *told = true;
+                    eprintln!(
+                        "{} lobby: {name} has held no seat on the seat server for {} s: their search ends (unseated_grace_secs)",
+                        product::get().id,
+                        held.as_secs()
+                    );
+                }
+                out.push(lobby::RosterEntry { session_id: String::new(), name: name.clone(), alive: false, friends: vec![] });
+            }
+        }
+        self.unseated.retain(|_, (_, last, _)| now.saturating_duration_since(*last) < Duration::from_secs(3600));
         out
     }
 
@@ -599,5 +655,28 @@ mod tests {
         assert_eq!(registry.unban("Bia").unwrap(), 2);
         until("the unban reaches the lobby", || sign_in(&core, 4, "203.0.113.2:5000").is_ok()).await;
         let _ = std::fs::remove_file(&queue);
+    }
+
+    #[test]
+    fn a_player_the_seat_server_holds_no_seat_for_is_ended_after_the_grace_and_again_until_seated() {
+        let mut s = Seen::default();
+        let (t0, grace) = (std::time::Instant::now(), std::time::Duration::from_secs(120));
+        let asked = vec!["Ana".to_string(), "Bia".to_string(), "acct:7".to_string()];
+        let seated = |name: &str| lobby::RosterEntry { session_id: "s".into(), name: name.into(), alive: true, friends: vec![] };
+        let ended = |v: Vec<lobby::RosterEntry>| v.into_iter().map(|e| (e.name, e.alive, e.session_id)).collect::<Vec<_>>();
+        assert!(s.unseated(&asked, &[seated("Bia")], t0, grace).is_empty(), "nobody before the grace");
+        let t = t0 + grace - std::time::Duration::from_secs(1);
+        assert!(s.unseated(&asked, &[seated("Bia")], t, grace).is_empty(), "nor a second before it");
+        // Ana has no seat: ended, as a seat no longer alive, by name. Bia is seated; "acct:7" is no gamertag.
+        assert_eq!(ended(s.unseated(&asked, &[seated("Bia")], t0 + grace, grace)), [("Ana".to_string(), false, String::new())]);
+        // Her game searches again with its old ticket: ended again at the next round, at once.
+        assert_eq!(s.unseated(&asked, &[seated("Bia")], t0 + grace * 2, grace).len(), 1);
+        // She updated and took a seat (any case of her name): never again, and a later gap starts a new grace.
+        assert!(s.unseated(&asked, &[seated("Bia"), seated("ana")], t0 + grace * 3, grace).is_empty());
+        assert!(s.unseated(&asked, &[seated("Bia")], t0 + grace * 4, grace).is_empty(), "a new grace");
+        // One who is no longer asked about is forgotten after an hour.
+        let later = t0 + grace * 4 + std::time::Duration::from_secs(3601);
+        assert!(s.unseated(&[], &[], later, grace).is_empty());
+        assert!(s.unseated(&asked, &[seated("Bia")], later, grace).is_empty(), "forgotten: a new grace");
     }
 }
